@@ -220,12 +220,12 @@ fn list_and_open_completion_use_a_registered_config_folder_without_flag() {
     fixture.add_workspace("alpine");
     let state = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
-    let record_dir = state.path().join("kontor/projects/asma-9807");
-    fs::create_dir_all(&record_dir).unwrap();
-    let record = record_dir.join("source.json");
     let identity = kontor_config::verify_project(&fixture.config)
         .unwrap()
         .identity;
+    let record_dir = state.path().join("kontor/projects").join(&identity);
+    fs::create_dir_all(&record_dir).unwrap();
+    let record = record_dir.join("source.json");
     fs::write(
         &record,
         serde_json::json!({

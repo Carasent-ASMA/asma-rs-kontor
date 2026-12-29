@@ -17,11 +17,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   readable and upgrade on a repeated identical bind. Changed bindings require
   explicit `--rebind`, failed rebinds restore the previous record atomically,
   and interactive initial `kontor fleet bind` prompts once for the folder.
-  Malformed, future-version, symlinked, moved, wrong-project, missing-volume
-  and ambiguous inputs refuse by name; the working directory, another project
-  and the old ASMA pointer never select a folder. `kontor config resolve`
-  exposes the verified selection as read-only versioned JSON for non-Rust
-  consumers.
+  Malformed, future-version, symlinked, moved, wrong-project, misplaced,
+  missing-volume and ambiguous inputs refuse by name; the working directory,
+  another project and the old ASMA pointer never select a folder. A missing or
+  relative `HOME` and unsupported `~name` expansion refuse by name, and local
+  watcher grants survive an equivalent legacy upgrade or repeated bind.
+  `kontor config resolve` exposes the verified selection as read-only
+  versioned JSON for non-Rust consumers.
 
 ## [0.4.1] - 2026-12-27
 

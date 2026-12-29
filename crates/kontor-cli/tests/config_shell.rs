@@ -176,7 +176,10 @@ fn shell_init_skips_a_missing_drive_silently_and_keeps_wrong_flag_an_error() {
     let (missing_cwd, missing_config, _missing_module) =
         workspace(&missing, "one", "shared/one", None);
     let gone = missing.base.join("missing-drive");
-    let record_dir = missing.state.join("kontor/projects/gone");
+    let identity = kontor_config::verify_project(&missing_config)
+        .unwrap()
+        .identity;
+    let record_dir = missing.state.join("kontor/projects").join(&identity);
     fs::create_dir_all(&record_dir).unwrap();
     let record = record_dir.join("source.json");
     fs::write(
@@ -184,7 +187,7 @@ fn shell_init_skips_a_missing_drive_silently_and_keeps_wrong_flag_an_error() {
         serde_json::json!({
             "schema_version": 1,
             "config_dir": gone,
-            "project": kontor_config::verify_project(&missing_config).unwrap().identity,
+            "project": identity,
             "source": "local",
         })
         .to_string(),

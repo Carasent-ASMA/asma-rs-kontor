@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::identity::{ProjectIdentity, project_identity};
 use crate::registration::{Registration, read_registration};
@@ -81,7 +81,15 @@ pub fn resolve_with(
         if path.as_os_str().is_empty() {
             return Err("--config-dir requires a folder".into());
         }
-        if let Ok(tail) = path.strip_prefix("~") {
+        if let Some(Component::Normal(first)) = path.components().next()
+            && first.as_encoded_bytes().starts_with(b"~")
+        {
+            if first.as_encoded_bytes() != b"~" {
+                return Err("Only ~ and ~/... home expansion is supported.".into());
+            }
+            let tail = path
+                .strip_prefix("~")
+                .map_err(|_| "Only ~ and ~/... home expansion is supported.".to_owned())?;
             return lookup("HOME")
                 .map(PathBuf::from)
                 .filter(|home| home.is_absolute())
@@ -189,7 +197,8 @@ fn physical_root(root: PathBuf) -> Result<PathBuf, String> {
 /// The default state root from the current process environment.
 ///
 /// # Errors
-/// Refuses a relative `XDG_STATE_HOME` by name.
+/// Refuses a relative `XDG_STATE_HOME` or a missing, empty or relative `HOME`
+/// by name.
 pub fn default_state_root() -> Result<Option<PathBuf>, String> {
     state_root_from(&|name| std::env::var_os(name))
 }
@@ -202,9 +211,14 @@ fn state_root_from(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<Option<
         }
         return Ok(Some(root));
     }
-    Ok(lookup("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/state")))
+    let Some(home) = lookup("HOME").filter(|value| !value.is_empty()) else {
+        return Err("HOME must be an absolute path".to_owned());
+    };
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("HOME must be an absolute path".to_owned());
+    }
+    Ok(Some(home.join(".local/state")))
 }
 
 struct Candidate {
@@ -270,8 +284,21 @@ fn registered_config(
     let mut missing = Vec::new();
     let mut tracked = Vec::new();
     let mut changed = Vec::new();
+    let mut misplaced = Vec::new();
     for record in records {
         let registration = read_registration(&record)?;
+        let in_identity_directory = record
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some(registration.project.as_str());
+        if !in_identity_directory {
+            let scope = registered_root(&registration.config_dir)
+                .unwrap_or_else(|_| unavailable_scope(registration.config_dir.clone()));
+            misplaced.push((scope.clone(), record));
+            changed.push(scope);
+            continue;
+        }
         if registration.source != "local" {
             let path = registration.config_dir;
             // An unusable tracked source reserves its original location.
@@ -295,6 +322,12 @@ fn registered_config(
         candidates.remove(folder);
     }
     if candidates.is_empty() {
+        if let Some((_, record)) = misplaced.first() {
+            return Err(format!(
+                "project record folder does not match the selected project identity: {}",
+                record.display()
+            ));
+        }
         if let Some(folder) = changed.first() {
             return Err(format!(
                 "project record does not match the selected project: {}",

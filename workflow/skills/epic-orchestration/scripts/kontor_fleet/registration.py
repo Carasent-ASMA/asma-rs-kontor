@@ -76,6 +76,31 @@ def same_binding(left: dict, right: dict) -> bool:
     return binding(with_version(validate(left))) == binding(with_version(validate(right)))
 
 
+def watch_binding(value: dict) -> dict:
+    """Return the stable local binding fields a watcher grant depends on.
+
+    Schema version, publication state and unrelated metadata never change the
+    grant identity. A different folder, project identity, source or shared
+    fleet does.
+    """
+    validated = validate(value)
+    if validated["source"] != "local":
+        raise SelectionError("Expected a local project.")
+    stable = {
+        "config_dir": validated["config_dir"],
+        "project": validated["project"],
+        "source": validated["source"],
+    }
+    if "shared_fleet" in validated:
+        stable["shared_fleet"] = validated["shared_fleet"]
+    return stable
+
+
+def matches_identity_directory(record: Path, value: dict) -> bool:
+    """Whether a record lives under its own project identity directory."""
+    return record.parent.name == value["project"]
+
+
 def read(path: Path) -> dict:
     """Read and validate one private registration record without following links."""
     try:
@@ -108,10 +133,21 @@ def write(path: Path, value: dict) -> None:
 
 
 def write_bytes(path: Path, raw: bytes) -> None:
-    """Atomically replace one private record with the exact bytes."""
+    """Atomically replace and flush one private record with the exact bytes."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         temporary = Path(staging) / path.name
-        temporary.write_bytes(raw)
-        temporary.chmod(0o600)
+        with open(temporary, "wb") as output:
+            output.write(raw)
+            output.flush()
+            temporary.chmod(0o600)
+            os.fsync(output.fileno())
         os.replace(temporary, path)
+        if os.name == "posix":
+            directory = os.open(
+                path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)

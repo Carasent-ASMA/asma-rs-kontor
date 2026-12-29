@@ -73,6 +73,86 @@ def test_local_shared_fleet_must_match_selected_and_original_source(
     assert job.registration(old, BINDING, retained=True) is None
 
 
+def test_local_grant_survives_legacy_upgrade_repeat_bind_and_interrupted_publish(
+    installed, tmp_path, monkeypatch
+):
+    from kontor_fleet import guidance
+    from kontor_fleet.project import Project, SelectionError
+
+    job, pin = local_job(installed, tmp_path / "project")
+    project = job.tracker
+    record = json.loads(project.record.read_text())
+    record.pop("schema_version")
+    project.record.write_text(json.dumps(record))
+    project.record.chmod(0o600)
+    assert project.local_watch_origin(pin, retained=False)
+    token = authorize((job, pin))
+    assert job.read_grant()[0]["origin"] == guidance._hash(record)
+    assert job.registration(pin, BINDING) == token
+
+    assert project.bind() == pin
+    assert json.loads(project.record.read_text())["schema_version"] == 1
+    assert job.registration(pin, BINDING) == token
+    assert project.bind() == pin
+    assert job.registration(pin, BINDING) == token
+
+    upgraded = json.loads(project.record.read_text())
+    upgraded.pop("schema_version")
+    project.record.write_text(json.dumps(upgraded))
+    project.record.chmod(0o600)
+    with monkeypatch.context() as local:
+        local.setattr(
+            Project,
+            "_finish_publication",
+            lambda *args: (_ for _ in ()).throw(OSError("interrupted")),
+        )
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    pending = json.loads(project.record.read_text())
+    assert "pending_snapshot" in pending
+    assert job.registration(pin, BINDING) == token
+    assert project.bind() == pin
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert job.registration(pin, BINDING) == token
+
+    changed = json.loads(project.record.read_text())
+    project.record.write_text(json.dumps(dict(changed, source="tracked")))
+    project.record.chmod(0o600)
+    assert job.registration(pin, BINDING) is None
+
+
+def test_local_grant_origin_ignores_publication_metadata_and_aliases(
+    installed, tmp_path
+):
+    job, pin = local_job(installed, tmp_path / "project")
+    project = job.tracker
+    token = authorize((job, pin))
+    original = project.record.read_bytes()
+    value = json.loads(original)
+    value["extra_metadata"] = "ignored"
+    project.record.write_text(json.dumps(value))
+    project.record.chmod(0o600)
+    assert job.registration(pin, BINDING) == token
+
+    value = json.loads(original)
+    value["schema_version"] = 1
+    value["pending_snapshot"] = pin.name
+    project.record.write_text(json.dumps(value))
+    project.record.chmod(0o600)
+    assert job.registration(pin, BINDING) == token
+
+    alias = project.config.with_name("CONFIG")
+    if alias.exists() and alias.samefile(project.config):
+        value = json.loads(original)
+        value["config_dir"] = str(alias)
+        project.record.write_text(json.dumps(value))
+        project.record.chmod(0o600)
+        assert job.registration(pin, BINDING) == token
+    else:
+        project.record.write_bytes(original)
+        project.record.chmod(0o600)
+
+
 @pytest.mark.parametrize(
     "before,after",
     [

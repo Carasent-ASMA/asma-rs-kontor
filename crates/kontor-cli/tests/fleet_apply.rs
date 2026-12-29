@@ -12,9 +12,6 @@ const FAKE: &str = "#!/bin/sh\nfor part in \"$@\"; do echo \"[$part]\"; done\nex
 
 fn kontor(path: &Path) -> Command {
     let state = path.join("kontor-state");
-    let project = state.join("kontor/projects/example");
-    std::fs::create_dir_all(&project).expect("project state");
-    let record = project.join("source.json");
     let folder = path.canonicalize().expect("a folder");
     std::fs::create_dir_all(folder.join("orchestration")).expect("config folder");
     std::fs::write(
@@ -25,6 +22,9 @@ fn kontor(path: &Path) -> Command {
     let identity = kontor_config::verify_project(&folder)
         .expect("project identity")
         .identity;
+    let project = state.join("kontor/projects").join(&identity);
+    std::fs::create_dir_all(&project).expect("project state");
+    let record = project.join("source.json");
     std::fs::write(
         &record,
         serde_json::json!({

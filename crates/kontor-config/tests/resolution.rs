@@ -92,8 +92,8 @@ impl World {
         }
     }
 
-    fn record(&self, id: &str, value: serde_json::Value) -> PathBuf {
-        let directory = self.state.join("kontor/projects").join(id);
+    fn record_named(&self, name: &str, value: serde_json::Value) -> PathBuf {
+        let directory = self.state.join("kontor/projects").join(name);
         fs::create_dir_all(&directory).unwrap();
         let record = directory.join("source.json");
         fs::write(&record, serde_json::to_string(&value).unwrap()).unwrap();
@@ -101,9 +101,18 @@ impl World {
         record
     }
 
-    fn register(&self, id: &str, project: &Project) -> PathBuf {
+    fn record(&self, _name: &str, value: serde_json::Value) -> PathBuf {
+        let project = value
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .expect("record project identity")
+            .to_owned();
+        self.record_named(&project, value)
+    }
+
+    fn register(&self, _name: &str, project: &Project) -> PathBuf {
         self.record(
-            id,
+            project.identity.as_str(),
             json!({
                 "schema_version": REGISTRATION_SCHEMA_VERSION,
                 "config_dir": project.config,
@@ -343,15 +352,17 @@ fn record_integrity_and_missing_folders_are_refused() {
     fs::rename(&target, &record).unwrap();
 
     let gone = world.base.join("missing-volume/config");
-    let missing_record = world.record(
-        "missing",
+    fs::write(
+        &record,
         json!({
             "schema_version": 1,
             "config_dir": gone,
             "project": one.identity,
             "source": "local",
-        }),
-    );
+        })
+        .to_string(),
+    )
+    .unwrap();
     // Without workspace evidence a missing registration makes implicit selection unsafe.
     assert!(world.resolve(None, Some(&world.base)).is_err());
     assert_eq!(
@@ -361,7 +372,6 @@ fn record_integrity_and_missing_folders_are_refused() {
             .root,
         one.config
     );
-    fs::remove_file(&record).unwrap();
     let error = world.resolve(None, Some(&world.base)).unwrap_err();
     assert!(
         error.contains("registered project config folder is missing"),
@@ -369,23 +379,22 @@ fn record_integrity_and_missing_folders_are_refused() {
     );
     assert!(error.contains(gone.to_str().unwrap()), "{error}");
     assert!(!error.contains("kontor fleet bind"), "{error}");
-    fs::remove_file(missing_record).unwrap();
 
-    let only_tracked = world.record(
-        "tracked",
+    fs::write(
+        &record,
         json!({
             "schema_version": 1,
             "config_dir": one.config,
             "project": one.identity,
             "source": "tracked",
-        }),
-    );
+        })
+        .to_string(),
+    )
+    .unwrap();
     assert_eq!(
         world.resolve(None, Some(&world.base)).unwrap_err(),
         UNREGISTERED
     );
-    fs::remove_file(only_tracked).unwrap();
-    let record = world.register("one", &one);
     fs::write(&record, "SECRET_BODY {").unwrap();
     let error = world.resolve(None, Some(&world.base)).unwrap_err();
     assert!(error.contains("unreadable"), "{error}");
@@ -696,6 +705,94 @@ fn traversal_only_working_directory_keeps_workspace_selection() {
     let selected = world.resolve(None, Some(&cwd));
     fs::set_permissions(&cwd, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(selected.unwrap().root, a.config);
+}
+
+#[test]
+fn wrong_identity_directory_record_is_refused_without_hiding_another_project() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let moved = world.project("one-moved", "ONE", &[("project", "org/one")], true);
+    let b = world.project("two", "TWO", &[("project", "org/two")], true);
+    assert_eq!(a.identity, moved.identity);
+    let moved_record = world.register("one", &moved);
+    let b_record = world.register("two", &b);
+    let stale = world.record_named(
+        "stale-copy",
+        json!({
+            "schema_version": REGISTRATION_SCHEMA_VERSION,
+            "config_dir": a.config,
+            "project": a.identity,
+            "source": "local",
+        }),
+    );
+    assert!(world.resolve(None, Some(&a.root)).is_err());
+    assert!(world.resolve(None, Some(&world.base)).is_err());
+    assert_eq!(
+        world.resolve(None, Some(&moved.root)).unwrap().root,
+        moved.config
+    );
+    assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+    fs::remove_file(moved_record).unwrap();
+    fs::remove_file(b_record).unwrap();
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(
+        error.contains("project record folder does not match the selected project identity"),
+        "{error}"
+    );
+    assert!(error.contains(stale.to_str().unwrap()), "{error}");
+}
+
+#[test]
+fn home_expansion_and_default_state_root_require_absolute_home_and_supported_tilde() {
+    let world = World::new();
+    for home in [
+        None,
+        Some(OsString::new()),
+        Some(OsString::from("relative-home")),
+    ] {
+        let lookup = |name: &str| match name {
+            "HOME" => home.clone(),
+            _ => None,
+        };
+        let error =
+            resolve_with(lookup, Some(Path::new("~/config")), Some(&world.base)).unwrap_err();
+        assert_eq!(error, "HOME must be an absolute path", "{error}");
+        let error = resolve_with(lookup, None, Some(&world.base)).unwrap_err();
+        assert!(error.contains("HOME must be an absolute path"), "{error}");
+    }
+    let literal = world.base.join("~user/config");
+    fs::create_dir_all(&literal).unwrap();
+    let error = resolve_with(
+        world.lookup(),
+        Some(Path::new("~user/config")),
+        Some(&world.base),
+    )
+    .unwrap_err();
+    assert!(error.contains("home expansion"), "{error}");
+    fs::create_dir_all(world.home.join("config")).unwrap();
+    let selected = resolve_with(
+        world.lookup(),
+        Some(Path::new("~/config")),
+        Some(&world.base),
+    )
+    .unwrap();
+    assert_eq!(selected.root, world.home.join("config"));
+    let bare = resolve_with(world.lookup(), Some(Path::new("~")), Some(&world.base)).unwrap();
+    assert_eq!(bare.root, world.home);
+    let error = resolve_with(
+        |name| match name {
+            "XDG_STATE_HOME" => Some(OsString::from("relative-state")),
+            "HOME" => Some(world.home.as_os_str().to_os_string()),
+            _ => None,
+        },
+        None,
+        Some(&world.base),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("XDG_STATE_HOME must be an absolute path"),
+        "{error}"
+    );
 }
 
 #[cfg(target_os = "macos")]

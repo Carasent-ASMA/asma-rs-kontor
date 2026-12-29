@@ -60,11 +60,11 @@ impl Ctx {
         self.command(cwd, args).output().unwrap()
     }
 
-    pub fn register(&self, id: &str, folder: &Path) -> PathBuf {
-        let dir = self.state.join("kontor/projects").join(id);
+    pub fn register(&self, _label: &str, folder: &Path) -> PathBuf {
+        let identity = kontor_config::verify_project(folder).unwrap().identity;
+        let dir = self.state.join("kontor/projects").join(&identity);
         fs::create_dir_all(&dir).unwrap();
         let record = dir.join("source.json");
-        let identity = kontor_config::verify_project(folder).unwrap().identity;
         let document = serde_json::json!({
             "schema_version": 1,
             "config_dir": folder.canonicalize().unwrap().to_str().unwrap(),
@@ -139,10 +139,15 @@ pub fn write_workspace_config_with_catalog(folder: &Path, alias: Option<&str>, c
     let cli = alias.map_or_else(String::new, |name| {
         format!("  cli:\n    command: example\n    verbs: [git]\n    alias: {name}\n")
     });
+    let workspace_name = folder
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("example-root");
     fs::write(
         folder.join("orchestration/orchestration.yml"),
         format!(
-            "schema_version: 1\nproject:\n  key: EXM\n  repository_catalog: {catalog}\n  resource_roots:\n    modules: 'example-org/example-root'\n  worktree_layout: '.worktrees/<key-slug>/<module>'\n  tracker:\n    kind: jira\n    project_key: EXM\n  branch:\n    types: [feat, fix, docs, chore, refactor, test, perf, build, ci, releases]\n    pattern: '^(feat|fix|docs|chore|refactor|test|perf|build|ci|releases)/EXM-<number>-<slug>$'\n    commit_pattern: '^EXM-<number> <summary>$'\n  forge:\n    base_branch: 'master'\n{cli}"
+            "schema_version: 1\nproject:\n  key: EXM\n  repository_catalog: {catalog}\n  resource_roots:\n    modules: 'example-org/{workspace_name}'\n  worktree_layout: '.worktrees/<key-slug>/<module>'\n  tracker:\n    kind: jira\n    project_key: EXM\n  branch:\n    types: [feat, fix, docs, chore, refactor, test, perf, build, ci, releases]\n    pattern: '^(feat|fix|docs|chore|refactor|test|perf|build|ci|releases)/EXM-<number>-<slug>$'\n    commit_pattern: '^EXM-<number> <summary>$'\n  forge:\n    base_branch: 'master'\n{cli}"
         ),
     )
     .unwrap();

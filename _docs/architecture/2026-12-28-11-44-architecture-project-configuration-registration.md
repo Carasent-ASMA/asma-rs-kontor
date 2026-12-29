@@ -19,9 +19,11 @@ records or session-prompt activation; those remain with their owning tasks.
 ### Precedence
 
 1. Explicit `--config-dir <path>`. A relative path resolves once against the
-   invocation working directory.
+   invocation working directory. A leading `~` or `~/...` expands against an
+   absolute `HOME`; other leading `~name` spellings and a missing, empty or
+   relative `HOME` refuse by name.
 2. `KONTOR_CONFIG_DIR`. A relative value resolves once against the invocation
-   working directory.
+   working directory with the same `~` rules.
 3. The verified private project registration for the current machine.
 
 There is no fourth step. The current working directory, another project, a
@@ -49,7 +51,11 @@ Each project has one private record at:
 ```
 
 `<state-root>` is `XDG_STATE_HOME` or `$HOME/.local/state`, matching the
-existing project state root. Schema version 1 carries:
+existing project state root. Both must be absolute; a missing, empty or
+relative `HOME` is refused. The directory name under `projects/` must equal the
+record's `project` identity. A record copied under another directory is held
+unavailable by both readers without blocking an unrelated project. Schema
+version 1 carries:
 
 | Field | Meaning |
 | --- | --- |
@@ -62,9 +68,10 @@ existing project state root. Schema version 1 carries:
 Tracked bindings keep their existing `repo`, `branch`, `config_path`, `origin`
 and `shared_fleet` fields. A record is a regular file owned by the effective
 user, at most 64 KiB, mode `0600`, and not writable by group or others. New
-writes and legacy upgrades are atomic in the same directory with mode `0600`.
-An unchanged legacy binding is upgraded by adding `schema_version: 1`; a changed
-binding requires an explicit rebind and replaces the record.
+writes and legacy upgrades are atomic and flushed to disk in the same directory
+with mode `0600`. An unchanged legacy binding is upgraded by adding
+`schema_version: 1`; a changed binding requires an explicit rebind and replaces
+the record.
 
 `orchestration/orchestration.yml` must have `schema_version: 1`, a nonempty
 `project.key` and nonempty `project.resource_roots`. Changing either key or
@@ -85,6 +92,13 @@ interruption before replacement leaves the old selection intact. After
 replacement, readers use `pending_snapshot` until the writer updates the
 selector and removes that field. A repeat bind or sync completes an
 interrupted update under the selection lock. Inspection never repairs state.
+
+A local watcher grant's `origin` hashes only the stable binding fields:
+canonical `config_dir`, `project`, `source` and optional `shared_fleet`. It
+ignores `schema_version`, `pending_snapshot`, unrelated metadata and canonical
+alias spelling. A grant made before an equivalent legacy upgrade, a repeated
+bind or a completed interrupted publication therefore remains valid. Changing
+the folder, shared fleet or source changes the origin and revokes the grant.
 
 Installation leaves the folder unselected until explicit bind. `project-init`
 writes only the starter files.
@@ -209,17 +223,24 @@ directories:
 
 - `cargo drive … test -p kontor-config` covers schema 1, legacy read, future and
   malformed refusal, identity vectors matching Python, precedence, relative
-  input, symlink/path changes, missing folders, multiple workspaces and old
-  ASMA pointer exclusion.
+  input, wrong identity directory refusal scoped to its workspace, absolute
+  `HOME` and `~` expansion rules, symlink/path changes, missing folders,
+  multiple workspaces and old ASMA pointer exclusion.
 - `kontor-cli` tests `config_command.rs`, `config_selection.rs`,
   `config_shell.rs`, `cli_env.rs`, `workspace_cli.rs`, `fleet_apply.rs` and
   `plan.rs` cover the same selection through real CLI boundaries and the JSON
-  resolver, including broken `project.cli.env_file` being skipped and
-  `--rebind` forwarding.
+  resolver, including broken `project.cli.env_file` being skipped,
+  `--rebind` forwarding and misplaced-record refusal.
 - `scripts/tests/test_fleet_registration.py` covers versioned writes, legacy
-  upgrade, atomic failed rebind, folder move rebind, malformed/foreign/linked
-  records and folders, missing-folder naming, workspace choice, relative Python
+  upgrade, stable watcher origin fields, flushed record writes, atomic failed
+  rebind, folder move rebind, malformed/foreign/linked/misplaced records and
+  folders, missing-folder naming, workspace choice, `HOME` and `~` refusal
+  parity, read-only `show` overrides with explicit `--sync`, interrupted
+  publication with retained snapshots and a second project, relative Python
   bind, registered `show`/`plan`, and interactive/non-interactive bind.
+- `scripts/tests/test_fleet_local_watch.py` covers local grant survival across
+  a legacy upgrade, repeated bind and interrupted publication, alias/metadata
+  stability, and shared-fleet or source revocation.
 - Existing Python workflow suites (`test_fleet_project.py`,
   `test_fleet_apply.py`, `test_fleet_commands.py`,
   `test_fleet_project_checkpoint.py`, `test_plan_commands.py`) cover unchanged

@@ -342,12 +342,21 @@ def _apply_owner(project: Project, label: str | None, folder: Path):
 def _resolved_input(path: Path | None) -> Path | None:
     """Resolve a relative CLI path once against this invocation's folder.
 
-    Normalize machine aliases in ancestor directories, preserving the final
-    component so an explicit link is rejected just as in the Rust CLI.
+    Only a leading ``~`` component is expanded, using an absolute ``HOME``.
+    Other leading ``~name`` spellings are refused. Machine aliases in ancestor
+    directories are normalized while the final component is preserved so an
+    explicit link is rejected just as in the Rust CLI.
     """
     if path is None:
         return None
-    absolute = path.expanduser().absolute()
+    if not path.is_absolute() and path.parts and path.parts[0].startswith("~"):
+        if path.parts[0] != "~":
+            raise ValueError("Only ~ and ~/... home expansion is supported.")
+        home = os.environ.get("HOME")
+        if not home or not Path(home).is_absolute():
+            raise ValueError("HOME must be an absolute path")
+        path = Path(home, *path.parts[1:])
+    absolute = path.absolute()
     if ".." in absolute.parts:
         # Check traversal before realpath can erase a missing component.
         traversed = absolute if absolute.name == ".." else absolute.parent

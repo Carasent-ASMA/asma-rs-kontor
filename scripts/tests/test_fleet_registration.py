@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import stat
 import sys
@@ -873,3 +874,244 @@ def test_bind_propagates_unexpected_filesystem_errors(tmp_path, monkeypatch):
     with pytest.raises(OSError) as exc:
         b.bind()
     assert exc.value.errno == errno.EIO and not b.record.exists()
+
+
+def test_local_watch_origin_tracks_only_stable_binding_fields(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    config = configure(root / "a/config", "ONE").resolve()
+    project = Project(config)
+    pin = project.bind()
+    base = project.local_watch_origin(pin, retained=False)
+    record = json.loads(project.record.read_text())
+    for change in (
+        {k: v for k, v in record.items() if k != "schema_version"},
+        dict(record, schema_version=1, pending_snapshot=pin.name),
+        dict(record, extra_metadata="ignored"),
+    ):
+        write_record(project, change)
+        assert project.local_watch_origin(pin, retained=False) == base
+    write_record(project, record)
+
+    shared = root / "shared.yml"
+    other_shared = root / "other.yml"
+    shutil.copyfile(config / "orchestration/fleet.yml", shared)
+    shutil.copyfile(shared, other_shared)
+    other = Project(configure(root / "b/config", "TWO").resolve())
+    other_pin = other.bind(shared=shared)
+    shared_base = other.local_watch_origin(other_pin, retained=False)
+    shared_record = json.loads(other.record.read_text())
+    write_record(other, dict(shared_record, shared_fleet=str(other_shared)))
+    assert other.local_watch_origin(other_pin, retained=False) != shared_base
+    write_record(other, shared_record)
+
+    moved = root / "moved/config"
+    shutil.copytree(config, moved)
+    write_record(project, record)
+    rebinding = Project(moved)
+    rebinding.bind(rebind=True)
+    assert rebinding.local_watch_origin(rebinding.selected(), retained=False) != base
+    write_record(project, dict(record, source="tracked"))
+    with pytest.raises(SelectionError, match="Expected a local project"):
+        project.local_watch_origin(pin, retained=False)
+
+
+def _workspace_config(root, key):
+    workspace = root.resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "modules.yml").write_text("version: 1\nmodules: []\n")
+    folder = configure(workspace / "config", key)
+    entry = folder / "orchestration/orchestration.yml"
+    document = yaml.safe_load(entry.read_text())
+    document["project"]["repository_catalog"] = "modules.yml"
+    entry.write_text(yaml.safe_dump(document))
+    return workspace, folder
+
+
+def test_stale_record_in_wrong_identity_directory_is_refused_without_hiding_other_project(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    a_ws, a_config = _workspace_config(root / "a", "A")
+    moved_ws, moved_config = _workspace_config(root / "moved", "A")
+    b_ws, b_config = _workspace_config(root / "b", "B")
+    old = Project(a_config)
+    old.bind()
+    assert Project(moved_config).identity == old.identity
+    stale = old.record.read_bytes()
+    moved = Project(moved_config)
+    moved.bind(rebind=True)
+    other = Project(b_config)
+    other.bind()
+    wrong = root / "state/kontor/projects" / ("f" * 64)
+    wrong.mkdir(parents=True, exist_ok=True)
+    (wrong / "source.json").write_bytes(stale)
+    (wrong / "source.json").chmod(0o600)
+
+    monkeypatch.chdir(a_ws)
+    with pytest.raises(SelectionError, match="Unavailable or tracked|does not match"):
+        enrolled()
+    monkeypatch.chdir(moved_ws)
+    assert enrolled() == moved_config
+    monkeypatch.chdir(b_ws)
+    assert enrolled() == b_config
+    monkeypatch.chdir(root)
+    with pytest.raises(SelectionError):
+        enrolled()
+    moved.record.unlink()
+    other.record.unlink()
+    with pytest.raises(
+        SelectionError,
+        match="Project record folder does not match the selected project identity",
+    ) as raised:
+        enrolled()
+    assert str(wrong / "source.json") in str(raised.value)
+
+
+def test_record_write_fsyncs_content_and_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one/configs", "ONE").resolve())
+    real_fsync = os.fsync
+    calls = []
+
+    def fsync(fd):
+        calls.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(registration.os, "fsync", fsync)
+    registration.write(project.record, binding_record(project))
+    assert calls == ([True, False] if os.name == "posix" else [True])
+
+
+def test_home_expansion_and_default_state_root_require_absolute_home(
+    tmp_path, monkeypatch, capsys
+):
+    from kontor_fleet.__main__ import _resolved_input
+    from kontor_fleet.project import _state_root
+
+    root = tmp_path.resolve()
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("KONTOR_CONFIG_DIR", raising=False)
+    for value in ("relative", "", None):
+        if value is None:
+            monkeypatch.delenv("HOME", raising=False)
+        else:
+            monkeypatch.setenv("HOME", value)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        for target in (Path("~"), Path("~/config")):
+            with pytest.raises(ValueError, match="HOME must be an absolute path"):
+                _resolved_input(target)
+        with pytest.raises(SelectionError, match="HOME must be an absolute path"):
+            _state_root()
+        with pytest.raises(SelectionError, match="HOME must be an absolute path"):
+            enrolled()
+        monkeypatch.setattr(
+            sys, "argv", ["kontor_fleet", "--config-dir", "~/config", "show"]
+        )
+        assert main() == 1
+        captured = capsys.readouterr()
+        assert "HOME must be an absolute path" in captured.err
+        assert "Traceback" not in captured.err
+        monkeypatch.setenv("KONTOR_CONFIG_DIR", "~/config")
+        monkeypatch.setattr(sys, "argv", ["kontor_fleet", "show"])
+        assert main() == 1
+        captured = capsys.readouterr()
+        assert "HOME must be an absolute path" in captured.err
+        assert "Traceback" not in captured.err
+        monkeypatch.delenv("KONTOR_CONFIG_DIR")
+
+    home = root / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    assert _resolved_input(Path("~")) == home
+    assert _resolved_input(Path("~/config")) == home / "config"
+    (root / "~user/config").mkdir(parents=True)
+    with pytest.raises(ValueError, match="home expansion"):
+        _resolved_input(Path("~user/config"))
+    monkeypatch.setattr(
+        sys, "argv", ["kontor_fleet", "--config-dir", "~user/config", "show"]
+    )
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert "home expansion" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_show_override_on_second_project_is_read_only_until_sync(tmp_path, monkeypatch, capsys):
+    state = (tmp_path / "state").resolve()
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    a_root = tmp_path.resolve() / "a"
+    b_root = tmp_path.resolve() / "b"
+    a_config = configure(a_root / "config", "ONE").resolve()
+    b_config = configure(b_root / "config", "TWO").resolve()
+    a = Project(a_config)
+    a.bind()
+    b = Project(b_config)
+    pin = b.bind()
+    record_before = b.record.read_bytes()
+    selector_before = b.selector.read_bytes()
+    history_before = sorted(p.name for p in b.history.iterdir())
+    defaults = b.state / "defaults.json"
+    defaults.write_text('{"schema_version": 1}\n')
+    (b_config / "pending.yml").write_text("pending: true\n")
+
+    monkeypatch.chdir(a_root)
+    monkeypatch.setattr(
+        sys, "argv", ["kontor_fleet", "--config-dir", str(b_config), "show"]
+    )
+    assert main() == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["snapshot"] == pin.name and shown["project"] == b.identity
+    assert b.record.read_bytes() == record_before
+    assert b.selector.read_bytes() == selector_before
+    assert sorted(p.name for p in b.history.iterdir()) == history_before
+    assert defaults.read_text() == '{"schema_version": 1}\n'
+
+    monkeypatch.setattr(
+        sys, "argv", ["kontor_fleet", "--config-dir", str(b_config), "show", "--sync"]
+    )
+    assert main() == 0
+    refreshed = json.loads(capsys.readouterr().out)
+    assert refreshed["snapshot"] != pin.name
+    assert b.selected().name == refreshed["snapshot"]
+    assert sorted(p.name for p in b.history.iterdir()) == sorted(history_before + [refreshed["snapshot"]])
+    assert defaults.read_text() == '{"schema_version": 1}\n'
+
+
+def test_interrupted_publication_keeps_retained_snapshots_and_second_project(
+    tmp_path, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    a_ws, a_config = _workspace_config(root / "a", "A")
+    b_ws, b_config = _workspace_config(root / "b", "B")
+    old = Project(a_config)
+    old_pin = old.bind()
+    other = Project(b_config)
+    other_pin = other.bind()
+    moved_ws, moved_config = _workspace_config(root / "moved", "A")
+    (moved_config / "pending.yml").write_text("pending: true\n")
+    moved = Project(moved_config)
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", lambda *args: (_ for _ in ()).throw(OSError()))
+        with pytest.raises(SelectionError, match="active.*bind"):
+            moved.bind(rebind=True)
+    assert "pending_snapshot" in json.loads(moved.record.read_text())
+    assert moved.retained(old_pin.name) == old_pin
+    monkeypatch.chdir(moved_ws)
+    assert enrolled() == moved_config
+    committed = moved.selected()
+    assert committed != old_pin
+    assert moved.bind() == committed and moved.selected() == committed
+    assert "pending_snapshot" not in json.loads(moved.record.read_text())
+    monkeypatch.chdir(b_ws)
+    assert enrolled() == b_config and other.selected() == other_pin
+    assert other.retained(other_pin.name) == other_pin

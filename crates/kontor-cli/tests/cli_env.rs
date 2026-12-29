@@ -148,7 +148,10 @@ impl Trial {
     }
 
     fn register(&self) {
-        let directory = self.state.join("kontor/projects/one");
+        let identity = kontor_config::verify_project(&self.config)
+            .unwrap()
+            .identity;
+        let directory = self.state.join("kontor/projects").join(&identity);
         fs::create_dir_all(&directory).unwrap();
         let record = directory.join("source.json");
         fs::write(
@@ -156,7 +159,7 @@ impl Trial {
             serde_json::json!({
                 "schema_version": 1,
                 "config_dir": self.config.canonicalize().unwrap().to_str().unwrap(),
-                "project": kontor_config::verify_project(&self.config).unwrap().identity,
+                "project": identity,
                 "source": "local",
             })
             .to_string(),

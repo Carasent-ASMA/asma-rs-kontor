@@ -175,10 +175,16 @@ def _private(path: Path) -> None:
 
 
 def _state_root() -> Path:
-    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    if not root.is_absolute():
-        raise SelectionError("Invalid state root.")
-    return root
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        root = Path(xdg)
+        if not root.is_absolute():
+            raise SelectionError("XDG_STATE_HOME must be an absolute path.")
+        return root
+    home = os.environ.get("HOME")
+    if not home or not Path(home).is_absolute():
+        raise SelectionError("HOME must be an absolute path.")
+    return Path(home) / ".local/state"
 
 
 def _catalog_name(project: dict) -> str | None:
@@ -268,6 +274,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     missing: set[Path] = set()
     tracked: dict[Path, set[str]] = {}
     changed: set[Path] = set()
+    misplaced: list[tuple[Path, Path]] = []
     records: dict[Path, list[Path]] = {}
     projects = _state_root() / "kontor/projects"
     try:
@@ -282,6 +289,15 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
             continue
         value = registration.read(record)
         folder = Path(value["config_dir"])
+        if not registration.matches_identity_directory(record, value):
+            try:
+                scope = physical_folder(folder)
+            except (OSError, SelectionError, RuntimeError):
+                scope = _unavailable_scope(folder)
+            misplaced.append((scope, record))
+            changed.add(scope)
+            records.setdefault(scope, []).append(record)
+            continue
         if value["source"] != "local":
             try:
                 folder = physical_folder(folder)
@@ -332,6 +348,13 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     conflicts_at = changed | {path for path, owners in records.items() if len(owners) > 1}
     advice = _recovery([r for path in sorted(conflicts_at) for r in records[path]]) if conflicts_at else ""
     if not found and published is None:
+        if misplaced:
+            candidates = sorted(record for _, record in misplaced)
+            raise SelectionError(
+                "Project record folder does not match the selected project identity: "
+                + str(candidates[0])
+                + _recovery(candidates)
+            )
         if changed:
             raise SelectionError(
                 f"Project record does not match the selected project: {min(changed)}" + advice
@@ -416,7 +439,7 @@ class Project:
         # A machine may mount its existing XDG state via a home-directory alias.
         # Resolve that root once. Never create the mount or follow a project link.
         if create_state and not root.exists() and not os.environ.get("XDG_STATE_HOME"):
-            home = Path.home().resolve(strict=True)
+            home = Path(os.environ["HOME"]).resolve(strict=True)
             if root.resolve().is_relative_to(home):
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = root.resolve(strict=True)
@@ -751,11 +774,8 @@ class Project:
 
     def check_watch_state(self) -> None:
         """An existing supervisor must still refer to the current runtime's ledger."""
-        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        if (
-            not root.is_absolute()
-            or root.resolve(strict=True) / "kontor/projects" / self.identity != self.state
-        ):
+        root = _state_root()
+        if root.resolve(strict=True) / "kontor/projects" / self.identity != self.state:
             raise SelectionError("Project state root changed.")
         _private(self.state)
 
@@ -791,7 +811,7 @@ class Project:
             or self.selected() != selected
         ):
             raise SelectionError("Local configuration is not the selected snapshot.")
-        return guidance._hash(profile)
+        return guidance._hash(registration.watch_binding(profile))
 
     def report(self, pin: Path) -> dict:
         profile = self._profile()

@@ -24,8 +24,16 @@ fn json_output(output: &std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn record(ctx: &Ctx, id: &str, value: serde_json::Value) -> std::path::PathBuf {
-    let dir = ctx.state.join("kontor/projects").join(id);
+fn record(ctx: &Ctx, value: serde_json::Value) -> std::path::PathBuf {
+    let identity = value["project"]
+        .as_str()
+        .expect("record project identity")
+        .to_owned();
+    record_named(ctx, &identity, value)
+}
+
+fn record_named(ctx: &Ctx, name: &str, value: serde_json::Value) -> std::path::PathBuf {
+    let dir = ctx.state.join("kontor/projects").join(name);
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("source.json");
     fs::write(&path, value.to_string()).unwrap();
@@ -128,7 +136,7 @@ fn resolve_refuses_bad_records_links_and_missing_folders_by_name() {
         ),
     ];
     for (name, body, expected) in cases {
-        let path = record(&ctx, name, body);
+        let path = record(&ctx, body);
         let output = ctx.run(&outside, &["config", "resolve"]);
         assert_eq!(output.status.code(), Some(2), "{name}");
         assert!(output.stdout.is_empty(), "{name}");
@@ -143,7 +151,6 @@ fn resolve_refuses_bad_records_links_and_missing_folders_by_name() {
     symlink(&config, &alias).unwrap();
     let path = record(
         &ctx,
-        "link",
         serde_json::json!({
             "schema_version": 1,
             "config_dir": alias,
@@ -161,7 +168,6 @@ fn resolve_refuses_bad_records_links_and_missing_folders_by_name() {
     symlink(config.parent().unwrap(), ctx.base.join("parent/one")).unwrap();
     let path = record(
         &ctx,
-        "alias-parent",
         serde_json::json!({
             "schema_version": 1,
             "config_dir": intermediate,
@@ -177,7 +183,6 @@ fn resolve_refuses_bad_records_links_and_missing_folders_by_name() {
     let gone = ctx.base.join("missing-volume/config");
     let path = record(
         &ctx,
-        "missing",
         serde_json::json!({
             "schema_version": 1,
             "config_dir": gone,
@@ -197,7 +202,6 @@ fn resolve_refuses_bad_records_links_and_missing_folders_by_name() {
 
     let path = record(
         &ctx,
-        "malformed",
         serde_json::json!({
             "schema_version": 1,
             "config_dir": config,
@@ -215,6 +219,23 @@ fn resolve_refuses_bad_records_links_and_missing_folders_by_name() {
     fs::write(&path, valid.to_string()).unwrap();
     set_mode(&path, 0o600);
     assert!(ctx.run(&outside, &["config", "resolve"]).status.success());
+
+    let misplaced = record_named(
+        &ctx,
+        &"f".repeat(64),
+        serde_json::json!({
+            "schema_version": 1,
+            "config_dir": config,
+            "project": identity,
+            "source": "local",
+        }),
+    );
+    let output = ctx.run(&outside, &["config", "resolve"]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = text(&output.stderr);
+    assert!(error.contains("project identity"), "{error}");
+    fs::remove_file(misplaced).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

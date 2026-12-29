@@ -60,10 +60,17 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   program (`kontor-fleet` / `python -m kontor_fleet`) use a third step when
   neither names a folder: the private project folders registered on this
   computer under `<state>/kontor/projects/<project-identity>/source.json`
-  (state root `XDG_STATE_HOME` or `~/.local/state`). Schema version 1 records
-  carry `schema_version`, the absolute canonical `config_dir`, the project
-  identity digest and `source`; legacy unversioned records remain readable and
-  upgrade atomically on a repeated bind. Missing and tracked folders still
+  (state root `XDG_STATE_HOME` or `$HOME/.local/state`). Both environment
+  roots must be absolute; a missing, empty or relative `HOME` is refused.
+  Explicit paths resolve a relative value once against the invocation folder
+  and expand only a leading `~` or `~/...` component against an absolute
+  `HOME`; other leading `~name` spellings are refused. Schema version 1
+  records carry `schema_version`, the absolute canonical `config_dir`, the
+  project identity digest and `source`; legacy unversioned records remain
+  readable and upgrade atomically on a repeated bind. The directory name below
+  `projects/` must equal the record's `project` identity; a stale or copied
+  record under another directory is held unavailable as misplaced without
+  blocking an unrelated project. Missing and tracked folders still
   count when determining project scope. A surviving local folder requires a
   matching workspace when there are other registrations. If an unavailable
   or tracked project could also own that workspace, specify the folder
@@ -3582,6 +3589,11 @@ Without `--config-dir` or `KONTOR_CONFIG_DIR`, `bind` uses the verified
 registration or asks once for the folder in a terminal. A repeated identical
 bind is safe and upgrades a legacy unversioned record; a changed binding
 requires `--rebind` and leaves the previous record in place if it fails.
+A watcher grant binds the stable local fields (canonical folder, project
+identity, source and optional shared fleet), not schema version, publication
+state or unrelated metadata. An equivalent legacy upgrade, repeated bind or
+completed interrupted publication therefore preserves an existing grant; a
+changed folder, shared fleet or source still revokes it.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
