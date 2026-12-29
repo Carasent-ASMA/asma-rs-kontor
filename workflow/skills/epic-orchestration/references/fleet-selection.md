@@ -193,8 +193,60 @@ failure receipt digest), `baseline` and `revision` (the independently
 rejected commit). Bind the new correction as the root goal. Carry forward
 all prior spend. This requires a single verified original failure, exact
 order provenance and proven ancestry. Every known deadline still applies.
-An unproven rejected revision requires an independent checkpoint review.
 Never use a proposed correction as proof of the earlier order.
+
+### Recover an unlabelled historical failure
+
+Keep the failed result and every adverse decision. For a native order
+without a dispatcher record, obtain independent confirmation of the exact
+rejected commit, original baseline and reviewed descendant. The reviewer
+must verify the changes between these commits and the authority for each
+intervening correction. Git ancestry alone cannot authorize that work.
+
+Put three private, single-link regular files in one private directory.
+
+- `order.txt` contains the byte-exact pinned UTF-8 native order.
+- `report.md` records the independent sources, findings and unresolved effects.
+- `review.json` uses `schema=kontor/checkpoint-review@1`,
+  `outcome=failure_confirmed` and `reviewer=codex:/root/<independent-reviewer>`.
+  Include exactly these additional fields. Copy `assignment_id`, `goal_id`,
+  integer result `sequence`, `prompt_hash`, original receipt SHA-256
+  `evidence`, `executor` and `verifier` from the original evidence. Bind
+  `epic`, `task`, `project_id`, `workspace_id`, canonical `cwd`, literal
+  local origin URL `repository`, full ref `branch`, commit IDs `baseline`,
+  `revision` (rejected) and `current` (reviewed descendant), and
+  `report_sha256`. Each missing structured commit must occur among the
+  receipt artifacts. Never infer its meaning from array position.
+
+Add the absolute `checkpoint_path` of review.json and the original
+`prompt_hash` to the correction. Keep `original_commit` at the baseline
+and `rejected_commit` and history at the rejection. Pin the placement and
+fresh SWE instructions at `current`. Name both revisions in the brief.
+Keep the original route and policy hash to prove the old scope. The live
+grant, current policy, instructions and worker still govern execution.
+
+Inspect first with the preflight below. For this inspection alone omit the
+unissued delivery ID and missing time limits. A
+`bounded_continuation_required` response returns a proposed `checkpoint`.
+The issuer must independently authenticate the reviewer, report, known
+limits, previous spend and outstanding effects before pinning this exact
+object as `fresh_checkpoint`. It extends the four fields above with
+`current`, `reviewer` and `review_sha256` of the exact review.json bytes.
+A name or local digest alone confers no authority. Never issue a mandate
+if the remaining allocation cannot be established.
+
+Bind one new root goal and brief with a finite deadline. Set the
+correction ceiling `original_expires_at` to the earliest applicable
+deadline and `remaining_budget` to the permitted remaining seconds.
+Use a placement expiry within both. Preflight the complete order with its
+delivery ID before supervised dispatch. Preserve the same ID, charges
+and complete lineage on later corrections. A missing terminal proof
+requires reconciliation. An independently observed live completion may
+seal a watched Claude parent turn after a correlated missing-file lookup
+and later success. It cannot establish compliance or repair an earlier
+failed audit retroactively.
+
+### Read-only inspection
 
 Use `kontor fleet resolve --preflight --binding-key KEY --host-file HOST`
 for read-only inspection with the saved selection. Include

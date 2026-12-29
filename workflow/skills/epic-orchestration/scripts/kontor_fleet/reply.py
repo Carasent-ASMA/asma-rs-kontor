@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -207,6 +208,57 @@ def _rechecked_tools(rows, cwd, session=None):
     return continuation.pool_hash(calls)
 
 
+def _intermediate_tools(rows):
+    """Correlate a completed Claude missing-file probe. No command is retried or trusted."""
+    start = max(i for i, row in enumerate(rows) if row["type"] in INPUT_TYPES)
+    calls = [row for row in rows[start + 1 :] if row["type"] == "tool_call"]
+    if len({_id(row["callId"]) for row in calls}) != len(calls):
+        raise ValueError("Repeated tool identity.")
+    failed = False
+    for row in calls:
+        detail = row["detail"]
+        command = guidance._text(detail["command"])
+        if (
+            row["name"] != "Bash" or detail["type"] != "shell"
+            or set(row) != {"type", "name", "callId", "status", "detail", "error"}
+            or "…[truncated " in command
+        ):
+            raise ValueError("Unrecognized shell result.")
+        if row["status"] == "completed" and row["error"] is None:
+            if (
+                set(detail) != {"type", "command", "output"}
+                or not isinstance(detail["output"], str) or "…[truncated " in detail["output"]
+            ):
+                raise ValueError("Incomplete command.")
+            continue
+        error = row["error"]
+        # A compound command can end in a missing path probe. Prove that
+        # final exit only. It says nothing about the correctness of the work.
+        lookup = re.search(r"(?:^|[;\n] *)ls(?: -[lad]+)? ([\w./][\w./-]*)\Z", command)
+        output = error["content"]
+        if (
+            row["status"] != "failed" or set(detail) != {"type", "command"}
+            or set(error) != {"type", "tool_use_id", "is_error", "content"}
+            or error["type"] != "tool_result" or error["is_error"] is not True
+            or error["tool_use_id"] != row["callId"] or not lookup
+            or not output.startswith("Exit code 1\n") or "…[truncated " in output
+            or not output.rstrip().endswith("\nls: " + lookup[1] + ": No such file or directory")
+        ):
+            raise ValueError("Unresolved tool failure.")
+        # A listing or checksum of a rejection artifact is not a refusal.
+        lines = [line for line in output.splitlines() if not re.fullmatch(
+            r"(?:[0-9a-f]{64}  )?[\w.-]+\.[\w]+", line
+        )]
+        if continuation._REFUSAL_TEXT.search("\n".join(lines)) or re.search(
+            r"timed? ?out", output, re.IGNORECASE
+        ):
+            raise ValueError("Refused tool.")
+        failed = True
+    if not failed or calls[-1]["status"] != "completed":
+        raise ValueError("No later completed call.")
+    return continuation.pool_hash(calls)
+
+
 def watched_resume(state):
     """Only new, non-review watches on their original session qualify."""
     recovery = state.get("recovery") or {}
@@ -231,6 +283,7 @@ def proof(
     terminal=None,
     guarded_final=False,
     issuing_final=False,
+    parent_final=False,
     review_probe=None,
     read_result: _ReviewResult | _QueueReceipt | None = None,
     following=None,
@@ -317,6 +370,27 @@ def proof(
                 if observed != recovery["checkout"]:
                     raise ValueError("Checkout changed during a recheck.")
             operation["rechecked"] = trace
+    # A peer delivery has no host commitment. Only its live completion
+    # can seal a new observation. Passive reads must reproduce that seal.
+    trace = (terminal or {}).get("intermediate")
+    if saved is not None and "intermediate_tools_sha256" in saved:
+        if terminal or "terminal_event_sha256" not in saved or "terminal_commit_sha256" in saved:
+            raise ValueError("Changed terminal source.")
+        trace = guidance._sha(saved["intermediate_tools_sha256"])
+    if trace and not previous:
+        if (
+            not parent_final or state.get("parent_delivery") is not True
+            or state.get("watch_rechecks") is not True or not recovery.get("watch")
+            or recovery["watch"] != state.get("watch_intent") or "initiator" in state
+            or state.get("review_required") or state.get("review_binding")
+            or state.get("separation_review") or "checkpoint_proof" in state
+            or not attempt.get("parent_input") or attempt["provider"] != "claude"
+            or "reuse" in attempt or "correction" in attempt
+            or trace != _intermediate_tools(rows)
+            or continuation.snapshot(place)[0] != recovery["checkout"]
+        ):
+            raise ValueError("Unconfirmed intermediate commands.")
+        operation["intermediate"] = trace
     if review_probe is not None:
         operation["through"] = saved["through"]
     if not terminal and (not saved or "terminal_commit_sha256" in saved):
@@ -443,6 +517,8 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if "intermediate" in operation:
+        source["intermediate_tools_sha256"] = operation["intermediate"]
     if (issuing or replay) and "rechecked" in operation:
         source["rechecked_sha256"] = operation["rechecked"]
     if state.get("review_required"):

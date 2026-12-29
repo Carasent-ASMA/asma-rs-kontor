@@ -208,6 +208,7 @@ def _named_place(place, settings):
 
 
 _CORRECTION_ALIASES = {
+    "checkpoint_path": ("checkpoint_path",),
     "evidence_path": ("evidence_path",),
     "module_placement": ("module_placement",),
     "id": ("id", "intent_id", "correction_id"),
@@ -319,7 +320,7 @@ def _correction_normalize(raw) -> dict:
     return result
 
 
-def _placement(placement):
+def _placement(placement, *, inspection=False):
     raw, _ = guidance._json(Path(placement))
     intents = []
     for key in ("correction", "correction_intent"):
@@ -334,6 +335,8 @@ def _placement(placement):
         raw["expires_at"] = terms["deadline"] or delivery._NO_DEADLINE
     fields = {k: guidance._text(v) for k, v in raw.items()}
     common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
+    if inspection and intents and "checkpoint_path" in intents[0] and "expires_at" not in fields:
+        common.remove("expires_at")
     epic, ticket = common | {"epic"}, common | {"ticket_topic"}
     base = [
         epic,
@@ -373,8 +376,8 @@ def _correction(place: dict) -> dict | None:
     return value
 
 
-def _resolved_place(placement, settings):
-    place = _placement(placement)
+def _resolved_place(placement, settings, *, inspection=False):
+    place = _placement(placement, inspection=inspection)
     return _named_place(place, settings)
 
 
@@ -581,6 +584,7 @@ _CORRECTION_ROOT = {
     "round",
 }
 _CORRECTION_OPTIONAL = {
+    "checkpoint_path",
     "original_settings",
     "recovery_authorization",
     "module_placement",
@@ -740,7 +744,10 @@ def _correction_validate(
     rejected_commit = _sha_text(
         intent["rejected_commit"], _CORRECTION_COMMIT, "Invalid rejected commit."
     )
-    if place["commit"] != rejected_commit:
+    if "checkpoint_path" in intent:
+        require("delivery_id" in place and place["commit"] in fields["brief"],
+                "Bind the authorized checkpoint and current revision.")
+    elif place["commit"] != rejected_commit:
         raise DispatchError("Correction placement must pin the rejected revision.")
     if original_commit == rejected_commit:
         raise DispatchError("Correction baseline must predate the rejected revision.")
@@ -763,7 +770,9 @@ def _correction_validate(
         raise DispatchError("SWE cannot perform an independent reviewer operation.")
     if intent["binding_key"] != binding:
         raise DispatchError("Correction route binding changed.")
-    if intent["policy_hash"] != policy_hash:
+    # A supplemental mandate authorizes a new root under today's live policy.
+    # _correction_scope still proves the exact old policy via the immutable pin.
+    if intent["policy_hash"] != policy_hash and "checkpoint_path" not in intent:
         # Keep the original assignment scope. Only a byte-only change to
         # the same parsed policy may pass the current route and grant checks.
         def original_policy(db):
@@ -1207,9 +1216,17 @@ def _switch_chain(orders, proof, route, settings, binding):
 
 
 def _correction_guidance(
-    project: str, path: Path, validated: dict
+    project: str, path: Path, validated: dict, place: dict
 ) -> dict:
     intent = validated["intent"]
+    if "checkpoint_path" in intent:
+        from . import reconciliation
+
+        terms = delivery._read(place["delivery_id"])
+        decision = _ledger_read(project, lambda db: reconciliation.inspect(
+            db, place, fresh_checkpoint=terms.get("fresh_checkpoint")))
+        if decision:
+            raise DispatchError(decision["reason"] + ". " + decision["action"])
     pin = _ledger_pin_result(project, validated["failed_assignment_id"])
     if pin["goal_id"] != validated["failed_goal_id"]:
         raise DispatchError("Correction failed goal does not match the pin.")
@@ -1240,7 +1257,8 @@ def _correction_guidance(
         and receipt["verifier"] not in (validated["agent_id"], validated["prior_owner"], _target(validated))
         and isinstance(review, dict)
         and review.get("module_placement") == intent.get("module_placement")
-        and review.get("revision") == validated["rejected_commit"],
+        and (review.get("revision") == validated["rejected_commit"]
+             or ("checkpoint_path" in intent and "revision" not in review)),
         "Review evidence must identify the independent verifier, worker and rejected revision.",
     )
     previous = _ledger_dispatch_row(project, validated["failed_goal_id"])
@@ -2567,6 +2585,8 @@ def _dispatch_predecessor(
         "original_expires_at": intent["original_expires_at"],
         "remaining_budget": intent["remaining_budget"],
     }
+    if prior and "checkpoint" in prior:
+        proof["checkpoint"] = prior["checkpoint"]
     del info, retry, watch
     return proof, seat
 
@@ -2593,7 +2613,7 @@ def _explicit_predecessor(
         raise DispatchError("Correction requires an authorized supervised binding.")
     if _target(validated) == "auto":
         validated["target"] = _select_builder(place, validated)
-    pin = _correction_guidance(project, path, validated)
+    pin = _correction_guidance(project, path, validated, place)
     validated["original_scope"] = pin["scope"]
     row = _ledger_dispatch_row(project, validated["failed_goal_id"])
     if row is None:
@@ -2614,6 +2634,8 @@ def _explicit_predecessor(
             retry=retry,
             reserved_ids=reserved_ids,
         )
+        if "checkpoint_path" in validated["intent"]:
+            proof["checkpoint"] = validated["fresh_checkpoint"]
         proof["dispatch_hints"] = _reconcile_orders(
             project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof)
         return proof, seat
@@ -4195,6 +4217,7 @@ def _supervise(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
                     issuing_final=issued_event and not requested,
+                    parent_final=bool(parent_watched and not requested),
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
@@ -4887,6 +4910,12 @@ def dispatch(
         not require_watch or supervise,
         "Watcher enrollment requires supervision; nothing was started.",
     )
+    # Fail closed before creating a host copy, owner lease, pin or readiness probe.
+    candidate = _placement(placement, inspection=True)
+    if "checkpoint_path" in (_correction(candidate) or {}):
+        decision = delivery.preflight(path, binding, assignment, placement)
+        if decision.get("status") != "ready" and decision.get("reason") != "existing_order":
+            raise DispatchError(decision["reason"] + ". " + decision["action"])
     lease = (project, goal)
     with supervision.owner(project, goal) as acquired:
         require(acquired, "This assignment already has a supervisor.")
@@ -5343,7 +5372,7 @@ def _dispatch(
                 bundle_role=bundle_role,
                 policy_hash=policy_hash,
             )
-            _correction_guidance(project, path, validated_guard)
+            _correction_guidance(project, path, validated_guard, place)
             require(
                 state.get("correction_intent_id") in (None, validated_guard["id"])
                 and isinstance(state.get("correction_proof"), (dict, type(None)))
@@ -6083,7 +6112,6 @@ def _dispatch(
 
     explicit_validated = None
     explicit_proof = None
-    explicit_seat = None
     correction_worker = None
     correction_nonce = None
     correction_retry = False
@@ -6246,7 +6274,6 @@ def _dispatch(
                 )
                 explicit_validated = validated
                 explicit_proof = proof
-                explicit_seat = seat
             else:
                 seat = _vacant(
                     place, role, {a["agent_id"] for a in attempts},

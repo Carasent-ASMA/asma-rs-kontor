@@ -22,12 +22,34 @@ def _checkpoint(order):
 
 
 def _fresh_matches(place, order, history, fresh):
-    return (len(history) == 1 and fresh == _checkpoint(order)
+    expected = _checkpoint(order)
+    if "checkpoint_path" in order.get("intent", order):
+        # The separate review and digest are authenticated by inspect().
+        expected.update(current=place["commit"], reviewer=fresh["reviewer"],
+                        review_sha256=fresh["review_sha256"])
+    return (len(history) == 1 and fresh == expected
             and history[0]["assignment_id"] == fresh["assignment_id"]
             and history[0].get("goal_id", order["failed_goal_id"]) == order["failed_goal_id"]
             and history[0]["evidence"] == fresh["evidence"]
-            and history[0]["rejected_commit"] == fresh["revision"] == place["commit"]
+            and history[0]["rejected_commit"] == fresh["revision"]
+            and fresh.get("current", fresh["revision"]) == place["commit"]
             and fresh["baseline"] != fresh["revision"])
+
+
+def _declarations(prompt, fresh):
+    from .dispatch import require
+
+    lines = prompt.splitlines()
+    baselines = [line[10:] for line in lines if line.startswith("Baseline: ")]
+    limits = [line[9:] for line in lines if line.startswith("Expires: ")]
+    if fresh is not None:
+        # Ambiguous or malformed declarations never count as absent.
+        declared = [s for s in lines if re.match(r"\s*(baseline|expires)\s*:", s, re.I)]
+        require(len(declared) == len(baselines) + len(limits) and len(limits) <= 1
+                and (not baselines or baselines == [fresh["baseline"]]),
+                "Malformed historical assignment limits.")
+        baselines = [fresh["baseline"]]
+    return baselines, limits
 
 
 def native_limits(place, validated, prompts):
@@ -47,18 +69,9 @@ def native_limits(place, validated, prompts):
                 "Require an independently authorized checkpoint for the exact failed order.")
     deadline = None
     for entry, prompt in zip(history, prompts, strict=True):
-        lines = prompt.splitlines()
-        baselines = [line[10:] for line in lines if line.startswith("Baseline: ")]
-        limits = [line[9:] for line in lines if line.startswith("Expires: ")]
-        if fresh is not None:
-            # An ambiguous or malformed old field must never count as absent.
-            declared = [s for s in lines if re.match(r"\s*(baseline|expires)\s*:", s, re.I)]
-            require(len(declared) == len(baselines) + len(limits),
-                    "Malformed historical assignment limits.")
-            if not baselines:
-                baselines = [fresh["baseline"]]
-            if not limits:
-                limits = [validated["original_expires_at"]]
+        baselines, limits = _declarations(prompt, fresh)
+        if fresh is not None and not limits:
+            limits = [validated["original_expires_at"]]
         require(len(baselines) == len(limits) == 1,
                 "Missing or changed original assignment limits.")
         require(baselines[0] in (previous, validated["original_commit"]),
@@ -74,6 +87,92 @@ def native_limits(place, validated, prompts):
         deadline = expiry if deadline is None else min(deadline, expiry)
     require(deadline == ceiling or (fresh is not None and deadline > ceiling),
             "Missing or changed original assignment limits. Correction extends an earlier deadline.")
+
+
+def _supplement(db, place, intent, receipt, prompt):
+    """Reconstruct facts, never authority. Only the independent issuer can pin these bytes."""
+    from .dispatch import _CORRECTION_COMMIT, _CORRECTION_UUID
+
+    path = Path(intent["checkpoint_path"])
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError
+    review, digest = guidance._json(path, private=True)
+    report = guidance._read_bytes(path.with_name("report.md"), guidance._MAX_EVIDENCE_BYTES, private=True)
+    order = guidance._read_bytes(path.with_name("order.txt"), guidance._MAX_EVIDENCE_BYTES, private=True)
+    reviewer = review["reviewer"]
+    if (not report.decode().strip() or hashlib.sha256(order).hexdigest() != prompt
+            or intent["prompt_hash"] != prompt or not _CORRECTION_UUID.fullmatch(intent["agent_id"])
+            or not re.fullmatch(r"codex:/root(?:/[A-Za-z0-9_-]+)+", reviewer)
+            or reviewer.split("/")[-1] in {intent["agent_id"], receipt["verifier"], intent["prior_owner"],
+                                          intent.get("recovery_authorization", {}).get("worker")}):
+        raise ValueError
+    anchor = dict(_checkpoint(intent), current=place["commit"], reviewer=reviewer, review_sha256=digest)
+    sequence, = db.execute("SELECT sequence FROM results WHERE assignment_id=?",
+                           (anchor["assignment_id"],)).fetchone()
+    facts = dict(schema="kontor/checkpoint-review@1", outcome="failure_confirmed",
+                 sequence=sequence, prompt_hash=prompt, goal_id=intent["failed_goal_id"],
+                 executor=intent["agent_id"], verifier=receipt["verifier"],
+                 report_sha256=hashlib.sha256(report).hexdigest(),
+                 **{key: place[key] for key in ("project_id", "workspace_id", "epic", "task", "cwd")})
+    root = Path(place["cwd"])
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError
+    origin, = _git(root, "config", "--local", "--get-all", "remote.origin.url").decode().splitlines()
+    branch = _git(root, "symbolic-ref", "HEAD").decode().strip()
+    facts.update(repository=guidance._text(origin), branch=branch, **_checkpoint(intent),
+                 current=place["commit"], reviewer=reviewer)
+    if (review != facts or type(review["sequence"]) is not int or not branch.startswith("refs/heads/")
+            or _git(root, "rev-parse", "--show-toplevel").decode().strip() != str(root)):
+        raise ValueError
+    for key in ("baseline", "revision", "current"):
+        rev = facts[key]
+        if (not _CORRECTION_COMMIT.fullmatch(rev)
+                or _git(root, "cat-file", "-t", rev) != b"commit\n"):
+            raise ValueError
+    # Never label artifacts by their position. Require agreement with every
+    # structured fact, and corroborate both commits in an unlabelled receipt.
+    evidence = receipt["evidence"]
+    for key in ("revision", "baseline"):
+        if key in evidence:
+            if evidence[key] != facts[key]:
+                raise ValueError
+        elif not isinstance(evidence.get("artifacts"), list) or facts[key] not in evidence["artifacts"]:
+            raise ValueError
+    _git(root, "merge-base", "--is-ancestor", facts["baseline"], facts["revision"])
+    _git(root, "merge-base", "--is-ancestor", facts["revision"], facts["current"])
+    return anchor, order.decode()
+
+
+def _historical(db, place, intent, receipt, prompt, fresh, gap):
+    from .dispatch import _history_entry, _utc_deadline
+
+    try:
+        anchor, order = _supplement(db, place, intent, receipt, prompt)
+        history = [_history_entry(row, i) for i, row in enumerate(intent["rejection_history"], 1)]
+        if (type(intent["round"]) is not int or intent["round"] != 1
+                or not _fresh_matches(place, intent, history, anchor)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+        return gap("checkpoint_unproven", "matching_private_review_order_and_ancestry",
+                   "verify_checkpoint_files_receipt_identity_and_git_history")
+    try:
+        _, limits = _declarations(order, anchor)
+        if limits and _utc_deadline(limits[0], "Invalid original deadline.") <= datetime.now(timezone.utc):
+            return gap("hard_deadline_expired", "explicit_new_authority", "retain_stop_and_resolve_goal", terminal=True)
+    except ValueError:
+        return gap("checkpoint_limits_changed", "original_limits_preserved", "verify_pinned_native_limits")
+    if fresh is None:
+        return dict(gap("bounded_continuation_required", "independently_issued_mandate",
+                        "bind_checkpoint_deadline_and_remaining_allocations"), checkpoint=anchor)
+    if fresh != anchor:
+        return gap("checkpoint_mismatch", "authorized_review_digest", "restore_the_authorized_checkpoint")
+    try:
+        if _utc_deadline(intent["original_expires_at"], "Invalid ceiling.") <= datetime.now(timezone.utc):
+            return gap("hard_deadline_expired", "explicit_new_authority", "retain_stop_and_resolve_goal", terminal=True)
+        native_limits(place, dict(intent, history=history, fresh_checkpoint=anchor), [order])
+    except (KeyError, TypeError, ValueError):
+        return gap("checkpoint_limits_changed", "original_limits_preserved", "verify_pinned_native_limits")
+    return None
 
 
 def inspect(db, place, *, fresh_checkpoint=None):
@@ -127,13 +226,18 @@ def inspect(db, place, *, fresh_checkpoint=None):
                 or not _CORRECTION_UUID.fullmatch(receipt.get("verifier", ""))
                 or receipt["verifier"] in (receipt["executor"], intent.get("prior_owner"))
                 or review.get("module_placement") != intent.get("module_placement")
-                or review.get("revision") != place["commit"] or place["commit"] != intent["rejected_commit"]):
+                or ("checkpoint_path" not in intent and
+                    (review.get("revision") != place["commit"] or place["commit"] != intent["rejected_commit"]))):
             raise ValueError
     except (KeyError, TypeError, ValueError):
         return gap("rejection_revision_unproven", "independent_rejected_revision",
-                   "obtain_separate_independent_checkpoint_review", terminal=True)
+                   "attach_verified_checkpoint_review_and_bounded_mandate", terminal=True)
 
     prior = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone() if "dispatch" in tables else None
+    if "checkpoint_path" in intent:
+        if prior:
+            return gap("existing_dispatch", "original_dispatch_limits", "use_original_dispatch_history")
+        return _historical(db, place, intent, receipt, prompt, fresh_checkpoint, gap)
     if not prior:
         if fresh_checkpoint is not None:
             history = [_history_entry(row, i) for i, row in enumerate(intent["rejection_history"], 1)]
