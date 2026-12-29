@@ -1575,6 +1575,19 @@ class SupervisedCorrectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsettled"):
                 d._pinned_order(db, prompt, separate_from="SYN-9")
 
+    def test_comment_edit_does_not_replace_the_original_policy_pin(self):
+        case = self.make_native_case(hints=())
+        with (self.config / "fleet.yml").open("a") as out:
+            out.write("# comment only\n")
+        path = case["placement"]
+        placement = json.loads(path.read_text())
+        placement["correction"]["policy_hash"] = self.route()["policy_hash"]
+        path.write_text(json.dumps(placement))
+        count = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "original policy_hash"):
+            self.deliver(case["assignment"], path)
+        self.assertEqual(len(self.world.requests()), count)
+
     def test_original_route_accepts_comment_only_edit(self):
         case = self.make_native_case(hints=())
         with (self.config / "fleet.yml").open("a") as out:
@@ -1734,6 +1747,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_late_reassessment_blocks_second_explicit_round(self):
         self.ordinary_reuse("late")
 
+    def test_no_deadline_extension_in_second_round(self):
+        self.ordinary_reuse("extend")
+
+    def test_unindexed_other_title_needs_the_original_scope(self):
+        self.ordinary_reuse("other-unproven")
+
     def test_clean_second_explicit_round(self):
         self.ordinary_reuse("control")
 
@@ -1781,7 +1800,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         historical = historical or outcome in (
             "missing-role", "reader-label", "moved-anonymous", "moved-verified", "moved-reassessed",
             "changed-role-verified", "other-hint", "other-restart", "other-lead", "other-unknown",
-            "other-failed", "other-legacy", "legacy-moved",
+            "other-failed", "other-legacy", "other-unproven", "legacy-moved",
         )
         historical = historical or outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored", "other-visible", "pending-collision")
         if historical:
@@ -1794,7 +1813,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             brief = f"{prior_role} • {ticket} • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
             goal = "explicit-03" if outcome == "pending-collision" else "prior-direct"
             prior = self.write_assignment(goal, prior_role, "implementation", "routine", brief)
-            previous_route = dict(route, policy_hash="e"*64) if outcome == "pending-collision" else route
+            previous_route = dict(route, policy_hash="e"*64) if outcome in ("pending-collision", "other-unproven") else route
             prepared = d.guidance.prepare(self.root, previous_route, prior)
             self.record(goal, executor=previous, assignment_id=prepared["assignment_id"],
                         outcome="verified" if verified else "failed",
@@ -1872,7 +1891,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                                              digest=None, expires=deadline)
             blocked = (historical and not outcome.startswith("other-")
                        and (not verified or outcome == "moved-reassessed"))
-            if blocked or (goal == "ordinary-02" and outcome == "replacement"):
+            if blocked or (goal == "ordinary-02" and outcome in ("replacement", "interleaved")):
                 before = len(self.world.requests())
                 with self.assertRaisesRegex(d.DispatchError, "explicit correction"):
                     self.deliver(assignment, placement, binding=binding)
@@ -1973,7 +1992,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         if outcome == "replacement":
             expiry = (first_expiry + timedelta(seconds=802)).strftime("%Y-%m-%dT%H:%M:%SZ")
             intent["remaining_budget"] = 5000
-        if outcome == "other-legacy":
+        if outcome in ("other-legacy", "other-unproven"):
             with d.guidance._history(self.project) as db:
                 db.execute("DELETE FROM pin_work WHERE assignment_id=?", (prepared["assignment_id"],))
         placement = self.write_placement("explicit-03", commit=revision, bundle=None,
@@ -2001,14 +2020,14 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "history proof"):
                     self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before + 1)
-        elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before",
+        elif outcome in ("verified", "late", "extend", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before",
                          "other-restart", "other-hint", "other-lead", "other-failed", "moved-verified",
                          "changed-role-verified", "other-pending", "other-restored", "other-visible", "other-legacy"):
             expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)
             self.assertEqual(set(self.world.agents), expected_workers)
-            if outcome not in ("late", "control"):
+            if outcome not in ("late", "extend", "control"):
                 return
             self.finish(worker, "Submitted revision")
             self.world.write()
@@ -2022,9 +2041,16 @@ class SupervisedCorrectionTests(unittest.TestCase):
                           evidence_path=str(self.root / "explicit-03.evidence.json"), remaining_budget=900)
             assignment = self.write_assignment("explicit-04", "DEV", "implementation", "routine",
                 lead.FIX_BRIEF + f"\nFindings: {findings}\nRejected revision: {revision}")
+            if outcome == "extend":
+                intent["original_expires_at"] = (first_expiry + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
             placement = self.write_placement("explicit-04", commit=revision, bundle=None,
                                              digest=None, correction=intent, expires=utc_after(800))
-            if outcome == "late":
+            if outcome == "extend":
+                before = len(self.world.requests())
+                with self.assertRaisesRegex(ValueError, "original limits changed"):
+                    self.deliver(assignment, placement, binding=binding)
+                self.assertEqual(len(self.world.requests()), before)
+            elif outcome == "late":
                 self.reassess("build-01")
                 before = len(self.world.requests())
                 with self.assertRaisesRegex(ValueError, "history proof"):

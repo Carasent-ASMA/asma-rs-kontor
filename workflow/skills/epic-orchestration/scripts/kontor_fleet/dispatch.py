@@ -1115,7 +1115,10 @@ def _correction_guidance(
         pin["scope"] != reconstructed["scope"]
         or validated["failed_assignment_id"] != reconstructed["assignment_id"]
     ):
-        raise DispatchError("Correction does not match the original guidance scope.")
+        raise DispatchError(
+            "Correction does not match the original guidance scope. "
+            "Keep the original policy_hash and route from the failed assignment."
+        )
     _ledger_rejection_history(project, validated["history"])
     roots = {
         entry["assignment_id"]: entry.get("goal_id")
@@ -1521,7 +1524,9 @@ def _native_predecessor(
                         ):
                             prior_failures.clear()
                             prior_prompts.clear()
-                    require(prior is not None or (prior_active and _hint_text(text)) or _readiness_text(text),
+                    # Older direct placements used this exact untitled prompt.
+                    require(prior is not None or (prior_active and _hint_text(text))
+                            or _readiness_text(text, legacy=not prior_active),
                             "Original engineer has an earlier ambiguous parent input.")
                     before_prompt.append(_sha(text))
                 continue
@@ -1618,7 +1623,9 @@ def _hint_text(text, title=None):
     return header == title and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
 
 
-def _readiness_text(text):
+def _readiness_text(text, *, legacy=False):
+    if legacy and text == "Placement check only. Reply READY and stop.":
+        return True
     title, _, body = text.partition("\n")
     return bool(re.fullmatch(r"[A-Z][A-Z0-9_-]* • [A-Z][A-Z0-9_]*-[0-9]+ • .+", title)) and body in (
         "Placement check only. Reply READY and stop.",
@@ -1801,8 +1808,17 @@ def _writer_admission(db, goal, state):
     ).fetchone():
         row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
         if row:
-            saved = json.loads(row[0], object_pairs_hook=direct._unique)["attempts"][-1]
-            if all(saved.get(k) == attempt.get(k) for k in ("nonce", "assignment_id", "prompt_hash")):
+            prior_state = json.loads(row[0], object_pairs_hook=direct._unique)
+            saved = prior_state["attempts"][-1]
+            # A readiness retry allocates a new nonce before the order has
+            # been reserved. It can account only for its own unsent pin.
+            same_pin = all(saved.get(k) == attempt.get(k)
+                           for k in ("assignment_id", "prompt_hash", "work_key"))
+            retry = (prior_state.get("phase") == "placing" and _never_sent(prior_state)
+                     and saved.get("correction") and not prior_state.get("correction_proof")
+                     and prior_state["revision"] + 1 == state["revision"]
+                     and prior_state["scope"] == state["scope"] and prior_state["slot"] == state["slot"])
+            if same_pin and (saved["nonce"] == attempt["nonce"] or retry):
                 pending.discard(attempt["assignment_id"])
     # Ordinary DEV follow-ups can refer only to this same worker's settled
     # routine orders. A separate direct failure or another worker still holds.
@@ -1983,7 +1999,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     require(order is not None, "Timeline does not match the accepted dispatch.")
                 if order is None:
                     # A placement probe is not work. Never ignore an unknown order.
-                    if _readiness_text(text):
+                    if _readiness_text(text, legacy=sender == owner and not active):
                         if sender != owner:
                             require(pending_owner is None, "Ambiguous readiness history proof.")
                             pending_owner = sender
@@ -5879,10 +5895,15 @@ def _dispatch(
             elif seat:
                 if role == "SWE" and allow_correction:
                     with guidance._history(project, wait=False) as db:
-                        _writer_admission(db, goal, {"attempts": [dict(pin, work_key=[role, place["task"]])]})
+                        prospective = dict(pin, work_key=[role, place["task"]], nonce=None)
+                        _writer_admission(db, goal, dict(state, revision=state["revision"] + 1,
+                                                        attempts=[prospective]))
                 if allow_correction:
                     try:
-                        _settled(project, state, seat, pin, owner, goal, verified_only=role == "SWE")
+                        if role == "SWE":
+                            _settled(project, state, seat, pin, owner, goal, verified_only=True)
+                        else:
+                            _settled(project, state, seat, pin, owner, goal)
                     except DispatchError as error:
                         if (
                             role != "SWE" and seat.get("status") == "closed"
@@ -6264,7 +6285,9 @@ def _dispatch(
                     result = reply.send(
                         state,
                         attempt,
-                        _native_place(place),
+                        # reply.send validates the module and resolves the native
+                        # directory once, just as reply.proof does.
+                        place,
                         info["Name"] if "correction" in attempt else title,
                         rows[-1],
                         guide["prompt"],
