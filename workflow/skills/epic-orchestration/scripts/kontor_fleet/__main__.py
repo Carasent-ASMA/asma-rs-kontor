@@ -85,8 +85,13 @@ def _commands() -> argparse.ArgumentParser:
         p.add_argument("--host-file", type=Path)
         p.add_argument("--unavailable-account", action="append", default=[])
         p.add_argument("--excluded-vendor", action="append", default=[])
-    route.add_argument("--assignment", type=Path, help="Preview the route for a writer assignment.")
-    route.add_argument("--issue-guidance", action="store_true",
+    route.add_argument("--assignment", type=Path, help="Inspect the assignment with --preflight, or request guidance.")
+    route.add_argument("--placement", type=Path, help="Inspect an existing placement with --preflight.")
+    route.add_argument("--workflow-pair", type=Path, help="Inspect workflow versions with --preflight.")
+    mode = route.add_mutually_exclusive_group()
+    mode.add_argument("--preflight", action="store_true",
+                      help="Read the saved route without refreshing or issuing guidance.")
+    mode.add_argument("--issue-guidance", action="store_true",
                        help="Pin a manual assignment after placement verification.")
     run.add_argument("--assignment", type=Path, required=True)
     run.add_argument("--placement", type=Path, required=True)
@@ -447,6 +452,12 @@ def run(args: argparse.Namespace):
     unavailable = tuple(args.unavailable_account)
     excluded = tuple(args.excluded_vendor)
     if args.action == "resolve":
+        if args.preflight:
+            from .preflight import inspect
+
+            return inspect(target.selected if target is not None else lambda: folder,
+                           host, args.binding_key, unavailable, excluded,
+                           args.assignment, args.placement, args.workflow_pair)
         if target is not None:
             pin = target.current(force=True)
             selection = _selection(target, pin, require_sync=args.assignment is not None)
@@ -628,6 +639,11 @@ def run(args: argparse.Namespace):
 def main() -> int:
     parser = _commands()
     args = parser.parse_args()
+    if args.action == "resolve":
+        if (args.placement or args.workflow_pair) and not args.preflight:
+            parser.error("--placement and --workflow-pair require --preflight")
+        if args.placement and not args.assignment:
+            parser.error("--placement requires --assignment")
     # Only a person who can answer reads plain text. Anything else gets the result.
     person = args.action == "apply" and sys.stdin.isatty() and sys.stdout.isatty()
     if args.config_dir is None and args.action != "plan":

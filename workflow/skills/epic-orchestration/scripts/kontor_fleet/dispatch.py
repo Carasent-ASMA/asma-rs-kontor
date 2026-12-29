@@ -24,7 +24,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, follow, guidance, legacy, notice, reply, supervision, verified_qa
+from . import continuation, delivery, direct, follow, guidance, legacy, notice, reply, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -327,6 +327,11 @@ def _placement(placement):
             intents.append(_correction_normalize(raw.pop(key)))
     if len(intents) == 2 and intents[0] != intents[1]:
         raise guidance.GuidanceError("Conflicting correction intent fields.")
+    if "delivery_id" in raw and "expires_at" not in raw:
+        # An omitted operational timeout inherits only the independently
+        # authorized hard ceiling. Legacy orders must still carry their limit.
+        terms = delivery._read(raw["delivery_id"])
+        raw["expires_at"] = terms["deadline"] or delivery._NO_DEADLINE
     fields = {k: guidance._text(v) for k, v in raw.items()}
     common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
     epic, ticket = common | {"epic"}, common | {"ticket_topic"}
@@ -346,6 +351,9 @@ def _placement(placement):
         guidance._sha(fields["supervisor_predecessor"])
         base = [item | {"supervisor_predecessor"} for item in (
             epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"})]
+    if "delivery_id" in fields:
+        guidance._sha(fields["delivery_id"])
+        base = [item | {"delivery_id"} for item in base]
     if set(fields) not in [set(variant) for variant in base]:
         raise guidance.GuidanceError("Unexpected or missing guidance fields.")
     if intents:
@@ -855,6 +863,11 @@ def _correction_validate(
         or (pin_goal is not None and pin_goal != failed_goal)
     ):
         raise DispatchError("Rejection history does not end at this failed assignment.")
+    if (round_number == 1 and "delivery_id" in place and "recovery_authorization" not in intent
+            and delivery._read(place["delivery_id"])["replacement"]):
+        intent = dict(intent, recovery_authorization=dict(
+            owner=owner, worker="auto", goal=fields["goal_id"], evidence=evidence,
+            reason="Delegated fallback after verified unavailability."))
     authorization = intent.get("recovery_authorization")
     if round_number >= 4:
         raise DispatchError("Recovery exhausted. Keep this episode parked for human disposition.")
@@ -1625,30 +1638,9 @@ def _linked_success(row, failures, identity, agent, slot, owner):
 
 
 def _native_limits(place, validated, prompts):
-    """Reconstruct the original instruction baseline and tightest deadline."""
-    previous = validated["original_commit"]
-    deadline = None
-    for entry, prompt in zip(validated["history"], prompts, strict=True):
-        lines = prompt.splitlines()
-        baselines = [line[10:] for line in lines if line.startswith("Baseline: ")]
-        limits = [line[9:] for line in lines if line.startswith("Expires: ")]
-        require(len(baselines) == len(limits) == 1,
-                "Missing or changed original assignment limits.")
-        require(baselines[0] in (previous, validated["original_commit"]),
-                "Earlier assignment baseline changed without a proven predecessor.")
-        current = entry["rejected_commit"]
-        if previous != current:
-            try:
-                subprocess.run(["git", "--no-replace-objects", "--no-optional-locks",
-                                "-C", place["cwd"], "merge-base", "--is-ancestor", previous, current],
-                               check=True, timeout=_CHECKOUT_SECONDS, stderr=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError):
-                raise DispatchError("Cannot prove rejected revision baseline continuity.") from None
-        previous = current
-        expiry = _utc_deadline(limits[0], "Missing earlier deadline.")
-        deadline = expiry if deadline is None else min(deadline, expiry)
-    require(deadline == _utc_deadline(validated["original_expires_at"], "Invalid original deadline."),
-            "Missing or changed original assignment limits. Correction extends an earlier deadline.")
+    from . import reconciliation
+
+    return reconciliation.native_limits(place, validated, prompts)
 
 
 def _native_predecessor(
@@ -2464,6 +2456,8 @@ def _dispatch_predecessor(
     watch: dict | None,
 ) -> tuple[dict, dict]:
     intent = validated["intent"]
+    require((row.get("delivery") or {}).get("id") == place.get("delivery_id"),
+            "Original delivery authority changed.")
     if row.get("slot") != validated["slot"]:
         raise DispatchError("Correction failed assignment slot changed.")
     prior = row.get("correction_proof")
@@ -2603,6 +2597,12 @@ def _explicit_predecessor(
     validated["original_scope"] = pin["scope"]
     row = _ledger_dispatch_row(project, validated["failed_goal_id"])
     if row is None:
+        if "delivery_id" in place:
+            terms = delivery._read(place["delivery_id"])
+            require(terms.get("fresh_checkpoint") and terms["root_goal"] == fields["goal_id"]
+                    and validated["original_expires_at"] <= (terms["deadline"] or delivery._NO_DEADLINE),
+                    "Missing independent authorization for the historical checkpoint.")
+            validated["fresh_checkpoint"] = terms["fresh_checkpoint"]
         proof, seat = _native_predecessor(
             project,
             place,
@@ -2861,7 +2861,7 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
 
 
-def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None, pins=()) -> None:
+def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None, pins=(), enrollment=None) -> None:
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
@@ -2872,6 +2872,17 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
             _writer_admission(db, goal, state)
         for persist in pins:
             persist(db)
+        durable = "delivery" in state
+        if durable and phase == "placing" and pins:
+            require(enrollment and state["watch_intent"] == guidance._hash(enrollment),
+                    "Missing authorized recovery watch.")
+            if revision:
+                _check_watch(db, goal, enrollment)
+            else:
+                supervision.register(db, goal, enrollment)
+        if durable and (phase == "placing" and pins or phase == "resuming"
+                        or phase == "sending" and watch):
+            delivery.reserve(db, project, goal, state, phase)
         if accepting is not None:
             # A slow native admission must not commit after settlement or revocation.
             before, check_owner = accepting
@@ -2886,14 +2897,17 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
                 "This goal already has a result.",
             )
         if phase == "sending" and watch:
-            supervision.register(db, goal, watch)
+            if durable:
+                _check_watch(db, goal, watch)
+            else:
+                supervision.register(db, goal, watch)
             if "review_binding" in state:
                 supervision.protect_review(db)
         elif phase == "sending" and "review_binding" in state:
             # The acknowledgment must join the original reservation without
             # recreating a watch withdrawn during the transport call.
             reply._registered(db, goal, state["recovery"]["watch"])
-        if phase == "placing" and watch:
+        if phase == "placing" and watch and not durable:
             # Undo only the enrollment made by this unissued reservation.
             require(
                 supervision.withdraw(db, goal, expected=watch) == 1,
@@ -3178,6 +3192,8 @@ def _send_reused(place, attempt, title, prompt, release):
     reuse = attempt["reuse"]
     anchor = reuse["anchor"]
     expiry = datetime.fromisoformat(attempt["send_expiry"])
+    if "lease_until" in attempt:
+        expiry = min(expiry, datetime.fromtimestamp(attempt["lease_until"], timezone.utc))
     require(_sha(prompt) == attempt["prompt_hash"], "Reused assignment changed.")
     operation = dict(
         step="resume", title=title, labels=reuse["labels"], predecessor=anchor,
@@ -3196,6 +3212,8 @@ def _send_ready(place, attempt, check, owner, release):
     expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
+    if "lease_until" in attempt:
+        expiry = min(expiry, datetime.fromtimestamp(attempt["lease_until"], timezone.utc))
     operation = dict(
         step="ready",
         titleHash=correction["title"],
@@ -3835,7 +3853,9 @@ def _correlate(
 def _remaining(place, attempt):
     until = min(place["expires_at"], attempt.get("send_expiry", place["expires_at"]))
     expiry = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    return int((expiry - datetime.now(timezone.utc)).total_seconds())
+    seconds = int((expiry - datetime.now(timezone.utc)).total_seconds())
+    # Bound individual listener calls even for an open-ended mandate.
+    return min(seconds, 60) if "delivery_id" in place else seconds
 
 
 def _wait_turn(info, place, attempt):
@@ -4431,6 +4451,7 @@ def _supervise(
                         expected=info["Status"],
                         allow_correction="correction" in attempt,
                         project=project,
+                        coordinating_parent=owner if "delivery" in state and not single else None,
                     )
                 latest, events = _inspect(place, attempt, labels, title, owner)
                 require(
@@ -4476,7 +4497,7 @@ def _supervise(
                     trigger_hash=guidance._hash(rows[-1]),
                     allow_descendant=allow_descendant,
                 )
-                until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+                until = delivery.window(state, min(place["expires_at"], attempt["send_expiry"], valid_until))
                 deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
                     tzinfo=timezone.utc
                 )
@@ -4562,7 +4583,7 @@ def _supervise(
             require(_remaining(place, attempt) > 0, "Expired continuation.")
             latest = refresh_route()
             valid_until = latest["receipt"]["body"]["selected_validity"]["valid_until"]
-            until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+            until = delivery.window(state, min(place["expires_at"], attempt["send_expiry"], valid_until))
             deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
                 tzinfo=timezone.utc
             )
@@ -4635,6 +4656,7 @@ def _supervise(
                         _SLOW_CHECKS_EXPIRED,
                     )
                 _release_guarded(project, goal, state, authorize)
+                delivery.check(state, release=True)
                 # The last checkout and authorization reads can exhaust the budget.
                 require(
                     time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
@@ -5297,6 +5319,8 @@ def _dispatch(
         if lease_only:
             require(initiator is not None, "Missing initiating owner.")
             return authorize(lease_only=True)
+        if not observe and not observing:
+            delivery.check(state)
         if observing and initiator is not None:
             # The initiating caller owns its lease directly, without a watch grant.
             check_inputs()
@@ -5384,6 +5408,12 @@ def _dispatch(
     if initial_identity is not None:
         scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
     state = _read_state(project, goal, observe)
+    if "delivery_id" in place or "delivery" in state:
+        require(observe or consequential and watch and (supervise or orphan is not None)
+                and not bind_review,
+                "A durable delivery requires an authorized supervised placement.")
+        delivery.bind(project, fields, place, binding, watch, state, observe=observe)
+        scope_fields.append(["kontor/delivery@1", place["delivery_id"], place["expires_at"]])
     supervisor = place.get("supervisor_predecessor")
     require(bool(supervisor) == (fields["operation"] == "recover-supervisor"),
             "A supervisor recovery needs the exact predecessor assignment.")
@@ -5959,6 +5989,7 @@ def _dispatch(
                             identity == initial_identity,
                             "Checkout or branch changed. Preserve work.",
                         )
+                delivery.check(state, release=True)
             except Exception as error:
                 release_error = error
                 raise
@@ -6054,6 +6085,7 @@ def _dispatch(
     explicit_proof = None
     explicit_seat = None
     correction_worker = None
+    correction_nonce = None
     correction_retry = False
     skip_correction = False
     restarted = False
@@ -6103,6 +6135,9 @@ def _dispatch(
                     state.get("correction_intent_id") == intent["id"],
                     "Correction intent changed.",
                 )
+                if "delivery" in state:
+                    # This exact readiness/order pair already owns its debit.
+                    correction_nonce = previous_attempt["nonce"]
                 if isinstance(previous_correction.get("message_id"), str):
                     state["correction_message_id"] = previous_correction["message_id"]
                 if isinstance(previous_correction.get("order_message_id"), str):
@@ -6355,7 +6390,7 @@ def _dispatch(
             **{k: guide[k] for k in ("assignment_id", "prompt_hash", "level")},
         )
         if placing:
-            attempt = dict(pin, nonce=os.urandom(16).hex())
+            attempt = dict(pin, nonce=correction_nonce or os.urandom(16).hex())
             if state.get("parent_delivery"):
                 attempt["parent_probe"] = True
             if role in ("DEV", "SWE"):
@@ -6553,7 +6588,7 @@ def _dispatch(
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
-            _save(project, goal, state, "placing", pins=pins)
+            _save(project, goal, state, "placing", pins=pins, enrollment=watch)
             if initiator is not None:
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
@@ -6606,6 +6641,7 @@ def _dispatch(
                         supervision.check_supervisor(project, goal, state, place, role)
                         guard()
                         _deadline(place)
+                    delivery.check(state, release=True)
                     _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
         while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
@@ -6843,6 +6879,7 @@ def _dispatch(
                 time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
                 _SLOW_CHECKS_EXPIRED,
             )
+            delivery.check(state, release=True)
             issued = True
 
         def checked_release():

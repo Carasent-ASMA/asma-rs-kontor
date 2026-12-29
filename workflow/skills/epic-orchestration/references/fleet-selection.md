@@ -126,6 +126,92 @@ the revision when an alias changes its underlying model or the project
 changes the instructions materially. The minimum applies to the amount
 of support, never to the permission tier.
 
+### Keep delivery active across expired worker leases
+
+Use a durable placement for supervised consequential SWE and DEV work
+when the operator or an existing delegated issuer has authorized the
+objective and allocated its budget. Allocate each task a disjoint share
+of the epic budget once. Keep the same delivery ID across every provider,
+worker, goal retry and correction. Do not allocate a new share after a
+failure or restart. A worker lease controls the next input. It cannot
+cancel the epic, authorize a second writer or prove an earlier turn ended.
+
+Before dispatch, the authorized issuer publishes a private JSON record
+under `$XDG_STATE_HOME/kontor/delivery/<delivery_id>.json` (default state
+root `~/.local/state`). Use a private directory (0700) and a regular
+owner-only file (0600) outside the checkout. Use the same trusted state
+root as the watcher. Publish atomically. The issuer owns this record.
+Workers must have no write access. Fleet never creates this grant. The
+original live parent and the independent watch grant remain required.
+
+The two record fields are `status` and `terms`. Start with `active`.
+Stop new effects by setting the status to `cancelled`, `revoked`, `stopped`
+or `completed` without replacing terms. Set `delivery_id` in the placement
+to the lowercase SHA-256 of the UTF-8 bytes of
+`json.dumps(terms, sort_keys=True, separators=(",", ":"), allow_nan=False)`.
+Use the following terms exactly.
+
+| Fields | Source |
+| --- | --- |
+| `project`, `binding`, `grant`, `owner` | Original guidance project key, approved binding, existing watch grant digest and native lead ID |
+| `epic`, `task`, `project_id`, `workspace_id`, `cwd` | Exact placement identifiers and absolute writer path |
+| `role`, `operation`, `risk`, `root_goal` | Authorized assignment and initial goal ID |
+| `brief_hash`, `baseline` | Same JSON digest of the original brief string and original Git commit |
+| `lease_seconds`, `replacement` | Integer from 1 through 86400 and a Boolean delegating automatic worker fallback |
+| `deadline` | Hard UTC deadline such as `2030-01-12T14:30:00Z`, or JSON null for an explicitly open-ended goal |
+| `limits` | Both `financial` and `compute`, each an array of three nonnegative integers giving total allocation, prior spend and positive maximum cost per effect |
+
+Omit `expires_at` to inherit the hard ceiling. Internally an open-ended
+ceiling uses `9999-12-31T23:59:59Z`. An explicit earlier expiry binds that
+placement and its correction chain permanently. Never put the worker lease
+in that field. Preserve any earlier operator limit, the original rejection
+history, remaining time and P12 decisions. Size each cost per effect to
+cover the maximum permitted by the external provider controls. Fleet
+charges the full allocation before launch, continuation or provider change
+in the same transaction as the reservation. Even uncertain sends retain
+their charge. The provider enforces actual usage and running-turn limits.
+If costs cannot be bounded, leave the work stopped.
+
+Use the existing supervised dispatch and existing watcher. A wake after
+sleep rechecks grant, slot, checkout, policy, worker, history and remaining
+capacity. An interrupted, confirmed order may resume with a fresh lease.
+An unconfirmed input requires readback. A missing callback never permits
+a replay. For an independent failure, the authorized lead reads the
+incident, verifies the rejected commit, and submits the ordinary correction
+with a new goal and the same delivery ID. On the first failure, delegated
+fallback automatically tries the original builder, one eligible idle
+builder, then a new builder on proven unavailability. Omit `message_id` to
+allow a fresh launch. Later P12 decisions still need bounded recovery
+authorization. Keep a single decision brief per incident. Recheck terminal
+limits before acting on any delayed notice. A stopped grant, a changed
+parent or an ambiguous previous send requires reconciliation by the owner.
+
+For a historical native order with absent limits, the issuer may authorize
+a fresh objective against a separately verified checkpoint. Add
+`fresh_checkpoint` to terms with `assignment_id`, `evidence` (the original
+failure receipt digest), `baseline` and `revision` (the independently
+rejected commit). Bind the new correction as the root goal. Carry forward
+all prior spend. This requires a single verified original failure, exact
+order provenance and proven ancestry. Every known deadline still applies.
+An unproven rejected revision requires an independent checkpoint review.
+Never use a proposed correction as proof of the earlier order.
+
+Use `kontor fleet resolve --preflight --binding-key KEY --host-file HOST`
+for read-only inspection with the saved selection. Include
+`--assignment JOB --placement PLACE` for static placement checks, spend
+and existing incidents. Inspect `status`, `reason`, `condition` and `action`.
+A ready proposal still requires live admission. Never combine inspection
+with guidance issuance or binding changes.
+
+For a workflow upgrade add `--workflow-pair PAIR`. Supply a JSON object
+with absolute paths `task_catalog` and `installed_catalog` and the full
+upstream pack commit `installed_revision`. Use a clean linked worktree of
+the installed catalog. Require the installed package and both rendered
+mirrors to agree. Continue from that catalog with the original project
+selection, ledger and task checkout. Preserve the original instruction
+proof for active work. Never rerender a dirty branch, downgrade the tool,
+or change the approved baseline to clear a mismatch.
+
 ### Dispatch a new routine assignment
 
 The placement owner can use the project's installed dispatch command for

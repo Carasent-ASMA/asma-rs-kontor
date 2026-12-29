@@ -1309,6 +1309,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "notice.py", "release.py",
                         "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
                         "plan_graph.py", "plan_graph_scope.py", "verified_qa.py",
+                        "delivery.py", "preflight.py", "reconciliation.py", "recovery_events.py",
                     )
                 }
                 additions = {

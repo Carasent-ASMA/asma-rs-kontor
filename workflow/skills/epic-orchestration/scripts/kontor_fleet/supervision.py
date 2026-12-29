@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import follow, guidance
+from . import delivery, follow, guidance, recovery_events
 
 
 def parent_identity(parent: str) -> str:
@@ -200,7 +200,7 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
     if until is not None and time.monotonic() >= until:
         return False
     lead = follow.current(request["parent"], until)
-    if lead is None:
+    if lead is None or (state.get("delivery") and lead != request["parent"]):
         return False
     if until is not None and time.monotonic() >= until:
         return False
@@ -213,6 +213,11 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
                 "SELECT lead, worker FROM lead_follow WHERE goal=?", (goal,)
             ).fetchone()
             saved = tuple(pair) if pair else None
+    if state.get("delivery") and saved != (lead, worker):
+        _verified(verify)
+        delivery.check_notice(project, goal, state, request)
+        if parent_identity(lead) != request["parent_proof"]:
+            return False
     if saved == (lead, worker):
         confirmed = True
     elif follow.subscribe(lead, worker, until):
@@ -240,6 +245,17 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
     count = snapshot.get("background_count")
     if type(count) is not int or count < 0:
         return False
+    if state.get("delivery"):
+        # The durable outbox is the sole sender for these leads, including
+        # closed, idle or background workers whose completion event was lost.
+        if snapshot.get("pending_permissions") == []:
+            if count > 0 and now - updated >= timedelta(minutes=15):
+                return "no_progress"
+            if count == 0 and snapshot.get("status") in ("idle", "closed", "error"):
+                if now - updated >= timedelta(minutes=5):
+                    return "history_unconfirmed"
+        return False
+
     def notice(table, kind, activity=None):
         query = "goal=? AND lead=? AND worker=?"
         key = (goal, lead, worker)
@@ -358,10 +374,15 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         raise ValueError("Missing watch reservation.")
                     state = json.loads(row[1])
                     recovery = state.get("recovery") or {}
+                    durable = bool(state.get("delivery"))
+                    placing = durable and state.get("phase") in ("placing", "capacity")
+                    watch = guidance._hash(request)
                     if (
                         request["goal_id"] != goal
                         or state["revision"] != row[0]
-                        or recovery.get("watch") != guidance._hash(request)
+                        or (not placing and recovery.get("watch") != watch)
+                        or (durable and (state.get("watch_intent") != watch
+                                         or "review_binding" in state or not request.get("parent")))
                     ):
                         raise ValueError("Changed direct watch.")
                     # Rotate only verified reservations. A slow grant check
@@ -389,7 +410,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         continue
                     # A missing listing on a later scan cannot make the old
                     # worker current again. A fresh placement has its own ID.
-                    if "parent" in request and "review_binding" not in state and db.execute(
+                    if not placing and "parent" in request and "review_binding" not in state and db.execute(
                         "SELECT 1 FROM sqlite_master WHERE name='provider_moves' AND type='table'"
                     ).fetchone():
                         prior = db.execute(
@@ -398,18 +419,24 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         ).fetchone()
                         if prior:
                             moved[goal] = prior[0]
-                    done = db.execute(
+                    done = recovery_events.settlement(db, goal) if durable else db.execute(
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
                     ).fetchone()
-                    # Retain only review custody. Never issue work after a result.
-                    if done and not pending_review(db, goal):
+                    # A verified result or an already admitted successor leaves
+                    # nothing for this supervisor to correct. A rejection still
+                    # needs its one owner wake. No result permits a new send.
+                    if done and not pending_review(db, goal) and (
+                        not durable or done[0] == "verified" or not db.execute(
+                            "SELECT 1 FROM slots WHERE slot=? AND goal=?", (state["slot"], goal)
+                        ).fetchone()
+                    ):
                         db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw))
                         continue
                 if "supersession_intent" in state:
                     results.append({"goal_id": goal, "status": "owner_reconciliation"})
                     continue
-                if state.get("phase") not in (
+                if not placing and state.get("phase") not in (
                     "sending",
                     "accepted",
                     "checking",
@@ -418,7 +445,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     raise ValueError("Changed direct watch.")
 
                 def verify():
-                    check_authority()
+                    current_grant = check_authority()
+                    if current_grant is not None and current_grant != request["grant"]:
+                        raise ValueError("Watch authority changed.")
                     grant = (
                         watch_grant(pin, request["binding"], Path(request["host"]))
                         if watch_grant else registration(pin, request["binding"])
@@ -433,6 +462,27 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 def guard(*args):
                     check_handoff(*args)
                     verify()
+
+                if durable:
+                    verify()
+                    decision = delivery.reconcile(project, goal, state, request)
+
+                    def report(status):
+                        return recovery_events.report(
+                            project, goal, request, decision, done, status, verify
+                        )
+
+                    if done or placing or decision["status"] != "active":
+                        status = decision["status"]
+                        if status == "active":
+                            status = "independent_result" if done else state["phase"]
+                        item = report(status)
+                        results.append(item)
+                        if done and item["recovery"]["notice"] in ("observed", "queued"):
+                            with guidance._history(project, wait=False) as db:
+                                if recovery_events.settlement(db, goal) == done:
+                                    withdraw(db, goal, expected=request)
+                        continue
 
                 sealed_parent = (
                     "reply_proof" in state and state.get("parent_delivery")
@@ -477,9 +527,13 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 finally:
                     follow_left -= time.monotonic() - follow_started
                 if expired:
-                    if withdrawable:
-                        with guidance._history(project, wait=False) as db:
-                            withdraw(db, goal)
+                    if durable:
+                        results.append(report("held"))
+                        continue
+                    with guidance._history(project, wait=False) as db:
+                        recovery_events.legacy_expiry(db, project, goal, state, request)
+                        if withdrawable:
+                            withdraw(db, goal, expected=request)
                     results.append({"goal_id": goal, "status": "expired"})
                     continue
                 verify()
@@ -487,9 +541,12 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 if sealed_parent:
                     # Keep the lead subscribed until independent settlement.
                     # An observed reply never authorizes another worker input.
+                    if durable:
+                        results.append(report("reply_observed"))
                     continue
                 if goal in moved:
-                    results.append({"goal_id": goal, "status": "provider_continuation"})
+                    results.append(report("provider_continuation") if durable else
+                                   {"goal_id": goal, "status": "provider_continuation"})
                     continue
                 shared = dispatch._listing.set(listing)
                 try:
@@ -510,9 +567,24 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         authorize=verify,
                         side_work=bool(request.get("side_work")),
                     )
+                except delivery.Hold as error:
+                    if not durable:
+                        raise
+                    decision = error.fact
+                    receipt = {"status": decision["status"]}
+                except (ValueError, OSError):
+                    if not durable:
+                        raise
+                    receipt = {"status": "held"}
                 finally:
                     dispatch._listing.reset(shared)
                 status = receipt["status"]
+                if durable:
+                    if (status == "accepted" and isinstance(withdrawable, str)
+                            and receipt.get("revision", state["revision"]) == state["revision"]):
+                        status = withdrawable
+                    results.append(report(status))
+                    continue
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
             status = "held"
         results.append({"goal_id": goal, "status": status})
