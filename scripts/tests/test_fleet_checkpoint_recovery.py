@@ -239,3 +239,62 @@ class CheckpointRecovery(unittest.TestCase):
         self.host.world.process_requests()
         messages = self.host.world.agents[self.case["worker"]]["messages"]
         self.assertFalse(any(item["kind"] == "order" for item in messages))
+
+    def with_context(self):
+        import uuid
+
+        world = self.host.world
+        agent = world.agents[self.case["worker"]]
+        title = self.case["title"]
+        ready, hint = [world.peer(fixture.LEAD, title + "\n" + body, str(uuid.uuid4())) for body in (
+            "Placement only. Wait for the exact order.", "Scope clarification on the same order.")]
+        old, agent["entries"] = agent["entries"], []
+        world.add_entry(agent, ready, "probe")
+        world.add_entry(agent, dict(type="assistant_message", text="READY"), "probe")
+        for entry in old:
+            world.add_entry(agent, entry["item"], entry["turnId"])
+        world.add_entry(agent, hint, "clarification")
+        world.add_entry(agent, dict(type="assistant_message", text="Understood."), "clarification")
+        world.write()
+        peers = [ready, old[0]["item"], hint]
+        path = self.host.root / "messages.json"
+        path.write_text(json.dumps(peers))
+        path.chmod(0o600)
+        self.facts["context"] = [dict(kind=kind, message_id=row["callId"].split(":")[1],
+                                      sha256=sha(row["agentMessage"]["text"].encode()))
+                                 for row, kind in zip(peers, ("readiness", "order", "clarification"), strict=True)]
+        self.save()
+        self.anchor["context"] = self.facts["context"]
+        self.grant()
+        return agent
+
+    def test_reviewed_original_peer_context(self):
+        self.with_context()
+        self.assertEqual(self.preview()["status"], "ready", self.preview())
+        self.assertEqual(self.host.deliver(self.job, self.place)["status"], "accepted")
+        self.assertEqual(self.host.state("fresh")["correction_proof"]["checkpoint"], self.anchor)
+
+    def test_reviewed_context_does_not_cover_changed_input(self):
+        agent = self.with_context()
+        agent["entries"][-2]["item"]["agentMessage"]["text"] += " New assignment."
+        self.host.world.write()
+        with self.assertRaisesRegex(ValueError, "context"):
+            self.host.deliver(self.job, self.place)
+        self.assertFalse(self.host.world.requests())
+
+    def test_readiness_and_approval_are_not_inferred_from_the_title(self):
+        from kontor_fleet.reconciliation import reviewed_inputs
+
+        agent = self.with_context()
+        rows = [e["item"] for e in agent["entries"]]
+        for index, change in ((1, {"text": "Working"}), (2, {"callId": rows[0]["callId"]})):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                reviewed_inputs(rows[:index] + [dict(rows[index], **change)] + rows[index+1:],
+                                fixture.LEAD, self.anchor)
+        with self.assertRaises(ValueError):
+            reviewed_inputs(rows, self.case["worker"], self.anchor)
+        with self.assertRaises(ValueError):
+            reviewed_inputs(rows[:-2], fixture.LEAD, self.anchor)
+        self.anchor["context"][2]["kind"] = "order"
+        self.grant()
+        self.refused("checkpoint_mismatch")

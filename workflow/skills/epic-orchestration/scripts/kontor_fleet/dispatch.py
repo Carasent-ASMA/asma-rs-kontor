@@ -1689,6 +1689,9 @@ def _native_predecessor(
         raise DispatchError("Original engineer timeline is missing.")
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
+    from .reconciliation import reviewed_inputs
+
+    context = reviewed_inputs(rows, owner, validated.get("fresh_checkpoint"))
     reserved = set(reserved_ids or ())
     matches = []
     hints = []
@@ -1723,7 +1726,8 @@ def _native_predecessor(
                     continue
                 if matches:
                     require(_prior_native_order(project, text, place["task"]) is None
-                            and _hint_text(text, _structured_parent_text(matches[0][1])[1].splitlines()[0]),
+                            and (context.get(message_id) == "clarification"
+                                 or _hint_text(text, _structured_parent_text(matches[0][1])[1].splitlines()[0])),
                             "A later order supersedes the failed assignment.")
                     hints.append(_sha(text))
                 else:
@@ -1746,6 +1750,7 @@ def _native_predecessor(
                             prior_prompts.clear()
                     # Older direct placements used this exact untitled prompt.
                     require(prior is not None or (prior_active and _hint_text(text))
+                            or context.get(message_id) == "readiness"
                             or _readiness_text(text, legacy=not prior_active),
                             "Original engineer has an earlier ambiguous parent input.")
                     before_prompt.append(_sha(text))
@@ -2300,7 +2305,12 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         relevant = set()
         hints = []
         latest = None
+        from .reconciliation import reviewed_inputs
+
+        prior = orders.get(validated["failed_goal_id"], {}).get("correction_proof") or {}
+        checkpoint = validated.get("fresh_checkpoint") or prior.get("checkpoint")
         for agent, rows in timelines.items():
+            context = reviewed_inputs(rows, owner, checkpoint) if agent == custodian else {}
             outstanding = []
             seen = []
             seen_ids = set()
@@ -2346,12 +2356,13 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     require(order is not None, "Timeline does not match the accepted dispatch.")
                 if order is None:
                     # A placement probe is not work. Never ignore an unknown order.
-                    if _readiness_text(text, legacy=sender == owner and not active):
+                    if context.get(message) == "readiness" or _readiness_text(text, legacy=sender == owner and not active):
                         if sender != owner:
                             require(pending_owner is None, "Ambiguous readiness history proof.")
                             pending_owner = sender
                         continue
-                    require(active and sender == active_owner and not pending_owner and _hint_text(text, active_title),
+                    require(active and sender == active_owner and not pending_owner
+                            and (context.get(message) == "clarification" or _hint_text(text, active_title)),
                             "Unknown parent input in dispatched history proof.")
                     hints.append([agent, active, message, _sha(text)])
                     continue

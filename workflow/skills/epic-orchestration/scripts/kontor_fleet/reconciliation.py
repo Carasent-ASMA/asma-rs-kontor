@@ -25,6 +25,8 @@ def _fresh_matches(place, order, history, fresh):
     expected = _checkpoint(order)
     if "checkpoint_path" in order.get("intent", order):
         # The separate review and digest are authenticated by inspect().
+        if "context" in fresh:
+            expected["context"] = fresh["context"]
         expected.update(current=place["commit"], reviewer=fresh["reviewer"],
                         review_sha256=fresh["review_sha256"])
     return (len(history) == 1 and fresh == expected
@@ -89,6 +91,62 @@ def native_limits(place, validated, prompts):
             "Missing or changed original assignment limits. Correction extends an earlier deadline.")
 
 
+def reviewed_inputs(rows, owner, checkpoint, *, native=True):
+    """Recognize only the exact peer prefix separately classified by the reviewer and issuer."""
+    from .dispatch import _sha, _structured_parent_text, _uuid4, require
+
+    if not checkpoint or "context" not in checkpoint:
+        return {}
+    context = checkpoint["context"]
+    error = "Historical parent context changed."
+    require(isinstance(context, list) and context, error)
+    kinds = [entry["kind"] for entry in context]
+    first = int(kinds[0] == "readiness")
+    require(kinds[first:first + 1] == ["order"]
+            and all(kind == "clarification" for kind in kinds[first + 1:]), error)
+    peers = {}
+    title = None
+    for pos, row in enumerate(rows):
+        if len(peers) == len(context):
+            break
+        peer = _structured_parent_text(row)
+        if peer is None:
+            if len(peers) <= first:
+                require(native and pos == 1 and first and row.get("type") == "assistant_message"
+                        and row.get("text", "").strip() == "READY", error)
+            continue
+        sender, text, message = peer
+        kind = kinds[len(peers)]
+        header = text.splitlines()[0]
+        if kind != "order":
+            require(not any(re.match(r"\s*(baseline|expires)\s*:", line, re.I)
+                            for line in text.splitlines()), error)
+        title = title or header
+        require(sender == owner and message not in peers and title == header
+                and (not native or kind != "order" or pos == 2 * first)
+                and context[len(peers)] == dict(kind=kind, message_id=_uuid4(message, error),
+                                                sha256=_sha(text)), error)
+        peers[message] = kind
+    require(len(peers) == len(context), error)
+    return peers
+
+
+def _context(db, path, intent, review, prompt):
+    raw = guidance._read_bytes(path.with_name("messages.json"), guidance._MAX_EVIDENCE_BYTES, private=True)
+    messages = json.loads(raw.decode(), object_pairs_hook=direct._unique)
+    context = review["context"]
+    if not isinstance(messages, list) or len(messages) != len(context):
+        raise ValueError
+    reviewed_inputs(messages, intent["prior_owner"], review, native=False)
+    for entry in context:
+        if entry["kind"] == "order":
+            if entry["sha256"] != prompt:
+                raise ValueError
+        elif db.execute("SELECT 1 FROM pins WHERE prompt_hash=?", (entry["sha256"],)).fetchone():
+            raise ValueError
+    return context
+
+
 def _supplement(db, place, intent, receipt, prompt):
     """Reconstruct facts, never authority. Only the independent issuer can pin these bytes."""
     from .dispatch import _CORRECTION_COMMIT, _CORRECTION_UUID
@@ -121,6 +179,8 @@ def _supplement(db, place, intent, receipt, prompt):
     branch = _git(root, "symbolic-ref", "HEAD").decode().strip()
     facts.update(repository=guidance._text(origin), branch=branch, **_checkpoint(intent),
                  current=place["commit"], reviewer=reviewer)
+    if "context" in review:
+        facts["context"] = anchor["context"] = _context(db, path, intent, review, prompt)
     if (review != facts or type(review["sequence"]) is not int or not branch.startswith("refs/heads/")
             or _git(root, "rev-parse", "--show-toplevel").decode().strip() != str(root)):
         raise ValueError
@@ -152,7 +212,7 @@ def _historical(db, place, intent, receipt, prompt, fresh, gap):
         if (type(intent["round"]) is not int or intent["round"] != 1
                 or not _fresh_matches(place, intent, history, anchor)):
             raise ValueError
-    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError):
         return gap("checkpoint_unproven", "matching_private_review_order_and_ancestry",
                    "verify_checkpoint_files_receipt_identity_and_git_history")
     try:

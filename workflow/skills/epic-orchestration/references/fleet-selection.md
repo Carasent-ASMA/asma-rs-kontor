@@ -218,6 +218,19 @@ Put three private, single-link regular files in one private directory.
   `report_sha256`. Each missing structured commit must occur among the
   receipt artifacts. Never infer its meaning from array position.
 
+For a legacy parent conversation with nonstandard readiness or scope
+messages, the reviewer must also inspect the complete native history.
+Save its original parent message rows as the private JSON array
+`messages.json`. Add `context` to the review and issuer checkpoint, with
+one chronological object per message containing `message_id` (the native
+UUID), `sha256` of the exact UTF-8 text and `kind`. The supported prefix
+is optional `readiness`, one `order`, then zero or more `clarification`
+messages on that exact assignment. Confirm that every clarification
+preserves the same goal and authority. Resolve any stop or other order
+first. Fleet checks the owner, message sequence, title and text against
+native history. A readiness message must have received only READY before
+the original order. No other pinned order can be classified as context.
+
 Add the absolute `checkpoint_path` of review.json and the original
 `prompt_hash` to the correction. Keep `original_commit` at the baseline
 and `rejected_commit` and history at the rejection. Pin the placement and
