@@ -517,3 +517,85 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
             status = "held"
         results.append({"goal_id": goal, "status": status})
     return results
+
+
+def _recovery_source(db, goal, state):
+    """Return the last independently rejected supervisor in this exact slot.
+
+    This is an admission check for a new owner-issued Fleet placement.
+    A watcher cannot call it to grant or transfer ownership.
+    """
+    source = state["supervisor_predecessor"]
+    row = db.execute("""
+        SELECT d.goal, d.body, p.prompt_hash, r.outcome, r.evidence_hash,
+               a.original_evidence_hash, a.evidence_hash
+          FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+          JOIN results r USING(assignment_id)
+          LEFT JOIN reassessments a USING(assignment_id)
+         WHERE p.assignment_id=? AND d.goal!=?
+           AND json_extract(d.body,'$.slot')=?
+           AND NOT EXISTS (SELECT 1 FROM dispatch newer
+             WHERE newer.rowid>d.rowid AND newer.goal!=?
+               AND json_extract(newer.body,'$.slot')=?
+               AND json_extract(newer.body,'$.supervisor_scope') IS NOT NULL)
+        """, (source, goal, state["slot"], goal, state["slot"])).fetchone()
+    if not row:
+        raise ValueError("Require the last settled supervisor assignment.")
+    prior_goal, raw, prompt, result, digest, original, adverse = row
+    prior = json.loads(raw)
+    guidance._sha(digest)
+    if adverse is not None:
+        guidance._sha(adverse)
+    attempt = prior["attempts"][-1]
+    if (prior.get("supervisor_predecessor") or prior.get("phase") != "accepted"
+            or not prior.get("parent_delivery")
+            or not prior.get("watch_intent")
+            or prior["watch_intent"] != prior["recovery"].get("watch")
+            or prior.get("supervisor_scope") != state["supervisor_scope"]
+            or attempt["assignment_id"] != source or attempt["prompt_hash"] != prompt
+            or not attempt.get("accepted_id")
+            or not follow.valid_agent_id(attempt.get("agent_id"))
+            or not ((result == "failed" and adverse is None)
+                    or (result == "verified" and original == digest and adverse))):
+        raise ValueError("Reconcile the rejected supervisor and original placement authority.")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='provider_moves'").fetchone():
+        if db.execute("SELECT 1 FROM provider_moves WHERE goal=?", (prior_goal,)).fetchone():
+            raise ValueError("Reconcile the supervisor's provider continuation.")
+    return attempt
+
+
+def check_supervisor(project, goal, state, place, role, *, ready=None):
+    """Require positive evidence of retirement before using the existing launch path."""
+    from . import dispatch
+
+    with guidance._history(project, wait=False) as db:
+        source = _recovery_source(db, goal, state)
+    expiry = dispatch._utc_deadline(place["expires_at"], "Invalid supervisor deadline.")
+    for field in ("placement_expiry", "send_expiry"):
+        if expiry > dispatch._utc_deadline(source[field], "Missing original supervisor deadline."):
+            raise ValueError("A supervisor recovery cannot extend the original deadline.")
+    previous = source["agent_id"]
+    if source.get("work_key") != [role, place["task"]]:
+        raise ValueError("Supervisor task or role changed.")
+    rows = dispatch._rows("ls", "-a", "-g", "--background")
+    old = [row for row in rows if row.get("id") == previous]
+    if (len(old) != 1 or old[0].get("workspaceId") != place["workspace_id"]
+            or old[0].get("status") != "closed" or not old[0].get("archivedAt")
+            or dispatch._working(old[0]) or old[0].get("waitingOn") != 0):
+        raise ValueError("Resume or reconcile the prior supervisor before replacement.")
+    info = dispatch._paseo("inspect", previous)
+    if (not isinstance(info, dict) or info.get("Id") != previous
+            or info.get("Archived") is not True or info.get("Status") != "closed"
+            or info.get("PendingPermissions") != []):
+        raise ValueError("Supervisor retirement or permission state is unconfirmed.")
+    for row in rows:
+        labels = row.get("labels") or {}
+        if labels.get("zerosub.continued-from") == previous:
+            raise ValueError("Reconcile the supervisor's provider continuation.")
+        if row.get("id") in (previous, ready):
+            continue
+        if (row.get("workspaceId") == place["workspace_id"]
+                and labels.get("role") in ("LSA", "TPM")
+                and (row.get("status") != "closed" or not row.get("archivedAt")
+                     or dispatch._working(row) or row.get("waitingOn") != 0)):
+            raise ValueError("A live supervisor requires reuse or reconciliation.")
