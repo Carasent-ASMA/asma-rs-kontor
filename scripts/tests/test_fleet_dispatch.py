@@ -489,6 +489,22 @@ class Dispatch(unittest.TestCase):
 
         self.enterContext(patch.object(d.guidance, "prepare", prepare))
 
+    def test_closed_writer_without_a_verified_predecessor_stays_held(self):
+        seat = dict(id="writer", workspaceId="w", labels=dict(role="SWE"), status="closed")
+        with patch.object(d, "_rows", return_value=[seat]):
+            with self.assertRaisesRegex(ValueError, "explicit correction"):
+                d._vacant(dict(workspace_id="w"), "SWE", set())
+
+    def test_all_attempts_sharing_a_pin_must_prove_refusal(self):
+        attempts = [dict(assignment_id="pin", prompt_hash="hash", refusal_id=str(i),
+                         agent_id=str(i)) for i in range(2)]
+        state = dict(phase="accepted", attempts=attempts + [dict(assignment_id="accepted")])
+        self.assertTrue(d._unused_refusal(state, "pin", "hash"))
+        for change in (dict(accepted_id="sent"), dict(refusal_id=""), dict(prompt_hash="other")):
+            with self.subTest(change=change):
+                state["attempts"][0] = dict(attempts[0], **change)
+                self.assertFalse(d._unused_refusal(state, "pin", "hash"))
+
     def test_fallback_refusal_does_not_leave_an_unresolved_order(self):
         self.real_pins()
         receipt = self.deliver()

@@ -2016,7 +2016,7 @@ def session_cwd(place: dict) -> str:
     correction = json.loads(place["correction"]) if place.get("correction") else {}
     placement = correction.get("module_placement")
     if placement is None:
-        return place["cwd"]
+        return place.get("session_cwd", place["cwd"])
     if placement["module"] != place["cwd"] or verified_qa.bundle_role(place) != "SWE":
         raise ValueError("Invalid module placement.")
     return placement["catalog"]

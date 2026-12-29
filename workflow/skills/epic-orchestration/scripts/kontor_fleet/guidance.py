@@ -219,7 +219,31 @@ def _scope_version(db, scope):
                          WHERE p.scope=?""", (scope,)).fetchone()
 
 
-def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None) -> dict:
+def policy_content(config_dir, expected):
+    """Compare parsed policy only when we can authenticate the original bytes."""
+    try:
+        entry = direct._reference(config_dir, "orchestration/orchestration.yml")
+        selector = direct._mapping(direct.load_settings(entry.read_bytes()))
+        ref = selector.get("fleet")
+        if not ref or direct._mapping(selector.get("project")).get("fleet") != ref:
+            return None
+        data = direct._reference(config_dir, ref).read_bytes()
+        if hashlib.sha256(data).hexdigest() == expected:
+            return _hash(direct._mapping(direct.load_settings(data)))
+    except (OSError, ValueError, TypeError, direct.yaml.YAMLError):
+        return None
+    return None
+
+
+def _order_header(role: str, brief: str) -> list[str]:
+    header = brief.splitlines()[0].split(" • ", 2)
+    if (len(header) != 3 or header[0] != role or not header[2].strip()
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1])):
+        return []
+    return header
+
+
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
     goal, brief = fields.pop("goal_id"), fields.pop("brief")
@@ -243,8 +267,18 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None) ->
             "SELECT brief_hash, cutoff, profile, level, prompt_hash FROM pins WHERE assignment_id=?",
             (identity,),
         ).fetchone()
+        header = _order_header(fields["role"], brief)
+        if not pin and fields["role"] in ("SWE", "DEV") and not header:
+            raise GuidanceError("Writer orders need a matching role and ticket in the first line.")
         if pin and pin[0] != _hash(brief):
             raise GuidanceError("The assignment brief differs from its pin.")
+        if (not pin and preview and fields["role"] in ("SWE", "DEV")
+                and preview(db, fields["role"], header[1])):
+            # No prompt or new durable claim for an order that only the
+            # supervised dispatcher can reserve. Manual orders still pin.
+            return dict(goal_id=goal, proposal_only=True, dispatch_required=True,
+                        native_actuation_authorized=False,
+                        reason="Unsettled writer history. Use supervised fleet dispatch or reconcile the earlier order.")
         cutoff = (
             pin[1]
             if pin
@@ -326,6 +360,13 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None) ->
             if _scope_version(connection, scope_id) != version:
                 raise GuidanceError("Assignment history changed before reservation. Retry.")
             if not pin:
+                if fields["role"] in ("DEV", "SWE"):
+                    digest = policy_content(config_dir, scope["policy_hash"])
+                    if digest:
+                        connection.execute("""CREATE TABLE IF NOT EXISTS writer_policy (
+                            policy_hash TEXT PRIMARY KEY, content_hash TEXT NOT NULL)""")
+                        connection.execute("INSERT OR IGNORE INTO writer_policy VALUES (?,?)",
+                                           (scope["policy_hash"], digest))
                 connection.execute(
                     "INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
                     (identity, scope_id, goal, _hash(brief), cutoff, *values),
@@ -334,10 +375,7 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None) ->
                     connection.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
             # Only index an exact, typed order. A legacy pin can acquire this
             # evidence on an exact replay after both hashes have been checked.
-            header = brief.splitlines()[0].split(" • ", 2)
-            if (len(header) == 3 and header[0] == fields["role"]
-                    and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip()
-                    and body["prompt"].splitlines()[0] == brief.splitlines()[0]):
+            if header and body["prompt"].splitlines()[0] == brief.splitlines()[0]:
                 work = (body["prompt_hash"], work_hash(header[0], header[1]))
                 prior = connection.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
                                    (identity,)).fetchone()

@@ -166,7 +166,7 @@ class _ReviewResult:
     text: str | None = None
 
 
-def _rechecked_tools(rows, cwd):
+def _rechecked_tools(rows, cwd, session=None):
     """Bind a repaired shell failure to a distinct later pass in this turn."""
     start = max(i for i, row in enumerate(rows) if row["type"] in INPUT_TYPES)
     calls = [row for row in rows[start + 1 :] if row["type"] == "tool_call"]
@@ -182,8 +182,8 @@ def _rechecked_tools(rows, cwd):
         detail = row.get("detail")
         shell = (
             row.get("name") == "shell" and isinstance(detail, dict)
-            and detail.get("type") == "shell" and detail.get("cwd") == cwd
-            and Path(cwd).is_absolute() and type(detail.get("exitCode")) is int
+            and detail.get("type") == "shell" and detail.get("cwd") in (cwd, session)
+            and isinstance(detail.get("cwd"), str) and Path(detail["cwd"]).is_absolute() and type(detail.get("exitCode")) is int
             and isinstance(detail.get("command"), str) and detail["command"].strip()
             and "…[truncated " not in detail["command"]
         )
@@ -194,14 +194,14 @@ def _rechecked_tools(rows, cwd):
             ):
                 raise ValueError("Contradictory shell result.")
             if shell:
-                command = detail["command"]
+                command = (detail["cwd"], detail["command"])
                 passes[command] = passes.get(command, 0) + 1
         elif (
             shell and row.get("status") == "failed" and detail["exitCode"] == 1
             and row.get("error") == {"message": "Command exited with code 1"}
-            and passes.get(detail["command"])
+            and passes.get((detail["cwd"], detail["command"]))
         ):
-            passes[detail["command"]] -= 1
+            passes[detail["cwd"], detail["command"]] -= 1
         else:
             raise ValueError("Unresolved tool failure.")
     return continuation.pool_hash(calls)
@@ -303,7 +303,7 @@ def proof(
         raise ValueError("Changed watched observation.")
     issuing = issuing_final and terminal and not saved and watched_resume(state)
     if guarded or issuing or replay:
-        trace = _rechecked_tools(rows, place["cwd"])
+        trace = _rechecked_tools(rows, place["cwd"], continuation.session_cwd(place))
         if replay and (not trace or trace != guidance._sha(saved["rechecked_sha256"])):
             raise ValueError("Rechecked commands changed.")
         if trace:
@@ -616,7 +616,7 @@ def send(state, attempt, place, title, ready, prompt, release):
     parent = attempt.get("parent_input")
     operation = dict(
         step="resume" if parent else "review",
-        cwd=place["cwd"],
+        cwd=continuation.session_cwd(place),
         workspace=place["workspace_id"],
         title=title,
         messageId=_id(parent["id"] if parent else state["review_input"]),

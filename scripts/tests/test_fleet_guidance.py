@@ -340,20 +340,59 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
         self.assertEqual(len(self.requests), 1)
 
+    def test_new_writer_requires_matching_role_and_ticket(self):
+        for brief in ("No task metadata", "QA • SYN-3 • Reviewer", "DEV • x • Title"):
+            with self.subTest(brief=brief), self.assertRaisesRegex(ValueError, "role and ticket"):
+                self.prepare("bad", role="DEV", brief=brief)
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM pins").fetchall())
+
+    def test_inventory_retains_adverse_reassessment(self):
+        pin = self.prepare("old")
+        result = guidance.record(self.root, self.receipt(pin))
+        guidance.record(self.root, self.adverse(pin, result))
+        proof = write(self.root / "inventory.json", dict(kind="inventory-work-v1"))
+        proof.chmod(0o600)
+        self.assertEqual(guidance.record(self.root, proof)["unclassified"], [pin["assignment_id"]])
+
+    def test_direct_preview_never_exposes_a_second_order_after_failure(self):
+        pin = self.prepare("prior", role="DEV", brief="DEV • SYN-3 • First")
+        self.record(pin, outcome="failed")
+        path = write(self.root / "preview.json", dict(goal_id="later", role="DEV", risk="routine",
+                     operation="build", brief="DEV • SYN-3 • Correct"))
+        from kontor_fleet import dispatch
+        proposal = dispatch.direct_guidance(self.root, ROUTE, path)
+        self.assertTrue(proposal["dispatch_required"])
+        self.assertNotIn("prompt", proposal)
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            self.assertEqual(db.execute("SELECT goal_id FROM pins").fetchall(), [("prior",)])
+        self.assertEqual(dispatch.direct_guidance(self.root, ROUTE, path), proposal)
+
     def test_delayed_reservation_rechecks_advice_before_publication(self):
         pending = []
         fields = dict(goal_id="later", role="DEV", operation="build", risk="routine",
                       brief="DEV • SYN-3 • Later")
         guidance.prepare(self.root, ROUTE, write(self.root / "later.json", fields), reserve=pending)
-        self.prepare("competing", role="DEV")
+        self.prepare("competing", role="DEV", brief="DEV • SYN-4 • Competing")
         with guidance._history(guidance._config(self.root)[0]) as db:
             with self.assertRaisesRegex(ValueError, "history changed"):
                 pending[0](db)
             self.assertEqual(list(db.execute("SELECT goal_id FROM pins")), [("competing",)])
 
+    def _legacy_writer(self, goal, brief):
+        # A pre-validation ledger could contain a mismatched or untyped brief.
+        scope = guidance._hash(self.original_scope())
+        identity = guidance._hash([scope, goal])
+        prompt = brief + "\n\nLegacy guidance"
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            db.execute("INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
+                       (identity, scope, goal, guidance._hash(brief), 0, "c"*64, "guided", digest))
+        return dict(assignment_id=identity, prompt=prompt)
+
     def test_mismatched_role_cannot_recover_a_different_family(self):
         brief = "BE-SWE • SYN-3 • Original assignment"
-        pin = self.prepare("mismatch", role="DEV", brief=brief)
+        pin = self._legacy_writer("mismatch", brief)
         proof = write(self.root / "mismatch.json", dict(
             kind="recover-work-v1", scope=self.original_scope(), assignment_id=pin["assignment_id"], goal_id="mismatch",
             brief=brief, prompt=pin["prompt"]))
@@ -380,7 +419,7 @@ class GuidanceTests(unittest.TestCase):
 
     def test_recovery_cannot_invent_an_untyped_ticket(self):
         brief = "No task metadata"
-        pin = self.prepare("untyped", role="DEV", brief=brief)
+        pin = self._legacy_writer("untyped", brief)
         proof = write(self.root / "untyped.json", dict(
             kind="recover-work-v1", scope=self.original_scope(), assignment_id=pin["assignment_id"], goal_id="untyped",
             brief=brief, prompt=pin["prompt"]))

@@ -1,4 +1,4 @@
-"""Submit one newly admitted, routine team assignment using the native Paseo CLI.
+"""Submit one admitted supervised team assignment using the native Paseo CLI.
 
 Only the authorized placement owner invokes this command. A fleet proposal is
 never a launch grant. Readiness receives no work. An ambiguous launch or send
@@ -739,7 +739,18 @@ def _correction_validate(
     if intent["binding_key"] != binding:
         raise DispatchError("Correction route binding changed.")
     if intent["policy_hash"] != policy_hash:
-        raise DispatchError("Correction policy changed.")
+        # Keep the original assignment scope. Only a byte-only change to
+        # the same parsed policy may pass the current route and grant checks.
+        def original_policy(db):
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='writer_policy'").fetchone():
+                return None
+            return db.execute("SELECT content_hash FROM writer_policy WHERE policy_hash=?",
+                              (intent["policy_hash"],)).fetchone()
+
+        content = guidance.policy_content(path, policy_hash)
+        require(intent["role"] in ("SWE", "DEV") and content
+                and _ledger_read(guidance._config(path)[0], original_policy) == (content,),
+                "Correction policy changed.")
     if bundle_role is not None and bundle_role != intent["role"]:
         raise DispatchError("Instruction bundle role does not match the correction role.")
     if bundle_role is None and intent["role"] in ("QA", "AUD"):
@@ -1317,9 +1328,9 @@ def _released_readiness(project: str, validated: dict, owner: str) -> dict[str, 
     return _ledger_read(project, read)
 
 
-def _prior_native_order(project, text):
+def _prior_native_order(project, text, task):
     """Look up a unique immutable order and its effective settlement."""
-    return _ledger_read(project, lambda db: _pinned_order(db, text))
+    return _ledger_read(project, lambda db: _pinned_order(db, text, separate_from=task))
 
 
 def _pinned_order(db, text, assignment=None, *, separate_from=None):
@@ -1353,6 +1364,25 @@ def _separate_order(db, identity, text, task):
         return False
     return db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
                       (identity,)).fetchone() == (_sha(text), guidance.work_hash(*header[:2]))
+
+
+def _legacy_separate(db, identity, text, task, validated):
+    """Use the verified predecessor scope as a witness to the original role.
+
+    A missing index is not permission to trust a title. Require the same
+    immutable scope, exact original brief and complete native order. No extra
+    session lookups and no change to the stored predecessor.
+    """
+    header = guidance._order_header(validated["role"], text)
+    if not header or header[1] == task:
+        return False
+    row = db.execute("""SELECT p.brief_hash FROM pins p JOIN pins witness ON p.scope=witness.scope
+                        WHERE p.assignment_id=? AND p.prompt_hash=? AND witness.assignment_id=?
+                        AND NOT EXISTS (SELECT 1 FROM pin_work WHERE assignment_id=p.assignment_id)""",
+                     (identity, _sha(text), validated["failed_assignment_id"])).fetchone()
+    if not row:
+        return False
+    return any(guidance._hash(text[:m.start()]) == row[0] for m in re.finditer("\n\n", text))
 
 
 def _history_digest(history):
@@ -1469,12 +1499,12 @@ def _native_predecessor(
                     matches.append((index, row))
                     continue
                 if matches:
-                    require(_prior_native_order(project, text) is None
-                            and _hint_text(text),
+                    require(_prior_native_order(project, text, place["task"]) is None
+                            and _hint_text(text, _structured_parent_text(matches[0][1])[1].splitlines()[0]),
                             "A later order supersedes the failed assignment.")
                     hints.append(_sha(text))
                 else:
-                    prior = _prior_native_order(project, text)
+                    prior = _prior_native_order(project, text, place["task"])
                     if prior:
                         identity, goal, evidence, outcome = prior
                         prior_active = True
@@ -1491,10 +1521,7 @@ def _native_predecessor(
                         ):
                             prior_failures.clear()
                             prior_prompts.clear()
-                    require(prior is not None or (prior_active and _hint_text(text)) or text.endswith((
-                        "Placement check only. Reply READY and stop.",
-                        "Placement check only. No tools or task effects. Reply READY and end this turn.",
-                    )),
+                    require(prior is not None or (prior_active and _hint_text(text)) or _readiness_text(text),
                             "Original engineer has an earlier ambiguous parent input.")
                     before_prompt.append(_sha(text))
                 continue
@@ -1504,7 +1531,7 @@ def _native_predecessor(
         if row.get("type") == "user_message":
             require((matches or prior_active) and row.get("messageId")
                     and _continuation_input(rows, index, validated["provider"] if matches else None)
-                    and _prior_native_order(project, row["text"]) is None,
+                    and _prior_native_order(project, row["text"], place["task"]) is None,
                     "Original engineer has a later unverified input.")
             (hints if matches else before_prompt).append(guidance._hash([row["messageId"], row["text"]]))
         if matches and row.get("type") == "assistant_message":
@@ -1584,8 +1611,21 @@ def _writer_roles(role):
     return {"SWE", "DEV"} if role in ("SWE", "DEV") else {role}
 
 
-def _hint_text(text):
-    return not re.match(r"[^\n]+ • ", text)
+def _hint_text(text, title=None):
+    if not re.match(r"[^\n]+ • ", text):
+        return True
+    header, _, body = text.partition("\n")
+    return header == title and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
+
+
+def _readiness_text(text):
+    title, _, body = text.partition("\n")
+    return bool(re.fullmatch(r"[A-Z][A-Z0-9_-]* • [A-Z][A-Z0-9_]*-[0-9]+ • .+", title)) and body in (
+        "Placement check only. Reply READY and stop.",
+        "Placement check only. No tools or task effects. Reply READY and end this turn.",
+        "Placement and handoff readiness only. Reply ACK with the revision. "
+        "No tools or work until the initial assignment.",
+    )
 
 
 def _continuation_input(rows, index, provider):
@@ -1669,13 +1709,15 @@ def _closed_orders(db):
 def _unused_refusal(state, identity, prompt):
     """A readiness refusal leaves no work on that route, even after fallback."""
     matches = [a for a in state.get("attempts", []) if a.get("assignment_id") == identity]
-    if len(matches) != 1:
-        return False
-    attempt = matches[0]
-    return bool(attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
-                and attempt.get("agent_id") and isinstance(attempt.get("refusal_id"), str)
-                and attempt["refusal_id"].strip()
-                and (attempt is not state["attempts"][-1] or state.get("phase") == "capacity"))
+    # Accounts with the same provider/model share a guidance pin. Every
+    # attempt using it must independently prove a pre-work refusal.
+    return bool(matches) and all(
+        attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
+        and attempt.get("agent_id") and isinstance(attempt.get("refusal_id"), str)
+        and attempt["refusal_id"].strip()
+        and (attempt is not state["attempts"][-1] or state.get("phase") == "capacity")
+        for attempt in matches
+    )
 
 
 def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=None):
@@ -1696,7 +1738,7 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
                                   a.original_evidence_hash,a.evidence_hash,{fields}
                            FROM pins p LEFT JOIN results r USING(assignment_id)
                            LEFT JOIN reassessments a USING(assignment_id) {join}
-                           WHERE r.outcome IS NULL OR r.outcome!='verified' OR a.assignment_id IS NOT NULL""")
+                           WHERE r.outcome IS NULL OR r.outcome!='verified' OR a.assignment_id IS NOT NULL""").fetchall()
     required = set()
     key = guidance.work_hash(role, task)
     for identity, goal, prompt, outcome, evidence, original, revised, work, pinned in rows:
@@ -1732,6 +1774,58 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
                     continue
         required.add(identity)
     return required
+
+
+def direct_guidance(path, route, assignment):
+    """Do not turn a preview into an unresolved second writer on the same work."""
+    def needs_dispatch(db, role, task):
+        return _unresolved_work(db, role, task, None, _closed_orders(db))
+
+    return guidance.prepare(path, route, assignment, preview=needs_dispatch)
+
+
+def _writer_admission(db, goal, state):
+    """Apply the same failure boundary to a replacement and to ordinary reuse."""
+    attempts = state.get("attempts")
+    if not attempts or state.get("correction_proof"):
+        return
+    attempt = attempts[-1]
+    role, task = attempt.get("work_key", (None, None))
+    if role not in ("DEV", "SWE"):
+        return
+    pending = _unresolved_work(db, role, task, None, _closed_orders(db))
+    # A manual pin on its own is not a reservation. Only the exact pending
+    # reservation being rechecked can account for the current order.
+    if state.get("revision", 0) and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+    ).fetchone():
+        row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if row:
+            saved = json.loads(row[0], object_pairs_hook=direct._unique)["attempts"][-1]
+            if all(saved.get(k) == attempt.get(k) for k in ("nonce", "assignment_id", "prompt_hash")):
+                pending.discard(attempt["assignment_id"])
+    # Ordinary DEV follow-ups can refer only to this same worker's settled
+    # routine orders. A separate direct failure or another worker still holds.
+    if role == "DEV" and attempt.get("correction") and pending:
+        rows = db.execute("""SELECT d.goal, d.body FROM dispatch d
+                             WHERE json_extract(d.body,'$.slot')=? AND d.goal!=?""",
+                          (state["slot"], goal)).fetchall()
+        for earlier, body in rows:
+            job = json.loads(body, object_pairs_hook=direct._unique)
+            previous = job["attempts"][-1]
+            if (job.get("phase") == "accepted" and previous.get("accepted_id")
+                    and previous.get("agent_id") == attempt.get("agent_id")
+                    and previous.get("work_key") == [role, task] and not job.get("correction_proof")
+                    and db.execute("""SELECT 1 FROM pins p JOIN results r USING(assignment_id)
+                                      WHERE p.assignment_id=? AND p.goal_id=? AND p.prompt_hash=?
+                                      AND r.outcome='failed'""",
+                                   (previous["assignment_id"], earlier, previous["prompt_hash"])).fetchone()):
+                pending.discard(previous["assignment_id"])
+    for prior in attempts[:-1]:
+        if _unused_refusal(state, prior["assignment_id"], prior["prompt_hash"]):
+            pending.discard(prior["assignment_id"])
+    require(not pending, "Existing writer requires an explicit correction or reconciliation. "
+            "Check prior assignments: " + ", ".join(sorted(pending)))
 
 
 def _verified_elsewhere(db, attempt, goal):
@@ -1851,6 +1945,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             recoveries = {}
             active = None
             active_owner = None
+            active_title = None
             pending_owner = None
             provider = None
             for index, item in enumerate(rows):
@@ -1888,13 +1983,12 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     require(order is not None, "Timeline does not match the accepted dispatch.")
                 if order is None:
                     # A placement probe is not work. Never ignore an unknown order.
-                    if text.endswith(("Placement check only. Reply READY and stop.",
-                                      "Placement check only. No tools or task effects. Reply READY and end this turn.")):
+                    if _readiness_text(text):
                         if sender != owner:
                             require(pending_owner is None, "Ambiguous readiness history proof.")
                             pending_owner = sender
                         continue
-                    require(active and sender == active_owner and not pending_owner and _hint_text(text),
+                    require(active and sender == active_owner and not pending_owner and _hint_text(text, active_title),
                             "Unknown parent input in dispatched history proof.")
                     hints.append([agent, active, message, _sha(text)])
                     continue
@@ -1915,13 +2009,17 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     require(not related and sender == pending_owner, "Unconfirmed readiness history proof.")
                     pending_owner = None
                 active, active_owner = identity, sender
+                active_title = text.splitlines()[0]
                 provider = attempt["provider"] if row else (
                     validated["provider"] if identity == validated["failed_assignment_id"] else None
                 )
                 if not related:
                     # Do not infer a different role from an unindexed title.
                     # Only a separately proven ticket can discharge this pin.
-                    if identity in unresolved and _separate_order(db, identity, text, task):
+                    if identity in unresolved and (
+                        _separate_order(db, identity, text, task)
+                        or _legacy_separate(db, identity, text, task, validated)
+                    ):
                         unresolved.remove(identity)
                     continue
                 unresolved.discard(identity)
@@ -1969,6 +2067,21 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     return _ledger_read(project, read)
 
 
+def _legacy_limits(place, validated, attempt, owner):
+    """Recover missing baseline evidence only from the exact accepted order."""
+    reason = "Missing original placement proof. Reconcile with the placement owner."
+    identity = attempt.get("accepted_id")
+    require(identity and attempt.get("agent_id") and attempt.get("prompt_hash")
+            and attempt.get("placement_expiry") == validated["original_expires_at"], reason)
+    timeline = _worker_timeline(attempt["agent_id"])
+    require(timeline.get("agentId") == attempt["agent_id"], reason)
+    peers = [_structured_parent_text(item) for item in timeline["items"]]
+    matched = [peer for peer in peers if peer and peer[2] == identity]
+    require(len(matched) == 1 and matched[0][0] == owner
+            and _sha(matched[0][1]) == attempt["prompt_hash"], reason)
+    _native_limits(place, validated, [matched[0][1]])
+
+
 def _dispatch_predecessor(
     project: str,
     place: dict,
@@ -2009,7 +2122,8 @@ def _dispatch_predecessor(
         raise DispatchError("Correction failed assignment has no native attempt.")
     attempt = attempts[-1]
     if not prior:
-        require(attempt.get("placement_commit") == validated["original_commit"]
+        require((attempt.get("placement_commit") == validated["original_commit"]
+                 or ("placement_commit" not in attempt and attempt.get("accepted_id")))
                 and attempt.get("placement_expiry") == validated["original_expires_at"],
                 "Original placement limits are absent or changed. Hold this correction "
                 "and hand the original evidence to the placement owner for reconciliation.")
@@ -2039,6 +2153,8 @@ def _dispatch_predecessor(
         retry=True,
         native=native_shape,
     )
+    if not prior and "placement_commit" not in attempt:
+        _legacy_limits(place, validated, attempt, owner)
     if isinstance(correction, dict):
         require(
             labels == correction.get("labels")
@@ -2149,7 +2265,7 @@ def _session_cwd(place: dict) -> str:
     """A separate catalog must match both the failed review and the SWE bundle."""
     intent = _correction(place) or {}
     if "module_placement" not in intent:
-        return place["cwd"]
+        return place.get("session_cwd", place["cwd"])
     proof = intent["module_placement"]
     require(
         _verified_bundle_role(place) == "SWE"
@@ -2363,6 +2479,8 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
     # Never queue a validated continuation behind another writer. On contention
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
+        if phase == "placing" and pins:
+            _writer_admission(db, goal, state)
         for persist in pins:
             persist(db)
         if accepting is not None:
@@ -2570,7 +2688,7 @@ def _never_sent(state: dict) -> bool:
     )
 
 
-def _settled(project, state, seat, pin, owner, goal):
+def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
     """The worker's newest job is settled and matches this lead and route."""
     with guidance._history(project, wait=False) as db:
         rows = (
@@ -2611,6 +2729,9 @@ def _settled(project, state, seat, pin, owner, goal):
                 raise DispatchError(f"Record the result of job {previous_goal} first.")
             require(result[2] in ("verified", "failed"), _WORKER_FRESH)
             prior = _effective(previous)
+            if verified_only:
+                require(_verified_elsewhere(db, prior, previous_goal),
+                        "Existing writer requires an explicit correction.")
             parent = prior.get("parent_input")
             require(
                 previous.get("phase") == "accepted"
@@ -3032,7 +3153,8 @@ def _probe(info: dict, rows: list[dict], check: str, provider: str | None = None
         continuation.error_text(answer), provider or info.get("Provider")
     ):
         return "stopped"
-    raise DispatchError("No verified capacity refusal. Reconcile this seat.")
+    raise DispatchError("No verified capacity refusal. Reconcile this seat. "
+                        "Keep the reservation and confirm readiness with its owner before retrying.")
 
 
 def _pooled(attempt, policy, *, usage=True):
@@ -3808,7 +3930,7 @@ def _supervise(
             fields,
             "error" if silent else info["Status"],
             rows[offset + 1 :] + ([last] if silent else []),
-            cwd=place["cwd"],
+            cwd=_session_cwd(place),
             pool=attempt["provider"] if pool else None,
             provider=attempt["provider"],
         )
@@ -4240,7 +4362,7 @@ def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, che
         "--workspace",
         place["workspace_id"],
         "--cwd",
-        place["cwd"],
+        _session_cwd(place),
         "--provider",
         attempt["provider"] + "/" + attempt["model"],
         "--mode",
@@ -4439,6 +4561,7 @@ def _correction_receipt(receipt: dict) -> dict:
 
 
 def _check_pending(db, goal, slot, state):
+    _writer_admission(db, goal, state)
     require(
         db.execute(
             """SELECT 1 FROM dispatch JOIN slots USING(goal)
@@ -4664,6 +4787,17 @@ def _dispatch(
     settings = _policy(path, binding, role, live=live)
     modes = settings["modes"]
     place = _named_place(declared, settings)
+    if bundle_role == "SWE" and not explicit_correction:
+        # Derive the native folder from the pinned bundle only for a split
+        # workspace. Never take a second cwd from caller-controlled JSON.
+        spaces = [r for r in _listed("workspace", "ls") if r.get("workspaceId") == place["workspace_id"]]
+        require(len(spaces) == 1, "Workspace identity changed.")
+        if spaces[0].get("cwd") != place["cwd"]:
+            meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=resume_identity)
+            catalog = Path(meta["Workspace"])
+            require(str(catalog) == spaces[0].get("cwd") and (catalog / ".git").is_file()
+                    and catalog.resolve(strict=True) == catalog, "Workspace identity changed.")
+            place = dict(place, session_cwd=str(catalog))
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),
@@ -5204,7 +5338,10 @@ def _dispatch(
             if orphan is not None:
                 authorize()
         elif role == "SWE":
-            allowed = False
+            # A verified writer may take independent follow-up work only
+            # under its existing lead. Never turn a failure into ordinary reuse.
+            allowed = allowed and bool(watch.get("grant") and watch.get("parent") == owner
+                                       and watch.get("parent_proof"))
         return allowed
 
     def recheck_orders(*, final=False):
@@ -5740,12 +5877,15 @@ def _dispatch(
                 if correction_retry:
                     attempt["correction_retry"] = True
             elif seat:
+                if role == "SWE" and allow_correction:
+                    with guidance._history(project, wait=False) as db:
+                        _writer_admission(db, goal, {"attempts": [dict(pin, work_key=[role, place["task"]])]})
                 if allow_correction:
                     try:
-                        _settled(project, state, seat, pin, owner, goal)
+                        _settled(project, state, seat, pin, owner, goal, verified_only=role == "SWE")
                     except DispatchError as error:
                         if (
-                            seat.get("status") == "closed"
+                            role != "SWE" and seat.get("status") == "closed"
                             and not correction_retry
                             and str(error) == _WORKER_FRESH
                         ):

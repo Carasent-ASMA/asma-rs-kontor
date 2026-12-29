@@ -200,6 +200,12 @@ class SweBundleGuardTests(unittest.TestCase):
         package.mkdir(parents=True)
         (package / "CLAUDE.md").write_text("dependency")
         verified_qa.writer_checkout(self.cwd, head)
+        override = folder / "node_modules/pkg/CLAUDE.md"
+        override.parent.mkdir(parents=True)
+        override.write_text("override")
+        with self.assertRaisesRegex(ValueError, "Ignored native"):
+            verified_qa.writer_checkout(self.cwd, head)
+        override.unlink()
         local = self.cwd / "local"
         local.mkdir()
         (local / "CLAUDE.md").write_text("override")
@@ -1062,6 +1068,52 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_changed_recovery_message_refused(self):
         self.consecutive_rejections("tampered")
 
+    def test_unsent_inconclusive_is_never_released(self):
+        case = self.make_native_case(hints=())
+        pin = case["failed"]["prepared"]
+        goal = case["original_goal"]
+        attempt = dict(assignment_id=pin["assignment_id"], prompt_hash=pin["prompt_hash"])
+        state = dict(phase="placing", attempts=[attempt])
+        with d.guidance._history(self.project) as db:
+            self.assertEqual(d._settled_unsent(db, goal, state), attempt)
+            db.execute("UPDATE results SET outcome='inconclusive'")
+            self.assertIsNone(d._settled_unsent(db, goal, state))
+
+    def test_changed_ready_response_cannot_release_another_order(self):
+        self.retry_unsent(True, change="answer")
+
+    def test_side_branch_cannot_prove_the_rejection_lineage(self):
+        revision = self.commit_file("earlier.txt", "change")
+        other = self.git_at(self.cwd, "commit-tree", "HEAD^{tree}", "-m", "unrelated")
+        deadline = utc_after(900)
+        validated = dict(history=[dict(rejected_commit=other)], original_commit=revision,
+                         original_expires_at=deadline)
+        with self.assertRaisesRegex(ValueError, "baseline continuity"):
+            d._native_limits(dict(cwd=str(self.cwd)), validated,
+                             [f"Baseline: {revision}\nExpires: {deadline}"])
+
+    def test_changed_receipt_for_an_earlier_failure_is_refused(self):
+        self.prior_order("receipt")
+
+    def test_forwarded_history_cannot_replace_the_original_expiry(self):
+        later = utc_after(900)
+        prior = dict(round=0, history=d._history_digest([]), original_commit=self.original_commit,
+                     original_expires_at=utc_after(300))
+        with self.assertRaisesRegex(ValueError, "history or original limits changed"):
+            d._dispatch_predecessor(self.project, {"expires_at": later},
+                dict(intent={}, history=[{}], slot="slot", original_commit=self.original_commit,
+                     original_expires_at=later), fields={}, owner=LEAD, pin={},
+                row=dict(slot="slot", correction_proof=prior), retry=False, watch=None)
+
+    def test_recovery_after_writer_commit_uses_the_pinned_baseline(self):
+        case = self.make_native_case(hints=())
+        placement = d._placement(case["placement"])
+        before = d.continuation.snapshot(placement)
+        self.commit_file("more.txt", "progress")
+        self.assertEqual(d.continuation.snapshot(placement, allow_descendant=True)[0], before[0])
+        with self.assertRaises(ValueError):
+            d.continuation.snapshot(placement)
+
     def test_retry_after_unsent_can_itself_be_corrected(self):
         self.consecutive_rejections(unsent=True)
 
@@ -1354,6 +1406,10 @@ class SupervisedCorrectionTests(unittest.TestCase):
                         if "agentMessage" in row["item"])
             if change == "sender":
                 peer["sender"]["id"] = str(uuid.uuid4())
+            elif change == "answer":
+                answer = next(row["item"] for row in reversed(entries)
+                              if row["item"].get("text") == "READY")
+                answer["text"] = "NOT READY"
             else:
                 peer["text"] += " changed"
             self.world.write()
@@ -1506,6 +1562,49 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_pending_moved_worker(self):
         self.ordinary_reuse("pending-moved")
 
+    def test_unsettled_same_ticket_is_never_separate(self):
+        title = "DEV • SYN-2 • Previous"
+        prior = self.write_assignment("prior", "DEV", "implementation", "routine", title)
+        prepared = d.guidance.prepare(self.root, self.route(lead.BINDING_BUILD), prior)
+        with d.guidance._history(self.project) as db:
+            prompt = prepared["prompt"]
+            with self.assertRaisesRegex(ValueError, "unsettled"):
+                d._pinned_order(db, prompt, separate_from="SYN-2")
+            self.assertTrue(d._pinned_order(db, prompt, separate_from="SYN-9"))
+            db.execute("DELETE FROM pin_work")
+            with self.assertRaisesRegex(ValueError, "unsettled"):
+                d._pinned_order(db, prompt, separate_from="SYN-9")
+
+    def test_original_route_accepts_comment_only_edit(self):
+        case = self.make_native_case(hints=())
+        with (self.config / "fleet.yml").open("a") as out:
+            out.write("# comment only\n")
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+
+    def test_policy_edit_cannot_modify_the_original_route(self):
+        case = self.make_native_case(hints=())
+        with (self.config / "fleet.yml").open("a") as out:
+            out.write("extra: changed\n")
+        count = len(self.world.requests())
+        with self.assertRaises(ValueError):
+            self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(len(self.world.requests()), count)
+
+    def test_titled_hint_is_limited_to_the_active_order(self):
+        title = "SWE • SYN-2 • Writer"
+        self.assertTrue(d._hint_text(title + "\nHint only: use the fixture", title))
+        self.assertFalse(d._hint_text("QA • SYN-2 • Writer\nHint only: use the fixture", title))
+        self.assertFalse(d._hint_text(title + "\nStart a new assignment", title))
+        self.assertFalse(d._hint_text(title + "\nHint only: use it\nDEV • SYN-2 • New", title))
+
+    def test_preview_does_not_consume_correction_goal(self):
+        case = self.make_native_case(hints=())
+        preview = d.direct_guidance(self.root, case["route"], case["assignment"])
+        self.assertTrue(preview["dispatch_required"])
+        self.assertNotIn("prompt", preview)
+        result = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(result["status"], "accepted")
+
     def test_pending_other_task(self):
         self.ordinary_reuse("other-pending")
 
@@ -1514,6 +1613,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
 
     def test_pending_other_ticket_visible(self):
         self.ordinary_reuse("other-visible")
+
+    def test_visible_legacy_task_with_matching_pinned_scope(self):
+        self.ordinary_reuse("other-legacy")
 
     def test_legacy_recovered_other_task(self):
         self.ordinary_reuse("other-restored")
@@ -1679,7 +1781,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         historical = historical or outcome in (
             "missing-role", "reader-label", "moved-anonymous", "moved-verified", "moved-reassessed",
             "changed-role-verified", "other-hint", "other-restart", "other-lead", "other-unknown",
-            "other-failed", "legacy-moved",
+            "other-failed", "other-legacy", "legacy-moved",
         )
         historical = historical or outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored", "other-visible", "pending-collision")
         if historical:
@@ -1768,7 +1870,20 @@ class SupervisedCorrectionTests(unittest.TestCase):
             assignment = self.write_assignment(goal, "DEV", "implementation", "routine", brief)
             placement = self.write_placement(goal, commit=revision, bundle=None,
                                              digest=None, expires=deadline)
-            self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
+            blocked = (historical and not outcome.startswith("other-")
+                       and (not verified or outcome == "moved-reassessed"))
+            if blocked or (goal == "ordinary-02" and outcome == "replacement"):
+                before = len(self.world.requests())
+                with self.assertRaisesRegex(d.DispatchError, "explicit correction"):
+                    self.deliver(assignment, placement, binding=binding)
+                self.assertEqual(len(self.world.requests()), before)
+                # Recreate the older dispatcher's admission for the remaining
+                # history assertions. No mock survives into the correction.
+                with patch.object(d, "_writer_admission", return_value=None):
+                    receipt = self.deliver(assignment, placement, binding=binding)
+            else:
+                receipt = self.deliver(assignment, placement, binding=binding)
+            self.assertEqual(receipt["status"], "accepted")
             attempt = self.state(goal)["attempts"][-1]
             worker = attempt["agent_id"]
             if goal == "ordinary-02":
@@ -1858,6 +1973,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
         if outcome == "replacement":
             expiry = (first_expiry + timedelta(seconds=802)).strftime("%Y-%m-%dT%H:%M:%SZ")
             intent["remaining_budget"] = 5000
+        if outcome == "other-legacy":
+            with d.guidance._history(self.project) as db:
+                db.execute("DELETE FROM pin_work WHERE assignment_id=?", (prepared["assignment_id"],))
         placement = self.write_placement("explicit-03", commit=revision, bundle=None,
                                          digest=None, correction=intent, expires=expiry)
         before = len(self.world.requests())
@@ -1885,7 +2003,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(len(self.world.requests()), before + 1)
         elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before",
                          "other-restart", "other-hint", "other-lead", "other-failed", "moved-verified",
-                         "changed-role-verified", "other-pending", "other-restored", "other-visible"):
+                         "changed-role-verified", "other-pending", "other-restored", "other-visible", "other-legacy"):
             expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)
@@ -1929,7 +2047,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         prior = self.record_failed_guidance(
             "prior-rejection", role="SWE", operation="implementation",
             risk="routine" if outcome.endswith("other") else "consequential",
-            brief={"unproven": "Unknown", "unrelated": "SWE • SYN-9 • Other ticket"}.get(
+            brief={"unrelated": "SWE • SYN-9 • Other ticket"}.get(
                 outcome, "SWE • SYN-2 • Earlier failure"),
             route=case["route"], executor=worker, verifier=str(uuid.uuid4()),
             evidence={"revision": revision,
@@ -1937,6 +2055,13 @@ class SupervisedCorrectionTests(unittest.TestCase):
         # Vary only the earlier settlement in the isolated fixture ledger.
         identity = prior["assignment_id"]
         with d.guidance._history(d.guidance._config(self.root)[0]) as db:
+            if outcome == "unproven":
+                # Legacy row without a typed order, no longer publishable.
+                prompt = "Unknown\n\nLegacy prompt"
+                prior["prepared"]["prompt"] = prompt
+                db.execute("UPDATE pins SET brief_hash=?, prompt_hash=? WHERE assignment_id=?",
+                           (d.guidance._hash("Unknown"), d._sha(prompt), identity))
+                db.execute("DELETE FROM pin_work WHERE assignment_id=?", (identity,))
             if outcome == "missing":
                 db.execute("DELETE FROM results WHERE assignment_id=?", (identity,))
             elif outcome in ("intervention", "inconclusive", "reassessed"):
@@ -1955,7 +2080,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         for entry in entries:
             self.world.add_entry(seat, entry["item"], "original-turn")
         self.world.close_worker(worker)
-        if outcome in ("complete", "complete-other", "descendant", "unlinked", "deadline-other"):
+        if outcome in ("complete", "complete-other", "descendant", "unlinked", "deadline-other", "receipt"):
             placement = json.loads(case["placement"].read_text())
             correction = placement["correction"]
             correction["round"] = 2
@@ -1965,7 +2090,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 evidence=prior["evidence_hash"], rejected_commit=revision,
                 evidence_path=str(self.root / "prior-rejection.failed-evidence.json")))
             case["placement"].write_text(json.dumps(placement))
-        refusal = {"unlinked": "baseline", "deadline-other": "earlier deadline",
+        if outcome == "receipt":
+            path = self.root / "prior-rejection.failed-evidence.json"
+            data = json.loads(path.read_text())
+            data["evidence"]["check"] = "edited"
+            path.write_text(json.dumps(data))
+        refusal = {"receipt": "Earlier rejection", "unlinked": "baseline", "deadline-other": "earlier deadline",
                    "unproven": "Unproven earlier task"}
         if outcome in refusal:
             with self.assertRaisesRegex(ValueError, refusal[outcome]):
@@ -2693,6 +2823,73 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertEqual(set(self.world.agents), before_agents)
         self.assertEqual(len(self.world.requests()), before_requests)
         self.assertEqual(self.world.agents[worker]["messages"], [])
+
+    def test_fresh_swe_in_split_catalog(self):
+        repo = self.workspace.rename(self.root / "catalog-source")
+        self.git_at(repo, "worktree", "add", "-qb", "catalog", str(self.workspace))
+        self.world.cwd = self.workspace
+        bundle = self.root / "fresh-bundle"
+        digest, directive = write_swe_bundle(
+            bundle, cwd=self.cwd, commit=self.original_commit, workspace=self.workspace,
+            workspace_commit=self.workspace_commit)
+        assignment = self.write_assignment("fresh", "SWE", "implementation", "consequential",
+                                           "SWE • SYN-2 • Implement\n" + directive)
+        placement = self.write_placement("fresh", commit=self.original_commit, bundle=bundle, digest=digest)
+        self.assertEqual(self.deliver(assignment, placement)["status"], "accepted")
+        worker, = self.world.agents.values()
+        self.assertEqual(worker["cwd"], str(self.workspace))
+        self.assertEqual(self.state("fresh")["attempts"][0]["placement_commit"], self.original_commit)
+
+    def test_original_budget_on_reserved_replay(self):
+        case = self.make_native_case(hints=())
+        fields = d.guidance._fields(case["assignment"], d.guidance._ASSIGNMENT)
+        place = d._placement(case["placement"])
+        intent = d._correction(place)
+        original = datetime.fromisoformat(intent["original_expires_at"])
+        until = original - timedelta(seconds=100)
+        now = until - timedelta(seconds=60)
+        place["expires_at"] = until.strftime("%Y-%m-%dT%H:%M:%SZ")
+        intent["remaining_budget"] = 170
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return now
+        def check():
+            d._correction_validate(intent, fields=fields, place=place, path=self.root,
+                                   binding=BINDING_SWE, owner=LEAD, bundle_role="SWE",
+                                   policy_hash=self.policy_hash)
+        with patch.object(d, "datetime", Clock):
+            with self.assertRaisesRegex(ValueError, "exceeds the original budget"):
+                check()
+            with patch.object(d, "_has_reservation", return_value=True):
+                check()
+
+    def test_original_order_requires_exact_limit_lines(self):
+        deadline = utc_after(800)
+        revision = self.original_commit
+        context = dict(original_commit=revision, original_expires_at=deadline,
+                       history=[dict(rejected_commit=revision)])
+        lines = [f"Baseline: {revision}", f"Expires: {deadline}"]
+        d._native_limits({}, context, ["\n".join(lines)])
+        for extra in lines:
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "original assignment limits"):
+                d._native_limits({}, context, ["\n".join(lines + [extra])])
+
+    def test_legacy_dispatch_requires_exact_accepted_message(self):
+        deadline = utc_after(800)
+        revision = self.original_commit
+        prompt = f"SWE • SYN-2 • Build\nBaseline: {revision}\nExpires: {deadline}"
+        identity = str(uuid.uuid4())
+        item = self.world.peer(LEAD, prompt, identity)
+        attempt = dict(agent_id="worker", accepted_id=identity, placement_expiry=deadline,
+                       prompt_hash=d._sha(prompt))
+        context = dict(original_commit=revision, original_expires_at=deadline,
+                       history=[dict(rejected_commit=revision)])
+        with patch.object(d, "_worker_timeline", return_value=dict(agentId="worker", items=[item])):
+            d._legacy_limits({}, context, attempt, LEAD)
+            for changes in (dict(accepted_id=str(uuid.uuid4())), dict(prompt_hash="0"*64)):
+                with self.assertRaisesRegex(ValueError, "placement owner"):
+                    d._legacy_limits({}, context, dict(attempt, **changes), LEAD)
 
     def test_ledger_row_correction_reuses_recorded_engineer_and_fresh_bundle(self):
         route = self.route()

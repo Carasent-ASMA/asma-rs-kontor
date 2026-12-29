@@ -72,7 +72,15 @@ or uncertain work as consequential.
 }
 ```
 
-After placement readback, send `guidance.prompt` intact as the task
+When a new writer request overlaps unresolved work, the proposal returns
+`dispatch_required: true` without a prompt. It creates no new assignment.
+Keep the original goal and use the supervised dispatcher for an approved
+correction. Reconcile uncertain delivery with its owner. A manual prompt
+already issued has a real pin. Never mark a draft verified to remove a hold.
+New SWE and DEV orders require the matching role and ticket on the first line.
+
+For a manual handoff with a prompt, after placement readback, send
+`guidance.prompt` intact as the task
 message. Keep the mandatory system instructions, role card, scope,
 independent review and runtime controls in force. Pin the assignment ID,
 profile, level and prompt digest in the existing handoff. Preserve active
@@ -137,6 +145,11 @@ reconciliation. Never create a replacement to evade that check. Existing
 assignments without a recorded seat scope and separately bound formal
 reviews retain their original procedures.
 
+A split SWE session uses the exact catalog worktree proved by its current
+instruction bundle and native workspace. The checkout and revision checks
+still refer to the module. A successful shell rerun must match the failed
+command in the same directory, even when both roots are trusted.
+
 For consequential or verified SWE work, admission is fail-closed. The
 dispatcher requires positive supervised authorization: a live parent, a
 matching watcher grant on the selected binding, current eligibility and
@@ -150,8 +163,11 @@ Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
 job is open. A new goal does not reset a rejection counter. The ordinary
-legacy correction path keeps its existing behavior, including a fresh
-worker only when a closed worker cannot take a non-explicit correction.
+DEV follow-up path still requires a settled order and the same owner.
+A failed, inconclusive or unresolved writer cannot be replaced by archiving
+the seat, changing the route or changing the role. Reuse an idle or closed
+SWE for separate work only after verified completion. Reassessments count
+before reservation and again before delivery.
 
 An explicit correction is opt-in with a `correction` object in the placement
 file (the alias `correction_intent` is canonicalized to `correction`; a JSON
@@ -207,7 +223,8 @@ a proven unused reservation can be excluded on that basis.
 
 Dispatch publishes a new assignment pin and its reservation in one local
 transaction. A recorded readiness refusal applies only to the matching
-attempt. A missing result alone leaves an order unresolved. Never reuse
+attempt. Accounts sharing an assignment must each have an exact refusal
+before the pin can be excluded. A missing result alone leaves an order unresolved. Never reuse
 an earlier goal identifier to request a different correction.
 
 To inventory unclassified open pins, the local ledger owner can supply
@@ -235,6 +252,17 @@ No assignment, result, ownership, permission, deadline or budget changes.
 If the order lacks a typed first line or its evidence is unavailable,
 preserve the original hold for the placement owner. Do not construct a
 replacement brief, pin or result to fill a gap.
+If an older supervised job lacks the original commit field, its unique
+accepted parent message must prove the original baseline and expiry,
+including an exact match to the recorded deadline and native prompt digest.
+A different ticket in the same original scope can be separated only with
+both the original brief and full message hashes. Missing proof stays held.
+
+Keep the original policy hash in the correction intent. A comment edit
+is tolerated only if the prior exact policy bytes have a recorded digest
+of the same parsed content. The current grant, route, parent, permission
+and placement checks still apply. Changed policy content stays held.
+
 A verified independent result can establish completion of a separate job.
 It cannot close an earlier failure without the supervised correction chain.
 If a previous worker still has an unresolved failure, preserve that

@@ -441,6 +441,21 @@ class NativeReply(unittest.TestCase):
         )
         return state, attempt, self.a["seat"]["labels"], self.owner.placement, failed, passed
 
+    def test_split_recheck_cannot_combine_commands_from_different_directories(self):
+        _, _, _, place, failed, passed = self.guarded_calls()
+        native = "/fixture/catalog"
+        self.assertNotEqual(native, place["cwd"])
+        start = dict(type="user_message")
+        def run(first, last):
+            rows = [start, dict(failed, detail=dict(failed["detail"], cwd=first)),
+                    dict(passed, detail=dict(passed["detail"], cwd=last))]
+            return reply._rechecked_tools(rows, place["cwd"], native)
+        for path in (native, place["cwd"]):
+            self.assertTrue(run(path, path))
+        for paths in ((native, place["cwd"]), ("/unknown", "/unknown")):
+            with self.assertRaisesRegex(ValueError, "Unresolved tool failure"):
+                run(*paths)
+
     def test_guarded_recheck_requires_the_same_finished_command_on_both_surfaces(self):
         state, attempt, labels, place, failed, passed = self.guarded_calls()
         shell = passed["detail"]

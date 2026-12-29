@@ -473,7 +473,7 @@ def run(args: argparse.Namespace):
         proposal = dict(selection)
         proposal.update(route)
         if args.assignment is not None:
-            proposal["guidance"] = guidance.prepare(pin, route, args.assignment)
+            proposal["guidance"] = dispatch.direct_guidance(pin, route, args.assignment)
             _check_handoff(target, own, pin, host, route)
         return proposal
 
