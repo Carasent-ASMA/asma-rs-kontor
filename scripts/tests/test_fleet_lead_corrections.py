@@ -2619,7 +2619,7 @@ class LeadCorrections(unittest.TestCase):
         self.define_goal("fix-parent", "DEV", BINDING_BUILD, FIX_BRIEF)
         with patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD_OTHER}):
             error = self.refused("fix-parent")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD_OTHER)
 
     def test_refuses_correction_after_non_settling_outcome(self):
@@ -2627,7 +2627,7 @@ class LeadCorrections(unittest.TestCase):
         self.assertTrue(self.record("build-outcome", outcome="inconclusive")["recorded"])
         self.define_goal("fix-outcome", "DEV", BINDING_BUILD, FIX_BRIEF)
         error = self.refused("fix-outcome")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.state("build-outcome")["attempts"][-1]["agent_id"], worker)
 
     def test_withholds_correction_when_worker_changes_between_bridge_reads(self):
@@ -3110,7 +3110,7 @@ class LeadCorrections(unittest.TestCase):
         self.world.write()
         with patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD_OTHER}):
             error = self.refused("fix-other-lead")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD)
 
     def test_refuses_correction_on_another_route(self):
@@ -3118,7 +3118,7 @@ class LeadCorrections(unittest.TestCase):
         self.world.account_override = "acct-red2"
         self.define_goal("fix-route", "DEV", BINDING_BUILD, FIX_BRIEF)
         error = self.refused("fix-route")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD)
 
     def test_refuses_correction_with_a_dirty_checkout(self):
@@ -3136,7 +3136,7 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(
             str(error),
             "This workspace has more than one worker with this role. "
-            "Archive those you no longer need and run the command again.",
+            "Preserve every worker until the original placement owner reconciles the orders.",
         )
         self.assertNotEqual(worker, other)
 

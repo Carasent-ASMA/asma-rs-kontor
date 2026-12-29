@@ -1615,7 +1615,11 @@ class SupervisedCorrectionTests(unittest.TestCase):
         title = "SWE • SYN-2 • Writer work\n"
         ack = (title + "Placement and handoff readiness only. Reply ACK " + "a" * 40 +
                " for the independent read-only handoff at this revision. No tools or work until the initial assignment.")
-        for probe in (ack, title + "Readiness only for your next assignment. No tools or task effects yet. Reply READY.",
+        fresh = (title + "Readiness only for fresh independent verification. Confirm both exact "
+                 "SHA and tree pairs, role and independence, no outstanding activity. No tool use, "
+                 "no testing, no task effects yet. Reply READY with both pairs or report a conflict.")
+        for probe in (ack, ack.replace("read-only handoff", "read-only checker handoff"), fresh,
+                      title + "Readiness only for your next assignment. No tools or task effects yet. Reply READY.",
                       "Placement check only. No tools or task effects. Reply READY and end this turn."):
             with self.subTest(probe=probe):
                 self.assertTrue(d._readiness_text(probe, legacy=True))
@@ -1672,6 +1676,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertFalse(self.world.requests())
 
     def test_unsent_recovery_withdraws_despite_concurrent_unknown_order(self):
+        self.concurrent_order(legacy=True)
+
+    def test_recovery_continues_beside_identified_reader(self):
+        self.concurrent_order(legacy=False)
+
+    def concurrent_order(self, *, legacy):
         goal = "first-01"
         job = self.write_assignment(goal, "SWE", "implementation", "routine",
                                     "SWE • SYN-2 • Build the change\nCommit one change.")
@@ -1690,6 +1700,11 @@ class SupervisedCorrectionTests(unittest.TestCase):
         def guard(project, current, state, authorize):
             if current == goal and state["phase"] == "resuming" and not injected:
                 injected.append(d.direct_guidance(self.root, route, review)["assignment_id"])
+                if not legacy:
+                    return original(project, current, state, authorize)
+                # Simulate an older client with no bound role or ticket.
+                with d.guidance._history(self.project) as db:
+                    db.execute("DELETE FROM pin_work WHERE assignment_id=?", (injected[0],))
             return original(project, current, state, authorize)
 
         with patch.object(d, "_release_guarded", side_effect=guard), patch.dict(os.environ, {}, clear=False):
@@ -1698,9 +1713,62 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 d.supervision.sweep(self.root, lambda *_: None, lambda *_: GRANT, watch_grant=lambda *_: GRANT)
                 state = self.state(goal)
                 self.assertTrue(injected)
+                if not legacy:
+                    self.assertEqual(len(self.world.requests()), before + 1)
+                    self.assertEqual(state["phase"], "accepted")
+                    self.assertTrue(state["recovery"]["attempts"][-1]["accepted_id"])
+                    return
                 self.assertEqual(len(self.world.requests()), before)
                 self.assertEqual(state["phase"], "accepted")
                 self.assertFalse(state["recovery"]["attempts"])
+
+    def test_unindexed_unsettled_same_work_blocks_a_new_goal(self):
+        self.legacy_admission("SYN-2", "pending")
+
+    def test_unindexed_reassessed_work_blocks_a_new_goal(self):
+        self.legacy_admission("SYN-2", "reassessed")
+
+    def test_unindexed_missing_order_holds_for_owner(self):
+        self.legacy_admission("SYN-9", "missing")
+
+    def test_changed_order_cannot_supply_a_different_ticket(self):
+        self.legacy_admission("SYN-2", "changed")
+
+    def test_unindexed_separate_order_survives_verified_reuse(self):
+        self.legacy_admission("SYN-9", "separate")
+
+    def legacy_admission(self, ticket, scenario):
+        route = self.route(lead.BINDING_BUILD)
+        old = self.write_assignment("old", "DEV", "implementation", "routine",
+                                    f"DEV • {ticket} • Earlier work")
+        pin = d.guidance.prepare(self.root, route, old)
+        if scenario != "pending":
+            self.record("old", assignment_id=pin["assignment_id"],
+                        outcome="verified" if scenario == "reassessed" else "failed",
+                        evidence={"revision": self.original_commit})
+        if scenario == "reassessed":
+            self.reassess("old")
+        if scenario == "missing":
+            old.unlink()
+        if scenario == "changed":
+            old.write_text(old.read_text().replace("SYN-2", "SYN-9"))
+        with d.guidance._history(self.project) as db:
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+        for goal in ("new", "later"):
+            job = self.write_assignment(goal, "DEV", "implementation", "routine", lead.BUILD_BRIEF)
+            revision = self.world.git("rev-parse", "HEAD")
+            place = self.write_placement(goal, commit=revision, bundle=None, digest=None, expires=utc_after(3300))
+            if scenario != "separate":
+                with self.assertRaisesRegex(d.DispatchError, "explicit correction"):
+                    self.deliver(job, place, binding=lead.BINDING_BUILD)
+                self.assertFalse(self.world.requests())
+                return
+            self.assertEqual(self.deliver(job, place, binding=lead.BINDING_BUILD)["status"], "accepted")
+            worker = self.state(goal)["attempts"][-1]["agent_id"]
+            self.finish(worker, "Completed.")
+            self.record(goal, executor=worker, outcome="verified", evidence={"revision": revision, "goal": goal})
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertIn(pin["assignment_id"], d.guidance._inventory(self.root)["unclassified"])
 
     def test_first_writer_preview_leaves_no_order(self):
         job = self.write_assignment("preview", "DEV", "implementation", "routine", lead.BUILD_BRIEF)
@@ -2683,6 +2751,38 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_provider_auth_recovery_moves_same_engineer_without_replacement(self):
         self.switched_writer(reject=False)
 
+    def test_switch_witnesses_are_bound_to_each_round(self):
+        keys = dict(provider="old", model="m", mode="auto", account="a", effort="high")
+        fresh = dict(keys, account="b", provider="new")
+        last = dict(keys, account="c", provider="last")
+
+        def step(source, target, sid, dest):
+            return dict(accepted_id=dest, switch=dict(id=dest, source=source, target=target,
+                session=sid, intent=dict(composed="order", blocks="proof"),
+                admission=dict(composed="order", session=dest,
+                               destination=dict(target, blocks="proof"))))
+
+        row = dict(phase="accepted", watch_intent="W", switch_intent="P",
+                   attempts=[dict(keys, agent_id="worker", assignment_id="pin", accepted_id="msg")],
+                   recovery=dict(watch="W", switch_policy="P", session="end",
+                                 attempts=[step(keys, fresh, "first", "mid"), step(fresh, last, "mid", "end")]))
+        intent = dict(last, agent_id="worker", failed_assignment_id="pin")
+        self.assertEqual(d._admitted_route(row, intent)[1], ["a", "b"])
+        for path in ("phase", "attempts.0.assignment_id", "attempts.0.agent_id", "watch_intent",
+                     "switch_intent", "recovery.attempts.1.switch.session", "recovery.attempts.1.accepted_id",
+                     "recovery.attempts.0.switch.admission.destination.model",
+                     "recovery.attempts.0.switch.admission.destination.blocks",
+                     "recovery.attempts.0.switch.intent.composed", "recovery.session"):
+            with self.subTest(path=path):
+                data = deepcopy(row)
+                node = data
+                parts = path.split(".")
+                for key in parts[:-1]:
+                    node = node[int(key) if key.isdecimal() else key]
+                node[parts[-1]] = "changed"
+                with self.assertRaises(d.DispatchError):
+                    d._admitted_route(data, intent)
+
     @unittest.skipUnless(lead.HAS_FORMATTER and shutil.which("node"), "needs handoff formatter and Node")
     def test_failed_switched_writer_keeps_proof_and_uses_admitted_route(self):
         self.switched_writer(reject=True)
@@ -2769,7 +2869,24 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(self.deliver(assignment, placement)["status"], "accepted")
             self.assertEqual(len(self.world.requests()), before + 2)
             self.assertEqual(set(self.world.agents), {worker})
-            self.assertEqual(self.state("next-round")["attempts"][-1]["provider"], target["provider"])
+            second = self.state("next-round")["attempts"][-1]
+            self.assertEqual(second["provider"], target["provider"])
+            self.finish(worker, "Recheck the remaining finding.")
+            self.world.close_worker(worker)
+            revision = self.commit_file("round3.txt", "third")
+            _, evidence = self.record("next-round", outcome="failed", executor=worker,
+                                      evidence={"revision": revision})
+            history.append(dict(assignment_id=second["assignment_id"], goal_id="next-round",
+                                evidence=evidence, rejected_commit=revision, findings="Third failure", round=3))
+            job, place, _ = self.native_bundle_and_intent(
+                goal="round-three", original_goal=case["intent"]["failed_goal_id"], original_route=route,
+                worker=worker, rejected_commit=revision, original_commit=self.original_commit,
+                findings="Third failure", title="SWE • SYN-2 • Correct remaining findings", history=history,
+                round_number=3, expires_seconds=840, remaining_budget=840, failed_goal_id="next-round",
+                original_expires_at=case["intent"]["original_expires_at"])
+            self.assertEqual(self.deliver(job, place)["status"], "accepted")
+            last = self.state("round-three")["attempts"][-1]
+            self.assertEqual((last["agent_id"], last["provider"]), (worker, target["provider"]))
             return
         recorded, _ = self.record(
             case["correction_goal"],

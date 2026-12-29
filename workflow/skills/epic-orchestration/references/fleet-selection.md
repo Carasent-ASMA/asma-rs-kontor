@@ -166,8 +166,9 @@ existing reservation without starting, sending, resuming or changing it.
 Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
-job is open. A new goal does not reset a rejection counter. The ordinary
-DEV follow-up path still requires a settled order and the same owner.
+job is open. A new goal does not reset a rejection counter. Both DEV and SWE
+require an explicit correction object after failure. Ordinary follow-up
+requires independently verified completion and the same owner.
 A failed, inconclusive or unresolved writer cannot be replaced by archiving
 the seat, changing the route or changing the role. Reuse an idle or closed
 SWE for separate work only after verified completion. Reassessments count
@@ -225,12 +226,15 @@ order in authorized history or the original immutable evidence. An absent
 verdict is not proof of non-delivery. Uncertain orders remain held. Only
 a proven unused reservation can be excluded on that basis.
 
-For a first placement on a new seat, Fleet inventories pre-existing
-unclassified direct records with no matching goal, dispatch, brief or prompt.
-Those records stay open for recovery. Their fingerprints are saved with the
-reservation so that a new record or changed evidence cannot be overlooked
-before delivery. This exception never establishes closure, authorizes seat
-reuse or proves that a correction is independent.
+For older records, keep each original assignment as `<goal-id>.assignment.json`
+beside the invoked assignment. Use regular files owned by the caller. Fleet
+checks the original brief, project, settings, role, route, assignment ID
+and full replayed prompt against the ledger. A matching ticket preserves
+the earlier work even after a move or archive. A different proven ticket
+can proceed. This check neither writes a new order nor changes old records.
+A missing file, changed scope or untyped writer brief requires the original
+owner to supply retained evidence. Never guess a ticket from a filename,
+current label or workspace. No other worker timeline is opened for replay.
 
 Dispatch publishes a new assignment pin and its reservation in one local
 transaction. A recorded readiness refusal applies only to the matching
@@ -335,13 +339,14 @@ legacy corrections start over with a new readiness message, so the worker may
 answer READY twice. An explicit correction reconciles the reserved readiness
 input without replaying it and keeps the original reserved message IDs. A
 worker that is still working or has background work is never archived: wait
-until it finishes and run the command again. When a message says to archive
-this worker, archive it and run the same command again to start a fresh
-worker. If the worker was deleted, record the job as failed and dispatch a new
-goal instead. If the worker's newest job was never sent, run that job's
-command again or record it as failed; that recorded failure does not block a
-later correction. Keep the failed reservation in the ledger and use a new
-intent ID. Only a proven unsent, settled failure releases the predecessor.
+until it finishes and run the same command again. Keep the failed
+worker available to its original owner. An archived, deleted or unavailable
+worker requires reconciliation. Never start a replacement to bypass a
+failure. For a manual prompt with no confirmed delivery, preserve the pin
+and have the original owner reconcile it against the original channel.
+No automatic cancellation or replacement is authorized. Expired limits
+and inconclusive results also stay held for the original owner. Only
+a proven unsent, settled failure releases the predecessor.
 A prior readiness exchange can be recognized only by its recorded reservation,
 owner, worker, exact message ID and text digest followed by READY. Preserve
 older reservations missing that proof for the original owner to reconcile.

@@ -26,8 +26,9 @@ _LEVELS = {"minimal", "guided", "structured"}
 _DEFAULTS = {"minimum": "minimal", "revision": "1", "verified_streak": 2}
 _MAX_EVIDENCE_BYTES = 1024 * 1024
 _LEAD_CORRECTION_NOTE = (
-    "Send a correction to the same worker with `fleet dispatch` and a new goal ID; "
-    "a chat message is only for a hint while the job is open."
+    "For an authorized correction use `fleet dispatch` with a new goal ID, "
+    "the explicit correction object and the original worker. Keep the original limits. "
+    "Use chat only for a hint while the job is open."
 )
 
 
@@ -243,12 +244,7 @@ def _order_header(role: str, brief: str) -> list[str]:
     return header
 
 
-def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None) -> dict:
-    """Return the native prompt and an immutable ID for this goal and scope."""
-    fields = _fields(assignment, _ASSIGNMENT)
-    goal, brief = fields.pop("goal_id"), fields.pop("brief")
-    if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,256}", goal):
-        raise GuidanceError("Expected a stable goal identifier.")
+def _scope(config_dir, route, fields):
     project, settings = _config(config_dir, include_settings=True)
     scope = {
         "project": project,
@@ -260,6 +256,67 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         scope[key] = _text(route.get(key))
     effort = route.get("effort")
     scope["effort"] = None if effort is None else _text(effort)
+    return scope
+
+
+def retained_work(config_dir, assignment, routes):
+    """Read an exact original order beside this assignment, never another workspace.
+
+    The filename is only a locator. Verify the original project and route scope,
+    immutable brief and full replayed prompt before using a ticket. Discard the
+    reservation callback so replay cannot publish, classify or settle a pin.
+    """
+    project = _config(config_dir)[0]
+    with _history(project) as db:
+        missing = db.execute("""
+            SELECT p.assignment_id,p.scope,p.goal_id,p.brief_hash,p.prompt_hash
+            FROM pins p LEFT JOIN pin_work w USING(assignment_id)
+            LEFT JOIN results r USING(assignment_id)
+            LEFT JOIN reassessments a USING(assignment_id)
+            WHERE w.assignment_id IS NULL AND
+              (r.outcome IS NULL OR r.outcome!='verified' OR a.assignment_id IS NOT NULL)
+        """).fetchall()
+    found = {}
+    for identity, scope, goal, brief_hash, prompt_hash in missing:
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,219}", goal):
+            continue
+        original = assignment.parent / (goal + ".assignment.json")
+        try:
+            info = original.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                continue
+            fields = _fields(original, _ASSIGNMENT)
+            brief = fields.pop("brief")
+            if (fields.pop("goal_id") != goal or _hash(brief) != brief_hash
+                    or _hash([scope, goal]) != identity):
+                continue
+            role = fields["role"]
+            header = _order_header(role, brief)
+            if not header and (role not in ("QA", "AUD") or " • " in brief.splitlines()[0]):
+                continue
+            for route in routes(role):
+                if _hash(_scope(config_dir, route, fields)) != scope:
+                    continue
+                replay = prepare(config_dir, route, original, reserve=[])
+                if (replay["assignment_id"] == identity and replay["prompt_hash"] == prompt_hash
+                        and hashlib.sha256(replay["prompt"].encode()).hexdigest() == prompt_hash
+                        and replay["prompt"].startswith(brief + "\n\n")):
+                    found[identity] = [goal, prompt_hash, work_hash(role, header[1] if header else "")]
+                break
+        except (ValueError, OSError):
+            # A missing or changed order cannot prove a separate assignment.
+            continue
+    return found
+
+
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None) -> dict:
+    """Return the native prompt and an immutable ID for this goal and scope."""
+    fields = _fields(assignment, _ASSIGNMENT)
+    goal, brief = fields.pop("goal_id"), fields.pop("brief")
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,256}", goal):
+        raise GuidanceError("Expected a stable goal identifier.")
+    scope = _scope(config_dir, route, fields)
+    project = scope["project"]
     scope_id = _hash(scope)
     identity = _hash([scope_id, goal])
     if preview is True and fields["role"] in ("SWE", "DEV"):
@@ -383,8 +440,9 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
                     connection.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
             # Only index an exact, typed order. A legacy pin can acquire this
             # evidence on an exact replay after both hashes have been checked.
-            if header and body["prompt"].splitlines()[0] == brief.splitlines()[0]:
-                work = (body["prompt_hash"], work_hash(header[0], header[1]))
+            reader = fields["role"] in ("QA", "AUD") and " • " not in brief.splitlines()[0]
+            if (header or reader) and body["prompt"].splitlines()[0] == brief.splitlines()[0]:
+                work = (body["prompt_hash"], work_hash(fields["role"], header[1] if header else ""))
                 prior = connection.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
                                    (identity,)).fetchone()
                 if prior is None:

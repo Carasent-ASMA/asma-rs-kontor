@@ -88,6 +88,34 @@ def interrupt(client, request):
         client.start()
 
 
+@pytest.mark.parametrize("label", ["Unlabelled review", "QA • TEST-9 • Separate review"])
+def test_record_admission_after_concurrent_review(local, label):
+    delivery.Dispatch.real_pins(local)
+    original = dispatch._send
+
+    def after(*args, **kwargs):
+        result = original(*args, **kwargs)
+        path = local.cwd / "reader.json"
+        path.write_text(json.dumps(dict(goal_id="review", role="QA", operation="verification",
+                                        risk="routine", brief=label)))
+        body = dict(profile=delivery.DIGEST, level="guided", prompt=label, prompt_hash=dispatch._sha(label))
+        route = dict(policy_hash=delivery.DIGEST, model="qa", provider="reviewer", binding_key="review", effort="high")
+        with patch.object(guidance, "_evaluate", return_value=body):
+            pin = delivery.REAL_PREPARE(local.root, route, path)
+        # Exercise an old writer of the ledger as well as the current one.
+        if label.startswith("Unlabelled"):
+            with guidance._history(local.lease[0]) as db:
+                db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+        return result
+
+    with owner(local) as request, patch.object(dispatch, "_send", side_effect=after):
+        initial(*request)
+        state = dispatch._read_state(*local.lease, observe=True)
+        assert local.sends == [delivery.PROMPT]
+        assert state["phase"] == "accepted"
+        assert state["attempts"][-1]["accepted_id"]
+
+
 def settle_assignment(local):
     with guidance._history(local.lease[0], wait=False) as db:
         db.execute(
