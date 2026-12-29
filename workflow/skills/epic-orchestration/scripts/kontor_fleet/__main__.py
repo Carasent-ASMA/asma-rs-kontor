@@ -76,6 +76,12 @@ def _commands() -> argparse.ArgumentParser:
     authorize.add_argument("--label", help="Name the authorized watcher job.")
     authorize.add_argument("--standing-sha256", required=True)
     authorize.add_argument("--binding-key", required=True, action="append")
+    cycle = commands.add_parser("cycle", allow_abbrev=False, help="Prepare a delegated review without sending.")
+    for name in ("epic", "task"):
+        cycle.add_argument("--" + name, required=True, action=_Once)
+    cycle.add_argument("--role", choices=("QA", "AUD"), required=True, action=_Once)
+    for name in ("brief", "bundle", "evidence"):
+        cycle.add_argument("--" + name, type=Path, required=True, action=_Once)
     finish = commands.add_parser("result", help="Record independent guidance evidence.")
     finish.add_argument("--result", type=Path, required=True)
     route = commands.add_parser("resolve", help="Select an eligible route without sending.")
@@ -441,6 +447,11 @@ def run(args: argparse.Namespace):
         if args.action == "recover":
             return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
+    if args.action == "cycle":
+        from .lifecycle import cycle
+
+        return cycle(target.selected() if target else folder, args.epic, args.task, args.role,
+                     args.brief, args.bundle, args.evidence)
     if args.action == "result":
         if target is None:
             if args.pin:

@@ -65,6 +65,9 @@ role, task scope, project policy and effective runtime permissions.
 - Escalate when authority or evidence is missing; there is no auto-approval.
   Never assume approval. Never broaden your own permissions or bypass enforced
   controls.
+  Route operational gaps to their responsible role. Use the
+  [decision brief](../../../_docs/WORKFLOW.md#after-the-human-team-says-go)
+  for a choice that still belongs to the human team.
 - Resume automatically when the blocking conditions are resolved within
   existing authorization; resume never grants new authority.
 - Record unresolved blockers with evidence, owner, resolution conditions
@@ -186,7 +189,8 @@ definition keeps the role code and changes the slot id, not the card.
 - **Seed role:** `LSA`
 - **Seat labels:** `LSA`.
 - **Purpose:** Own architecture, scope coherence, cross-task decisions and
-  remediation design for one scoped epic.
+  remediation design for one scoped epic. Choose the technical means of
+  reaching the approved outcome, respecting explicit reservations.
 - **Inputs:** the approved plan, the tracker graph and its bindings, the
   project's decision records, the current evidence and the exact question.
 - **Outputs:** architecture and scope decisions, remediation designs, decision
@@ -240,7 +244,9 @@ definition keeps the role code and changes the slot id, not the card.
 - **Seed role:** `TPM`
 - **Seat labels:** `TPM`.
 - **Purpose:** Route and admit work, keep dependencies and evidence current,
-  own the plan revision and drive closeout.
+  own the plan revision and drive closeout. Arrange
+  [fresh independent checks](../epic-orchestration/references/fleet-selection.md#repeat-independent-checks)
+  on direct corrections. Preserve the original lead through changes of seat.
 - **Inputs:** the plan, the tracker graph, readiness evidence, capacity and
   holds, the fleet and supervision configuration, and every gate result.
 - **Outputs:** admitted tasks, dispatch and handoff packages, reconciled tracker
@@ -393,7 +399,8 @@ definition keeps the role code and changes the slot id, not the card.
 - **Inputs:** the frozen evidence set, the requirement, the decision records and
   the exact artifact identity.
 - **Outputs:** findings with proof, a compliance verdict and every unresolved
-  gap. No code changes.
+  gap. No code changes. On recheck cite the new revision and the
+  disposition of each earlier finding, retaining the original verdict.
 - **Tool profile:** read-only inspection; no edits, no tracker writes, no
   package or hook installs.
 - **Stop conditions:** missing evidence, an unreadable artifact, a requirement

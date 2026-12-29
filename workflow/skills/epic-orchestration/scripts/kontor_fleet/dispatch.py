@@ -328,8 +328,8 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
             intents.append(_correction_normalize(raw.pop(key)))
     if len(intents) == 2 and intents[0] != intents[1]:
         raise guidance.GuidanceError("Conflicting correction intent fields.")
-    if project and role in ("SWE", "DEV") and "task" in raw:
-        delivery.inherit(project, raw, intents[0] if intents else None, observed=observed, inspection=inspection)
+    if project and role in ("SWE", "DEV", "QA", "AUD") and "task" in raw:
+        delivery.inherit(project, raw, intents[0] if intents else None, role=role, observed=observed, inspection=inspection)
     if "delivery_id" in raw and "expires_at" not in raw:
         # An omitted operational timeout inherits only the independently
         # authorized hard ceiling. Legacy orders must still carry their limit.
@@ -359,6 +359,8 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
     if "delivery_id" in fields:
         guidance._sha(fields["delivery_id"])
         base = [item | {"delivery_id"} for item in base]
+        if role in ("QA", "AUD"):
+            base = [item | {"writer_receipt"} for item in base if role.lower()+"_bundle" in item]
     if set(fields) not in [set(variant) for variant in base]:
         raise guidance.GuidanceError("Unexpected or missing guidance fields.")
     if intents:
@@ -886,7 +888,8 @@ def _correction_validate(
             owner=owner, worker="auto", goal=fields["goal_id"], evidence=evidence,
             reason="Delegated fallback after verified unavailability."))
     authorization = intent.get("recovery_authorization")
-    if round_number >= 4:
+    extension = delivery.lifecycle.extension(place["delivery_id"]) if round_number >= 2 and "delivery_id" in place else None
+    if round_number >= 4 and not extension:
         raise DispatchError("Recovery exhausted. Keep this episode parked for human disposition.")
     if round_number >= 2 and not authorization:
         raise DispatchError("Repeated rejection parked. Reconcile the original episode before bounded recovery.")
@@ -901,6 +904,9 @@ def _correction_validate(
         if target != "auto":
             _uuid4(target, "Missing recovery worker.")
         require(target != owner, "Recovery worker must be independent of its parent.")
+    if extension:
+        require(len({item["evidence"] for item in normalized_history}) == round_number,
+                "Repeated recovery needs fresh independent evidence.")
     ids = [item["assignment_id"] for item in normalized_history]
     if len(set(ids)) != len(ids):
         raise DispatchError("Rejection history repeats an assignment.")
@@ -1442,6 +1448,8 @@ def _authorize_recovery(place, validated, proof, seat, fields, owner, retry, res
     if not decision:
         return proof, seat
     proof["authorization_sha256"] = guidance._hash(decision)
+    if "delivery_id" in place and delivery.lifecycle.extension(place["delivery_id"]):
+        proof["strategy_sha256"] = guidance._hash(" ".join(decision["reason"].casefold().split()))
     target = _target(validated)
     if target == validated["agent_id"]:
         return proof, seat
@@ -2506,6 +2514,10 @@ def _dispatch_predecessor(
     prior = row.get("correction_proof")
     prefix = validated["history"][:-1]
     if prior:
+        if "strategy_sha256" in prior:
+            reason = intent.get("recovery_authorization", {}).get("reason", "")
+            require(guidance._hash(" ".join(reason.casefold().split())) != prior["strategy_sha256"],
+                    "Diagnose the new evidence and change the recovery strategy.")
         require(prior.get("round") == len(prefix)
                 and prior.get("history") in (_history_digest(prefix), guidance._hash(prefix))
                 and prior.get("original_commit") == validated["original_commit"]
@@ -5044,6 +5056,9 @@ def _correction_receipt(receipt: dict) -> dict:
 
 def _check_pending(db, goal, slot, state):
     _check_reservation(db, goal, slot, state)
+    token = state.get("delivery", {})
+    if review := token.get("review"):
+        delivery.lifecycle.fence(db, token["id"], token["task"], goal, review)
     proof = state.get("correction_proof")
     if not proof:
         _writer_admission(db, goal, state)
@@ -5347,7 +5362,8 @@ def _dispatch(
 
     # A live issuing supervisor is expected in a shared checkout. Other
     # running occupants still hold the workspace against concurrent changes.
-    coordinating_parent = owner if consequential and not orphan and role in ("SWE", "DEV") else None
+    coordinating_parent = owner if consequential and not orphan and (
+        role in ("SWE", "DEV") or "writer_receipt" in place) else None
 
     def check_inputs(*, strict=False):
         require(
@@ -5470,6 +5486,10 @@ def _dispatch(
                 and not bind_review,
                 "A durable delivery requires an authorized supervised placement.")
         delivery.bind(project, fields, place, binding, watch, state, observe=observe)
+        if not observe and "writer_receipt" in place:
+            with delivery._reader(project, False) as db:
+                contributors = delivery.lifecycle.contributors(db, path, place["delivery_id"], place["task"])
+                require(contributors <= direct._names(excluded), "Exclude all recorded contributor vendors.")
         scope_fields.append(["kontor/delivery@1", place["delivery_id"], place["expires_at"]])
     supervisor = place.get("supervisor_predecessor")
     require(bool(supervisor) == (fields["operation"] == "recover-supervisor"),
@@ -6635,11 +6655,15 @@ def _dispatch(
             attempt["placement_expiry"] = place["expires_at"]
             attempt["placement_commit"] = place["commit"]
             attempt["work_key"] = [role, place["task"]]
-            if role in ("SWE", "DEV"):
+            if role in ("SWE", "DEV", "QA", "AUD"):
                 attempt["writer_epic"] = place.get("epic")
             attempt["brief_hash"] = guidance._hash(fields["brief"])
             if consequential and role in ("DEV", "SWE"):
                 attempt["consequential_writer"] = True
+                if "delivery" in state:
+                    attempt["writer_policy"] = policy_hash
+                    if "terms_hash" in state["delivery"]:
+                        attempt["writer_workspace"] = place["workspace_id"]
             if bundle_role == "SWE":
                 attempt["instruction_scope"] = _instruction_scope(place)
             if "seat_scope" in state:

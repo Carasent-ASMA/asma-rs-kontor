@@ -33,7 +33,16 @@ def park(db, goal, identity, digest):
     failures = chain + [[identity, goal, digest]]
     inserted = db.execute("INSERT OR IGNORE INTO parked_work VALUES (?,?,?)",
                           (root, proof["prior_owner"], json.dumps(failures))).rowcount
-    exhausted = len(failures) >= 4
+    from . import lifecycle
+
+    identity = state.get("delivery", {}).get("id")
+    delegated = False
+    if identity:
+        try:
+            delegated = bool(lifecycle.extension(identity))
+        except ValueError:
+            pass  # A stop cannot prevent settlement of earlier adverse evidence.
+    exhausted = len(failures) >= 4 and not delegated
     action = ("Recovery exhausted. Keep parked for human disposition." if exhausted else
               "Before a bounded follow-up, identify the new evidence and explicitly authorize "
               "the next goal under the original limits. Otherwise leave parked.")

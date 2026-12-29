@@ -153,7 +153,10 @@ def test_assignment_and_optional_inspection_paths_are_separate(inspection, monke
     delivery = ModuleType("kontor_fleet.delivery")
     reconciliation = ModuleType("kontor_fleet.reconciliation")
 
-    def placement_check(*args):
+    inspected = []
+
+    def placement_check(*args, route=None):
+        inspected.append(route)
         assert args == (fake.folder, AUDIT, assignment, placement)
         return {"status": "held", "reason": "expired"}
 
@@ -166,9 +169,11 @@ def test_assignment_and_optional_inspection_paths_are_separate(inspection, monke
     for module in (delivery, reconciliation):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     for missing_provider in [False, True]:
+        inspected.clear()
         if missing_provider:
             fake.providers.clear()
         answer = check("--placement", str(placement), "--workflow-pair", str(pair), status=1)
+        assert inspected == ([None] if missing_provider else [None, answer["route"]])
         assert answer["placement"]["reason"] == "expired"
         assert answer["workflow"]["status"] == "ready"
     pair.write_text("{}")

@@ -129,6 +129,17 @@ step by its effects. Use existing grants, decisions and defaults. When a
 grant depends on evidence, verify its conditions and proceed once they
 hold. A fresh confirmation of the same decision adds no authority.
 
+For an approved delivery goal the lead chooses the architecture, technical
+adjustments needed for that outcome, dependencies, work breakdown and
+recovery strategy. Through the selected coordinator, allocate seats,
+providers, capacity, leases and scheduling within policy. Carry the same
+goal through investigation, corrections, independent checks, formal review,
+integration, conflict resolution, authorized release and installation,
+readback, regression checks, recovery or rollback and closeout. Preserve all
+explicit limits and reserved decisions. A grant restricted to one audit or
+one hour ends as specified. Check separately whether the active goal covers
+another assignment. Never renew an exhausted grant by renaming it.
+
 For example, a failing build can justify diagnosing the cause, restoring
 a declared dependency in the authorized checkout and rerunning the build.
 If the owner has authorized deployment to staging after specified checks,
@@ -144,9 +155,18 @@ other work moving and ask once with a recommendation.
   where configured and authorized. Preserve one writer, the approved scope
   and reviewer independence. Respect recovery budgets and stop conditions.
 - **Wait or escalate.** Record a temporary blocker and its resumption trigger.
-  Continue unaffected work and resume when the trigger is verified. If safe
-  recovery is exhausted or a decision belongs to the human team, bring the
-  evidence, options and recommendation. Keep existing approval gates intact.
+  Continue unaffected work and resume when the trigger is verified. Route
+  missing evidence or operational capability to its responsible role. An
+  internal hold alone gives the human team no decision to make.
+
+Before asking the human team, give one decision brief. State the outcome,
+the exact blocker, the constraint and the interest it protects. Explain why
+the choice remains reserved, what authorized remedies were tried or ruled
+out, and the material consequence of acting or waiting. Give the evidence,
+safe options, recommendation and resumption condition. Ask one concrete
+question. Never test a prohibited option to populate the brief. Advance
+delegation with an independently checkable condition can resolve future
+instances within the stated limits. Silence confers no authority.
 
 Before repeating a consequential operation, check the original intent,
 owner and observed effects across coordinators, sessions and retries.
@@ -401,8 +421,11 @@ A qualified PR may merge automatically within existing grants.
 This changes no task/epic gates, completion committees, rejection counters or
 closeout requirements. PR acceptance is not a task or epic completion verdict.
 
-A QA rejection is **rework** against the same fix owner and the same rejected
-criterion. An epic-level completion rejection is **remediation**: the LSA
+A QA or audit rejection is **rework** against the same fix owner and the
+same rejected criterion. Preserve the failed verdict. Reassess any earlier
+success it contradicts. A corrected revision requires fresh independent
+verification and a fresh decision at the rejecting gate. QA success cannot
+clear an audit or supply formal acceptance. An epic-level completion rejection is **remediation**: the LSA
 designs a bounded repair and the TPM dispatches it. A rejection counter is not
 reset by renaming a seat, starting another run or replaying old evidence.
 
@@ -422,11 +445,12 @@ counter, or supply missing authority. Only fresh evidence addressing the
 rejected findings on a verified revision can return the work to the same
 independent gate under existing or explicit authority. If that bounded route is
 unavailable, unqualified, or unauthorized, routing stays procedural only and
-the original gate stays parked. When no safe authorized path exists, escalate
-once with one actionable human brief naming the missing evidence, the owner,
-the decision needed, and the resume trigger. This rule adds no new mechanism,
-profile, permission, or grant, and gate measurement stays with its existing
-owner.
+the original gate stays parked. Apply [P12](PRINCIPLES.md#current-engineering-and-workflow-commitments)
+under the selected recovery policy. Record what changed in the diagnosis,
+approach and expected evidence before dispatching another correction. A new
+assignment never resets the counter. Keep an enforced terminal decision in
+force. Use the [decision brief](#after-the-human-team-says-go) for a genuine
+reserved choice. Gate measurement stays with its existing owner.
 
 ### 3.6 Completion
 

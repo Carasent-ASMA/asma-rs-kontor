@@ -550,7 +550,7 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
     return {}
 
 
-def _verify_supervised_result(db, fields):
+def _verify_supervised_result(db, fields, payload):
     """A supervised worker may never attest to its own work under an alias."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return
@@ -559,7 +559,8 @@ def _verify_supervised_result(db, fields):
     state = json.loads(row[0]) if row else {}
     correction = state.get("correction_proof") or {}
     attempt = (state.get("attempts") or [{}])[-1]
-    if not (correction or state.get("supervisor_scope") or attempt.get("consequential_writer")):
+    review = state.get("delivery", {}).get("review")
+    if not (review or correction or state.get("supervisor_scope") or attempt.get("consequential_writer")):
         return
     if state.get("phase") != "accepted":
         from .dispatch import _never_sent
@@ -572,6 +573,22 @@ def _verify_supervised_result(db, fields):
         raise GuidanceError("Reconcile supervised delivery before recording a result.")
     verifier = fields["verifier"]
     owner = (attempt.get("parent_input") or {}).get("owner")
+    if review:
+        # The original lead may verify receipt of the independent review.
+        # The builder may neither perform nor verify that assignment.
+        if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
+                or payload.get("verdict") not in ("pass", "reject", "hold")
+                or (fields["outcome"] == "inconclusive") != (payload["verdict"] == "hold")
+                or (fields["outcome"] != "verified" and payload["verdict"] == "pass")
+                or fields["executor"] in (review["builder"], owner) or not attempt.get("accepted_id")):
+            raise GuidanceError("Require the independent review role, revision and pass, reject or hold verdict.")
+        from . import lifecycle
+
+        if "original_evidence_hash" not in fields:
+            lifecycle.verify_reply(state, attempt, payload)
+        elif payload["verdict"] != "reject":
+            raise GuidanceError("Only a counterexample can reassess a review.")
+        owner = review["builder"]
     if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
             or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
             or verifier in (owner, correction.get("prior_owner"), correction.get("original_agent_id"))):
@@ -944,7 +961,7 @@ def record(config_dir: Path, result: Path) -> dict:
     payload_hash = _hash(payload)
     project, _ = _config(config_dir)
     with _history(project) as db:
-        _verify_supervised_result(db, fields)
+        _verify_supervised_result(db, fields, payload)
         if "original_evidence_hash" in fields:
             return _reassess(db, fields, digest, payload_hash)
         row = db.execute(

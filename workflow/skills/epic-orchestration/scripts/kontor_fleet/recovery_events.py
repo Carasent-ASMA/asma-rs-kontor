@@ -90,7 +90,9 @@ def _incident(state, decision, outcome, status):
     if outcome:
         if outcome[0] == "failed":
             prior = len((state.get("correction_proof") or {}).get("lineage", []))
-            return ("needs_human" if prior >= 3 else "parked" if prior else "failed"), None
+            if prior >= 3 and not state.get("delivery", {}).get("lifecycle"):
+                return "needs_human", None
+            return ("parked" if prior else "failed"), None
         return "verification", None
     if status in ("reply_observed", "reply_candidate"):
         return "verification", None

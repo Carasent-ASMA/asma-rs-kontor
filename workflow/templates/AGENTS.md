@@ -44,7 +44,9 @@ the owning plan or tracker item.
 
 Keep the approved goal through worker changes and rejection. Use
 [goal delegation](.agents/skills/epic-orchestration/references/fleet-selection.md#delegate-from-one-approved-goal)
-for supervised direct writers. Reconcile uncertain effects before retry.
+for supervised direct writers and independent verification cycles.
+Reconcile uncertain effects before retry. Recheck each correction on its
+exact revision. A completed audit can still reject the change.
 Keep independent checks and explicit stops in force.
 
 Agreed work goes to the Kontor AI team by default: a builder makes the change and

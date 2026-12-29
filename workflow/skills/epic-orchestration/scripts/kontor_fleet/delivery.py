@@ -17,7 +17,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import guidance
+from . import guidance, lifecycle
 
 _SCOPE = ("epic", "task", "workspace_id", "project_id", "cwd")
 _ORDER = ("role", "operation", "risk")
@@ -108,7 +108,7 @@ def _folder():
     return root / "kontor/delivery"
 
 
-def _read(identity, *, expected=None):
+def _read(identity, *, expected=None, envelope=False):
     """The path is machine-owned. No supplied path, checkout or command can install it."""
     identity = guidance._sha(identity)
     folder = _folder()
@@ -118,7 +118,7 @@ def _read(identity, *, expected=None):
                  and not info.st_mode & 0o077)
         record, _ = guidance._json(folder / (identity + ".json"), private=True)
         terms = record["terms"]
-        _require(record.keys() == {"terms", "status"} and isinstance(terms, dict))
+        _require(record.keys() in ({"terms", "status"}, {"terms", "status", "lifecycle"}) and isinstance(terms, dict))
         delegated = terms.get("schema") == "kontor/goal@1"
         if delegated:
             if goal_id(terms["project"], terms["epic"]) != identity:
@@ -149,7 +149,10 @@ def _read(identity, *, expected=None):
                          and all(type(n) is int and n >= 0 for n in value) and value[2] > 0)
         if terms["deadline"] is not None:
             _require(isinstance(terms["deadline"], str) and stamp(_utc(terms["deadline"])) == terms["deadline"])
-        return terms
+        if "lifecycle" in record:
+            _require(delegated)
+            lifecycle.validate(terms, record["lifecycle"])
+        return record if envelope else terms
     except Hold:
         raise
     except (KeyError, OSError, TypeError, ValueError, OverflowError):
@@ -175,16 +178,28 @@ def _enrolled(db, project, epic, task):
             _require(candidate is None, "overlapping_goals")
             candidate = key
     if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+        if epic:
+            planned = lifecycle.planned_owner(db, project, epic, task)
+            if planned:
+                _require(candidate is None, "overlapping_goals")
+                candidate = planned
         pins = db.execute("""
             SELECT DISTINCT json_extract(body,'$.delivery.id'), json_extract(body,'$.delivery.terms_hash')
               FROM dispatch
              WHERE json_extract(body,'$.delivery.terms_hash') IS NOT NULL
-               AND (json_extract(body,'$.delivery.id')=? OR EXISTS (
+               AND (json_extract(body,'$.delivery.id') IN (?,?) OR EXISTS (
                     SELECT 1 FROM json_each(body,'$.delivery.tasks') WHERE value=?))
-        """, (identity, task)).fetchall()
+        """, (identity, candidate, task)).fetchall()
         if pins:
-            _require(len(pins) == 1 and pins[0][0] in (identity, goal_id(project, epic, task))
+            _require(len(pins) == 1 and pins[0][0] in (identity, goal_id(project, epic, task), candidate)
                      and candidate in (None, pins[0][0]), "mandate_mismatch")
+            versions = db.execute("""
+                SELECT DISTINCT json_extract(body,'$.delivery.lifecycle') FROM dispatch
+                 WHERE json_extract(body,'$.delivery.id')=? AND json_type(body,'$.delivery.lifecycle') IS NOT NULL
+            """, (pins[0][0],)).fetchall()
+            if versions:
+                _require(len(versions) == 1, "goal_changed")
+                lifecycle.extension(pins[0][0], expected=guidance._sha(versions[0][0]))
             return pins[0]
     return candidate, None
 
@@ -207,8 +222,12 @@ def _reader(project, inspection):
         yield db
 
 
-def inherit(project, raw, intent, *, observed=None, inspection=False):
+def inherit(project, raw, intent, *, role=None, observed=None, inspection=False):
     """The issuer publishes once. Discovery, child bounds and retries are automatic."""
+    if role in lifecycle.OPERATIONS and "writer_receipt" not in raw and "delivery_id" not in raw:
+        # Formal, separation and legacy work have their own records. The
+        # transaction fence below distinguishes them from an ordinary bypass.
+        return
     if observed is not None:
         if token := observed.get("delivery"):
             raw.setdefault("delivery_id", token["id"])
@@ -227,10 +246,15 @@ def inherit(project, raw, intent, *, observed=None, inspection=False):
                     previous = predecessor
     if not identity:
         return
+    if role in lifecycle.OPERATIONS:
+        if not lifecycle.extension(identity):
+            return
+        _require("writer_receipt" in raw and not intent, "review_receipt_required")
     _require(raw.setdefault("delivery_id", identity) == identity, "mandate_mismatch")
-    terms = _read(identity, expected=expected)
+    record = _read(identity, expected=expected, envelope=True)
+    terms = record["terms"]
     _require(terms["project"] == project and terms["epic"] == raw.get("epic")
-             and raw["task"] in terms["tasks"])
+             and (raw["task"] in terms["tasks"] or raw["task"] in record.get("lifecycle", {}).get("planned", {})))
     if intent is not None:
         ceiling = terms["deadline"] or _NO_DEADLINE
         if previous:
@@ -247,14 +271,24 @@ def fence(db, project, state):
     """Recheck under the dispatcher transaction, including competing first orders."""
     attempt = state["attempts"][-1]
     role, task = attempt.get("work_key", (None, None))
-    if role not in ("SWE", "DEV"):
-        return
     token = state.get("delivery", {})
+    if role not in ("SWE", "DEV") and role not in lifecycle.OPERATIONS:
+        return
+    if role in lifecycle.OPERATIONS and not token:
+        if state.get("review_required") or state.get("separation_review"):
+            return
+        identity, _ = _enrolled(db, project, attempt.get("writer_epic"), task)
+        _require(not identity or not lifecycle.extension(identity), "review_receipt_required")
+        return
     identity, expected = _enrolled(db, project, attempt.get("writer_epic"), task)
     if identity or "terms_hash" in token:
         _require(identity and token.get("id") == identity and token.get("terms_hash")
                  and (not expected or token["terms_hash"] == expected), "mandate_mismatch")
-        _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
+        if role in lifecycle.OPERATIONS:
+            _require(token["review"]["slot"] == state["slot"], "checkout_owner_changed")
+            lifecycle.fence(db, identity, task, token["goal"], token["review"])
+        else:
+            _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
 
 
 def _lineage(db, identity, task, goal, correction):
@@ -266,21 +300,45 @@ def _lineage(db, identity, task, goal, correction):
             SELECT goal, body FROM dispatch WHERE goal<>?
               AND json_extract(body,'$.delivery.id')=?
               AND json_extract(body,'$.delivery.task')=?
+              AND json_type(body,'$.delivery.review') IS NULL
               AND (? IS NULL OR json_extract(body,'$.correction_proof.failed_assignment_id')=?)
         """, (goal, identity, task, predecessor, predecessor)):
         if not _settled_unsent(db, other, json.loads(body)):
             raise Hold("existing_lineage", "Reconcile the existing order and continue its recorded history.")
 
 
-def task_terms(place):
+def task_terms(place, *, fields=None, db=None):
     """Project a task from one immutable goal. Keep its ID for every charge and stop."""
-    terms = _read(place["delivery_id"])
+    record = _read(place["delivery_id"], envelope=True)
+    terms = record["terms"]
     if "tasks" not in terms:
+        _require(not fields or fields["role"] not in lifecycle.OPERATIONS)
         return terms
     name = place["task"]
-    _require(name in terms["tasks"])
-    task = terms["tasks"][name]
+    task = terms["tasks"].get(name)
+    if not task:
+        _require(name in record.get("lifecycle", {}).get("planned", {}))
+        task = lifecycle.planned_task(record, place)
     child = dict(terms, **task, task=name, risk="consequential", terms_hash=guidance._hash(terms))
+    if extension := record.get("lifecycle"):
+        child["lifecycle"] = guidance._hash(extension)
+        child["planned"] = sorted(extension.get("planned", {}))
+    if fields and fields["role"] in lifecycle.OPERATIONS:
+        from . import verified_qa
+
+        role = fields["role"]
+        spec = (extension or {}).get("reviewers", {}).get(role)
+        _require(spec and verified_qa.bundle_role(place) == role and "correction" not in place
+                 and Path(place["writer_receipt"]).is_absolute(), "review_not_delegated")
+        verified_qa.require_pin(place)
+        review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"], place["writer_receipt"])
+        _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
+                 and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
+                 and place["commit"] in fields["brief"] and place["expires_at"] == review["ceiling"])
+        child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
+                     review=review, routes=spec["routes"])
+        return child
+    _require("writer_receipt" not in place)
     intent = json.loads(place.get("correction", "{}"))
     if "checkpoint_path" in intent:
         _require("review_sha256" in task, "checkpoint_required")
@@ -304,6 +362,8 @@ def _binding(terms, project, binding, owner, place, fields):
              and all(terms[k] == fields[k] for k in _ORDER))
     _require(_utc(place["expires_at"]) <= _utc(terms["deadline"] or _NO_DEADLINE))
     _time(place["expires_at"])
+    if "review" in terms:
+        return
     if "tasks" in terms:
         if "correction" not in place:
             _require(terms["baseline"] == place["commit"])
@@ -348,9 +408,13 @@ def bind(project, fields, place, binding, watch, state, *, observe):
     if observe:
         return None
     _require(watch and watch.get("parent") and watch.get("parent_proof")
-             and fields["role"] in ("DEV", "SWE") and fields["risk"] == "consequential"
+             and fields["role"] in ("DEV", "SWE", "QA", "AUD") and fields["risk"] == "consequential"
              and "epic" in place)
-    terms = task_terms(place)
+    if fields["role"] in lifecycle.OPERATIONS:
+        with _reader(project, False) as db:
+            terms = task_terms(place, fields=fields, db=db)
+    else:
+        terms = task_terms(place)
     _require(terms["grant"] == watch["grant"])
     _binding(terms, project, binding, watch["parent"], place, fields)
     if not prior:
@@ -361,7 +425,12 @@ def bind(project, fields, place, binding, watch, state, *, observe):
     if "tasks" in terms:
         token = state["delivery"]
         _require(token.setdefault("terms_hash", terms["terms_hash"]) == terms["terms_hash"], "goal_changed")
-        token.update(tasks=sorted(terms["tasks"]), task=terms["task"])
+        token.update(tasks=sorted(set(terms["tasks"]) | set(terms.get("planned", []))), task=terms["task"])
+        for key in ("lifecycle", "review"):
+            if key in terms and (not prior or key in token):
+                _require(token.setdefault(key, terms[key]) == terms[key], "goal_changed")
+            else:
+                _require(key not in token, "goal_changed")
     return terms
 
 
@@ -374,8 +443,18 @@ def _current(project, goal, state):
 
 def check_notice(project, goal, state, request):
     terms = _current(project, goal, state)
-    if "tasks" in terms:
-        terms = dict(terms, binding=terms["tasks"][state["delivery"]["task"]]["binding"])
+    if "review" in state["delivery"]:
+        token = state["delivery"]
+        spec = lifecycle.extension(token["id"], expected=token["lifecycle"])["reviewers"][token["review"]["role"]]
+        terms = dict(terms, binding=spec["binding"])
+    elif "tasks" in terms:
+        name = state["delivery"]["task"]
+        source = terms["tasks"].get(name)
+        if not source:
+            token = state["delivery"]
+            _require(name in lifecycle.extension(token["id"], expected=token["lifecycle"])["planned"])
+            source, = terms["tasks"].values()
+        terms = dict(terms, binding=source["binding"])
     _require(terms["owner"] == request["parent"] and terms["grant"] == request["grant"]
              and terms["binding"] == request["binding"]
              and state["watch_intent"] == guidance._hash(request))
@@ -385,7 +464,12 @@ def check(state, *, release=False):
     token = state.get("delivery")
     if token:
         _read(token["id"], expected=token.get("terms_hash"))
+        if "lifecycle" in token:
+            lifecycle.extension(token["id"], expected=token["lifecycle"])
         _time(token["ceiling"])
+        if release and "review" in token:
+            with _reader(_read(token["id"])["project"], False) as db:
+                lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
         if release and now() >= token["lease_until"]:
             raise Hold("lease_expired", "Reconcile this exact operation before renewal.", notify=True)
 
@@ -437,7 +521,12 @@ def reserve(db, project, goal, state, phase):
     _time(token["ceiling"])
     if "tasks" in terms:
         from .dispatch import _effective
-        check_route(terms, _effective(state))
+        extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
+        if review := token.get("review"):
+            lifecycle.fence(db, token["id"], token["task"], goal, review)
+            lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))
+        else:
+            check_route(terms, _effective(state))
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_spend (
         mandate TEXT NOT NULL, effect TEXT NOT NULL, goal TEXT NOT NULL,
         PRIMARY KEY(mandate,effect))""")
@@ -519,7 +608,7 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             if token := existing.get("delivery"):
                 _require(token["id"] == place.get("delivery_id")
                          and token["scope"] == _scope(fields, place))
-                terms = task_terms(place)
+                terms = task_terms(place, fields=fields, db=db)
                 parent = os.environ.get("PASEO_AGENT_ID")
                 if not parent and "tasks" in terms:
                     parent = terms["owner"]
@@ -538,12 +627,12 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             raise Hold("checkout_occupied", "Reconcile the active writer and its effects.")
     terms, remaining = {}, {}
     if identity := place.get("delivery_id"):
-        terms = task_terms(place)
+        terms = task_terms(place, fields=fields, db=db)
         parent = os.environ.get("PASEO_AGENT_ID")
         if not parent and "tasks" in terms:
             parent = terms["owner"]  # Offline inspection only. bind() requires the live parent.
         _binding(terms, project, binding, parent, place, fields)
-        if "tasks" in terms and "dispatch" in tables:
+        if "tasks" in terms and "dispatch" in tables and "review" not in terms:
             _lineage(db, identity, place["task"], goal, dispatch._correction(place))
         remaining = _budget(db, identity, terms, debit=1)
     if "correction" in place:
@@ -612,7 +701,15 @@ def preflight(config_dir, binding, assignment, placement, *, route=None):
                                          project=project, role=fields["role"])
         _require(fields["brief"].startswith(f"{fields['role']} • {place['task']} • "))
         if route is not None and "delivery_id" in place:
-            check_route(_read(place["delivery_id"]), dict(route, mode=settings["modes"][route["provider"]]))
+            actual = dict(route, mode=settings["modes"][route["provider"]])
+            if fields["role"] in lifecycle.OPERATIONS:
+                spec = lifecycle.extension(place["delivery_id"])["reviewers"][fields["role"]]
+                lifecycle.check_route(spec, actual)
+                with _snapshot(project) as db:
+                    _require(lifecycle.contributors(db, config_dir, place["delivery_id"], place["task"])
+                             <= set(route.get("excluded_vendors", ())), "contributor_vendor")
+            else:
+                check_route(_read(place["delivery_id"]), actual)
         with _snapshot(project) as db:
             return _preview(db, project, binding, fields, place, config_dir=config_dir)
     except Hold as error:
