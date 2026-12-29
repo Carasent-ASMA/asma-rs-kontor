@@ -4744,7 +4744,7 @@ def _check_pending(db, goal, slot, state):
                                retained=state.get("retained_work"))
     pending.discard(attempt["assignment_id"])
     require(_pending_digest(db, pending) == proof.get("pending_digest"),
-            "Writer history changed. Reconcile before continuing.")
+            "Writer history proof changed. Reconcile before continuing.")
 
 
 def _check_reservation(db, goal, slot, state):

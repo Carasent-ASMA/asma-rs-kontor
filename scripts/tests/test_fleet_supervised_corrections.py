@@ -1760,6 +1760,10 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_audit_refuses_missing_supervision_before_placement(self):
         self.review_manual(invalid="supervision")
 
+    def test_audit_refuses_unproven_watcher_before_placement(self):
+        with patch.object(d, "_writer_watch", return_value=False):
+            self.review_manual(invalid="watch")
+
     def test_audit_refuses_wrong_operation_before_placement(self):
         self.review_manual(invalid="operation")
 
@@ -1804,7 +1808,13 @@ class SupervisedCorrectionTests(unittest.TestCase):
             return self.deliver(audit, place, binding=lead.BINDING_CHECK, supervise=invalid != "supervision",
                                 excluded=("invented",) if invalid == "vendor" else ("red",))
         if invalid:
-            with self.assertRaises(ValueError):
+            reason = {
+                "operation": "supervised independent separation audit",
+                "watch": "supervised independent separation audit",
+                "vendor": "Exclude the original contributor vendor",
+                "supervision": "dispatch with supervision",
+            }[invalid]
+            with self.assertRaisesRegex(ValueError, reason):
                 run()
             self.assertFalse(self.world.requests())
             self.assertFalse(self.world.agents)

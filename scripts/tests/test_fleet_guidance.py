@@ -321,7 +321,7 @@ class GuidanceTests(unittest.TestCase):
         values = dict(kind="recover-work-v1", scope=self.original_scope(), assignment_id=pin["assignment_id"], goal_id="recover",
                       prompt=pin["prompt"], brief=brief)
         proof = self.root / "scope.json"
-        for change in (dict(goal_id="other"), dict(assignment_id="c"*64),
+        for change in (dict(extra="unexpected"), dict(goal_id="other"), dict(assignment_id="c"*64),
                        dict(scope=dict(self.original_scope(), role="QA")),
                        dict(prompt="changed"), dict(brief=brief.replace("3", "4"))):
             write(proof, dict(values, **change))
@@ -501,9 +501,14 @@ class GuidanceTests(unittest.TestCase):
             db.execute("DELETE FROM reviewed_work")
         self.assertTrue(apply()["separated"])
         self.assertFalse(unresolved("SYN-9"))
+        with guidance._history(project) as db:
+            self.assertFalse(guidance.separated(db, identity, "wrong-prompt", "SYN-9"))
         self.assertTrue(unresolved("SYN-8"))
         self.assertIn(identity, guidance._inventory(self.root)["unclassified"])
         guidance.record(self.root, self.adverse(review, result, executor="auditor"))
+        with guidance._history(project) as db:
+            with self.assertRaisesRegex(ValueError, "independent separation"):
+                guidance._reviewed_separation(db, rid, "SYN-9", job["audit_owner"], marker, "e"*64, "red")
         self.assertTrue(unresolved("SYN-9"))
         with self.assertRaises(ValueError):
             apply()
