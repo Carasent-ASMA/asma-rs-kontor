@@ -38,11 +38,12 @@ class GuidanceTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.entry = self.root / "orchestration/orchestration.yml"
         self.entry.parent.mkdir()
         self.entry.write_text(PROJECT)
         self.tooling = self.entry.with_name("tooling.yml")
+        self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: DEV}\n")
         self.state = self.root / "state"
         env = patch.dict(os.environ, XDG_STATE_HOME=str(self.state))
         env.start()
@@ -332,7 +333,7 @@ class GuidanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             guidance.record(self.root, proof)
         proof.chmod(0o600)
-        self.tooling.write_text("guidance: {minimum: structured}\n")
+        self.tooling.write_text("guidance: {minimum: structured}\ndirect_delivery:\n  roles: {team/example/build: DEV}\n")
         for expected in (True, False):
             self.assertEqual(guidance.record(self.root, proof)["recovered"], expected)
         with guidance._history(project) as db:
@@ -349,6 +350,7 @@ class GuidanceTests(unittest.TestCase):
             ("TW", "Read"), ("LSA", "Review"),
         )):
             with self.subTest(role=role):
+                self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: " + role + "}\n")
                 goal = "reader-" + str(i)
                 pin = self.prepare(goal, role=role, brief=brief)
                 self.record(pin, outcome="failed", prefix=goal)
@@ -363,11 +365,13 @@ class GuidanceTests(unittest.TestCase):
                 proof.chmod(0o600)
                 self.assertTrue(guidance.record(self.root, proof)["recovered"])
                 self.assertFalse(guidance.record(self.root, proof)["recovered"])
-        with self.assertRaises(ValueError):
+        self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: QA}\n")
+        with self.assertRaisesRegex(ValueError, "contradicts"):
             self.prepare("contradiction", role="QA", brief="SWE • SYN-3 • Change code")
 
     def test_legacy_chore_needs_independent_ticket_specific_evidence(self):
         from kontor_fleet import dispatch
+        self.enterContext(patch.object(guidance, "_original_vendor", return_value="red"))
         pin = self._legacy_writer("legacy", "Fix the notes")
         identity = pin["assignment_id"]
         project = guidance._config(self.root)[0]
@@ -382,12 +386,25 @@ class GuidanceTests(unittest.TestCase):
                    separate_from="SYN-9", owner="owner", basis_sha256="e"*64)
         path = write(self.root / "proposal.json", old)
         path.chmod(0o600)
-        marker = guidance.record(self.root, path)["review_response"]
+        for title in ("DEV • SYN-9 • Same work", "SWE • SYN-9 • Conflict", "DEV • SYN-9: Earlier"):
+            other = self._legacy_writer("keyed-"+str(len(title)), title)
+            proposal = dict(old, goal_id="keyed-"+str(len(title)), brief=title, **other)
+            with self.subTest(title=title), self.assertRaises(ValueError):
+                guidance.record(self.root, write(path, proposal))
+        with guidance._history(project) as db:
+            db.execute("INSERT INTO pin_work VALUES (?,?,?)", (identity, hashlib.sha256(pin["prompt"].encode()).hexdigest(), "x"))
+        with self.assertRaisesRegex(ValueError, "unclassified"):
+            guidance.record(self.root, write(path, old))
+        with guidance._history(project) as db:
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (identity,))
+        marker = guidance.record(self.root, write(path, old))["review_response"]
         def unresolved(ticket):
             with guidance._history(project) as db:
                 return identity in dispatch._unresolved_work(db, "DEV", ticket, None, set())
         self.assertTrue(unresolved("SYN-9"))
+        self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: AUD}\n")
         review = self.prepare("audit", role="AUD", brief="AUD • SYN-9 • Review " + marker)
+        self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: DEV}\n")
         rid = review["assignment_id"]
         request = dict(old, kind="separate-work-v1", review_assignment_id=rid)
         def apply(**changes):
@@ -402,6 +419,7 @@ class GuidanceTests(unittest.TestCase):
         proof["return_readback_sha256"] = guidance._hash(proof)
         job = dict(phase="accepted", scope="s", watch_intent="d"*64,
                    audit_owner=guidance._hash("owner"), reply_proof=proof,
+                   audit_basis="e"*64, audit_exclusion="red",
                    separation_review=proof["result_sha256"],
                    attempts=[dict(work_key=["AUD","SYN-9"], assignment_id=rid,
                                   agent_id="auditor", accepted_id="input", prompt_hash=review["prompt_hash"])])
@@ -419,8 +437,69 @@ class GuidanceTests(unittest.TestCase):
                 apply(**change)
         with patch.dict(os.environ, PASEO_AGENT_ID="other"), self.assertRaises(ValueError):
             apply()
+        for k, value in (("audit_owner",guidance._hash("other")), ("watch_intent",None),
+                         ("audit_exclusion","other"), ("audit_basis","f"*64), ("phase","sending")):
+            with guidance._history(project) as db:
+                db.execute("UPDATE dispatch SET body=?", (json.dumps(dict(job,**{k:value})),))
+            with self.subTest(field=k), self.assertRaises(ValueError):
+                apply()
+        with guidance._history(project) as db:
+            db.execute("INSERT INTO dispatch VALUES ('legacy',1,'{}')")
+        with self.assertRaisesRegex(ValueError, "original dispatch"):
+            apply()
+        with guidance._history(project) as db:
+            db.execute("DELETE FROM dispatch WHERE goal='legacy'")
+        for field in ("input_id","result_sha256","return_readback_sha256","assignment_id",
+                      "goal_id","scope","input_sha256","terminal_event_sha256"):
+            changed = dict(proof)
+            changed.pop("return_readback_sha256")
+            changed[field] = None
+            if field != "return_readback_sha256":
+                changed["return_readback_sha256"] = guidance._hash(changed)
+            with guidance._history(project) as db:
+                db.execute("UPDATE dispatch SET body=?", (json.dumps(dict(job,reply_proof=changed)),))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                apply()
+        # Change one fact at a time while preserving the outer receipt.
+        def check_bad_review(attempt, reply):
+            altered = dict(job, attempts=[attempt], reply_proof=reply)
+            with guidance._history(project) as db:
+                db.execute("UPDATE dispatch SET body=?", (json.dumps(altered),))
+                payload = dict(separation_review=job["separation_review"],
+                               return_readback_sha256=reply["return_readback_sha256"])
+                db.execute("UPDATE results SET payload_hash=? WHERE assignment_id=?", (guidance._hash(payload), rid))
+            with self.assertRaisesRegex(ValueError, "independent separation"):
+                apply()
+
+        attempt = job["attempts"][0]
+        check_bad_review(dict(attempt, work_key=["DEV", "SYN-9"]), proof)
+        check_bad_review(attempt, dict(proof, return_readback_sha256="0"*64))
+        for field in ("input_sha256", "result_sha256", "terminal_event_sha256", "reviewer"):
+            changed = dict(proof)
+            changed.pop("return_readback_sha256")
+            changed[field] = dict(native_id="owner") if field == "reviewer" else None
+            changed["return_readback_sha256"] = guidance._hash(changed)
+            with self.subTest(field=field):
+                check_bad_review(dict(attempt, agent_id="owner") if field == "reviewer" else attempt, changed)
+        with guidance._history(project) as db:
+            db.execute("UPDATE dispatch SET body=?", (json.dumps(job),))
+            db.execute("UPDATE results SET payload_hash='wrong' WHERE assignment_id=?", (rid,))
+        with self.assertRaisesRegex(ValueError, "independent separation"):
+            apply()
+        with guidance._history(project) as db:
+            payload = dict(separation_review=job["separation_review"],
+                           return_readback_sha256=proof["return_readback_sha256"])
+            db.execute("UPDATE results SET payload_hash=? WHERE assignment_id=?", (guidance._hash(payload), rid))
         self.assertTrue(apply()["separated"])
         self.assertFalse(apply()["separated"])
+        with guidance._history(project) as db:
+            db.execute("UPDATE reviewed_work SET receipt='changed'")
+        self.assertTrue(unresolved("SYN-9"))
+        with self.assertRaisesRegex(ValueError, "already used"):
+            apply()
+        with guidance._history(project) as db:
+            db.execute("DELETE FROM reviewed_work")
+        self.assertTrue(apply()["separated"])
         self.assertFalse(unresolved("SYN-9"))
         self.assertTrue(unresolved("SYN-8"))
         self.assertIn(identity, guidance._inventory(self.root)["unclassified"])

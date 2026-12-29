@@ -1028,7 +1028,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertNotIn("attempt", state["attempts"][-1]["correction"]["labels"])
         self.assertEqual(state["swe_identity"]["branch"], "task")
 
-    def transport_recovery(self, worker, goal):
+    def transport_recovery(self, worker, goal, *, other_agents=0, held=False):
         self.world.fail_turn(
             worker, "[System Error] Connection reset by peer\n\ncode: unknown"
         )
@@ -1043,11 +1043,14 @@ class SupervisedCorrectionTests(unittest.TestCase):
             )
         state = self.state(goal)
         self.assertEqual(set(self.world.agents), before_agents)
-        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(len(self.world.agents), 1 + other_agents)
         self.assertEqual(self.world.agents[worker]["provider"], "codex")
         self.assertEqual(state["attempts"][-1]["agent_id"], worker)
         self.assertEqual(state["swe_identity"]["branch"], "task")
         steps = state["recovery"]["attempts"]
+        if held:
+            self.assertEqual(steps, [])
+            return
         self.assertEqual(len(steps), 1)
         step = steps[0]
         self.assertEqual(step["reason"], "transport")
@@ -1282,6 +1285,29 @@ class SupervisedCorrectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already belongs to another goal"):
             self.deliver(third_assignment, third_placement)
         self.assertEqual(len(self.world.agents), 1)
+
+    def legacy_separate_ticket(self):
+        route = self.route(lead.BINDING_BUILD)
+        old = self.write_assignment("old", "DEV", "implementation", "routine", "DEV • SYN-9 • Earlier work")
+        pin = d.guidance.prepare(self.root, route, old)
+        with d.guidance._history(self.project) as db:
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+        return route
+
+    def test_manual_replay_witness(self):
+        route = self.legacy_separate_ticket()
+        job = self.write_assignment("new", "DEV", "implementation", "routine", lead.BUILD_BRIEF)
+        reply = d.direct_guidance(self.root, route, job, issue=True)
+        self.assertTrue(reply["prompt"])
+        self.assertFalse(self.world.requests())
+
+    def test_correction_replay_witness(self):
+        case = self.make_native_case(hints=())
+        self.legacy_separate_ticket()
+        before = len(self.world.requests())
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+        self.assertEqual(len(self.world.requests()),before+2)
+        self.assertEqual(set(self.world.agents),{case["worker"]})
 
     def test_verified_module_from_separate_catalog(self):
         repo = self.workspace.rename(self.root / "catalog-source")
@@ -1699,9 +1725,53 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_recovery_continues_beside_identified_reader(self):
         self.concurrent_order(legacy=False)
 
+    def test_manual_role_must_match_the_selected_binding(self):
+        route = self.route(lead.BINDING_BUILD)
+        with d.guidance._history(self.project):
+            pass
+        for role in ("QA", "LSA", "REVIEWER", "REV-B"):
+            job = self.write_assignment("wrong-role", role, "build", "routine", "Fix the parser")
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "binding"):
+                d.direct_guidance(self.root, route, job, issue=True)
+        with d.guidance._history(self.project) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 0)
+        for role in ("REVIEWER", "REV-B"):
+            (self.config / "tooling.yml").write_text(TOOLING.replace("check: QA", "check: " + role))
+            job = self.write_assignment("short-"+role, role, "verification", "routine", "Review")
+            pin = d.direct_guidance(self.root, self.route(lead.BINDING_CHECK), job, issue=True)
+            with d.guidance._history(self.project) as db:
+                self.assertNotIn(pin["assignment_id"], d._unresolved_work(db, "DEV", "SYN-2", None, set()))
+
     def test_supervised_separation_requires_observed_reply_and_verification(self):
+        self.review_manual()
+
+    def test_visible_manual_failure_is_separate_after_review(self):
+        self.review_manual(outcome="failed")
+
+    def test_visible_manual_success_is_separate_after_review(self):
+        self.review_manual(outcome="verified")
+
+    def test_reviewed_origin_protects_only_the_proven_ticket(self):
+        self.review_manual(origin=True)
+
+    def test_audit_refuses_unknown_exclusion_before_placement(self):
+        self.review_manual(invalid="vendor")
+
+    def test_audit_refuses_missing_supervision_before_placement(self):
+        self.review_manual(invalid="supervision")
+
+    def test_audit_refuses_wrong_operation_before_placement(self):
+        self.review_manual(invalid="operation")
+
+    def test_recovery_holds_after_reviewed_original_changes(self):
+        self.review_manual(recover="changed")
+
+    def test_recovery_preserves_valid_review(self):
+        self.review_manual(recover="valid")
+
+    def review_manual(self, *, outcome=None, origin=False, invalid=None, recover=None):
         (self.config / "tooling.yml").write_text(TOOLING.replace("check: QA", "check: AUD"))
-        goal, brief = "legacy", "Reformat documentation"
+        goal, brief = "legacy", "DEV • Reformat documentation"
         scope = d.guidance._scope(self.root, self.route(lead.BINDING_BUILD),
                                   dict(role="DEV", operation="build", risk="routine"))
         h = d.guidance._hash
@@ -1710,20 +1780,35 @@ class SupervisedCorrectionTests(unittest.TestCase):
         with d.guidance._history(self.project) as db:
             db.execute("INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
                        (identity, h(scope), goal, h(brief), 0, "c"*64, "guided", d._sha(prompt)))
+        basis = "Manual notes belong to " + ("SYN-2" if origin else "SYN-9")
         proposal = dict(kind="propose-separation-v1", scope=scope, assignment_id=identity,
                         goal_id=goal, brief=brief, prompt=prompt, separate_from="SYN-2",
-                        owner=LEAD, basis_sha256="e"*64)
+                        owner=LEAD, basis_sha256=d._sha(basis))
+        if outcome:
+            self.record(goal, executor="builder", assignment_id=identity, outcome=outcome)
+        if origin:
+            proposal.pop("separate_from")
+            proposal.update(kind="propose-origin-v1", original_ticket="SYN-2")
         path = self.root / "proposal.json"
         path.write_text(json.dumps(proposal))
         path.chmod(0o600)
         marker = d.guidance.record(self.root, path)["review_response"]
-        audit = self.write_assignment("audit", "AUD", "evidence-audit", "routine",
-                                      "AUD • SYN-2 • Review legacy separation\n" + marker +
-                                      "\nCheck the original evidence. Return only line two if unrelated.")
-        place = self.write_placement("audit", commit=self.original_commit, bundle=None,
+        ticket = "SYN-2"
+        audit = self.write_assignment("audit", "AUD", "build" if invalid == "operation" else "evidence-audit", "routine",
+                                      f"AUD • {ticket} • Review legacy separation\n" + marker +
+                                      f"\nContributor vendor: red\nEvidence: {basis}"
+                                      "\nCheck the evidence. Return only line two if confirmed.")
+        place = self.write_placement("audit", task=ticket, commit=self.original_commit, bundle=None,
                                      digest=None, expires=utc_after(3300))
         def run():
-            return self.deliver(audit, place, binding=lead.BINDING_CHECK, excluded=("red",))
+            return self.deliver(audit, place, binding=lead.BINDING_CHECK, supervise=invalid != "supervision",
+                                excluded=("invented",) if invalid == "vendor" else ("red",))
+        if invalid:
+            with self.assertRaises(ValueError):
+                run()
+            self.assertFalse(self.world.requests())
+            self.assertFalse(self.world.agents)
+            return
         self.assertEqual(run()["status"], "history_unconfirmed")
         self.world.process_requests()
         wait = d.reply.wait
@@ -1734,17 +1819,59 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(run()["status"], "reply_observed")
         state = self.state("audit")
         attempt = state["attempts"][-1]
-        request = dict(proposal, kind="separate-work-v1", review_assignment_id=attempt["assignment_id"])
+        request = dict(proposal, kind="confirm-origin-v1" if origin else "separate-work-v1",
+                       review_assignment_id=attempt["assignment_id"])
         path.write_text(json.dumps(request))
         with self.assertRaises(ValueError):
             d.guidance.record(self.root, path)
+        with self.assertRaisesRegex(ValueError, "independent"):
+            self.record("audit", outcome="verified", executor=attempt["agent_id"], verifier=LEAD,
+                        evidence=dict(separation_review=state["separation_review"],
+                                      return_readback_sha256=state["reply_proof"]["return_readback_sha256"]))
         self.record("audit", outcome="verified", executor=attempt["agent_id"],
                     evidence=dict(separation_review=state["separation_review"],
                                   return_readback_sha256=state["reply_proof"]["return_readback_sha256"]))
-        self.assertTrue(d.guidance.record(self.root, path)["separated"])
+        effect = "classified" if origin else "separated"
+        self.assertTrue(d.guidance.record(self.root, path)[effect])
+        self.assertFalse(d.guidance.record(self.root, path)[effect])
         with d.guidance._history(self.project) as db:
+            if origin:
+                self.assertIn(identity, d._unresolved_work(db, "DEV", "SYN-2", None, set()))
+                for other in ("SYN-3", "SYN-9"):
+                    self.assertNotIn(identity, d._unresolved_work(db, "SWE", other, None, set()))
+                    self.assertTrue(d._pinned_order(db, prompt, separate_from=other))
+                with self.assertRaises(d.DispatchError):
+                    d._pinned_order(db, prompt, separate_from="SYN-2")
+                return
             self.assertTrue(d.guidance.separated(db, identity, d._sha(prompt), "SYN-2"))
-            self.assertFalse(d.guidance.separated(db, identity, d._sha(prompt), "SYN-3"))
+            self.assertFalse(d.guidance.separated(db, identity, d._sha(prompt), "SYN-9"))
+            self.assertEqual(d.guidance.separated(db, identity, d._sha(prompt), "SYN-3"), origin)
+            self.assertTrue(d._pinned_order(db, prompt, separate_from="SYN-2"))
+            if not outcome:
+                self.assertIn(identity, d._unresolved_work(db, "SWE", "SYN-9", None, set()))
+                with self.assertRaises(d.DispatchError):
+                    d._pinned_order(db, prompt, separate_from="SYN-9")
+        earlier = self.native_worker(title="DEV • SYN-9 • Earlier", task="SYN-9", prompt=prompt, terminal="Done")
+        self.world.agents[earlier]["labels"]["role"] = "DEV"
+        self.world.write()
+        case = self.make_native_case(hints=())
+        before = len(self.world.requests())
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+        self.assertEqual(len(self.world.requests()), before + 2)
+        if recover:
+            self.world.process_requests()
+            count = len(self.world.requests())
+            if recover == "changed":
+                self.record(goal, executor="builder", assignment_id=identity)
+            self.transport_recovery(case["worker"], case["correction_goal"],
+                                    other_agents=2, held=recover == "changed")
+            self.assertEqual(len(self.world.requests()), count + (recover == "valid"))
+            return
+        if not outcome:
+            self.record(goal, executor="builder", assignment_id=identity)
+            with d.guidance._history(self.project) as db:
+                self.assertFalse(d.guidance.separated(db, identity, d._sha(prompt), "SYN-2"))
+                self.assertIn(identity, d._unresolved_work(db, "SWE", "SYN-2", None, set()))
 
     def test_recovery_continues_beside_short_reader_title(self):
         self.concurrent_order(legacy=False, title="QA • Check the work")
@@ -2987,6 +3114,20 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_transport_recovery_keeps_prior_switch_for_next_round(self):
         self.switched_writer(reject=True, interruption="transport")
 
+    @unittest.skipUnless(lead.HAS_FORMATTER and shutil.which("node"), "needs handoff formatter and Node")
+    def test_changed_admission(self):
+        self.switched_writer(reject=True,interruption="admission")
+
+    @unittest.skipUnless(lead.HAS_FORMATTER and shutil.which("node"), "needs handoff formatter and Node")
+    def test_changed_renewal(self):
+        self.switched_writer(reject=True,interruption="changed")
+
+    def test_changed_earlier(self):
+        ctx=dict(slot="slot",agent_id="subject",role="SWE")
+        with patch.object(d,"_ledger_read",return_value=({"g":{"recovery":{"changed":True}}},set())), patch.object(d,"_matching_workers",return_value={}):
+            with self.assertRaisesRegex(d.DispatchError,"Provider switch changed during correction"):
+                d._reconcile_orders("proj",dict(task="T-1"),ctx,"owner","new",False,expected_chain=[["g","e"*64]])
+
     def switched_writer(self, *, reject, explicit=False, interruption=None):
         policy = POLICY.replace(
             f"{BINDING_SWE}: build", f"{BINDING_SWE}: chain-opencode"
@@ -3066,6 +3207,19 @@ class SupervisedCorrectionTests(unittest.TestCase):
             with self.assertRaises(d.DispatchError):
                 d._admitted_route(saved, dict(next_intent, provider="opencode"))
             self.assertEqual(len(self.world.requests()), before)
+            real_chain = d._switch_chain
+            calls = []
+            def altered(*args):
+                chain, retired = real_chain(*args)
+                calls.append(deepcopy(chain))
+                return [[chain[-1][0], "d"*64]], retired
+            if interruption == "admission":
+                with patch.object(d, "_switch_chain", side_effect=altered):
+                    with self.assertRaisesRegex(d.DispatchError, "Provider switch policy or admission changed"):
+                        self.deliver(assignment, placement)
+                self.assertTrue(calls)
+                self.assertEqual(len(self.world.requests()), before)
+                return
             self.assertEqual(self.deliver(assignment, placement)["status"], "accepted")
             self.assertEqual(len(self.world.requests()), before + 2)
             self.assertEqual(set(self.world.agents), {worker})
@@ -3077,9 +3231,16 @@ class SupervisedCorrectionTests(unittest.TestCase):
                     self.world.usage_limit(worker)
                 else:
                     self.world.fail_turn(worker, "[System Error] Connection reset by peer\n\ncode: unknown")
-                with patch.dict(os.environ, {}, clear=False):
+                with patch.dict(os.environ, {}, clear=False), patch.object(
+                    d, "_switch_chain", side_effect=altered if interruption == "changed" else real_chain
+                ):
                     os.environ.pop("PASEO_AGENT_ID", None)
                     d.supervision.sweep(self.root, lambda *_: None, lambda *_: GRANT, watch_grant=lambda *_: GRANT)
+                if interruption == "changed":
+                    self.assertTrue(calls)
+                    self.assertEqual(len(self.world.requests()), before, "Changed renewal history must stop before sending")
+                    self.assertEqual(self.state("next-round")["recovery"]["attempts"], [])
+                    return
                 self.assertEqual(len(self.world.switch_calls), 1)
                 self.assertEqual(set(self.world.agents), {worker})
                 self.assertEqual(self.world.agents[worker]["provider"], target["provider"])

@@ -282,38 +282,52 @@ No assignment, result, ownership, permission, deadline or budget changes.
 If evidence is unavailable, keep the hold. Do not construct a replacement
 brief, pin or result to fill a gap.
 
-#### One unclassified writer and a separate ticket
+#### Proving the scope of a manual order
 
-A ledger owner with the original evidence for an untitled DEV or SWE
-order can establish that it is unrelated to **one** ticket. This applies
-only to a manual order with no dispatch row or typed title. A missing
-verdict or a new label cannot establish separation.
+The role must match the configured delivery binding. This applies to a
+preview, an issued order and the recovery of an old work digest. Readers
+may use a short title. A writer title on a reader order is a conflict.
+Keep missing or contradictory evidence with the original owner. Never
+change a title or reconstruct a prompt to make an order eligible.
 
-1. Retain the original owner's decision and the evidence identifying both
-   pieces of work privately. From the live audit parent, submit the same
-   six fields with `kind` set to `propose-separation-v1`. Add `separate_from`
-   (the other ticket), `owner` (the parent's native ID) and `basis_sha256`
-   (the digest of the retained decision and evidence). Use the same private
-   result command. The returned `review_response` is a challenge only.
-2. Use the project's approved independent AUD route with supervision,
-   the required risk, permission, watcher, instruction bundle and contributor
-   vendor exclusions. Use operation `evidence-audit`. The first line is
-   `AUD • <ticket> • Review legacy separation` with the other ticket inserted.
-   The second is the exact challenge. Provide the evidence location and
-   require the auditor to verify the original decision, digest, unrelated
-   work and independence. Return only the challenge on approval. Keep any
-   required bundle directive last. Missing or uncertain evidence stays held.
+An untitled or short-titled manual DEV or SWE order with no ticket in its
+title and no dispatch record may need independent review. Choose one of
+two kinds of proof. With proof of the original ticket, the order continues
+to protect that ticket. With proof that the order is unrelated to only one
+ticket, it still protects every other ticket. Neither decision proves that
+a particular assignment can be transferred or that a result can be ignored.
+
+1. Retain the original owner's evidence privately. From the live audit
+   parent, supply the six original fields above. For the original ticket use
+   `propose-origin-v1` and add `original_ticket`. For a single unrelated
+   ticket use `propose-separation-v1` and add `separate_from`. Include
+   `owner` (the parent's native ID) and `basis_sha256` (the SHA-256 of the
+   exact UTF-8 evidence line excluding its prefix and newline). Use a
+   redacted single line that identifies the evidence the auditor can check.
+   Use the same private result command. Keep the returned `review_response`
+   and `exclude_vendor`. The original policy must prove a unique vendor.
+2. Use supervised independent AUD with the required risk, watcher,
+   permission, bundle and vendor exclusions. Exclude the returned vendor.
+   Use operation `evidence-audit`. Start with
+   `AUD • <ticket> • Review legacy separation` for the specified ticket,
+   then the exact challenge on line two. On line three put
+   `Contributor vendor: <vendor>` and on line four `Evidence: <evidence>`.
+   Follow with instructions to verify ownership, scope, evidence and
+   independence and return only the challenge on approval. Keep any
+   required bundle directive last. Keep the live listener open.
 3. Require the observed terminal reply and a separately verified result.
-   The executor is the native auditor ID. The independent result evidence
-   object has exactly two fields, `separation_review` (SHA-256 of the returned
-   challenge) and `return_readback_sha256` from the observed reply proof.
-   A parent notification alone is insufficient.
-4. From that same live parent repeat step 1 with `kind` set to
-   `separate-work-v1` and add `review_assignment_id` for this audit. Repeat
-   only the identical request after an uncertain write. A successful first
-   write reports `separated=true`. An exact replay reports false. The original
-   order remains visible in the inventory. A changed original result or an
-   adverse reassessment of the audit restores the hold.
+   A parent notification cannot establish this. The verifier must be
+   independent of both the native auditor and the proposing parent.
+   The executor is the native auditor ID. Supply exactly `separation_review`
+   (SHA-256 of the challenge) and `return_readback_sha256` from the observed
+   reply proof as the result evidence.
+4. From the same parent repeat step 1 using `confirm-origin-v1` or
+   `separate-work-v1` respectively, adding `review_assignment_id` for this
+   audit. The first write reports `classified=true` or `separated=true`.
+   An exact replay reports false. After an uncertain write reconcile the
+   same request. Preserve the inventory and the original order. A changed
+   outcome or adverse reassessment requires a fresh review. Prior receipts
+   lacking vendor and evidence checks cannot establish scope.
 
 This decision cannot authorize dispatch, transfer ownership, close a failure
 or extend a deadline. An issued manual order without delivery proof still

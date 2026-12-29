@@ -31,7 +31,9 @@ def local(monkeypatch, request):
         client.reject = False
         config = projects.configure(client.root / "config", "TEST")
         (config / "orchestration/tooling.yml").write_bytes(
-            (client.root / "orchestration/tooling.yml").read_bytes()
+            (client.root / "orchestration/tooling.yml").read_bytes().replace(
+                b"team/example/make: DEV", b"team/example/make: DEV, review: QA"
+            )
         )
         if hasattr(request, "param"):
             client.project_name = request.param
@@ -904,6 +906,8 @@ def test_orphaned_guarded_acceptance_requires_a_unique_proven_reply_and_no_live_
     ):
         cli.run(args)
     assert dispatch._read_state(*local.lease) == before
+    with guidance._history(local.lease[0]) as db:
+        db.execute("INSERT INTO pins VALUES ('earlier','old','another','',0,'x','guided','y')")
     result = cli.run(args)
     assert result == dict(
         status="accepted", message_id=local.reserved_id, snapshot=local.root.name

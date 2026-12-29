@@ -1441,11 +1441,12 @@ def _pinned_order(db, text, assignment=None, *, separate_from=None):
     require(isinstance(prior_scope, str) and _CORRECTION_DIGEST.fullmatch(prior_scope)
             and guidance._hash([prior_scope, goal]) == identity, "Unproven earlier scope.")
     outcome, evidence = _effective_result(outcome, evidence, original, revised)
-    if outcome not in ("verified", "failed"):
-        # Only a typed, digest-bound order can establish separate work.
+    separate = bool(separate_from and guidance.separated(db, identity, _sha(text), separate_from))
+    if not separate and outcome not in ("verified", "failed"):
+        # Otherwise require a typed, digest-bound order.
         require(separate_from is not None and _separate_order(db, identity, text, separate_from),
                 "Native history contains an earlier unsettled order.")
-    return identity, goal, evidence, outcome
+    return identity, goal, evidence, outcome, separate
 
 
 def _separate_order(db, identity, text, task):
@@ -1598,9 +1599,9 @@ def _native_predecessor(
                 else:
                     prior = _prior_native_order(project, text, place["task"])
                     if prior:
-                        identity, goal, evidence, outcome = prior
+                        identity, goal, evidence, outcome, separate = prior
                         prior_active = True
-                        related = _same_work(text, fields["role"], place["task"], outcome)
+                        related = not separate and _same_work(text, fields["role"], place["task"], outcome)
                         if not related:
                             before_prompt.append(_sha(text))
                             continue
@@ -2037,8 +2038,14 @@ def _recovery_inputs(row):
     return inputs
 
 
+def _pending_digest(db, pending):
+    """Bind the original decision to the still-open assignments and effective results."""
+    return guidance._hash([[identity, guidance._settlement(db, identity)] for identity in sorted(pending)])
+
+
 def _reconcile_orders(project, place, validated, owner, current, reserved, *,
-                      final=False, expected_hints=None, expected_handoff=None, expected_chain=()):
+                      final=False, expected_hints=None, expected_handoff=None, expected_chain=(),
+                      capture=None):
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
@@ -2079,6 +2086,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         require(not ((closed ^ completed) & relevant_ids), "Changed closure history proof.")
         unresolved = _unresolved_work(db, role, task, current, closed, slot=slot, intent_id=validated["id"],
                                       retained=validated.get("retained_work"))
+        # Include older orders discharged by native proof during this read.
+        # A recovery has no authority to inspect a different workspace.
+        if capture is not None:
+            capture["pending_digest"] = _pending_digest(db, unresolved)
         relevant = set()
         hints = []
         latest = None
@@ -2138,7 +2149,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     hints.append([agent, active, message, _sha(text)])
                     continue
                 require(not recoveries, "Missing recovery history proof.")
-                identity, goal, evidence, outcome = order
+                identity, goal, evidence, outcome, separate = order
                 row = orders.get(goal)
                 active = None
                 if row:
@@ -2149,7 +2160,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                             "Timeline does not match the accepted dispatch.")
                     seen.append(goal)
                     recoveries = _recovery_inputs(row)
-                related = identity not in closed and _same_work(text, role, task, outcome)
+                related = not separate and identity not in closed and _same_work(text, role, task, outcome)
                 if pending_owner:
                     require(not related and sender == pending_owner, "Unconfirmed readiness history proof.")
                     pending_owner = None
@@ -2384,9 +2395,11 @@ def _explicit_predecessor(
             reserved_ids=reserved_ids,
         )
         proof["dispatch_hints"] = _reconcile_orders(
-            project, place, validated, owner, fields["goal_id"], reserved_ids or set())
+            project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof)
         return proof, seat
-    hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set())
+    admission = {}
+    hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set(),
+                              capture=admission)
     proof, seat = _dispatch_predecessor(
         project,
         place,
@@ -2408,6 +2421,7 @@ def _explicit_predecessor(
     if chain:
         proof["switch_chain"] = chain
         proof["retired"] = retired
+    proof.update(admission)
     proof["dispatch_hints"] = hints
     return proof, seat
 
@@ -4717,7 +4731,20 @@ def _correction_receipt(receipt: dict) -> dict:
 
 def _check_pending(db, goal, slot, state):
     _check_reservation(db, goal, slot, state)
-    _writer_admission(db, goal, state)
+    proof = state.get("correction_proof")
+    if not proof:
+        _writer_admission(db, goal, state)
+        return
+    # Recheck the same admission under the reservation lock, including
+    # before transport recovery and provider changes. Only our own exact
+    # reservation may be absent from the pre-placement snapshot.
+    attempt = state["attempts"][-1]
+    role, task = attempt["work_key"]
+    pending = _unresolved_work(db, role, task, None, _closed_orders(db),
+                               retained=state.get("retained_work"))
+    pending.discard(attempt["assignment_id"])
+    require(_pending_digest(db, pending) == proof.get("pending_digest"),
+            "Writer history changed. Reconcile before continuing.")
 
 
 def _check_reservation(db, goal, slot, state):
@@ -5242,15 +5269,25 @@ def _dispatch(
     ):
         lines = fields["brief"].splitlines()
         require(
-            len(lines) >= 3 and re.fullmatch(r"SEPARATE-WORK-V1 [0-9a-f]{64}", lines[1])
+            len(lines) >= 5 and re.fullmatch(r"(?:SEPARATE-WORK|CONFIRM-ORIGIN)-V1 [0-9a-f]{64}", lines[1])
+            and lines[2].startswith("Contributor vendor: ") and lines[3].startswith("Evidence: ")
+            and lines[3].removeprefix("Evidence: ").strip()
             and fields["operation"] == "evidence-audit" and not state.get("review_required")
             and (observe or (supervise and _writer_watch(watch, owner) and direct._names(excluded))),
             "Require a supervised independent separation audit.",
         )
+        vendor = lines[2].removeprefix("Contributor vendor: ")
+        basis = _sha(lines[3].removeprefix("Evidence: "))
+        require(vendor in excluded and vendor in {
+            direct._mapping(model).get("vendor") for model in direct._mapping(definition["models"]).values()
+        }, "Exclude the original contributor vendor from this audit.")
         if not state["revision"]:
+            state["audit_basis"] = basis
+            state["audit_exclusion"] = vendor
             state["separation_review"] = _sha(lines[1])
             state["audit_owner"] = guidance._hash(owner.casefold())
-        require(state["separation_review"] == _sha(lines[1]), "Audit decision changed.")
+        require(state["separation_review"] == _sha(lines[1]) and state["audit_basis"] == basis
+                and state["audit_exclusion"] == vendor, "Audit decision changed.")
         scope_fields.append(["kontor/separation-review@1", state["separation_review"], state["audit_owner"]])
     # Only prospective watches may recognize repaired final turns. A
     # rollback cannot silently reinterpret their observation contract.
