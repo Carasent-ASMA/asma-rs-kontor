@@ -23,6 +23,7 @@ sys.path.insert(
 )
 from kontor_fleet import dispatch as d  # noqa: E402
 
+REAL_PREPARE = d.guidance.prepare
 BINDING = "team/example/make"
 TITLE = "DEV • TEST-1 • Write checks"
 GOAL = "test-1"
@@ -107,6 +108,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(binding, BINDING)
         return dict(
             provider="other" if unavailable_accounts else "local",
+            binding_key=binding,
             account="two" if unavailable_accounts else "one",
             model="a/b",
             effort="high",
@@ -115,7 +117,7 @@ class Dispatch(unittest.TestCase):
             receipt={"body": {"selected": {"vendor": "allowed"}, "selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
 
-    def guide(self, path, route, assignment):
+    def guide(self, path, route, assignment, *, reserve=None):
         return dict(
             goal_id=GOAL,
             assignment_id=d._sha(route["account"]),
@@ -479,6 +481,73 @@ class Dispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.deliver()
         self.assertFalse(self.agents)
+
+    def real_pins(self):
+        def prepare(path, route, assignment, **kwargs):
+            body = self.guide(path, route, assignment)
+            with patch.object(d.guidance, "_evaluate", return_value=dict(body, profile=DIGEST)):
+                return REAL_PREPARE(path, dict(route, binding_key=BINDING), assignment, **kwargs)
+
+        self.enterContext(patch.object(d.guidance, "prepare", prepare))
+
+    def test_closed_writer_without_a_verified_predecessor_stays_held(self):
+        seat = dict(id="writer", workspaceId="w", labels=dict(role="SWE"), status="closed")
+        with patch.object(d, "_rows", return_value=[seat]):
+            with self.assertRaisesRegex(ValueError, "explicit correction"):
+                d._vacant(dict(workspace_id="w"), "SWE", set())
+
+    def test_connection_restart_with_pinned_guidance(self):
+        self.reject = False
+        self.real_pins()
+        original = self.paseo
+
+        def interrupt(*args):
+            response = original(*args)
+            if args[0] == "run" and len(self.agents) == 1:
+                agent = self.agents[0]
+                agent["info"]["Status"] = agent["seat"]["status"] = "error"
+                agent["rows"][-1]["text"] = "[System Error] Connection reset by peer"
+            return response
+
+        with patch.object(d, "_paseo", side_effect=interrupt), patch.object(d.continuation, "QUIET", 0):
+            self.assertEqual(self.deliver()["status"], "accepted")
+            self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends.count(PROMPT), 1)
+
+    def test_all_attempts_sharing_a_pin_must_prove_refusal(self):
+        attempts = [dict(assignment_id="pin", prompt_hash="hash", refusal_id=str(i),
+                         agent_id=str(i)) for i in range(2)]
+        state = dict(phase="accepted", attempts=attempts + [dict(assignment_id="accepted")])
+        self.assertTrue(d._unused_refusal(state, "pin", "hash"))
+        for change in (dict(accepted_id="sent"), dict(refusal_id=""), dict(prompt_hash="other")):
+            with self.subTest(change=change):
+                state["attempts"][0] = dict(attempts[0], **change)
+                self.assertFalse(d._unused_refusal(state, "pin", "hash"))
+
+    def test_fallback_refusal_does_not_leave_an_unresolved_order(self):
+        self.real_pins()
+        receipt = self.deliver()
+        first, last = receipt["attempts"]
+        self.assertTrue(first["refusal_id"])
+        project = d.guidance._config(self.root)[0]
+        with d.guidance._history(project) as db:
+            self.assertEqual(d._unresolved_work(db, "DEV", "TEST-1", "future", set()),
+                             {last["assignment_id"]})
+            goal, body = db.execute("SELECT goal,body FROM dispatch").fetchone()
+            row = json.loads(body)
+            del row["attempts"][0]["refusal_id"]
+            db.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(row), goal))
+            self.assertIn(first["assignment_id"], d._unresolved_work(db, "DEV", "TEST-1", "future", set()))
+
+    def test_refused_reservation_does_not_publish_pin(self):
+        self.real_pins()
+        with patch.object(d, "_save", side_effect=ValueError("reservation refused")):
+            with self.assertRaisesRegex(ValueError, "reservation refused"):
+                self.deliver()
+        with d.guidance._history(d.guidance._config(self.root)[0]) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 0)
+        self.assertFalse(self.sends)
 
     def test_fallback_lost_ack_and_verified_replay(self):
         for loss in ["send", "place", None]:

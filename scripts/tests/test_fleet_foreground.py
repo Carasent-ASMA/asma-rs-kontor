@@ -31,7 +31,9 @@ def local(monkeypatch, request):
         client.reject = False
         config = projects.configure(client.root / "config", "TEST")
         (config / "orchestration/tooling.yml").write_bytes(
-            (client.root / "orchestration/tooling.yml").read_bytes()
+            (client.root / "orchestration/tooling.yml").read_bytes().replace(
+                b"team/example/make: DEV", b"team/example/make: DEV, review: QA"
+            )
         )
         if hasattr(request, "param"):
             client.project_name = request.param
@@ -88,6 +90,34 @@ def interrupt(client, request):
         client.start()
 
 
+@pytest.mark.parametrize("label", ["Unlabelled review", "QA • TEST-9 • Separate review"])
+def test_record_admission_after_concurrent_review(local, label):
+    delivery.Dispatch.real_pins(local)
+    original = dispatch._send
+
+    def after(*args, **kwargs):
+        result = original(*args, **kwargs)
+        path = local.cwd / "reader.json"
+        path.write_text(json.dumps(dict(goal_id="review", role="QA", operation="verification",
+                                        risk="routine", brief=label)))
+        body = dict(profile=delivery.DIGEST, level="guided", prompt=label, prompt_hash=dispatch._sha(label))
+        route = dict(policy_hash=delivery.DIGEST, model="qa", provider="reviewer", binding_key="review", effort="high")
+        with patch.object(guidance, "_evaluate", return_value=body):
+            pin = delivery.REAL_PREPARE(local.root, route, path)
+        # Exercise an old writer of the ledger as well as the current one.
+        if label.startswith("Unlabelled"):
+            with guidance._history(local.lease[0]) as db:
+                db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+        return result
+
+    with owner(local) as request, patch.object(dispatch, "_send", side_effect=after):
+        initial(*request)
+        state = dispatch._read_state(*local.lease, observe=True)
+        assert local.sends == [delivery.PROMPT]
+        assert state["phase"] == "accepted"
+        assert state["attempts"][-1]["accepted_id"]
+
+
 def settle_assignment(local):
     with guidance._history(local.lease[0], wait=False) as db:
         db.execute(
@@ -97,7 +127,7 @@ def settle_assignment(local):
 
 
 @pytest.mark.parametrize("resumed", [False, True], ids=["original", "resume"])
-@pytest.mark.parametrize("event", ["completed", "lost", "stop", "settled"])
+@pytest.mark.parametrize("event", ["completed", "lost", "stop", "settled", "new_unknown"])
 def test_guarded_turn_keeps_one_listener_through_owner_checks(local, resumed, event):
     # The SDK transport is simulated. Keep the real wait, lease and reservation checks.
     wait = dispatch.reply.wait
@@ -105,6 +135,10 @@ def test_guarded_turn_keeps_one_listener_through_owner_checks(local, resumed, ev
 
     def listen(attempt, operation, recheck):
         assert operation["input"] == (local.reserved_id if resumed else "task")
+        if event == "new_unknown":
+            # New history holds another order, never observation of an existing effect.
+            with guidance._history(local.lease[0]) as db:
+                db.execute("INSERT INTO pins VALUES ('earlier','old','another','',0,'x','guided','y')")
         assert recheck() == "running"
         if event == "lost":
             return None
@@ -760,6 +794,8 @@ def test_caller_keeps_native_listener_across_dispatcher_exit(local, mode):
             status = recheck()
             if mode == "crash":
                 assert status == "running"
+                with guidance._history(local.lease[0]) as db:
+                    db.execute("INSERT INTO pins VALUES ('earlier','old','another','',0,'x','guided','y')")
                 local.a["info"]["Status"] = local.a["seat"]["status"] = "idle"
                 local.a["rows"].append(dict(type="assistant_message", text="Done.", messageId="reply"))
                 assert recheck() == "idle"
@@ -870,6 +906,8 @@ def test_orphaned_guarded_acceptance_requires_a_unique_proven_reply_and_no_live_
     ):
         cli.run(args)
     assert dispatch._read_state(*local.lease) == before
+    with guidance._history(local.lease[0]) as db:
+        db.execute("INSERT INTO pins VALUES ('earlier','old','another','',0,'x','guided','y')")
     result = cli.run(args)
     assert result == dict(
         status="accepted", message_id=local.reserved_id, snapshot=local.root.name

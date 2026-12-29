@@ -85,7 +85,9 @@ def _commands() -> argparse.ArgumentParser:
         p.add_argument("--host-file", type=Path)
         p.add_argument("--unavailable-account", action="append", default=[])
         p.add_argument("--excluded-vendor", action="append", default=[])
-    route.add_argument("--assignment", type=Path, help="Prepare guidance for this assignment.")
+    route.add_argument("--assignment", type=Path, help="Preview the route for a writer assignment.")
+    route.add_argument("--issue-guidance", action="store_true",
+                       help="Pin a manual assignment after placement verification.")
     run.add_argument("--assignment", type=Path, required=True)
     run.add_argument("--placement", type=Path, required=True)
     run.add_argument("--observe", action="store_true")
@@ -472,8 +474,12 @@ def run(args: argparse.Namespace):
             raise ValueError("selected policy changed before handoff")
         proposal = dict(selection)
         proposal.update(route)
+        if args.issue_guidance and args.assignment is None:
+            raise ValueError("--issue-guidance requires --assignment")
         if args.assignment is not None:
-            proposal["guidance"] = guidance.prepare(pin, route, args.assignment)
+            proposal["guidance"] = dispatch.direct_guidance(
+                pin, route, args.assignment, issue=args.issue_guidance
+            )
             _check_handoff(target, own, pin, host, route)
         return proposal
 

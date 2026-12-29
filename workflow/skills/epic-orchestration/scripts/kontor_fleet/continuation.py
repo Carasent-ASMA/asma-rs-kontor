@@ -230,9 +230,27 @@ def snapshot(
 ) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
-    bundle_pin = verified_qa.require_pin(place) if verified_qa.bundle_role(place) else None
+    bundle_role = verified_qa.bundle_role(place)
+    bundle_pin = verified_qa.require_pin(place) if bundle_role else None
+    swe_identity = None
     if bundle_pin:
-        verified_qa.checkout(root, place["commit"], timeout=timeout)
+        if bundle_role == "SWE":
+            metadata = verified_qa.swe_metadata(
+                Path(place["swe_bundle"]), root, place["commit"], bundle_pin, resume=allow_descendant
+            )
+            baseline = metadata.get("Instruction-Baseline-Commit") or place["commit"]
+            identity = verified_qa.writer_checkout(
+                root,
+                place["commit"],
+                timeout=timeout,
+                allow_work_changes=allow_descendant,
+                baseline=baseline,
+            )
+            swe_identity = {
+                key: identity[key] for key in ("branch", "ref", "root", "git_dir")
+            }
+        else:
+            verified_qa.checkout(root, place["commit"], timeout=timeout)
     if any(
         os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
     ):
@@ -263,7 +281,7 @@ def snapshot(
         raise ValueError("Checkout or branch changed.")
     head = git("rev-parse", "HEAD").strip().decode()
     if head != place["commit"]:
-        if bundle_pin or not allow_descendant:
+        if (bundle_pin and bundle_role != "SWE") or not allow_descendant:
             raise ValueError("Checkout or branch changed.")
         try:
             ancestor = git("merge-base", place["commit"], head).strip().decode()
@@ -291,9 +309,11 @@ def snapshot(
         data = work_changes(place, data)
         anchor = guidance._hash([anchor, place["instruction_digest"]])
     if bundle_pin:
-        if data:
+        if data and not (bundle_role == "SWE" and allow_descendant):
             raise ValueError("Checkout is not clean.")
         anchor = guidance._hash([anchor, bundle_pin])
+        if swe_identity is not None:
+            anchor = guidance._hash([anchor, swe_identity])
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -560,6 +580,27 @@ try {
     checkParent(page.agent);
     if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
     let raw=page.entries;
+    // A turn can displace its own probe from the last page. Follow only
+    // contiguous earlier pages on this exact snapshot, stopping at the
+    // reservation. Keep page.source as the native provider-switch tail.
+    const probeCall="paseo-agent-message:"+parent.probe;
+    let part=page;
+    while (part.hasOlder===true && !part.entries.some(e=>e.item.callId===probeCall)) {
+      const cursor=part.startCursor;
+      if (raw.length>=64000 || page.direction!=="tail" || page.agentId!==id ||
+          !cursor || cursor.epoch!==page.epoch || !Number.isSafeInteger(cursor.seq) ||
+          cursor.seq!==part.entries[0]?.seqStart || cursor.seq<=page.window?.minSeq) throw Error();
+      part=await client.fetchAgentTimeline(id,{...args[1],direction:"before",cursor});
+      if (part.agentId!==id || part.direction!=="before" || part.projection!=="projected" ||
+          part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
+          [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
+          part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
+          pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
+          part.entries.at(-1)?.seqEnd!==cursor.seq-1 || part.entries[0]?.seqStart>=cursor.seq ||
+          part.hasOlder!==(part.entries[0].seqStart>page.window.minSeq) ||
+          part.entries.some(e=>e.item.type==="parent_input")) throw Error();
+      raw=part.entries.concat(raw);
+    }
     const seen=new Map(), kept=[];
     const isErrorItem=i=>i.type==="assistant_message" && typeof i.text==="string" &&
       i.text.startsWith("[System Error] ");
@@ -1991,6 +2032,17 @@ def own_input(row: dict) -> bool:
     return row.get("type") == "user_message" and row.get("text") == resume_prompt()
 
 
+def session_cwd(place: dict) -> str:
+    """Native evidence binds the session folder, while snapshots bind the writer."""
+    correction = json.loads(place["correction"]) if place.get("correction") else {}
+    placement = correction.get("module_placement")
+    if placement is None:
+        return place.get("session_cwd", place["cwd"])
+    if placement["module"] != place["cwd"] or verified_qa.bundle_role(place) != "SWE":
+        raise ValueError("Invalid module placement.")
+    return placement["catalog"]
+
+
 def session(
     place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None, own=()
 ) -> tuple[str, int]:
@@ -2013,7 +2065,8 @@ def session(
         or evidence.get("started") is not True
         or type(evidence.get("seq")) is not int
         or evidence.get("error") != expected_error
-        or any(evidence.get(k) != place[k] for k in ("workspace_id", "cwd"))
+        or evidence.get("workspace_id") != place["workspace_id"]
+        or evidence.get("cwd") != place.get("session_cwd", place["cwd"])
         or any(evidence.get(k) != attempt[k] for k in ("provider", "model", "mode", "effort"))
     ):
         raise ValueError("Native turn evidence changed.")

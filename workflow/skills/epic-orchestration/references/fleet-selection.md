@@ -72,7 +72,24 @@ or uncertain work as consequential.
 }
 ```
 
-After placement readback, send `guidance.prompt` intact as the task
+By default, previewing a SWE or DEV assignment returns
+`dispatch_required: true` without a prompt or assignment ID. Fleet dispatch
+reserves the prompt and the job together. Use the same goal as the preview.
+An approved correction needs its own new goal and the original failure chain.
+For a separately authorized manual handoff after placement verification, use
+`kontor fleet resolve --issue-guidance` with the binding, host and assignment.
+This issues a real pin unless prior work requires supervised reconciliation.
+Reconcile uncertain delivery with the original owner. Never mark a draft
+verified to remove a hold.
+New SWE and DEV orders require the matching role and ticket on the first line.
+Projects without `direct_delivery` can preview a route for their existing
+placement procedure. The preview creates no assignment and returns no prompt.
+An explicit manual issue still pins the prompt without granting delivery
+authority or certifying an unbound role. A malformed delivery configuration
+or a conflicting role stops both operations.
+
+For a manual handoff with a prompt, after placement readback, send
+`guidance.prompt` intact as the task
 message. Keep the mandatory system instructions, role card, scope,
 independent review and runtime controls in force. Pin the assignment ID,
 profile, level and prompt digest in the existing handoff. Preserve active
@@ -137,22 +154,331 @@ reconciliation. Never create a replacement to evade that check. Existing
 assignments without a recorded seat scope and separately bound formal
 reviews retain their original procedures.
 
+A split SWE session uses the exact catalog worktree proved by its current
+instruction bundle and native workspace. The checkout and revision checks
+still refer to the module. A successful shell rerun must match the failed
+command in the same directory, even when both roots are trusted.
+
+For consequential or verified SWE work, admission is fail-closed. The
+dispatcher requires positive supervised authorization: a live parent, a
+matching watcher grant on the selected binding, current eligibility and
+policy/permission checks, and a valid deadline and budget before launch,
+readiness, send or recovery. A label, an existing seat, a prior watch or an
+ordinary placement alone grants no consequential authority; there is no
+unsupervised fallback. `--observe` remains a read-only path: it checks the
+existing reservation without starting, sending, resuming or changing it.
+
 Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
-job is open. A new goal does not reset a rejection counter. A closed worker
-that cannot take the correction (another lead, another route or no usable
-job record) does not block a new goal: a fresh worker starts.
+job is open. A new goal does not reset a rejection counter. Both DEV and SWE
+require an explicit correction object after failure. Ordinary follow-up
+requires independently verified completion and the same owner.
+A failed, inconclusive or unresolved writer cannot be replaced by archiving
+the seat, changing the route or changing the role. Reuse an idle or closed
+SWE for separate work only after verified completion. Reassessments count
+before reservation and again before delivery.
 
-After a stop before the order is sent, run the same command again. The
-correction starts over with a new readiness message, so the worker may
-answer READY twice. A worker that is still working or has background work
-is never archived: wait until it finishes and run the command again. When
-a message says to archive this worker, archive it and run the same command
-again to start a fresh worker. If the worker was deleted, record the job as
-failed and dispatch a new goal instead. If the worker's newest job was never
-sent, run that job's command again or record it as failed; that recorded
-failure does not block a later correction.
+An explicit correction is opt-in with a `correction` object in the placement
+file (the alias `correction_intent` is canonicalized to `correction`; a JSON
+string or absolute JSON-file path for that field is also accepted). It binds
+the exact failed assignment and goal, evidence hash, rejected commit,
+findings, prior parent owner, slot, risk, original expiry, remaining budget,
+`rejection_history`, original engineer `agent_id`, role, operation, original
+route (`account`, `provider`, `model`, `effort`, `mode`), `binding_key`,
+`policy_hash`, `original_commit`, `round`, and optional SWE guidance digests
+and reserved `message_id`. Each authorized correction starts a new goal
+with a new intent ID and round; an intent ID belongs to one goal. Retrying the
+same correction reuses that goal, intent ID and reserved readiness/order
+message IDs. Reconcile the existing reservation and timeline before repeating;
+a changed intent, placement, route or message ID is refused without an effect.
+
+A second rejection parks the assignment. The result identifies the episode
+by its original assignment, records the failed goals and evidence digests,
+and reports `escalated=true` once. Replays return the same episode. Keep
+one decision brief with the owner. Do not post running review updates.
+A changed goal, worker, role or provider cannot reset the counter. The live
+placement owner may authorize at most two further executions under P12
+when new evidence supports a safe correction. After the fourth rejection
+keep the episode parked for human disposition.
+
+For a bounded follow-up or an authorized transfer, the original live
+parent includes `recovery_authorization` inside the correction. Set
+`owner` to the original parent ID, `goal` to the new goal, `evidence`
+to the exact failure receipt digest, `reason` to the evidence-backed
+decision, and `worker` to the original worker ID. For transfer only,
+use the designated replacement ID for `worker` and keep `agent_id`
+on the rejected engineer. The owner can instead specify `"worker": "auto"`
+for a single goal. Fleet tries the original engineer first, then a single
+eligible idle builder, then a new session under the same reservation only
+when the original has positively retired and no eligible session is live.
+Omit `message_id` for a fresh launch. Retry the same goal after interruption.
+Busy or ambiguous sessions hold the reservation. For transfer Fleet verifies that the original worker is
+closed and either archived or unavailable and that the replacement is
+an empty eligible session of the same parent in the same workspace on
+the approved route. A missing timeline, pending permission or expired
+deadline holds the order. Use the assigned worker ID and an independent
+native verifier ID for initial consequential settlement, correction and
+reassessment. A new bundle must retain the originally approved catalog
+commit and instruction digests. Keep the decision with the placement.
+
+A ledger upgrade freezes the identities of pre-index guidance pins. Those
+advisory records keep their own unresolved status. They hold related work
+when a goal, exact brief, checkout reservation, local native order, review
+or rejection chain connects it. An unresolved adverse result in the same
+guidance scope requires positive proof of separation. Fleet checks pinned
+orders in the authorized workspace even for archived builders. A ticket in a historical goal can add a hold
+but cannot prove clearance. Unlinked pre-index records have no authority
+over another assignment. Newly missing indexes require reconciliation.
+
+If the worker session lives in a separate catalog worktree, include the same
+`module_placement` object in the failed review evidence and correction intent.
+Its `catalog` and `catalog_commit` must match the verified workspace and
+`module` must equal the pinned checkout. Verify both worktrees, the original
+worker and the native workspace before sending. The writer snapshot always
+uses the module. A missing or changed binding stops the correction.
+
+Include the absolute `evidence_path` of the independent failure receipt.
+The dispatcher checks its digest against the failed result, its executor
+against the original worker, and `evidence.revision` against the rejected
+commit. Every rejection-history entry must match its recorded failure.
+The dispatcher consumes each failure once. A retry uses the same goal and
+fixed deadline. A native assignment without a reservation must already
+have separate `Baseline: <commit>` and `Expires: <UTC deadline>` lines in
+the pinned original order. For earlier placements missing the exact baseline
+or deadline, retain the worker, original order, ledger and failed result.
+Hand the evidence to the original placement owner to reconcile against the
+immutable record. Keep the correction on hold if either limit cannot be
+verified. Never infer those limits from the current checkout or extend them.
+Fleet checks the original task, worker, pinned orders and effective results.
+A different risk, route or policy cannot erase a rejection. A later adverse
+review supersedes a verified result, including for the current job. Keep an
+unknown relationship or unsettled result on hold. A verified correction
+closes only the failures linked to it by the accepted dispatch record.
+A direct success on the same commit cannot close an earlier failure.
+Before readiness and again before sending work, Fleet compares the
+reservations in the checkout slot with the workers’ complete timelines.
+It checks the latest order for the task and role across worker changes,
+including direct orders and later adverse reviews. A different ticket
+identified by a pinned order is separate. Fleet records a digest of the
+original ticket and role family beside the prompt hash, without storing
+the brief. It reconciles adverse results and reassessments even if the
+original worker moved or its labels changed. It never follows a moved
+worker into another workspace. A missing legacy digest requires a matching
+order in authorized history or the original immutable evidence. An absent
+verdict is not proof of non-delivery. Uncertain orders remain held. Only
+a proven unused reservation can be excluded on that basis.
+
+Before installing over an existing project, inventory its unresolved orders and
+rehearse the recovery procedure below against an isolated copy of the ledger.
+Keep the original ledger and private evidence intact. Reconcile each assignment
+ID separately, even when two orders have the same goal. Prefer `recover-work-v1`
+with the original scope. Repeat the inventory and test both a related and an
+unrelated order in isolation. Report outstanding holds and obtain the required
+migration and target approvals before any live change.
+
+Automatic matching is a convenience when the fleet file is byte-identical,
+the same route is available and the original settings remain effective.
+Even a comment edit can change the fleet digest. For automatic matching,
+keep the original assignment as `<goal-id>.assignment.json`
+beside the invoked assignment. Use regular files owned by the caller. Fleet
+checks the original brief, project, settings, role, route, assignment ID
+and full replayed prompt against the ledger. A matching ticket preserves
+the earlier work even after a move or archive. A different proven ticket
+can proceed. This check neither writes a new order nor changes old records.
+A missing file, changed scope or untyped writer brief requires the original
+owner to supply retained evidence. Never guess a ticket from a filename,
+current label or workspace. No other worker timeline is opened for replay.
+For a goal containing a colon or slash, files kept elsewhere, competing orders
+under one goal or a changed route, use the original scope procedure below.
+
+Dispatch publishes a new assignment pin and its reservation in one local
+transaction. A recorded readiness refusal applies only to the matching
+attempt. Accounts sharing an assignment must each have an exact refusal
+before the pin can be excluded. A missing result alone leaves an order unresolved. Never reuse
+an earlier goal identifier to request a different correction.
+
+To inventory unclassified open pins, the local ledger owner can supply
+a JSON file containing only `{"kind":"inventory-work-v1"}` to
+`kontor fleet result --result <file>` in the original project. This reads
+the local ledger without changing it and returns assignment IDs only.
+It includes uncertain pins that still require reconciliation. No native
+session is queried. Compare each ID with retained original evidence.
+
+For an old pin, the local ledger owner can restore the work digest offline.
+Use a private regular JSON file owned by the ledger owner (mode 0600,
+one link). Supply exactly six fields. Set `kind` to `recover-work-v1` and
+copy the original `assignment_id`, `goal_id`, `brief`, `prompt` and `scope`
+from retained evidence. The original guidance scope object contains
+`project` (the project identity digest), `settings` (the original guidance
+overrides), `role`, `operation`, `risk`, `policy_hash`, `provider`, `model`,
+`binding_key` and `effort`. Its digest must match the stored assignment,
+and a writer title must match the original role and ticket. A known reader
+role can be confirmed from this scope even with a short or missing title.
+A contradictory writer title stops recovery. Run `kontor fleet result --result <file>`
+in the original project. For a registered project whose selection has
+changed, use `kontor fleet result --result <file> --pin SNAPSHOT` for
+recovery and scope review. Choose the retained snapshot with the original
+fleet digest and role binding. This leaves the active selection unchanged.
+Keep this file private. Never put prompt text on
+the command line. This checks the original scope, goal, brief and full
+prompt hashes without regenerating guidance under changed settings. It
+stores only the derived index. The first success reports `recovered=true`,
+an identical replay reports false and both report `recorded=false`.
+No assignment, result, ownership, permission, deadline or budget changes.
+If evidence is unavailable, keep the hold. Do not construct a replacement
+brief, pin or result to fill a gap.
+
+#### Proving the scope of a manual order
+
+The role must match the original delivery binding. Readers
+may use a short title. A writer title on a reader order is a conflict.
+Keep missing or contradictory evidence with the original owner. Never
+change a title or reconstruct a prompt to make an order eligible.
+
+For a manual DEV or SWE order without a usable header or dispatch
+record, use independent review. Ordinary text such as UTF-8, SHA-256 or
+GPT-5 cannot establish the ticket. A reference to a ticket in the configured
+tracker project prevents a contradictory claim, including a request to
+separate the order from that ticket. A matching role and complete ticket
+header already qualify for `recover-work-v1`.
+
+Choose one of two kinds of proof. With proof of the original ticket, the order continues
+to protect that ticket. With proof that the order is unrelated to only one
+ticket, it still protects every other ticket. Neither decision proves that
+a particular assignment can be transferred or that a result can be ignored.
+
+1. Retain the original owner's evidence privately. From the live audit
+   parent, supply the six original fields above. For the original ticket use
+   `propose-origin-v1` and add `original_ticket`. For a single unrelated
+   ticket use `propose-separation-v1` and add `separate_from`. Include
+   `owner` (the parent's native ID) and `basis_sha256` (the SHA-256 of the
+   exact UTF-8 evidence line excluding its prefix and newline). Use a
+   redacted single line that identifies the evidence the auditor can check.
+   Use the same private result command. Keep the returned `review_response`
+   and `exclude_vendor`. The original policy must prove a unique vendor.
+2. Use supervised independent AUD with the required risk, watcher,
+   permission, bundle and vendor exclusions. Exclude the returned vendor.
+   Use operation `evidence-audit`. Start with
+   `AUD • <ticket> • Review legacy separation` for the specified ticket,
+   then the exact challenge on line two. On line three put
+   `Contributor vendor: <vendor>` and on line four `Evidence: <evidence>`.
+   Follow with instructions to verify ownership, scope, evidence and
+   independence and return only the challenge on approval. Keep any
+   required bundle directive last. Keep the live listener open.
+3. Require the observed terminal reply and a separately verified result.
+   A parent notification cannot establish this. The verifier must be
+   independent of both the native auditor and the proposing parent.
+   Use the verifier's full native UUID and the auditor's native ID as
+   executor. Supply exactly `separation_review`
+   (SHA-256 of the challenge) and `return_readback_sha256` from the observed
+   reply proof as the result evidence.
+4. From the same live parent session repeat step 1 using `confirm-origin-v1` or
+   `separate-work-v1` respectively, adding `review_assignment_id` for this
+   audit. The first write reports `classified=true` or `separated=true`.
+   An exact replay reports false. After an uncertain write reconcile the
+   same request. Preserve the inventory and the original order. A changed
+   outcome or adverse reassessment requires a fresh review. Fleet retains
+   all prior decisions. Only current, independently verified decisions
+   constrain a new one. A separation can coexist with proof of a different
+   origin. Conflicting current decisions stop the change. Prior receipts
+   lacking parent, vendor and evidence checks cannot establish scope.
+
+This decision cannot authorize dispatch, transfer ownership, close a failure
+or extend a deadline. An issued manual order without delivery proof still
+holds its own work. Keep its original prompt and reconcile delivery and the
+independent outcome before retrying. An archived failed worker, expired
+authorization or inconclusive result requires the owning workflow to resolve
+the incident. There is no automatic replacement or deadline reset. Preserve
+the worker and evidence. For completed and independently verified work,
+check reassessments and any remaining failures before normal retirement.
+
+If an older supervised job lacks the original commit field, its unique
+accepted parent message must prove the original baseline and expiry,
+including an exact match to the recorded deadline and native prompt digest.
+A different ticket in the same original scope can be separated only with
+both the original brief and full message hashes. Missing proof stays held.
+
+If guidance preferences changed, copy the original scope’s `settings`
+object to `original_settings` in the correction intent. This must reproduce
+both stored predecessor hashes. Current guidance applies to the new goal.
+Keep the original policy hash in the correction intent. A comment edit
+is tolerated only if the prior exact policy bytes have a recorded digest
+of the same parsed content. The current grant, route, parent, permission
+and placement checks still apply. Changed policy content stays held.
+
+A verified independent result can establish completion of a separate job.
+It cannot close an earlier failure without the supervised correction chain.
+If a previous worker still has an unresolved failure, preserve that
+assignment and its original deadline.
+Return the evidence to its owner. Starting another worker cannot grant
+additional time.
+
+Fleet checks closed and archived workers in the same workspace. A changed
+or missing task label cannot hide a prior order. An unresolved change of
+writing role or workspace stays with the original owner. A ticket match
+alone cannot transfer work or renew its deadline. It matches each dispatched order by delivery ID and assignment
+before checking its text. Identical wording does not merge two orders.
+A direct order still needs a unique pin. Fleet checks a recovery message
+against the accepted recovery ID and text digest for that job. It records
+the original lead’s hints and exact configured restart inputs against
+the preceding order and checks them again before sending. The exact
+ZeroSub continuation requires a quota event in the same order. Unknown
+user input, missing recovery evidence and ambiguous assignments stop
+the correction.
+
+Include each outstanding failure in order with its recorded digest,
+assignment, goal and rejected revision. Supply an absolute `evidence_path`
+for earlier native receipts. A locator can be added in a later round.
+Keep the original instruction baseline and the earliest deadline. A later
+native order may start at the immediately preceding rejected commit when
+Git confirms revision continuity. Reuse after verified work is allowed.
+An ordinary correction with an unresolved earlier failure stays with its
+owner for reconciliation. Never restart its count at round one.
+After a supervised provider switch, name the last admitted route on the
+same worker. Fleet checks the original route and policy, each admitted
+handoff and the current route. Missing evidence or a changed handoff stops
+the correction. A switch cannot change the deadline or remaining budget.
+
+The new brief must contain the confirmed findings and rejected
+revision, and its placement must pin the rejected commit. Its original expiry
+and remaining budget cannot exceed the original assignment, and the
+placement window cannot exceed that budget. A SWE correction additionally
+requires a fresh SWE bundle qualified at the rejected revision with the
+original qualified commit as its instruction baseline and matching original
+workspace/module guidance digests. The predecessor is either the recorded
+dispatch reservation for that failed goal or, for a native SWE incident with
+no dispatch row, the exact closed, unarchived original SWE seat carrying
+role/task/orchestration labels and the epic label only for an epic and no operation/attempt labels. The
+native route also requires the unique completed structured parent prompt
+matching the immutable pinned prompt digest, any later parent hint ordering,
+independently proven terminal native work, live parent and watcher grant, and
+unambiguous identity. Without a recovery decision the original engineer
+remains reserved. A missing identity or uncertain delivery always requires
+reconciliation.
+
+An accepted receipt proves only that one native input was observed, not an
+independent outcome. Recording `verified` or `failed` requires a verifier
+distinct from the executor and independent evidence; re-verification and
+formal review remain separate from dispatch.
+
+After a stop before the order is sent, run the same command again. Ordinary
+legacy corrections start over with a new readiness message, so the worker may
+answer READY twice. An explicit correction reconciles the reserved readiness
+input without replaying it and keeps the original reserved message IDs. A
+worker that is still working or has background work is never archived: wait
+until it finishes and run the same command again. Keep the failed
+worker available to its original owner. An archived, deleted or unavailable
+worker requires reconciliation. Never start a replacement to bypass a
+failure. For a manual prompt with no confirmed delivery, preserve the pin
+and have the original owner reconcile it against the original channel.
+No automatic cancellation or replacement is authorized. Expired limits
+and inconclusive results also stay held for the original owner. Only
+a proven unsent, settled failure releases the predecessor.
+A prior readiness exchange can be recognized only by its recorded reservation,
+owner, worker, exact message ID and text digest followed by READY. Preserve
+older reservations missing that proof for the original owner to reconcile.
+An uncertain or issued order still consumes it.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
@@ -232,6 +558,50 @@ recovery checks apply. Keep the same original instruction files, links,
 checkout and digest through recovery. Reconcile uncertain sends before any
 retry. Never substitute the QA fields, mix instruction pins or use this
 route for writers, advisory assignments, committees or formal review.
+
+For an ordinary supervised SWE writer, pass exactly two additional flat
+placement strings `swe_bundle` (the absolute canonical private bundle) and
+`swe_digest` (its lowercase SHA-256), for role `SWE` only. They are mutually
+exclusive with `qa_bundle`/`qa_digest`, `aud_bundle`/`aud_digest`,
+`instruction_digest` and formal review. The original brief must end with the
+exact `verified_qa.directive(bundle, digest, role="SWE")` line:
+
+```text
+Verified SWE: before task work, read <bundle>/SWE.md and its linked instructions; the bundle is read-only guidance and grants no permissions; preserve existing writer changes and do not edit pinned instruction files; swe_digest <digest>.
+```
+
+The pack declares `SWE_VERSION = "Verified SWE v1"`, accepts SWE in its pin
+and bundle-role checks, and binds the private owned `SWE.md` and flat
+`links/NNNN` entries to the workspace and target checkout. `SWE.md` records
+the exact version, canonical `Checkout`, target `Commit`, `Workspace`,
+`Workspace-Commit`, `Layout` (`tracked` or `materialized`), optional
+`Instruction-Baseline-Commit`, materialized source/manifest pins, and both
+guidance digests. The checker never executes target code or writes either
+checkout; the dispatcher only reads and verifies the bundle and checkout.
+
+Before launch, readiness, send and fresh qualification of a correction, the
+dispatcher requires a genuine linked clean checkout at the exact pinned
+commit, attached branch and worktree identity, verified workspace and module
+link custody, and instruction history/source provenance. A new correction is
+re-qualified at the rejected revision with a fresh strict clean check; it
+never inherits the previous pin, branch progress or writer dirt. Only an
+interrupted same-goal resumption (watcher/foreground recovery or read-only
+observation of the existing reservation) may retain the original bundle pin
+together with proven writer progress. The dispatcher separately binds the
+branch/ref/worktree identity and the same-goal work anchor, permits regular
+writer changes only outside instruction surfaces, and refuses detached HEAD,
+active Git operations, hidden/unresolved index entries, ignored instruction
+overrides, staged/worktree/descendant-history instruction drift (including
+transient changes later reverted and changes introduced by merges or side
+branches), unverified links, executable instructions and unrelated changes.
+A tracked Markdown alias may point to a regular committed Markdown sibling
+outside the reserved entry point names. Pin the link and its target. External,
+absolute, chained and directory links remain held. Ignore only dependency
+content under ignored `node_modules` outside instruction folders.
+QA and AUD keep their existing strict clean exact-commit checks and never
+route through the SWE writer rule. Ordinary untracked instruction adapters
+keep their separate `instruction_digest` option, and formal review remains
+separate and cannot be combined with a SWE bundle.
 
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
@@ -518,8 +888,11 @@ permissions before any replacement. Keep compatible checkpoint and workflow
 readers until the outstanding generation has been reconciled.
 
 Supervised dispatch (the project default) waits on the native turn until
-the original deadline. A lead inside Paseo gets the receipt back as soon
-as the work is accepted and is woken later. After a caller restart,
+the original deadline. Routine lead delivery returns on acceptance.
+For consequential parent delivery the dispatcher listens for the
+correlated terminal event and keeps the lead subscribed until independent
+settlement. A notification alone cannot verify the result. A missed event
+leaves the history unconfirmed and cannot authorize another send. After a caller restart,
 repeat the command with the original inputs. It checks the existing
 reservation and timeline
 before considering a continuation. Callers outside a Paseo agent may
@@ -547,6 +920,16 @@ resend the assignment, infer success from an edited file or continue
 past an unknown tool effect.
 
 ### Recovery after a supervisor or provider stops
+
+Resume the live supervisor first. When the prior supervised LSA or TPM
+assignment has an independent failure and its session is closed and archived,
+the live placement owner can use a fresh consequential goal with operation
+`recover-supervisor`. Set `supervisor_predecessor` in the placement to
+the failed assignment ID. Keep the original role, task, checkout, binding,
+grant and deadline. A live supervisor, an unresolved continuation, a pending
+permission, a missing original authority record or a repeated replacement
+blocks creation. The watcher alone cannot issue the order. Checkpoint
+ownership and authority over existing children do not transfer implicitly.
 
 For single-seat recovery set `direct_delivery.recovery_scope` to `fleet` in
 `orchestration/tooling.yml`. Team, advisor and Core Team leadership roles

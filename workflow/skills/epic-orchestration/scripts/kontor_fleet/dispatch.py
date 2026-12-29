@@ -1,4 +1,4 @@
-"""Submit one newly admitted, routine team assignment using the native Paseo CLI.
+"""Submit one admitted supervised team assignment using the native Paseo CLI.
 
 Only the authorized placement owner invokes this command. A fleet proposal is
 never a launch grant. Readiness receives no work. An ambiguous launch or send
@@ -24,7 +24,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, follow, guidance, notice, reply, supervision, verified_qa
+from . import continuation, direct, follow, guidance, legacy, notice, reply, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -60,15 +60,15 @@ _ENROLLMENT_FAILED = (
     "same seat."
 )
 _WORKER_FRESH = (
-    "Archive this worker if it is yours and run the command again. A fresh worker "
-    "starts then. If it belongs to another lead, use another workspace."
+    "Preserve this worker and its ledger. Ask the original placement owner to reconcile "
+    "the latest order, independent result and remaining authority before retrying."
 )
 _WORKER_BUSY = (
     "This worker is still working. Wait until it finishes and run the command again."
 )
 _WORKER_LIMIT = (
-    "This worker reached a usage limit. Archive this worker and run the command again. "
-    "A fresh worker starts then."
+    "This worker reached a usage limit. Preserve this worker and its ledger. "
+    "Reconcile the supervised recovery with the original placement owner."
 )
 _SLOW_READS_LIMIT = 180
 _CHECKS_EXPIRED = (
@@ -207,11 +207,130 @@ def _named_place(place, settings):
     return dict(place, project_name=name)
 
 
+_CORRECTION_ALIASES = {
+    "evidence_path": ("evidence_path",),
+    "module_placement": ("module_placement",),
+    "id": ("id", "intent_id", "correction_id"),
+    "failed_assignment_id": (
+        "failed_assignment_id",
+        "failed_assignment",
+        "previous_assignment_id",
+        "predecessor_assignment_id",
+        "assignment_id",
+    ),
+    "failed_goal_id": (
+        "failed_goal_id",
+        "failed_goal",
+        "previous_goal_id",
+        "predecessor_goal_id",
+        "goal_id",
+    ),
+    "evidence": ("evidence", "evidence_hash"),
+    "rejected_commit": ("rejected_commit", "rejected_revision", "commit"),
+    "findings": ("findings",),
+    "prior_owner": ("prior_owner", "owner", "parent_agent_id"),
+    "slot": ("slot",),
+    "project_id": ("project_id",),
+    "workspace_id": ("workspace_id",),
+    "risk": ("risk",),
+    "original_expires_at": (
+        "original_expires_at",
+        "budget_expires_at",
+        "expires_at",
+        "expires",
+    ),
+    "remaining_budget": ("remaining_budget", "budget"),
+    "rejection_history": ("rejection_history", "history", "rejections"),
+    "agent_id": ("agent_id", "predecessor_agent_id", "engineer", "worker"),
+    "role": ("role",),
+    "operation": ("operation",),
+    "account": ("account",),
+    "provider": ("provider",),
+    "model": ("model",),
+    "effort": ("effort",),
+    "mode": ("mode",),
+    "binding_key": ("binding_key", "binding"),
+    "policy_hash": ("policy_hash",),
+    "original_commit": (
+        "original_commit",
+        "qualified_commit",
+        "instruction_baseline_commit",
+        "baseline_commit",
+    ),
+    "prompt_hash": ("prompt_hash",),
+    "message_id": ("message_id",),
+    "original_settings": ("original_settings",),
+    "recovery_authorization": ("recovery_authorization",),
+    "round": ("round",),
+    "workspace_guidance_digest": ("workspace_guidance_digest",),
+    "module_guidance_digest": ("module_guidance_digest",),
+}
+_CORRECTION_ROUTE = ("account", "provider", "model", "effort", "mode")
+_CORRECTION_KNOWN = frozenset(
+    {key for aliases in _CORRECTION_ALIASES.values() for key in aliases}
+    | {"route"}
+)
+
+
+def _correction_normalize(raw) -> dict:
+    """Canonicalize one explicit, idempotent correction intent."""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{"):
+            try:
+                raw = json.loads(text, object_pairs_hook=direct._unique)
+            except ValueError:
+                raise guidance.GuidanceError("Invalid correction intent JSON.") from None
+        else:
+            path = Path(raw)
+            try:
+                if not path.is_absolute() or path.resolve(strict=True) != path:
+                    raise ValueError
+                raw, _ = guidance._json(path)
+            except (OSError, ValueError):
+                raise guidance.GuidanceError("Invalid correction intent path.") from None
+    if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
+        raise guidance.GuidanceError("Correction intent must be one JSON object.")
+    if set(raw) - _CORRECTION_KNOWN:
+        raise guidance.GuidanceError("Unexpected or missing correction intent fields.")
+    raw = dict(raw)
+    route = raw.pop("route", None)
+    if route is not None:
+        if isinstance(route, str):
+            try:
+                route = json.loads(route, object_pairs_hook=direct._unique)
+            except ValueError:
+                raise guidance.GuidanceError("Invalid correction route.") from None
+        if not isinstance(route, dict) or set(route) - set(_CORRECTION_ROUTE):
+            raise guidance.GuidanceError("Correction route must bind the original route.")
+        for key, value in route.items():
+            if key in raw and raw[key] != value:
+                raise guidance.GuidanceError("Conflicting correction route fields.")
+            raw[key] = value
+    result: dict = {}
+    for canonical, aliases in _CORRECTION_ALIASES.items():
+        present = [key for key in aliases if key in raw]
+        if len(present) > 1:
+            values = [raw[key] for key in present]
+            if any(value != values[0] for value in values[1:]):
+                raise guidance.GuidanceError("Conflicting correction intent fields.")
+        if present:
+            result[canonical] = raw[present[0]]
+    return result
+
+
 def _placement(placement):
+    raw, _ = guidance._json(Path(placement))
+    intents = []
+    for key in ("correction", "correction_intent"):
+        if key in raw:
+            intents.append(_correction_normalize(raw.pop(key)))
+    if len(intents) == 2 and intents[0] != intents[1]:
+        raise guidance.GuidanceError("Conflicting correction intent fields.")
+    fields = {k: guidance._text(v) for k, v in raw.items()}
     common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
     epic, ticket = common | {"epic"}, common | {"ticket_topic"}
-    return guidance._fields(
-        placement,
+    base = [
         epic,
         ticket,
         epic | {"instruction_digest"},
@@ -220,7 +339,30 @@ def _placement(placement):
         ticket | {"qa_bundle", "qa_digest"},
         epic | {"aud_bundle", "aud_digest"},
         ticket | {"aud_bundle", "aud_digest"},
-    )
+        epic | {"swe_bundle", "swe_digest"},
+        ticket | {"swe_bundle", "swe_digest"},
+    ]
+    if "supervisor_predecessor" in fields:
+        guidance._sha(fields["supervisor_predecessor"])
+        base = [item | {"supervisor_predecessor"} for item in (
+            epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"})]
+    if set(fields) not in [set(variant) for variant in base]:
+        raise guidance.GuidanceError("Unexpected or missing guidance fields.")
+    if intents:
+        fields["correction"] = json.dumps(
+            intents[0], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+    return fields
+
+
+def _correction(place: dict) -> dict | None:
+    raw = place.get("correction")
+    if raw is None:
+        return None
+    value = json.loads(raw, object_pairs_hook=direct._unique)
+    if not isinstance(value, dict):
+        raise guidance.GuidanceError("Invalid correction intent.")
+    return value
 
 
 def _resolved_place(placement, settings):
@@ -228,19 +370,105 @@ def _resolved_place(placement, settings):
     return _named_place(place, settings)
 
 
+def _verified_bundle_role(place: dict) -> str | None:
+    return verified_qa.bundle_role(place)
+
+
 def _verified_bundle(place: dict) -> bool:
-    return verified_qa.bundle_role(place) is not None
+    return _verified_bundle_role(place) is not None
 
 
-def _check_verified_qa(place: dict) -> None:
-    """Recheck the owner pin and clean exact linked checkout before an effect."""
-    if not _verified_bundle(place):
-        return
+def _swe_bundle_metadata(place: dict, digest: str, *, resume: bool) -> dict[str, str]:
+    return verified_qa.swe_metadata(
+        Path(place["swe_bundle"]),
+        Path(place["cwd"]),
+        place["commit"],
+        digest,
+        resume=resume,
+    )
+
+
+def _instruction_scope(place):
+    """A new module revision may not silently replace the approved instructions."""
+    meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=False)
+    return guidance._hash([meta.get(key) for key in (
+        "Workspace", "Workspace-Commit", "Workspace-Guidance-Digest",
+        "Module-Guidance-Digest", "Layout", "Manifest-SHA256",
+    )])
+
+
+def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
+    """Recheck the owner pin and checkout before an effect."""
+    role = _verified_bundle_role(place)
+    if role is None:
+        return None
     try:
-        verified_qa.require_pin(place)
-        verified_qa.checkout(
-            Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
+        digest = verified_qa.require_pin(place)
+        if role != "SWE":
+            verified_qa.checkout(
+                Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
+            )
+            return None
+        meta = _swe_bundle_metadata(place, digest, resume=resume)
+        intent = _correction(place)
+        metadata_baseline = meta.get("Instruction-Baseline-Commit")
+        baseline = metadata_baseline or place["commit"]
+        if intent is not None:
+            original = intent.get("original_commit")
+            require(
+                isinstance(original, str)
+                and bool(re.fullmatch(r"[0-9a-f]{40}", original)),
+                "Verified SWE correction requires the original qualified commit.",
+            )
+            require(
+                metadata_baseline == original,
+                "Verified SWE correction must use the original qualified commit as "
+                "instruction baseline.",
+            )
+            require(
+                original != place["commit"],
+                "Verified SWE correction baseline must predate the rejected revision.",
+            )
+            require(
+                meta.get("Layout") in ("tracked", "materialized")
+                and bool(meta.get("Workspace"))
+                and bool(meta.get("Workspace-Commit")),
+                "Verified SWE bundle needs explicit workspace and layout metadata.",
+            )
+            if meta.get("Layout") == "materialized":
+                require(
+                    bool(meta.get("Materialization-Source-Commit"))
+                    and bool(meta.get("Manifest-SHA256")),
+                    "Verified SWE materialized bundle needs source provenance.",
+                )
+            for key, name in (
+                ("workspace_guidance_digest", "Workspace-Guidance-Digest"),
+                ("module_guidance_digest", "Module-Guidance-Digest"),
+            ):
+                expected = intent.get(key)
+                require(
+                    isinstance(expected, str)
+                    and bool(re.fullmatch(r"[0-9a-f]{64}", expected))
+                    and meta.get(name) == expected,
+                    "Verified SWE guidance digest changed.",
+                )
+            if "module_placement" in intent:
+                require(intent["module_placement"] == {
+                    "catalog": meta["Workspace"],
+                    "catalog_commit": meta["Workspace-Commit"],
+                    "module": place["cwd"],
+                }, "Module placement differs from the verified writer bundle.")
+            baseline = original
+        identity = verified_qa.writer_checkout(
+            Path(place["cwd"]),
+            place["commit"],
+            timeout=_CHECKOUT_SECONDS,
+            allow_work_changes=resume,
+            baseline=baseline,
         )
+        return {
+            key: identity[key] for key in ("branch", "ref", "root", "git_dir")
+        }
     except ValueError as error:
         reason = str(error)
         if reason == "Checkout read timed out.":
@@ -248,6 +476,16 @@ def _check_verified_qa(place: dict) -> None:
         if reason in ("Checkout or branch changed.", "Checkout is not clean."):
             raise DispatchError("Checkout changed. Preserve work.") from None
         raise DispatchError(reason) from None
+
+
+def _check_verified_qa(place: dict) -> dict | None:
+    """Recheck the owner pin and strict checkout before an effect."""
+    return _verified_identity(place, resume=False)
+
+
+def _check_verified_qa_resume(place: dict) -> dict | None:
+    """Recheck the owner pin and same-goal writer checkout during resumption."""
+    return _verified_identity(place, resume=True)
 
 
 def _checkout_changed_reason(place):
@@ -275,10 +513,11 @@ def _checkout_changed_reason(place):
     return "The checkout could not be verified"
 
 
-def _require_clean_checkout(place):
+def _require_clean_checkout(place, *, resume: bool = False):
     if _verified_bundle(place):
-        _check_verified_qa(place)
-        return
+        if resume:
+            return _check_verified_qa_resume(place)
+        return _check_verified_qa(place)
     try:
         _, status = continuation.snapshot(place, timeout=_CHECKOUT_SECONDS)
     except Exception as error:
@@ -300,8 +539,2145 @@ def _require_clean_checkout(place):
         raise DispatchError("The checkout is not clean; nothing was started.")
 
 
+_CORRECTION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+_CORRECTION_GOAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{1,256}")
+_CORRECTION_COMMIT = re.compile(r"[0-9a-f]{40}")
+_CORRECTION_DIGEST = re.compile(r"[0-9a-f]{64}")
+_CORRECTION_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_CORRECTION_ROOT = {
+    "id",
+    "failed_assignment_id",
+    "failed_goal_id",
+    "evidence",
+    "rejected_commit",
+    "findings",
+    "prior_owner",
+    "slot",
+    "risk",
+    "original_expires_at",
+    "remaining_budget",
+    "rejection_history",
+    "agent_id",
+    "role",
+    "operation",
+    "account",
+    "provider",
+    "model",
+    "effort",
+    "mode",
+    "binding_key",
+    "policy_hash",
+    "original_commit",
+    "round",
+}
+_CORRECTION_OPTIONAL = {
+    "original_settings",
+    "recovery_authorization",
+    "module_placement",
+    "evidence_path",
+    "project_id",
+    "workspace_id",
+    "prompt_hash",
+    "message_id",
+    "workspace_guidance_digest",
+    "module_guidance_digest",
+}
+_HISTORY_ALIASES = {
+    "assignment_id": (
+        "assignment_id",
+        "failed_assignment_id",
+        "predecessor_assignment_id",
+        "assignment",
+    ),
+    "goal_id": ("goal_id", "failed_goal_id", "predecessor_goal_id", "goal"),
+    "evidence": ("evidence", "evidence_hash"),
+    "evidence_path": ("evidence_path",),
+    "rejected_commit": ("rejected_commit", "rejected_revision", "commit"),
+    "findings": ("findings",),
+    "round": ("round",),
+}
+_REVIEWER_OPERATIONS = frozenset({"independent-verification", "evidence-audit"})
+
+
+def _utc_deadline(value: object, message: str) -> datetime:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+    ):
+        raise DispatchError(message)
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise DispatchError(message) from None
+
+
+def _uuid4(value: object, message: str) -> str:
+    if not isinstance(value, str):
+        raise DispatchError(message)
+    try:
+        if str(uuid.UUID(value, version=4)) != value:
+            raise ValueError
+    except ValueError:
+        raise DispatchError(message) from None
+    return value
+
+
+def _sha_text(value: object, pattern: re.Pattern[str], message: str) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise DispatchError(message)
+    return value
+
+
+def _nonempty(value: object, message: str) -> str:
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise DispatchError(message)
+    return value
+
+
+def _history_entry(raw: object, index: int) -> dict:
+    if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
+        raise DispatchError("Rejection history entries must be JSON objects.")
+    known = {key for aliases in _HISTORY_ALIASES.values() for key in aliases}
+    if set(raw) - known:
+        raise DispatchError("Unexpected rejection history fields.")
+    entry: dict = {}
+    for canonical, aliases in _HISTORY_ALIASES.items():
+        present = [key for key in aliases if key in raw]
+        if len(present) > 1:
+            values = [raw[key] for key in present]
+            if any(value != values[0] for value in values[1:]):
+                raise DispatchError("Conflicting rejection history fields.")
+        if present:
+            entry[canonical] = raw[present[0]]
+    for key in ("assignment_id", "evidence", "rejected_commit"):
+        if key not in entry:
+            raise DispatchError("Incomplete rejection history entry.")
+    entry["assignment_id"] = _sha_text(
+        entry["assignment_id"],
+        _CORRECTION_DIGEST,
+        "Invalid rejection history assignment.",
+    )
+    entry["evidence"] = _sha_text(
+        entry["evidence"], _CORRECTION_DIGEST, "Invalid rejection history evidence."
+    )
+    entry["rejected_commit"] = _sha_text(
+        entry["rejected_commit"],
+        _CORRECTION_COMMIT,
+        "Invalid rejection history revision.",
+    )
+    if "evidence_path" in entry:
+        _nonempty(entry["evidence_path"], "Invalid earlier evidence locator.")
+    if "goal_id" in entry:
+        entry["goal_id"] = _nonempty(
+            entry["goal_id"], "Invalid rejection history goal."
+        )
+    if "findings" in entry:
+        findings = entry["findings"]
+        if isinstance(findings, str):
+            if not findings.strip():
+                raise DispatchError("Invalid rejection history findings.")
+        elif isinstance(findings, list):
+            if not findings or any(
+                not isinstance(item, str) or not item.strip() for item in findings
+            ):
+                raise DispatchError("Invalid rejection history findings.")
+        else:
+            raise DispatchError("Invalid rejection history findings.")
+    if "round" in entry:
+        if type(entry["round"]) is not int or entry["round"] != index:
+            raise DispatchError("Rejection history is out of order.")
+    return entry
+
+
+def _correction_validate(
+    intent: dict,
+    *,
+    fields: dict,
+    place: dict,
+    path: Path,
+    binding: str,
+    owner: str | None,
+    bundle_role: str | None,
+    policy_hash: str,
+    route: dict | None = None,
+    mode: str | None = None,
+) -> dict:
+    """Validate one explicit, idempotent correction intent against trusted inputs."""
+    missing = sorted(_CORRECTION_ROOT - set(intent))
+    if missing:
+        raise DispatchError("Incomplete correction intent.")
+    unknown = sorted(set(intent) - _CORRECTION_ROOT - _CORRECTION_OPTIONAL)
+    if unknown:
+        raise DispatchError("Unexpected correction intent fields.")
+    ident = _nonempty(intent["id"], "Invalid correction intent identifier.")
+    if not _CORRECTION_ID.fullmatch(ident):
+        raise DispatchError("Invalid correction intent identifier.")
+    failed_goal = _nonempty(intent["failed_goal_id"], "Invalid failed goal identifier.")
+    if not _CORRECTION_GOAL.fullmatch(failed_goal) or failed_goal == fields["goal_id"]:
+        raise DispatchError("Invalid failed goal identifier.")
+    failed_assignment = _sha_text(
+        intent["failed_assignment_id"],
+        _CORRECTION_DIGEST,
+        "Invalid failed assignment identifier.",
+    )
+    evidence = _sha_text(
+        intent["evidence"], _CORRECTION_DIGEST, "Invalid correction evidence digest."
+    )
+    original_commit = _sha_text(
+        intent["original_commit"],
+        _CORRECTION_COMMIT,
+        "Invalid original qualified commit.",
+    )
+    rejected_commit = _sha_text(
+        intent["rejected_commit"], _CORRECTION_COMMIT, "Invalid rejected commit."
+    )
+    if place["commit"] != rejected_commit:
+        raise DispatchError("Correction placement must pin the rejected revision.")
+    if original_commit == rejected_commit:
+        raise DispatchError("Correction baseline must predate the rejected revision.")
+    agent_id = _uuid4(
+        intent["agent_id"], "Correction requires the full original engineer identity."
+    )
+    prior_owner = _nonempty(intent["prior_owner"], "Missing original parent owner.")
+    if not owner or prior_owner != owner:
+        raise DispatchError("Correction prior owner does not match the live parent.")
+    if intent["role"] != fields["role"]:
+        raise DispatchError("Correction role changed.")
+    if intent["operation"] != fields["operation"]:
+        raise DispatchError("Correction operation changed.")
+    if (
+        intent["risk"] != fields["risk"]
+        or fields["risk"] not in ("routine", "consequential")
+    ):
+        raise DispatchError("Correction risk changed.")
+    if intent["role"] == "SWE" and intent["operation"] in _REVIEWER_OPERATIONS:
+        raise DispatchError("SWE cannot perform an independent reviewer operation.")
+    if intent["binding_key"] != binding:
+        raise DispatchError("Correction route binding changed.")
+    if intent["policy_hash"] != policy_hash:
+        # Keep the original assignment scope. Only a byte-only change to
+        # the same parsed policy may pass the current route and grant checks.
+        def original_policy(db):
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='writer_policy'").fetchone():
+                return None
+            return db.execute("SELECT content_hash FROM writer_policy WHERE policy_hash=?",
+                              (intent["policy_hash"],)).fetchone()
+
+        content = guidance.policy_content(path, policy_hash)
+        require(intent["role"] in ("SWE", "DEV") and content
+                and _ledger_read(guidance._config(path)[0], original_policy) == (content,),
+                "Correction policy changed.")
+    if bundle_role is not None and bundle_role != intent["role"]:
+        raise DispatchError("Instruction bundle role does not match the correction role.")
+    if bundle_role is None and intent["role"] in ("QA", "AUD"):
+        raise DispatchError("Verified reviewer roles require their own instruction bundle.")
+    for key in ("account", "provider", "model", "mode"):
+        _nonempty(intent[key], "Correction route is incomplete.")
+    if intent["effort"] is not None:
+        _nonempty(intent["effort"], "Correction route effort is invalid.")
+    prompt_hash = intent.get("prompt_hash")
+    if prompt_hash is not None:
+        _sha_text(prompt_hash, _CORRECTION_DIGEST, "Invalid correction prompt digest.")
+    for key in ("workspace_guidance_digest", "module_guidance_digest"):
+        if key in intent:
+            _sha_text(
+                intent[key], _CORRECTION_DIGEST, f"Invalid correction {key}."
+            )
+    if intent["role"] == "SWE" and bundle_role != "SWE":
+        raise DispatchError("Verified SWE correction requires a SWE instruction bundle.")
+    if bundle_role == "SWE":
+        if not intent.get("workspace_guidance_digest") or not intent.get(
+            "module_guidance_digest"
+        ):
+            raise DispatchError("SWE correction must bind the original guidance digests.")
+    if "project_id" in intent and intent["project_id"] != place["project_id"]:
+        raise DispatchError("Correction project changed.")
+    if "workspace_id" in intent and intent["workspace_id"] != place["workspace_id"]:
+        raise DispatchError("Correction workspace changed.")
+    slot = _sha_text(intent["slot"], _CORRECTION_DIGEST, "Invalid correction slot.")
+    if slot != guidance._hash([place["project_id"], place["workspace_id"]]):
+        raise DispatchError("Correction slot changed.")
+    findings = intent["findings"]
+    if isinstance(findings, str):
+        if not findings.strip() or findings not in fields["brief"]:
+            raise DispatchError("Correction brief must include the confirmed findings.")
+    elif isinstance(findings, list):
+        if not findings or any(
+            not isinstance(item, str) or not item.strip() or item not in fields["brief"]
+            for item in findings
+        ):
+            raise DispatchError("Correction brief must include the confirmed findings.")
+    else:
+        raise DispatchError("Correction findings must be text or a list of text.")
+    if rejected_commit not in fields["brief"]:
+        raise DispatchError("Correction brief must include the rejected revision.")
+    if "message_id" in intent:
+        _uuid4(intent["message_id"], "Invalid correction message ID.")
+    now = datetime.now(timezone.utc)
+    original_expires = _utc_deadline(
+        intent["original_expires_at"], "Invalid original expiry."
+    )
+    place_expires = _utc_deadline(place["expires_at"], "Invalid correction expiry.")
+    if original_expires <= now:
+        raise DispatchError("Original assignment budget expired.")
+    if place_expires <= now or place_expires > original_expires:
+        raise DispatchError("Correction cannot extend the original budget.")
+    budget = intent["remaining_budget"]
+    if isinstance(budget, str) and re.fullmatch(r"[0-9]+", budget):
+        budget = int(budget)
+    if type(budget) is not int or budget <= 0:
+        raise DispatchError("Correction remaining budget is invalid.")
+    intent = dict(intent, remaining_budget=budget)
+    original_remaining = (original_expires - now).total_seconds()
+    # The persisted reservation already binds the original duration and deadline.
+    if budget > original_remaining + 1 and not _has_reservation(
+        guidance._config(path)[0], fields["goal_id"]
+    ):
+        raise DispatchError("Correction remaining budget exceeds the original budget.")
+    if (place_expires - now).total_seconds() > budget + 1:
+        raise DispatchError("Correction expiry exceeds the remaining budget.")
+    history = intent["rejection_history"]
+    if not isinstance(history, list) or not history:
+        raise DispatchError("Correction requires the rejection history.")
+    round_number = intent["round"]
+    if type(round_number) is not int or round_number < 1 or round_number != len(history):
+        raise DispatchError("Correction rejection history is inconsistent.")
+    normalized_history = [
+        _history_entry(item, index) for index, item in enumerate(history, 1)
+    ]
+    last = normalized_history[-1]
+    pin_goal = last.get("goal_id")
+    if (
+        last["assignment_id"] != failed_assignment
+        or last["evidence"] != evidence
+        or last["rejected_commit"] != rejected_commit
+        or (pin_goal is not None and pin_goal != failed_goal)
+    ):
+        raise DispatchError("Rejection history does not end at this failed assignment.")
+    authorization = intent.get("recovery_authorization")
+    if round_number >= 4:
+        raise DispatchError("Recovery exhausted. Keep this episode parked for human disposition.")
+    if round_number >= 2 and not authorization:
+        raise DispatchError("Repeated rejection parked. Reconcile the original episode before bounded recovery.")
+    if authorization is not None:
+        require(isinstance(authorization, dict)
+                and set(authorization) == {"owner", "worker", "goal", "evidence", "reason"}
+                and authorization["owner"] == owner and authorization["goal"] == fields["goal_id"]
+                and authorization["evidence"] == evidence
+                and isinstance(authorization["reason"], str) and authorization["reason"].strip(),
+                "Invalid bounded recovery authorization.")
+        target = authorization["worker"]
+        if target != "auto":
+            _uuid4(target, "Missing recovery worker.")
+        require(target != owner, "Recovery worker must be independent of its parent.")
+    ids = [item["assignment_id"] for item in normalized_history]
+    if len(set(ids)) != len(ids):
+        raise DispatchError("Rejection history repeats an assignment.")
+    if route is not None:
+        for key in ("account", "provider", "model", "effort"):
+            if route.get(key) != intent[key]:
+                raise DispatchError("Correction original route changed.")
+        if mode != intent["mode"]:
+            raise DispatchError("Correction original permission mode changed.")
+        if route.get("policy_hash") != policy_hash:
+            raise DispatchError("Correction policy changed.")
+    return {
+        "intent": intent,
+        "id": ident,
+        "failed_goal_id": failed_goal,
+        "failed_assignment_id": failed_assignment,
+        "evidence": evidence,
+        "original_commit": original_commit,
+        "rejected_commit": rejected_commit,
+        "agent_id": agent_id,
+        "prior_owner": prior_owner,
+        "slot": slot,
+        "round": round_number,
+        "history": normalized_history,
+        "policy_hash": policy_hash,
+        "prompt_hash": prompt_hash,
+        "message_id": intent.get("message_id"),
+        "binding_key": intent["binding_key"],
+        "account": intent["account"],
+        "provider": intent["provider"],
+        "model": intent["model"],
+        "effort": intent["effort"],
+        "mode": intent["mode"],
+        "role": intent["role"],
+        "operation": intent["operation"],
+        "risk": intent["risk"],
+        "original_expires_at": intent["original_expires_at"],
+        "remaining_budget": intent["remaining_budget"],
+    }
+
+
+def _ledger_read(project: str, reader):
+    try:
+        path = guidance._state_file(project, create=False)
+        with closing(
+            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+        ) as db:
+            return reader(db)
+    except FileNotFoundError:
+        raise DispatchError("No recorded guidance history for this correction.") from None
+    except (OSError, sqlite3.Error, ValueError) as error:
+        if isinstance(error, DispatchError):
+            raise
+        raise DispatchError("Cannot verify the correction guidance history.") from None
+
+
+def _ledger_dispatch_row(project: str, goal: str) -> dict | None:
+    def read(db):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+        ).fetchone():
+            return None
+        row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if not row:
+            return None
+        value = json.loads(row[0], object_pairs_hook=direct._unique)
+        if not isinstance(value, dict):
+            raise DispatchError("Unknown assignment reservation.")
+        return value
+
+    return _ledger_read(project, read)
+
+
+def _ledger_supervised_parent(project: str, goal: str) -> str | None:
+    def read(db):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supervised'"
+        ).fetchone():
+            return None
+        row = db.execute(
+            "SELECT request FROM supervised WHERE goal=?", (goal,)
+        ).fetchone()
+        if not row:
+            return None
+        request = direct._mapping(json.loads(row[0], object_pairs_hook=direct._unique))
+        parent = request.get("parent")
+        return parent if isinstance(parent, str) and parent.strip() else None
+
+    return _ledger_read(project, read)
+
+
+def _settled_unsent(db, goal: str, state: dict) -> dict | None:
+    """Only the exact terminal, work-free reservation releases a predecessor."""
+    attempts = state.get("attempts")
+    if (not isinstance(attempts, list) or not attempts
+            or not all(isinstance(item, dict) for item in attempts) or not _never_sent(state)):
+        return None
+    last = attempts[-1]
+    settled = db.execute(
+        """SELECT 1 FROM pins p JOIN results r USING(assignment_id)
+           WHERE p.assignment_id=? AND p.goal_id=? AND p.prompt_hash=?
+           AND r.outcome='failed'""",
+        (last.get("assignment_id"), goal, last.get("prompt_hash")),
+    ).fetchone()
+    return last if settled else None
+
+
+def _ledger_correction_intent_used(
+    project: str, intent_id: str, goal: str, assignment: str
+) -> str | None:
+    def read(db):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+        ).fetchone():
+            return None
+        for other, body in db.execute(
+            "SELECT goal, body FROM dispatch WHERE goal != ?", (goal,)
+        ):
+            try:
+                state = json.loads(body, object_pairs_hook=direct._unique)
+            except (TypeError, ValueError):
+                raise DispatchError("Cannot verify correction idempotency.") from None
+            if not isinstance(state, dict):
+                raise DispatchError("Cannot verify correction idempotency.")
+            proof = state.get("correction_proof")
+            if state.get("correction_intent_id") == intent_id or (
+                isinstance(proof, dict) and proof.get("intent_id") == intent_id
+            ):
+                return str(other)
+            if not isinstance(proof, dict) or proof.get("failed_assignment_id") != assignment:
+                continue
+            # Never reuse the intent. Release its predecessor only after a
+            # terminal failure for the exact reservation, before order issue.
+            if _settled_unsent(db, other, state):
+                continue
+            return str(other)
+        return None
+
+    return _ledger_read(project, read)
+
+
+def _effective_result(outcome, evidence, original, revised):
+    if revised is not None:
+        require(outcome == "verified" and original == evidence,
+                "Invalid earlier reassessment.")
+        return "failed", revised
+    return outcome, evidence
+
+
+def _ledger_pin_result(project: str, assignment_id: str) -> dict:
+    def read(db):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pins'"
+        ).fetchone():
+            raise DispatchError("Unknown correction assignment.")
+        row = db.execute(
+            """SELECT p.scope,p.goal_id,p.brief_hash,p.prompt_hash,p.profile,p.level,
+                      r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
+               FROM pins p LEFT JOIN results r USING(assignment_id)
+               LEFT JOIN reassessments a USING(assignment_id)
+               WHERE p.assignment_id=?""",
+            (assignment_id,),
+        ).fetchone()
+        if row is None:
+            raise DispatchError("Unknown correction assignment.")
+        outcome, evidence = _effective_result(*row[6:])
+        return {
+            "scope": row[0],
+            "goal_id": row[1],
+            "brief_hash": row[2],
+            "prompt_hash": row[3],
+            "profile": row[4],
+            "level": row[5],
+            "outcome": outcome,
+            "evidence_hash": evidence,
+        }
+
+    return _ledger_read(project, read)
+
+
+def _ledger_rejection_history(project: str, history: list[dict]) -> None:
+    def read(db):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pins'"
+        ).fetchone():
+            raise DispatchError("Unknown rejection history.")
+        for entry in history:
+            row = db.execute(
+                """SELECT p.goal_id,
+                          CASE WHEN a.assignment_id IS NULL THEN r.outcome
+                               WHEN r.outcome='verified' AND a.original_evidence_hash=r.evidence_hash
+                               THEN 'failed' END,
+                          coalesce(a.evidence_hash,r.evidence_hash)
+                   FROM pins p LEFT JOIN results r USING(assignment_id)
+                   LEFT JOIN reassessments a USING(assignment_id)
+                   WHERE p.assignment_id=?""",
+                (entry["assignment_id"],),
+            ).fetchone()
+            if row is None or row[1] != "failed" or row[2] != entry["evidence"]:
+                raise DispatchError(
+                    "Rejection history does not match recorded failures."
+                )
+            if entry.get("goal_id") is not None and row[0] != entry["goal_id"]:
+                raise DispatchError("Rejection history goal changed.")
+            entry["goal_id"] = row[0]
+
+    _ledger_read(project, read)
+
+
+def _correction_scope(
+    project: str, path: Path, intent: dict, failed_goal: str
+) -> dict:
+    identity, settings = guidance._config(path, include_settings=True)
+    if identity != project:
+        raise DispatchError("Correction project changed.")
+    scope = {
+        "project": identity,
+        # Used exclusively to recompute both immutable predecessor hashes.
+        # The new assignment is still evaluated under the current settings.
+        "settings": direct._mapping(intent.get("original_settings", settings)),
+        "role": intent["role"],
+        "operation": intent["operation"],
+        "risk": intent["risk"],
+        "policy_hash": intent["policy_hash"],
+        "provider": intent["provider"],
+        "model": intent["model"],
+        "binding_key": intent["binding_key"],
+        "effort": intent["effort"],
+    }
+    return {
+        "scope": guidance._hash(scope),
+        "assignment_id": guidance._hash([guidance._hash(scope), failed_goal]),
+    }
+
+
+_ROUTE_KEYS = ("account", "provider", "model", "mode", "effort")
+
+
+def _admitted_route(row, intent):
+    """A supervisor can change the provider, never the worker or the pin."""
+    recovery = row.get("recovery") or {}
+    steps = recovery.get("attempts", [])
+    if not any("switch" in step for step in steps):
+        return intent, []
+    reason = "Missing original provider switch proof."
+    attempt = row["attempts"][-1]
+    require(row.get("phase") == "accepted" and attempt.get("accepted_id")
+            and attempt.get("assignment_id") == intent["failed_assignment_id"]
+            and attempt.get("agent_id") == intent["agent_id"]
+            and row.get("watch_intent") and row["watch_intent"] == recovery.get("watch")
+            and row.get("switch_intent") and row["switch_intent"] == recovery.get("switch_policy"), reason)
+    source = {key: attempt[key] for key in _ROUTE_KEYS}
+    origin = dict(intent, **source)
+    retired = []
+    session = None
+    for step in steps:
+        switch = step.get("switch")
+        if not switch:
+            continue
+        admission = switch.get("admission") or {}
+        plan = switch.get("intent") or {}
+        destination = admission.get("destination") or {}
+        target = switch.get("target") or {}
+        require(step.get("accepted_id") and step["accepted_id"] == switch.get("id")
+                and source == switch.get("source") and target.get("provider") != source["provider"]
+                and all(k in target for k in _ROUTE_KEYS)
+                and plan.get("composed") and plan["composed"] == admission.get("composed")
+                and plan.get("blocks") and plan["blocks"] == destination.get("blocks")
+                and admission.get("session") and (session is None or session == switch.get("session"))
+                and all(target[k] == destination.get(k) for k in ("model", "provider")), reason)
+        session = admission["session"]
+        retired.append(source["account"])
+        source = {key: target[key] for key in _ROUTE_KEYS}
+    require(session == recovery.get("session") and all(intent[k] == source[k] for k in _ROUTE_KEYS),
+            "Correction must name the last admitted provider on the original worker.")
+    return origin, [account for account in retired if account != source["account"]]
+
+
+def _switch_chain(orders, proof, route, settings, binding):
+    """Derive exhausted accounts from admitted switches in this exact lineage."""
+    retired, witnesses = [], []
+    active = None
+    reason = "Provider switch history changed. Reconcile the original supervised orders."
+    for index, (identity, goal, _) in enumerate(proof["lineage"]):
+        row = orders.get(goal) or {}
+        recovery = row.get("recovery") or {}
+        switched = any("switch" in step for step in recovery.get("attempts", []))
+        if not switched and active is None:
+            continue
+        prior = row.get("correction_proof") or {}
+        attempts = row.get("attempts")
+        require(row.get("phase") == "accepted" and row.get("slot") == proof["slot"]
+                and attempts and attempts[-1].get("assignment_id") == identity
+                and attempts[-1].get("agent_id") == proof["agent_id"]
+                and attempts[-1].get("accepted_id"), reason)
+        original = attempts[-1]
+        if active is not None:
+            require(prior.get("lineage") == proof["lineage"][:index]
+                    and prior.get("failed_goal_id") == proof["lineage"][index-1][1]
+                    and prior.get("failed_assignment_id") == proof["lineage"][index-1][0]
+                    and all(original.get(k) == active[k] for k in _ROUTE_KEYS), reason)
+            if "switch_chain" in prior:
+                require(prior["switch_chain"] == witnesses and prior.get("retired") == retired, reason)
+            else:
+                # Prior versions sealed only the immediate switch.
+                require(prior.get("handoff") == witnesses[-1][1]
+                        and witnesses[-1][0] == proof["lineage"][index-1][1], reason)
+        if switched:
+            require(binding in settings.get("native_switch_bindings", [])
+                    and row.get("switch_intent") == guidance._hash(settings), reason)
+            target = _effective(row)
+            active = {key: target[key] for key in _ROUTE_KEYS}
+            _, removed = _admitted_route(row, dict(active, failed_assignment_id=identity,
+                                                   agent_id=proof["agent_id"]))
+            retired = list(dict.fromkeys(retired + removed))
+            require(active["account"] not in retired, reason)
+            witnesses.append([goal, guidance._hash(recovery)])
+    if active is not None:
+        require(all(route.get(k) == active[k] for k in _ROUTE_KEYS), reason)
+    return witnesses, retired
+
+
+def _correction_guidance(
+    project: str, path: Path, validated: dict
+) -> dict:
+    intent = validated["intent"]
+    pin = _ledger_pin_result(project, validated["failed_assignment_id"])
+    if pin["goal_id"] != validated["failed_goal_id"]:
+        raise DispatchError("Correction failed goal does not match the pin.")
+    if pin["outcome"] != "failed" or pin["evidence_hash"] != validated["evidence"]:
+        raise DispatchError("Correction does not match a failed result and evidence.")
+    if not isinstance(pin["prompt_hash"], str) or not _CORRECTION_DIGEST.fullmatch(
+        pin["prompt_hash"]
+    ):
+        raise DispatchError("Correction prompt pin is missing.")
+    if (
+        validated["prompt_hash"] is not None
+        and pin["prompt_hash"] != validated["prompt_hash"]
+    ):
+        raise DispatchError("Correction prompt digest changed.")
+    # The path is only a locator. The recorded digest, independent verdict
+    # and exact artifact must all match before any reservation.
+    locator = Path(_nonempty(intent.get("evidence_path"), "Missing failed review evidence."))
+    require(locator.is_absolute(), "Expected an absolute failed review evidence path.")
+    receipt, digest = guidance._json(locator, guidance._MAX_EVIDENCE_BYTES)
+    review = receipt.get("evidence")
+    require(
+        digest == pin["evidence_hash"]
+        and receipt.get("assignment_id") == validated["failed_assignment_id"]
+        and receipt.get("outcome") == "failed"
+        and receipt.get("executor") == validated["agent_id"]
+        and isinstance(receipt.get("verifier"), str)
+        and _CORRECTION_UUID.fullmatch(receipt["verifier"])
+        and receipt["verifier"] not in (validated["agent_id"], validated["prior_owner"], _target(validated))
+        and isinstance(review, dict)
+        and review.get("module_placement") == intent.get("module_placement")
+        and review.get("revision") == validated["rejected_commit"],
+        "Review evidence must identify the independent verifier, worker and rejected revision.",
+    )
+    previous = _ledger_dispatch_row(project, validated["failed_goal_id"])
+    original, retired = _admitted_route(previous or {}, intent)
+    reconstructed = _correction_scope(
+        project, path, original, validated["failed_goal_id"]
+    )
+    if (
+        pin["scope"] != reconstructed["scope"]
+        or validated["failed_assignment_id"] != reconstructed["assignment_id"]
+    ):
+        raise DispatchError(
+            "Correction does not match the original guidance scope. "
+            "Keep the original policy_hash and route from the failed assignment."
+        )
+    _ledger_rejection_history(project, validated["history"])
+    roots = {
+        entry["assignment_id"]: entry.get("goal_id")
+        for entry in validated["history"]
+    }
+    if roots.get(validated["failed_assignment_id"]) != validated["failed_goal_id"]:
+        raise DispatchError("Rejection history does not end at this failed goal.")
+    return {**pin, "reconstructed_scope": reconstructed["scope"], "retired": retired}
+
+
+def _structured_parent_text(row: dict) -> tuple[str, str, str] | None:
+    """Return (sender, text, message_id) for one completed structured peer message."""
+    if not (
+        row.get("type") == "tool_call"
+        and row.get("name") == "agent_message"
+        and row.get("status") == "completed"
+        and row.get("error") is None
+    ):
+        return None
+    match = re.fullmatch(
+        r"paseo-agent-message:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+        guidance._text(row.get("callId")),
+    )
+    message = direct._mapping(row.get("agentMessage"))
+    sender = direct._mapping(message.get("sender"))
+    if not (
+        match
+        and message.get("event") == "message"
+        and isinstance(sender.get("id"), str)
+        and sender.get("id")
+        and sender.get("serverId") is None
+        and isinstance(message.get("text"), str)
+        and message["text"].strip()
+    ):
+        raise DispatchError("Original engineer has an ambiguous parent message.")
+    return sender["id"], message["text"], match[1]
+
+
+def _original_worker_seat(
+    place: dict,
+    validated: dict,
+    *,
+    fields: dict,
+    owner: str,
+    retry: bool,
+    native: bool,
+) -> tuple[dict, dict, dict[str, str], str, str]:
+    """Verify the exact original worker and return its live native evidence."""
+    rows = _rows("ls", "-a", "-g", "--background")
+    matches = [row for row in rows if row.get("id") == validated["agent_id"]]
+    if len(matches) != 1:
+        raise DispatchError("Original engineer is missing or ambiguous.")
+    seat = matches[0]
+    if seat.get("workspaceId") != place["workspace_id"]:
+        raise DispatchError("Original engineer placement changed.")
+    labels = direct._mapping(seat.get("labels"))
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items()):
+        raise DispatchError("Original engineer labels are ambiguous.")
+    if native:
+        if any(key.casefold() in {"operation", "attempt"} for key in labels):
+            raise DispatchError("Native original engineer carries unsupported assignment labels.")
+        for label, expected in (
+            ("role", fields["role"]),
+            ("task", place["task"]),
+            ("orchestration", "paseo-direct"),
+            ("paseo.parent-agent-id", owner),
+        ):
+            if labels.get(label) != expected:
+                raise DispatchError("Original engineer labels do not match the placement.")
+        epic = labels.get("epic")
+        if epic != place.get("epic"):
+            raise DispatchError("Original engineer epic label changed.")
+    else:
+        if labels.get("role") != fields["role"] or labels.get("task") != place["task"]:
+            raise DispatchError("Original engineer labels do not match the placement.")
+    status = seat.get("status")
+    transferring = _target(validated) != validated["agent_id"]
+    if transferring:
+        require(_unavailable(seat), "Replacement requires a terminal unavailable original worker.")
+    allowed = {"closed", "idle"} if retry or not native else {"closed"}
+    if status not in allowed:
+        raise DispatchError("Original engineer is not terminally settled.")
+    if (
+        (seat.get("archivedAt") and not transferring)
+        or _working(seat)
+        or type(seat.get("waitingOn")) is not int
+        or seat["waitingOn"] != 0
+    ):
+        raise DispatchError("Original engineer is busy, archived or ambiguous.")
+    info = direct._mapping(_paseo("inspect", validated["agent_id"]))
+    if not (
+        info.get("Id") == validated["agent_id"]
+        and info.get("Archived") is bool(seat.get("archivedAt"))
+        and info.get("Status") == status
+        and info.get("ParentAgentId") == owner
+        and info.get("Cwd") == _session_cwd(place)
+        and info.get("PendingPermissions") == []
+        and isinstance(info.get("Name"), str)
+        and bool(info["Name"].strip())
+        and info.get("Provider") == validated["intent"]["provider"]
+        and info.get("Model") == validated["intent"]["model"]
+        and info.get("Mode") == validated["intent"]["mode"]
+        and info.get("Thinking") == validated["intent"]["effort"]
+    ):
+        raise DispatchError("Original engineer identity, parent, permission or route changed.")
+    return seat, info, labels, _sha(info["Name"]), status
+
+
+def _target(validated):
+    decision = validated["intent"].get("recovery_authorization") or {}
+    return validated.get("target", decision.get("worker", validated["agent_id"]))
+
+
+def _unavailable(seat):
+    return (seat.get("status") == "closed" and not _working(seat)
+            and seat.get("waitingOn") == 0
+            and (seat.get("archivedAt") or seat.get("providerUnavailable") is True))
+
+
+def _coordinating_parent(seat, owner):
+    """Only the authenticated parent may be busy issuing this very placement."""
+    return bool(owner and seat.get("id") == owner and seat.get("status") == "running"
+                and seat.get("waitingOn") == 0
+                and direct._mapping(seat.get("labels")).get("role") not in ("DEV", "SWE"))
+
+
+def _select_builder(place, validated):
+    """A live eligible original always wins. Never replace uncertainty."""
+    original = validated["agent_id"]
+    seats = _rows("ls", "-a", "-g", "--background")
+    source = [seat for seat in seats if seat.get("id") == original]
+    require(len(source) == 1 and source[0].get("workspaceId") == place["workspace_id"],
+            "Original engineer is missing or ambiguous.")
+    if not _unavailable(source[0]):
+        return original
+    candidates = []
+    for seat in seats:
+        if seat.get("workspaceId") != place["workspace_id"] or seat.get("id") == original or seat.get("archivedAt"):
+            continue
+        labels = direct._mapping(seat.get("labels"))
+        if _coordinating_parent(seat, validated["prior_owner"]):
+            continue
+        require(not _working(seat), "Existing worker is busy. Preserve its reservation.")
+        if labels.get("role") != validated["role"]:
+            continue
+        if seat.get("status") == "closed":
+            continue
+        require(seat.get("status") == "idle" and labels.get("task") == place["task"],
+                "Existing builder requires reconciliation.")
+        candidates.append(_uuid4(seat.get("id"), "Missing builder identity."))
+    require(len(candidates) <= 1, "Ambiguous replacement workers.")
+    return candidates[0] if candidates else "new"
+
+
+def _authorize_recovery(place, validated, proof, seat, fields, owner, retry, reserved):
+    """Bind the live placement owner's decision after proving the original order."""
+    decision = validated["intent"].get("recovery_authorization")
+    if not decision:
+        return proof, seat
+    proof["authorization_sha256"] = guidance._hash(decision)
+    target = _target(validated)
+    if target == validated["agent_id"]:
+        return proof, seat
+    if target == "new":
+        require(not validated.get("message_id"), "The runtime assigns fresh readiness IDs.")
+        proof.update(original_agent_id=validated["agent_id"], replacement_launch=True)
+        return proof, None
+    successor = dict(validated, agent_id=target)
+    seat, _, labels, title, _ = _original_worker_seat(
+        place, successor, fields=fields, owner=owner, retry=True, native=True)
+    require(seat.get("providerUnavailable") is not True, "Replacement route unavailable.")
+    # A replacement is an already authorized empty seat on the same route.
+    # Only this exact readiness exchange can have arrived on retry.
+    rows = _worker_timeline(target)["items"]
+    if rows:
+        peer = _structured_parent_text(rows[0])
+        require(retry and peer and peer[0] == owner and peer[2] in reserved
+                and peer[1] == _probe_text(fields["brief"].splitlines()[0])
+                and (len(rows) == 1 or (len(rows) == 2 and rows[1].get("type") == "assistant_message"
+                                        and rows[1].get("text", "").strip() == "READY")),
+                "Replacement has prior activity.")
+    proof.update(original_agent_id=validated["agent_id"], agent_id=target,
+                 labels=labels, title=title, native=True)
+    return proof, seat
+
+
+def _explicit_worker_check(
+    place: dict,
+    attempt: dict,
+    owner: str | None,
+    route: dict | None = None,
+    *,
+    allowed: tuple[str, ...] = ("closed", "idle"),
+    working: bool = False,
+) -> dict:
+    """Recheck the exact original engineer before an explicit correction effect."""
+    correction = attempt.get("correction") or {}
+    agent_id = attempt.get("agent_id")
+    require(
+        isinstance(agent_id, str) and bool(agent_id),
+        "The original engineer is missing.",
+    )
+    rows = _rows("ls", "-a", "-g", "--background")
+    if origin := correction.get("original_agent_id"):
+        old = [row for row in rows if row.get("id") == origin]
+        require(len(old) == 1 and old[0].get("workspaceId") == place["workspace_id"]
+                and _unavailable(old[0]), "Original worker is no longer unavailable.")
+    matches = [row for row in rows if row.get("id") == agent_id]
+    require(
+        len(matches) == 1 and matches[0].get("workspaceId") == place["workspace_id"],
+        "The original engineer changed or is ambiguous.",
+    )
+    seat = matches[0]
+    labels = direct._mapping(seat.get("labels"))
+    require(
+        labels == correction.get("labels"),
+        "The original engineer labels changed.",
+    )
+    require(
+        not seat.get("archivedAt")
+        and (working or not _working(seat))
+        and type(seat.get("waitingOn")) is int
+        and seat["waitingOn"] == 0,
+        "The original engineer is busy or archived.",
+    )
+    info = direct._mapping(_paseo("inspect", agent_id))
+    require(
+        info.get("Id") == agent_id
+        and info.get("Archived") is False
+        and info.get("ParentAgentId") == owner
+        and info.get("Cwd") == _session_cwd(place)
+        and info.get("PendingPermissions") == []
+        and isinstance(info.get("Name"), str)
+        and bool(info["Name"].strip())
+        and _sha(info["Name"]) == correction.get("title")
+        and seat.get("status") in allowed
+        and info.get("Status") in allowed
+        and seat.get("status") == info.get("Status"),
+        "The original engineer identity or permission changed.",
+    )
+    require(
+        all(
+            info.get(key.title()) == attempt[key]
+            for key in ("provider", "model", "mode")
+        )
+        and info.get("Thinking") == attempt["effort"],
+        "The original engineer route changed.",
+    )
+    if route is not None:
+        require(
+            all(route.get(key) == attempt[key] for key in ("provider", "model", "effort"))
+            and route.get("account") == attempt["account"],
+            "The original engineer route changed.",
+        )
+    return seat
+
+
+def _worker_timeline(agent: str) -> dict:
+    """Never treat an incomplete tail as proof of a unique original order."""
+    for limit in (1000, 4000, 16000, 64000):
+        result = direct._mapping(_paseo("logs", agent, "--tail", str(limit)))
+        rows = result.get("items")
+        require(result.get("agentId") == agent and isinstance(rows, list),
+                "Missing correlated timeline.")
+        if len(rows) < limit and not result.get("hasMore") and not result.get("truncated"):
+            return result
+    raise DispatchError("Incomplete original engineer timeline. Preserve work.")
+
+
+def _released_readiness(project: str, validated: dict, owner: str) -> dict[str, str]:
+    """Identify prior probes from the same worker, owner and rejected order."""
+    def read(db):
+        probes = {}
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+            return probes
+        for goal, body in db.execute(
+            "SELECT goal,body FROM dispatch WHERE json_extract(body, '$.correction_proof.failed_assignment_id')=?",
+            (validated["failed_assignment_id"],),
+        ):
+            state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+            proof = state["correction_proof"]
+            if (proof.get("agent_id") != validated["agent_id"] or proof.get("prior_owner") != owner
+                    or proof.get("slot") != validated["slot"] or not proof.get("native")):
+                continue
+            attempt = _settled_unsent(db, goal, state)
+            if not attempt or attempt.get("agent_id") != validated["agent_id"]:
+                continue
+            message = state.get("correction_message_id")
+            digest = state.get("correction_readiness_hash")
+            if message and digest and message == (attempt.get("correction") or {}).get("message_id"):
+                require(message not in probes, "Ambiguous prior readiness.")
+                probes[message] = digest
+        return probes
+
+    return _ledger_read(project, read)
+
+
+def _prior_native_order(project, text, task):
+    """Look up a unique immutable order and its effective settlement."""
+    return _ledger_read(project, lambda db: _pinned_order(db, text, separate_from=task))
+
+
+def _pinned_order(db, text, assignment=None, *, separate_from=None):
+    rows = db.execute(
+        """SELECT p.assignment_id,p.scope,p.goal_id,r.outcome,r.evidence_hash,
+                  a.original_evidence_hash,a.evidence_hash
+           FROM pins p LEFT JOIN results r USING(assignment_id)
+           LEFT JOIN reassessments a USING(assignment_id)
+           WHERE p.prompt_hash=? AND (? IS NULL OR p.assignment_id=?)""",
+        (_sha(text), assignment, assignment),
+    ).fetchall()
+    if not rows:
+        return None
+    require(len(rows) == 1, "Ambiguous earlier order.")
+    identity, prior_scope, goal, outcome, evidence, original, revised = rows[0]
+    require(isinstance(prior_scope, str) and _CORRECTION_DIGEST.fullmatch(prior_scope)
+            and guidance._hash([prior_scope, goal]) == identity, "Unproven earlier scope.")
+    outcome, evidence = _effective_result(outcome, evidence, original, revised)
+    separate = bool(separate_from and guidance.separated(db, identity, _sha(text), separate_from))
+    if not separate and outcome not in ("verified", "failed"):
+        # Otherwise require a typed, digest-bound order.
+        require(separate_from is not None and _separate_order(db, identity, text, separate_from),
+                "Native history contains an earlier unsettled order.")
+    return identity, goal, evidence, outcome, separate
+
+
+def _separate_order(db, identity, text, task):
+    header = text.split("\n", 1)[0].split(" • ", 2)
+    if len(header) != 3 or header[1] == task or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pin_work'"
+    ).fetchone():
+        return False
+    return db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
+                      (identity,)).fetchone() == (_sha(text), guidance.work_hash(*header[:2]))
+
+
+def _legacy_separate(db, identity, text, task, validated):
+    """Use the verified predecessor scope as a witness to the original role.
+
+    A missing index is not permission to trust a title. Require the same
+    immutable scope, exact original brief and complete native order. No extra
+    session lookups and no change to the stored predecessor.
+    """
+    header = guidance._order_header(validated["role"], text, project_key=task.partition("-")[0])
+    if not header or header[1] == task:
+        return False
+    row = db.execute("""SELECT p.brief_hash FROM pins p JOIN pins witness ON p.scope=witness.scope
+                        WHERE p.assignment_id=? AND p.prompt_hash=? AND witness.assignment_id=?
+                        AND NOT EXISTS (SELECT 1 FROM pin_work WHERE assignment_id=p.assignment_id)""",
+                     (identity, _sha(text), validated["failed_assignment_id"])).fetchone()
+    if not row:
+        return False
+    return any(guidance._hash(text[:m.start()]) == row[0] for m in re.finditer("\n\n", text))
+
+
+def _history_digest(history):
+    # The locator is optional and machine-local. The evidence digest is immutable.
+    return guidance._hash([{k: v for k, v in entry.items() if k != "evidence_path"}
+                           for entry in history])
+
+
+def _lineage(history):
+    return [[item["assignment_id"], item["goal_id"], item["evidence"]] for item in history]
+
+
+def _linked_success(row, failures, identity, agent, slot, owner):
+    """Only an accepted correction of this entire outstanding chain can close it."""
+    if not row or row.get("phase") != "accepted" or row.get("slot") != slot:
+        return False
+    proof = row.get("correction_proof") or {}
+    attempts = row.get("attempts") or []
+    attempt = attempts[-1] if attempts else {}
+    return bool(failures and proof.get("lineage") == failures
+                and row.get("watch_intent") and row["watch_intent"] == (row.get("recovery") or {}).get("watch")
+                and row.get("parent_delivery") and (attempt.get("parent_input") or {}).get("owner") == owner
+                and proof.get("failed_assignment_id") == failures[-1][0]
+                and proof.get("prior_owner") == owner and proof.get("agent_id") == agent
+                and attempt.get("assignment_id") == identity and attempt.get("agent_id") == agent
+                and (attempt.get("correction") or {}).get("explicit") is True)
+
+
+def _native_limits(place, validated, prompts):
+    """Reconstruct the original instruction baseline and tightest deadline."""
+    previous = validated["original_commit"]
+    deadline = None
+    for entry, prompt in zip(validated["history"], prompts, strict=True):
+        lines = prompt.splitlines()
+        baselines = [line[10:] for line in lines if line.startswith("Baseline: ")]
+        limits = [line[9:] for line in lines if line.startswith("Expires: ")]
+        require(len(baselines) == len(limits) == 1,
+                "Missing or changed original assignment limits.")
+        require(baselines[0] in (previous, validated["original_commit"]),
+                "Earlier assignment baseline changed without a proven predecessor.")
+        current = entry["rejected_commit"]
+        if previous != current:
+            try:
+                subprocess.run(["git", "--no-replace-objects", "--no-optional-locks",
+                                "-C", place["cwd"], "merge-base", "--is-ancestor", previous, current],
+                               check=True, timeout=_CHECKOUT_SECONDS, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                raise DispatchError("Cannot prove rejected revision baseline continuity.") from None
+        previous = current
+        expiry = _utc_deadline(limits[0], "Missing earlier deadline.")
+        deadline = expiry if deadline is None else min(deadline, expiry)
+    require(deadline == _utc_deadline(validated["original_expires_at"], "Invalid original deadline."),
+            "Missing or changed original assignment limits. Correction extends an earlier deadline.")
+
+
+def _native_predecessor(
+    project: str,
+    place: dict,
+    validated: dict,
+    *,
+    fields: dict,
+    owner: str,
+    pin: dict,
+    watch: dict | None,
+    retry: bool,
+    reserved_ids: set[str] | None = None,
+) -> tuple[dict, dict]:
+    if not watch or not watch.get("grant"):
+        raise DispatchError("Native correction requires the original live watch grant.")
+    if watch.get("parent") != owner or not watch.get("parent_proof"):
+        raise DispatchError("Native correction requires the exact live parent proof.")
+    probes = _released_readiness(project, validated, owner)
+    seat, info, labels, title_hash, status = _original_worker_seat(
+        place, validated, fields=fields, owner=owner,
+        retry=retry or bool(probes), native=True,
+    )
+    timeline = _worker_timeline(validated["agent_id"])
+    if timeline.get("agentId") != validated["agent_id"] or not isinstance(
+        timeline.get("items"), list
+    ):
+        raise DispatchError("Original engineer timeline is missing.")
+    rows = [direct._mapping(row) for row in timeline["items"]]
+    rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
+    reserved = set(reserved_ids or ())
+    matches = []
+    hints = []
+    terminal = []
+    before_prompt = []
+    prior_failures = []
+    prior_prompts = []
+    prior_active = False
+    ready = set()
+    for index, row in enumerate(rows):
+        if index and index - 1 in ready:
+            continue
+        peer = _structured_parent_text(row)
+        if peer is not None:
+            sender, text, message_id = peer
+            if matches and message_id in probes:
+                require(sender == owner and message_id not in reserved
+                        and _sha(text) == probes.pop(message_id)
+                        and terminal and index + 1 < len(rows)
+                        and rows[index + 1].get("type") == "assistant_message"
+                        and guidance._text(rows[index + 1].get("text")).strip() == "READY",
+                        "Unverified prior readiness exchange.")
+                ready.add(index)
+                continue
+            if matches and message_id in reserved:
+                # Stop at this correction's own reserved input. Only the
+                # original native work before it is predecessor evidence.
+                break
+            if sender == owner:
+                if _sha(text) == pin["prompt_hash"]:
+                    matches.append((index, row))
+                    continue
+                if matches:
+                    require(_prior_native_order(project, text, place["task"]) is None
+                            and _hint_text(text, _structured_parent_text(matches[0][1])[1].splitlines()[0]),
+                            "A later order supersedes the failed assignment.")
+                    hints.append(_sha(text))
+                else:
+                    prior = _prior_native_order(project, text, place["task"])
+                    if prior:
+                        identity, goal, evidence, outcome, separate = prior
+                        prior_active = True
+                        related = not separate and _same_work(text, fields["role"], place["task"], outcome)
+                        if not related:
+                            before_prompt.append(_sha(text))
+                            continue
+                        if outcome == "failed":
+                            prior_failures.append([identity, goal, evidence])
+                            prior_prompts.append(text)
+                        elif prior_failures and _linked_success(
+                            _ledger_dispatch_row(project, goal), prior_failures, identity,
+                            validated["agent_id"], validated["slot"], owner,
+                        ):
+                            prior_failures.clear()
+                            prior_prompts.clear()
+                    # Older direct placements used this exact untitled prompt.
+                    require(prior is not None or (prior_active and _hint_text(text))
+                            or _readiness_text(text, legacy=not prior_active),
+                            "Original engineer has an earlier ambiguous parent input.")
+                    before_prompt.append(_sha(text))
+                continue
+            if sender != validated["agent_id"]:
+                raise DispatchError("Original engineer has ambiguous ownership inputs.")
+            continue
+        if row.get("type") == "user_message":
+            require((matches or prior_active) and row.get("messageId")
+                    and _continuation_input(rows, index, validated["provider"] if matches else None)
+                    and _prior_native_order(project, row["text"], place["task"]) is None,
+                    "Original engineer has a later unverified input.")
+            (hints if matches else before_prompt).append(guidance._hash([row["messageId"], row["text"]]))
+        if matches and row.get("type") == "assistant_message":
+            terminal.append(row)
+    if len(matches) != 1:
+        raise DispatchError("Original pinned parent prompt is missing or ambiguous.")
+    require(retry or status == "closed" or len(rows) - 2 in ready,
+            "Original engineer is not terminally settled.")
+    expected = _lineage(validated["history"][:-1])
+    require(prior_failures == expected,
+            "Native history contains an earlier failed order or unproven rejection.")
+    for earlier, prompt in zip(validated["history"][:-1], prior_prompts, strict=True):
+        locator = Path(_nonempty(earlier.get("evidence_path"), "Missing earlier review evidence."))
+        require(locator.is_absolute(), "Expected an absolute earlier review evidence path.")
+        receipt, digest = guidance._json(locator, guidance._MAX_EVIDENCE_BYTES)
+        review = receipt.get("evidence")
+        require(digest == earlier["evidence"]
+                and receipt.get("assignment_id") == earlier["assignment_id"]
+                and receipt.get("outcome") == "failed"
+                and receipt.get("executor") == validated["agent_id"]
+                and isinstance(receipt.get("verifier"), str) and _CORRECTION_UUID.fullmatch(receipt["verifier"])
+                and receipt["verifier"] not in (validated["agent_id"], owner, _target(validated))
+                and isinstance(review, dict) and review.get("revision") == earlier["rejected_commit"]
+                and review.get("module_placement") == validated["intent"].get("module_placement"),
+                "Earlier rejection has no matching independent evidence.")
+    if not terminal:
+        raise DispatchError("Original engineer has no terminal native work.")
+    last_text = terminal[-1].get("text")
+    if not isinstance(last_text, str) or not last_text.strip() or last_text.startswith(
+        "[System Error] "
+    ):
+        raise DispatchError("Original engineer has no terminal native work.")
+    prompt_row = matches[0][1]
+    # Earlier direct assignments have no dispatcher row. Require the original
+    # immutable order itself to prove baseline and deadline.
+    _native_limits(place, validated, [*prior_prompts, _structured_parent_text(prompt_row)[1]])
+    call_id = guidance._text(prompt_row.get("callId"))
+    prompt_message_id = call_id.removeprefix("paseo-agent-message:")
+    proof = {
+        "native": True,
+        "intent_id": validated["id"],
+        "failed_assignment_id": validated["failed_assignment_id"],
+        "failed_goal_id": validated["failed_goal_id"],
+        "evidence": validated["evidence"],
+        "rejected_commit": validated["rejected_commit"],
+        "original_commit": validated["original_commit"],
+        "round": validated["round"],
+        "history": _history_digest(validated["history"]),
+        "lineage": _lineage(validated["history"]),
+        "prompt_hash": pin["prompt_hash"],
+        "prompt_message_id": prompt_message_id,
+        "hints": guidance._hash(hints),
+        "earlier_inputs": guidance._hash(before_prompt),
+        "terminal_sha256": _sha(last_text),
+        "labels": labels,
+        "title": title_hash,
+        "agent_id": validated["agent_id"],
+        "prior_owner": owner,
+        "slot": validated["slot"],
+        "policy_hash": validated["policy_hash"],
+        "binding_key": validated["binding_key"],
+        "role": validated["intent"]["role"],
+        "operation": validated["intent"]["operation"],
+        "risk": validated["intent"]["risk"],
+        "account": validated["intent"]["account"],
+        "provider": validated["intent"]["provider"],
+        "model": validated["intent"]["model"],
+        "effort": validated["intent"]["effort"],
+        "mode": validated["intent"]["mode"],
+        "original_expires_at": validated["intent"]["original_expires_at"],
+        "remaining_budget": validated["intent"]["remaining_budget"],
+    }
+    return proof, seat
+
+
+def _writer_roles(role):
+    return {"SWE", "DEV"} if role in ("SWE", "DEV") else {role}
+
+
+def _hint_text(text, title=None):
+    if not re.match(r"[^\n]+ • ", text):
+        return True
+    header, _, body = text.partition("\n")
+    return header == title and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
+
+
+def _writer_watch(watch, owner):
+    return bool(owner and watch and watch.get("grant") and watch.get("parent") == owner
+                and watch.get("parent_proof"))
+
+
+def _readiness_text(text, *, legacy=False):
+    if legacy and text in (
+        "Placement check only. Reply READY and stop.",
+        "Placement check only. No tools or task effects. Reply READY and end this turn.",
+    ):
+        return True
+    title, _, body = text.partition("\n")
+    if not re.fullmatch(r"[A-Z][A-Z0-9_-]* • [A-Z][A-Z0-9_]*-[0-9]+ • .+", title):
+        return False
+    if legacy and body.startswith("Readiness only for fresh independent "):
+        ticket = title.split(" • ", 2)[1]
+        prefix = (f"Readiness only for fresh independent {ticket} verification. Confirm both exact "
+                  "SHA and tree pairs, role and independence, no outstanding activity. ")
+        stop = "No tool use, no testing, no task effects yet."
+        if body == prefix + stop:
+            return True
+        repo = r"[A-Za-z0-9_-]{1,100}/[A-Za-z0-9_.-]{1,100}"
+        revision = r" [a-f0-9]{40} tree [a-f0-9]{40}"
+        if re.fullmatch(re.escape(prefix) + repo + " dispatcher" + revision + " and " + repo +
+                        " checker" + revision + re.escape(". Prior rejections and holds remain. " + stop +
+                        " Reply READY with both pairs or report a conflict. Await the separately verified "
+                        "order from this parent."), body):
+            return True
+    if legacy and (body == "Readiness only for your next assignment. No tools or task effects yet. Reply READY."
+                   or body == ("Readiness only for fresh independent verification. Confirm both exact "
+                               "SHA and tree pairs, role and independence, no outstanding activity. No tool use, "
+                               "no testing, no task effects yet. Reply READY with both pairs or report a conflict.")
+                   or re.fullmatch(r"Placement and handoff readiness only\. Reply ACK [0-9a-f]{40} for the "
+                                   r"independent read-only (?:checker )?handoff at this revision\. No tools or work until "
+                                   r"the initial assignment\.", body)):
+        return True
+    return body in (
+        "Placement check only. Reply READY and stop.",
+        "Placement check only. No tools or task effects. Reply READY and end this turn.",
+        "Placement and handoff readiness only. Reply ACK with the revision. "
+        "No tools or work until the initial assignment.",
+    )
+
+
+def _continuation_input(rows, index, provider):
+    """Recognize input in an existing order, never evidence of a settlement."""
+    item = rows[index]
+    if item.get("text") != _ZERO_SUB_CONTINUE:
+        return continuation.own_input(item)
+    # Paseo can persist the provider error just after the follow-up. Require
+    # an adjacent quota event, never scan through another job or user input.
+    if not provider:
+        return False
+    for step in (-1, 1):
+        other = index + step
+        if not 0 <= other < len(rows):
+            continue
+        event = rows[other]
+        if (step == -1 and other and event.get("type") == "plugin"
+                and event.get("pluginId") == "zerosub" and event.get("kind") == "zerosub-switch"
+                and (event.get("data") or {}).get("family") == provider):
+            event = rows[other - 1]
+        if continuation.quota_notice(provider, "error", event):
+            return True
+    return False
+
+
+def _same_work(text, role, task, outcome):
+    """Use the pinned order's ticket and role, never a configuration fingerprint."""
+    header = text.split("\n", 1)[0].split(" • ", 2)
+    require(len(header) == 3 and re.fullmatch(r"[A-Z][A-Z0-9_-]*", header[0])
+            and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip(),
+            "Unproven earlier task relationship.")
+    if header[1] == task and header[0] in _writer_roles(role):
+        if header[0] != role and outcome == "verified":
+            return False
+        require(header[0] == role, "Missing history proof for a change of writer role.")
+        return True
+    return False
+
+
+def _closed_orders(db):
+    """Derive closure from immutable supervised orders and effective verdicts only."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch' AND type='table'").fetchone():
+        return set()
+    closed = set()
+    for goal, body in db.execute(
+        "SELECT goal,body FROM dispatch WHERE json_type(body,'$.correction_proof')='object'"
+    ):
+        state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        proof = state["correction_proof"]
+        chain = proof.get("lineage")
+        if not chain or not state.get("attempts"):
+            continue
+        attempt = state["attempts"][-1]
+        owner = proof.get("prior_owner")
+        worker = proof.get("agent_id")
+        identity = attempt.get("assignment_id")
+        slot = state.get("slot")
+        if not (owner and worker and identity and slot and attempt.get("accepted_id")
+                and proof.get("round") == len(chain) and chain[-1][1] == proof.get("failed_goal_id")
+                and chain[-1][2] == proof.get("evidence")
+                and _linked_success(state, chain, identity, worker, slot, owner)
+                and _verified_elsewhere(db, attempt, goal)):
+            continue
+        # A changed or newly reassessed verdict cannot be absorbed by an
+        # earlier success. Each original evidence digest must still match.
+        members = set()
+        for prior, earlier, digest in chain:
+            result = db.execute("""SELECT r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
+                                   FROM pins p JOIN results r USING(assignment_id)
+                                   LEFT JOIN reassessments a USING(assignment_id)
+                                   WHERE p.assignment_id=? AND p.goal_id=?""", (prior, earlier)).fetchone()
+            if not result or _effective_result(*result) != ("failed", digest) or prior in members:
+                break
+            members.add(prior)
+        else:
+            closed.update(members)
+            closed.add(identity)
+    return closed
+
+
+def _unused_refusal(state, identity, prompt):
+    """A readiness refusal leaves no work on that route, even after fallback."""
+    matches = [a for a in state.get("attempts", []) if a.get("assignment_id") == identity]
+    # Accounts with the same provider/model share a guidance pin. Every
+    # attempt using it must independently prove a pre-work refusal.
+    return bool(matches) and all(
+        attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
+        and attempt.get("agent_id") and "send_expiry" not in attempt
+        and any(isinstance(attempt.get(field), str) and attempt[field].strip()
+                for field in ("refusal_id", "stopped_id"))
+        and (attempt is not state["attempts"][-1] or state.get("phase") == "capacity")
+        for attempt in matches
+    )
+
+
+def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=None, retained=None,
+                     goal_id=None, brief_hash=None, lineage=(), scope=None):
+    """Read pins first. Neither missing results nor missing workers prove non-delivery.
+
+    Account for uncertain delivery, adverse results and reassessments in
+    the final transaction. Use only original orders to resolve old scope.
+    """
+    scoped = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pin_work'"
+    ).fetchone()
+    join = "LEFT JOIN pin_work w USING(assignment_id)" if scoped else ""
+    fields = "w.work_hash,w.prompt_hash" if scoped else "NULL,NULL"
+    dispatch = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+    ).fetchone()
+    rows = db.execute(f"""SELECT p.assignment_id,p.goal_id,p.prompt_hash,r.outcome,r.evidence_hash,
+                                  a.original_evidence_hash,a.evidence_hash,{fields}
+                           FROM pins p LEFT JOIN results r USING(assignment_id)
+                           LEFT JOIN reassessments a USING(assignment_id) {join}
+                           WHERE r.outcome IS NULL OR r.outcome!='verified' OR a.assignment_id IS NOT NULL""").fetchall()
+    required = set()
+    key = guidance.work_hash(role, task)
+    isolated = legacy.custody(db, task, slot=slot, goal=goal_id or current, brief=brief_hash, lineage=lineage, scope=scope)
+    for identity, goal, prompt, outcome, evidence, original, revised, work, pinned in rows:
+        if goal == current:
+            job = dispatch and db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+            state = direct._mapping(json.loads(job[0], object_pairs_hook=direct._unique)) if job else {}
+            attempt = (state.get("attempts") or [{}])[-1]
+            proof = state.get("correction_proof") or {}
+            require(slot is not None and state.get("slot") == slot and intent_id
+                    and proof.get("intent_id") == state.get("correction_intent_id") == intent_id
+                    and state.get("phase") in ("placing", "sending") and outcome is None
+                    and attempt.get("assignment_id") == identity and attempt.get("prompt_hash") == prompt
+                    and attempt.get("work_key") == [role, task] and work == key and pinned == prompt,
+                    "Missing history proof for an existing correction goal.")
+            continue
+        if identity in closed:
+            continue
+        witness = (retained or {}).get(identity)
+        if work is None and witness and witness[:2] == [goal, prompt]:
+            work, pinned = witness[2], prompt
+        if work is None and (identity in isolated or guidance.separated(db, identity, prompt, task)):
+            continue
+        if work is not None:
+            require(prompt == pinned, "Changed assignment history proof.")
+            if work != key:
+                continue
+        effective, _ = _effective_result(outcome, evidence, original, revised)
+        if effective == "verified":
+            continue
+        if dispatch:
+            job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+            if job:
+                state = direct._mapping(json.loads(job[0], object_pairs_hook=direct._unique))
+                if outcome is None and _unused_refusal(state, identity, prompt):
+                    continue
+                unused = _settled_unsent(db, goal, state)
+                if unused and unused["assignment_id"] == identity:
+                    continue
+        required.add(identity)
+    return required
+
+
+def direct_guidance(path, route, assignment, *, issue=False):
+    """Do not turn a preview into an unresolved second writer on the same work."""
+    def needs_dispatch(db, role, task):
+        fields = guidance._fields(assignment, guidance._ASSIGNMENT)
+        original = {k: fields[k] for k in ("role", "operation", "risk")}
+        scope = guidance._hash(guidance._scope(path, route, original))
+        return _unresolved_work(db, role, task, None, _closed_orders(db), retained=retained, scope=scope,
+                                goal_id=fields["goal_id"], brief_hash=guidance._hash(fields["brief"]))
+
+    retained = guidance.retained_work(path, assignment, lambda _: [route]) if issue else None
+    return guidance.prepare(path, route, assignment, preview=needs_dispatch if issue else True)
+
+
+def _writer_admission(db, goal, state):
+    """Apply the same failure boundary to a replacement and to ordinary reuse."""
+    attempts = state.get("attempts")
+    if not attempts or state.get("correction_proof"):
+        return
+    attempt = attempts[-1]
+    role, task = attempt.get("work_key", (None, None))
+    if role not in ("DEV", "SWE"):
+        return
+    pending = _unresolved_work(db, role, task, None, _closed_orders(db),
+                               retained=state.get("retained_work"), goal_id=goal, slot=state.get("slot"),
+                               brief_hash=attempt.get("brief_hash"), scope=attempt.get("guidance_scope"))
+    # A manual pin on its own is not a reservation. Only the exact pending
+    # reservation being rechecked can account for the current order.
+    if state.get("revision", 0) and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+    ).fetchone():
+        row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if row:
+            prior_state = json.loads(row[0], object_pairs_hook=direct._unique)
+            saved = prior_state["attempts"][-1]
+            if (prior_state["phase"] == "capacity" and prior_state["slot"] == state["slot"]
+                    and prior_state["scope"] == state["scope"] and prior_state["revision"] + 1 == state["revision"]
+                    and prior_state["attempts"] == attempts[:-1]
+                    and _unused_refusal(prior_state, attempt["assignment_id"], attempt["prompt_hash"])):
+                pending.discard(attempt["assignment_id"])
+            # A readiness retry allocates a new nonce before the order has
+            # been reserved. It can account only for its own unsent pin.
+            same_pin = all(saved.get(k) == attempt.get(k)
+                           for k in ("assignment_id", "prompt_hash", "work_key"))
+            retry = (prior_state.get("phase") == "placing" and _never_sent(prior_state)
+                     and saved.get("correction") and not prior_state.get("correction_proof")
+                     and prior_state["revision"] + 1 == state["revision"]
+                     and prior_state["scope"] == state["scope"] and prior_state["slot"] == state["slot"])
+            if same_pin and (saved["nonce"] == attempt["nonce"] or retry):
+                pending.discard(attempt["assignment_id"])
+    # A same-seat follow-up is not proof of a correction. Any unresolved
+    # failure requires the explicit chain, even when the deadline is unchanged.
+    for prior in attempts[:-1]:
+        if _unused_refusal(state, prior["assignment_id"], prior["prompt_hash"]):
+            pending.discard(prior["assignment_id"])
+    require(not pending, "Existing writer requires an explicit correction or reconciliation. "
+            "Preserve the original worker and limits. The original owner must reconcile delivery "
+            "and recover missing scope from the original evidence. Check prior assignments: "
+            + ", ".join(sorted(pending)))
+
+
+def _verified_elsewhere(db, attempt, goal):
+    row = db.execute("""SELECT r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
+                        FROM results r JOIN pins p USING(assignment_id)
+                        LEFT JOIN reassessments a USING(assignment_id)
+                        WHERE p.assignment_id=? AND p.prompt_hash=? AND p.goal_id=?""",
+                     (attempt.get("assignment_id"), attempt.get("prompt_hash"), goal)).fetchone()
+    return row is not None and _effective_result(*row)[0] == "verified"
+
+
+def _slot_orders(db, slot, current, role, task):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+        return {}
+    orders = {}
+    closed = _closed_orders(db)
+    for goal, body in db.execute(
+        """SELECT goal,body FROM dispatch WHERE goal!=? AND
+           (json_extract(body,'$.slot')=? OR json_extract(body,'$.attempts[#-1].work_key[1]')=?)
+           ORDER BY rowid""",
+        (current, slot, task),
+    ):
+        row = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        if _settled_unsent(db, goal, row):
+            continue
+        if row.get("slot") != slot:
+            prior_role, _ = row["attempts"][-1]["work_key"]
+            if prior_role in _writer_roles(role):
+                attempt = row["attempts"][-1]
+                require(row.get("phase") == "accepted" and (
+                    attempt.get("assignment_id") in closed or _verified_elsewhere(db, attempt, goal)),
+                        "Missing history proof for a change of workspace.")
+            continue
+        require(row.get("phase") == "accepted" and row.get("attempts"),
+                "Missing history proof for another reservation.")
+        attempt = row["attempts"][-1]
+        require(attempt.get("agent_id") and attempt.get("assignment_id") and attempt.get("accepted_id"),
+                "Incomplete dispatched history proof.")
+        if "work_key" not in attempt and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pin_work'"
+        ).fetchone():
+            # Pre-index dispatches share a slot with readers. Use only the
+            # exact recovered pin, never mutable labels or a title. Keep the
+            # delivery in the snapshot for duplicate and timeline checks.
+            indexed = db.execute(
+                """SELECT p.scope,w.work_hash FROM pins p JOIN pin_work w USING(assignment_id,prompt_hash)
+                   WHERE p.goal_id=? AND p.assignment_id=? AND p.prompt_hash=?""",
+                (goal, attempt["assignment_id"], attempt.get("prompt_hash")),
+            ).fetchone()
+            if indexed:
+                require(guidance._hash([indexed[0], goal]) == attempt["assignment_id"],
+                        "Unproven recovered dispatch scope.")
+                if guidance._sha(indexed[1]) != guidance.work_hash(role, task):
+                    attempt["work_key"] = None  # separate in this read only
+        orders[goal] = row
+    return orders
+
+
+def _matching_workers(place, role):
+    """Include closed and archived direct workers even without a dispatch row."""
+    workers = set()
+    for seat in _rows("ls", "-a", "-g", "--background"):
+        labels = direct._mapping(seat.get("labels"))
+        if labels.get("role") not in _writer_roles(role):
+            continue
+        if seat.get("workspaceId") != place["workspace_id"]:
+            # Never read another workspace's timeline or infer a transfer.
+            # The local ledger covers missing and moved workers even when
+            # both role and ticket labels changed. A label cannot settle work.
+            continue
+        # In this slot a missing or changed label cannot disprove earlier
+        # work. Use the immutable ticket in each actual order.
+        identity = _nonempty(seat.get("id"), "Missing worker identity for history proof.")
+        require(identity not in workers, "Ambiguous worker history proof.")
+        workers.add(identity)
+    return workers
+
+
+def _legacy_witnesses(project, place, role, scope):
+    """Read only local writer orders, after placement and checkout verification."""
+    def missing(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='legacy_pins'").fetchone():
+            return []
+        return db.execute("""SELECT assignment_id,goal_id,scope,brief_hash,prompt_hash
+            FROM legacy_pins JOIN pins USING(assignment_id,goal_id,brief_hash,prompt_hash)
+            LEFT JOIN results USING(assignment_id) LEFT JOIN reassessments a USING(assignment_id)
+            WHERE (outcome IS NULL OR outcome!='verified' OR a.assignment_id IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM pin_work w WHERE w.assignment_id=pins.assignment_id)""").fetchall()
+
+    pending = _ledger_read(project, missing)
+    if not pending:
+        return {}
+    found = {}
+    task = place["task"]
+    for worker in _matching_workers(place, role):
+        for item in _worker_timeline(worker)["items"]:
+            message = _structured_parent_text(item)
+            if not message:
+                continue
+            text = message[1]
+            digest = _sha(text)
+            for identity, goal, original, brief, prompt in pending:
+                if digest != prompt or identity != guidance._hash([original, goal]):
+                    continue
+                header = guidance._order_header(role, text, project_key=task.partition("-")[0])
+                # A changed role or policy can add a hold but cannot prove separation.
+                if original == scope and header and any(
+                    guidance._hash(text[:m.start()]) == brief for m in re.finditer("\n\n", text)
+                ):
+                    found[identity] = [goal, prompt, guidance.work_hash(role, header[1])]
+                elif not header or header[1] == task:
+                    found[identity] = [goal, prompt, guidance.work_hash(role, task)]
+    return found
+
+
+def _recovery_inputs(row):
+    inputs = {}
+    for step in (row.get("recovery") or {}).get("attempts", []):
+        message = step.get("accepted_id")
+        expected = step.get("resume") or step.get("switch")
+        require(message and message not in inputs and step.get("prompt_hash")
+                and (expected is None or expected.get("id") == message),
+                "Unconfirmed recovery history proof.")
+        inputs[message] = step["prompt_hash"]
+    return inputs
+
+
+def _pending_digest(db, pending):
+    """Bind the original decision to the still-open assignments and effective results."""
+    return guidance._hash([[identity, guidance._settlement(db, identity)] for identity in sorted(pending)])
+
+
+def _reconcile_orders(project, place, validated, owner, current, reserved, *,
+                      final=False, expected_hints=None, expected_handoff=None, expected_chain=(),
+                      capture=None):
+    """Match dispatch order to complete timelines. Re-read results after native I/O."""
+    slot, worker = validated["slot"], validated["agent_id"]
+    role, task = validated["role"], place["task"]
+    def snapshot(db):
+        db.execute("BEGIN")
+        return _slot_orders(db, slot, current, role, task), _closed_orders(db)
+    orders, completed = _ledger_read(project, snapshot)
+    for prior_goal, digest in expected_chain:
+        require(guidance._hash(orders.get(prior_goal, {}).get("recovery")) == digest,
+                "Provider switch changed during correction.")
+    if expected_handoff is not None:
+        previous = orders.get(validated["failed_goal_id"], {})
+        require(guidance._hash(previous.get("recovery")) == expected_handoff,
+                "Provider switch changed during correction.")
+    agents = _matching_workers(place, role)
+    require(worker in agents, "Missing current worker history proof.")
+    deliveries = {}
+    for row in orders.values():
+        attempt = row["attempts"][-1]
+        message = attempt["accepted_id"]
+        require(message not in deliveries, "Duplicate accepted dispatch identity.")
+        deliveries[message] = attempt["assignment_id"]
+        if attempt.get("work_key", [role, task]) == [role, task] and attempt["assignment_id"] not in completed:
+            require(attempt["agent_id"] in agents, "Missing dispatched worker history proof.")
+    timelines = {}
+    for agent in sorted(agents):
+        rows = _worker_timeline(agent)["items"]
+        # settle() coalesces identical tool events, which would conceal
+        # a duplicate accepted delivery. Inspect every raw input instead.
+        timelines[agent] = [direct._mapping(row) for row in rows if row.get("type") != "reasoning"]
+
+    def read(db):
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        require(orders == _slot_orders(db, slot, current, role, task), "Dispatch history changed during readback.")
+        closed = _closed_orders(db)
+        relevant_ids = set(deliveries.values()) | {item["assignment_id"] for item in validated["history"]}
+        require(not ((closed ^ completed) & relevant_ids), "Changed closure history proof.")
+        unresolved = _unresolved_work(db, role, task, current, closed, slot=slot, intent_id=validated["id"],
+                                      retained=validated.get("retained_work"),
+                                      lineage=[entry["assignment_id"] for entry in validated["history"]],
+                                      scope=validated.get("original_scope"))
+        # Seal only the relevant failures. A proven foreign order can be
+        # settled or reindexed without invalidating an active correction.
+        pending = unresolved.copy()
+        separate_pins = {}
+        # Walk accepted transfers backwards. Only a sealed transfer can
+        # attribute part of a rejection chain to a different session.
+        expected_failures = {}
+        custodian = worker
+        lineage = _lineage(validated["history"])
+        for index in reversed(range(len(lineage))):
+            entry = lineage[index]
+            expected_failures.setdefault(custodian, []).insert(0, entry)
+            previous = orders.get(entry[1], {})
+            transfer = previous.get("correction_proof") or {}
+            if transfer.get("original_agent_id"):
+                require(transfer["agent_id"] == custodian and transfer.get("authorization_sha256")
+                        and transfer["lineage"] == lineage[:index], "Unproven worker transfer.")
+                custodian = transfer["original_agent_id"]
+        require(expected_failures.keys() <= agents, "Missing transfer history proof.")
+        relevant = set()
+        hints = []
+        latest = None
+        for agent, rows in timelines.items():
+            outstanding = []
+            seen = []
+            seen_ids = set()
+            messages = set()
+            recoveries = {}
+            active = None
+            active_owner = None
+            active_title = None
+            pending_owner = None
+            provider = None
+            for index, item in enumerate(rows):
+                peer = _structured_parent_text(item)
+                if peer is None:
+                    if item.get("type") == "user_message":
+                        message = item.get("messageId")
+                        require(message and message not in messages and message not in deliveries,
+                                "Duplicate or missing input in worker history proof.")
+                        if message in recoveries:
+                            require(message == next(iter(recoveries))
+                                    and recoveries.pop(message) == _sha(guidance._text(item.get("text"))),
+                                    "Unconfirmed worker history proof.")
+                        else:
+                            require(active and _continuation_input(rows, index, provider)
+                                    and not _pinned_order(db, item["text"]),
+                                    "Unconfirmed worker history proof.")
+                            hints.append([agent, active, message, _sha(item["text"])])
+                        messages.add(message)
+                    continue
+                sender, text, message = peer
+                require(message not in messages, "Duplicate message in worker history proof.")
+                messages.add(message)
+                if message in recoveries:
+                    require(sender == owner and message not in deliveries
+                            and message == next(iter(recoveries)) and recoveries.pop(message) == _sha(text),
+                            "Changed recovery history proof.")
+                    continue
+                if agent == _target(validated) and message in reserved:
+                    require(sender == owner, "Correction reservation has another owner.")
+                    continue
+                assignment = deliveries.get(message)
+                order = _pinned_order(db, text, assignment, separate_from=task)
+                if assignment:
+                    require(order is not None, "Timeline does not match the accepted dispatch.")
+                if order is None:
+                    # A placement probe is not work. Never ignore an unknown order.
+                    if _readiness_text(text, legacy=sender == owner and not active):
+                        if sender != owner:
+                            require(pending_owner is None, "Ambiguous readiness history proof.")
+                            pending_owner = sender
+                        continue
+                    require(active and sender == active_owner and not pending_owner and _hint_text(text, active_title),
+                            "Unknown parent input in dispatched history proof.")
+                    hints.append([agent, active, message, _sha(text)])
+                    continue
+                require(not recoveries, "Missing recovery history proof.")
+                identity, goal, evidence, outcome, separate = order
+                row = orders.get(goal)
+                active = None
+                if row:
+                    attempt = row["attempts"][-1]
+                    require(attempt["agent_id"] == agent and attempt["assignment_id"] == identity
+                            and attempt["accepted_id"] == message and attempt.get("prompt_hash") == _sha(text)
+                            and (attempt.get("parent_input") or {}).get("owner") == sender,
+                            "Timeline does not match the accepted dispatch.")
+                    seen.append(goal)
+                    recoveries = _recovery_inputs(row)
+                related = not separate and identity not in closed and (
+                    guidance.reviewed_origin(db, identity, _sha(text)) == task
+                    or _same_work(text, role, task, outcome)
+                )
+                if pending_owner:
+                    require(not related and sender == pending_owner, "Unconfirmed readiness history proof.")
+                    pending_owner = None
+                active, active_owner = identity, sender
+                active_title = text.splitlines()[0]
+                provider = attempt["provider"] if row else (
+                    validated["provider"] if identity == validated["failed_assignment_id"] else None
+                )
+                if not related:
+                    # Do not infer a different role from an unindexed title.
+                    # Only a separately proven ticket can discharge this pin.
+                    if identity in unresolved and (
+                        _separate_order(db, identity, text, task)
+                        or _legacy_separate(db, identity, text, task, validated)
+                    ):
+                        unresolved.remove(identity)
+                        pending.remove(identity)
+                        separate_pins[identity] = [goal, _sha(text)]
+                    continue
+                unresolved.discard(identity)
+                require(sender == owner and identity not in seen_ids,
+                        "Ambiguous order ownership or repeated history proof.")
+                seen_ids.add(identity)
+                if agent == worker:
+                    latest = identity
+                if row:
+                    relevant.add(goal)
+                if outcome == "failed":
+                    outstanding.append([identity, goal, evidence])
+                elif _linked_success(row, outstanding, identity, agent, slot, owner):
+                    outstanding.clear()
+            require(not pending_owner, "Unconfirmed readiness history proof.")
+            expected = [goal for goal, row in orders.items()
+                        if row["attempts"][-1]["agent_id"] == agent]
+            require(not recoveries, "Missing recovery history proof.")
+            require(seen == expected, "Incomplete or reordered dispatched history proof.")
+            if agent == worker:
+                require(latest == validated["failed_assignment_id"],
+                        "A later order superseded the named failure.")
+            require(outstanding == expected_failures.get(agent, []),
+                    "Ordinary correction or later reassessment lacks a complete history proof.")
+        if unresolved:
+            raise DispatchError(
+                "Missing history proof for unresolved prior assignments. Reconcile the original "
+                "pins with their owners before retrying: " + ", ".join(sorted(unresolved))
+            )
+        if capture is not None:
+            capture["pending_digest"] = _pending_digest(db, pending)
+            capture["original_scope"] = validated["original_scope"]
+            reviewed = [identity for identity, _, _ in lineage
+                        if guidance.reviewed_origin(db, identity, db.execute(
+                            "SELECT prompt_hash FROM pins WHERE assignment_id=?", (identity,)
+                        ).fetchone()[0]) == task]
+            if reviewed:
+                capture["reviewed_origins"] = reviewed
+            if separate_pins:
+                capture["separate_pins"] = separate_pins
+        sequence = [goal for goal in orders if goal in relevant]
+        if validated["failed_goal_id"] in orders:
+            require(sequence and sequence[-1] == validated["failed_goal_id"],
+                    "A later dispatch superseded the failed order.")
+        elif sequence:
+            require(orders[sequence[-1]]["attempts"][-1]["agent_id"] == worker,
+                    "Unproven relationship between dispatched and direct orders.")
+        digest = guidance._hash(hints)
+        require(expected_hints is None or digest == expected_hints, "Changed lead hint history proof.")
+        return digest
+
+    if final:
+        # The caller holds the final admission transaction while checking
+        # settlements. Never perform native I/O while holding that transaction.
+        return read
+    return _ledger_read(project, read)
+
+
+def _legacy_limits(place, validated, attempt, owner):
+    """Recover missing baseline evidence only from the exact accepted order."""
+    reason = "Missing original placement proof. Reconcile with the placement owner."
+    identity = attempt.get("accepted_id")
+    require(identity and attempt.get("agent_id") and attempt.get("prompt_hash")
+            and attempt.get("placement_expiry") == validated["original_expires_at"], reason)
+    timeline = _worker_timeline(attempt["agent_id"])
+    require(timeline.get("agentId") == attempt["agent_id"], reason)
+    peers = [_structured_parent_text(item) for item in timeline["items"]]
+    matched = [peer for peer in peers if peer and peer[2] == identity]
+    require(len(matched) == 1 and matched[0][0] == owner
+            and _sha(matched[0][1]) == attempt["prompt_hash"], reason)
+    _native_limits(place, validated, [matched[0][1]])
+
+
+def _dispatch_predecessor(
+    project: str,
+    place: dict,
+    validated: dict,
+    *,
+    fields: dict,
+    owner: str,
+    pin: dict,
+    row: dict,
+    retry: bool,
+    watch: dict | None,
+) -> tuple[dict, dict]:
+    intent = validated["intent"]
+    if row.get("slot") != validated["slot"]:
+        raise DispatchError("Correction failed assignment slot changed.")
+    prior = row.get("correction_proof")
+    prefix = validated["history"][:-1]
+    if prior:
+        require(prior.get("round") == len(prefix)
+                and prior.get("history") in (_history_digest(prefix), guidance._hash(prefix))
+                and prior.get("original_commit") == validated["original_commit"]
+                and prior.get("original_expires_at") == validated["original_expires_at"]
+                and validated["remaining_budget"] <= prior["remaining_budget"],
+                "Correction history or original limits changed.")
+    elif prefix:
+        raise DispatchError("Missing proof of earlier correction history.")
+    attempts = row.get("attempts")
+    if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict):
+        previous_until = attempts[-1].get("placement_expiry") or attempts[-1].get("send_expiry")
+        if isinstance(previous_until, str):
+            require(
+                _utc_deadline(place["expires_at"], "Invalid correction expiry.")
+                <= _utc_deadline(previous_until, "Invalid previous expiry."),
+                "Correction cannot extend the failed assignment budget.",
+            )
+    if not isinstance(attempts, list) or not attempts or not isinstance(
+        attempts[-1], dict
+    ):
+        raise DispatchError("Correction failed assignment has no native attempt.")
+    attempt = attempts[-1]
+    if "instruction_scope" in attempt:
+        require(attempt["instruction_scope"] == _instruction_scope(place),
+                "Original workspace or instruction sources changed.")
+    if not prior:
+        require((attempt.get("placement_commit") == validated["original_commit"]
+                 or ("placement_commit" not in attempt and attempt.get("accepted_id")))
+                and attempt.get("placement_expiry") == validated["original_expires_at"],
+                "Original placement limits are absent or changed. Hold this correction "
+                "and hand the original evidence to the placement owner for reconciliation.")
+    if (
+        attempt.get("agent_id") != validated["agent_id"]
+        or attempt.get("assignment_id") != validated["failed_assignment_id"]
+        or attempt.get("prompt_hash") != pin["prompt_hash"]
+        or row.get("phase") != "accepted"
+        or any(_effective(row).get(key) != intent[key] for key in _ROUTE_KEYS)
+    ):
+        raise DispatchError("Correction does not match the recorded failed assignment.")
+    parent = attempt.get("parent_input")
+    parent_owner = parent.get("owner") if isinstance(parent, dict) else None
+    if not parent_owner:
+        parent_owner = _ledger_supervised_parent(project, validated["failed_goal_id"])
+    if parent_owner != owner:
+        raise DispatchError("Correction original parent is unproven.")
+    correction = attempt.get("correction")
+    native_shape = bool(
+        isinstance(correction, dict) and correction.get("native") is True
+    )
+    seat, info, labels, title_hash, _status = _original_worker_seat(
+        place,
+        validated,
+        fields=fields,
+        owner=owner,
+        retry=True,
+        native=native_shape,
+    )
+    if not prior and "placement_commit" not in attempt:
+        _legacy_limits(place, validated, attempt, owner)
+    if isinstance(correction, dict):
+        require(
+            labels == correction.get("labels")
+            and (
+                correction.get("title") is None
+                or title_hash == correction.get("title")
+            ),
+            "Original engineer assignment labels changed.",
+        )
+    else:
+        require(
+            labels.get("operation") == validated["failed_goal_id"]
+            and labels.get("attempt") == attempt.get("nonce"),
+            "Original engineer assignment labels changed.",
+        )
+    proof = {
+        "native": native_shape,
+        "intent_id": validated["id"],
+        "failed_assignment_id": validated["failed_assignment_id"],
+        "failed_goal_id": validated["failed_goal_id"],
+        "evidence": validated["evidence"],
+        "rejected_commit": validated["rejected_commit"],
+        "original_commit": validated["original_commit"],
+        "round": validated["round"],
+        "history": _history_digest(validated["history"]),
+        "lineage": _lineage(validated["history"]),
+        "prompt_hash": pin["prompt_hash"],
+        "labels": labels,
+        "title": title_hash,
+        "agent_id": validated["agent_id"],
+        "prior_owner": owner,
+        "slot": validated["slot"],
+        "policy_hash": validated["policy_hash"],
+        "binding_key": validated["binding_key"],
+        "role": intent["role"],
+        "operation": intent["operation"],
+        "risk": intent["risk"],
+        "account": intent["account"],
+        "provider": intent["provider"],
+        "model": intent["model"],
+        "effort": intent["effort"],
+        "mode": intent["mode"],
+        "original_expires_at": intent["original_expires_at"],
+        "remaining_budget": intent["remaining_budget"],
+    }
+    del info, retry, watch
+    return proof, seat
+
+
+def _explicit_predecessor(
+    project: str,
+    path: Path,
+    fields: dict,
+    place: dict,
+    validated: dict,
+    *,
+    binding: str,
+    owner: str,
+    bundle_role: str | None,
+    policy_hash: str,
+    settings: dict,
+    watch: dict | None,
+    retry: bool,
+    reserved_ids: set[str] | None = None,
+) -> tuple[dict, dict]:
+    if bundle_role == "SWE" and validated["intent"]["role"] != "SWE":
+        raise DispatchError("Instruction bundle role does not match the correction role.")
+    if watch is None or binding not in settings.get("watch_bindings", []):
+        raise DispatchError("Correction requires an authorized supervised binding.")
+    if _target(validated) == "auto":
+        validated["target"] = _select_builder(place, validated)
+    pin = _correction_guidance(project, path, validated)
+    validated["original_scope"] = pin["scope"]
+    row = _ledger_dispatch_row(project, validated["failed_goal_id"])
+    if row is None:
+        proof, seat = _native_predecessor(
+            project,
+            place,
+            validated,
+            fields=fields,
+            owner=owner,
+            pin=pin,
+            watch=watch,
+            retry=retry,
+            reserved_ids=reserved_ids,
+        )
+        proof["dispatch_hints"] = _reconcile_orders(
+            project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof)
+        return proof, seat
+    admission = {}
+    hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set(),
+                              capture=admission)
+    proof, seat = _dispatch_predecessor(
+        project,
+        place,
+        validated,
+        fields=fields,
+        owner=owner,
+        pin=pin,
+        row=row,
+        retry=retry,
+        watch=watch,
+    )
+    orders = _ledger_read(project, lambda db: _slot_orders(
+        db, validated["slot"], fields["goal_id"], validated["role"], place["task"]))
+    chain, retired = _switch_chain(orders, proof, validated["intent"], settings, binding)
+    if pin["retired"]:
+        require(chain and chain[-1] == [validated["failed_goal_id"], guidance._hash(row["recovery"])],
+                "Provider switch policy or admission changed.")
+        proof["handoff"] = chain[-1][1]
+    if chain:
+        proof["switch_chain"] = chain
+        proof["retired"] = retired
+    proof.update(admission)
+    proof["dispatch_hints"] = hints
+    return proof, seat
+
+
 def _probe_text(title):
     return title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
+
+
+def _session_cwd(place: dict) -> str:
+    """A separate catalog must match both the failed review and the SWE bundle."""
+    intent = _correction(place) or {}
+    if "module_placement" not in intent:
+        return place.get("session_cwd", place["cwd"])
+    proof = intent["module_placement"]
+    require(
+        _verified_bundle_role(place) == "SWE"
+        and isinstance(proof, dict)
+        and set(proof) == {"catalog", "catalog_commit", "module"}
+        and proof["module"] == place["cwd"]
+        and isinstance(proof["catalog"], str)
+        and isinstance(proof["catalog_commit"], str)
+        and _CORRECTION_COMMIT.fullmatch(proof["catalog_commit"]),
+        "Invalid module placement.",
+    )
+    catalog = Path(proof["catalog"])
+    require(
+        catalog.is_absolute() and catalog.resolve(strict=True) == catalog
+        and str(catalog) == proof["catalog"] and (catalog / ".git").is_file(),
+        "Module correction requires a dedicated catalog worktree.",
+    )
+    return str(catalog)
+
+
+def _native_place(place: dict) -> dict:
+    """Only Paseo session operations use the catalog instead of the module."""
+    return dict(place, cwd=_session_cwd(place))
 
 
 def _workspace(place: dict) -> None:
@@ -324,7 +2700,7 @@ def _workspace(place: dict) -> None:
         and rows[0].get("name") == (space + " • " + topic if topic else space)
         and rows[0].get("workspaceId") == place["workspace_id"]
         and rows[0].get("isolation") == "worktree"
-        and rows[0].get("cwd") == place["cwd"],
+        and rows[0].get("cwd") == _session_cwd(place),
         "Workspace identity changed.",
     )
     root = Path(place["cwd"])
@@ -344,8 +2720,7 @@ def _checkout(place: dict) -> None:
         "Inherited Git checkout override.",
     )
     if _verified_bundle(place):
-        _check_verified_qa(place)
-        return
+        return _check_verified_qa(place)
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
         head = subprocess.check_output(
@@ -486,17 +2861,21 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
 
 
-def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None) -> None:
+def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None, pins=()) -> None:
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
     # Never queue a validated continuation behind another writer. On contention
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
+        if phase == "placing" and pins:
+            _writer_admission(db, goal, state)
+        for persist in pins:
+            persist(db)
         if accepting is not None:
             # A slow native admission must not commit after settlement or revocation.
             before, check_owner = accepting
-            _check_pending(db, goal, before["slot"], before)
+            _check_reservation(db, goal, before["slot"], before)
             check_owner()
         if phase in {"placing", "sending", "checking", "resuming"}:
             require(
@@ -698,7 +3077,7 @@ def _never_sent(state: dict) -> bool:
     )
 
 
-def _settled(project, state, seat, pin, owner, goal):
+def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
     """The worker's newest job is settled and matches this lead and route."""
     with guidance._history(project, wait=False) as db:
         rows = (
@@ -739,6 +3118,9 @@ def _settled(project, state, seat, pin, owner, goal):
                 raise DispatchError(f"Record the result of job {previous_goal} first.")
             require(result[2] in ("verified", "failed"), _WORKER_FRESH)
             prior = _effective(previous)
+            if verified_only:
+                require(_verified_elsewhere(db, prior, previous_goal),
+                        "Existing writer requires an explicit correction.")
             parent = prior.get("parent_input")
             require(
                 previous.get("phase") == "accepted"
@@ -800,7 +3182,7 @@ def _send_reused(place, attempt, title, prompt, release):
     operation = dict(
         step="resume", title=title, labels=reuse["labels"], predecessor=anchor,
         nextInput=reuse["message_id"], messageId=reuse["message_id"], text=prompt,
-        workspace=place["workspace_id"], cwd=place["cwd"],
+        workspace=place["workspace_id"], cwd=_session_cwd(place),
         source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
         session=anchor["session_sha256"], seq=anchor["through"],
         priorInput=anchor["input_id"], last=anchor["result_sha256"], error=None,
@@ -822,7 +3204,7 @@ def _send_ready(place, attempt, check, owner, release):
         messageId=correction["message_id"],
         text=check,
         workspace=place["workspace_id"],
-        cwd=place["cwd"],
+        cwd=_session_cwd(place),
         source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
         expiry=int(expiry.timestamp() * 1000),
     )
@@ -884,11 +3266,12 @@ def _vacant(
     allow_reuse=False,
     allow_correction=False,
     known=None,
+    coordinating_parent=None,
     project: str | None = None,
 ) -> dict | None:
     duplicate = (
         "This workspace has more than one worker with this role. "
-        "Archive those you no longer need and run the command again."
+        "Preserve every worker until the original placement owner reconciles the orders."
     )
     candidate = None
     correction = []
@@ -906,6 +3289,8 @@ def _vacant(
             continue
         labels = direct._mapping(seat.get("labels"))
         status = seat.get("status")
+        if _coordinating_parent(seat, coordinating_parent):
+            continue
         if status == "error" and seat.get("id") in stopped:
             continue
         if allow_correction and labels.get("role") == role:
@@ -914,6 +3299,8 @@ def _vacant(
         if ready and seat.get("id") == ready and status == expected:
             continue
         if status == "closed":
+            if role == "SWE" and labels.get("role") == role and not seat.get("archivedAt"):
+                require(seat.get("id") in failed, "Existing writer requires an explicit correction.")
             continue
         if seat.get("id") in failed and status in {"failed", "error"}:
             continue
@@ -981,27 +3368,63 @@ def _inspect(
         labels = reuse["labels"]
     elif correction:
         labels = correction["labels"]
-    seats = [
-        s
-        for s in _native(labels["operation"])
-        if s.get("labels", {}).get("attempt") == labels["attempt"]
-    ]
-    require(
-        len(seats) == 1,
-        "Missing or ambiguous placement. Reconcile the existing intent.",
-    )
-    seat = seats[0]
-    identity = direct._name(seat.get("id"))
-    require(
-        re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity),
-        "Expected full native ID.",
-    )
-    require(
-        seat.get("workspaceId") == place["workspace_id"]
-        and all(seat["labels"].get(k) == v for k, v in labels.items())
-        and attempt.get("agent_id", identity) == identity,
-        "Native placement mismatch.",
-    )
+    if correction and correction.get("explicit"):
+        expected_id = attempt.get("agent_id", correction.get("agent_id"))
+        require(
+            isinstance(expected_id, str) and bool(expected_id),
+            "Missing correction worker identity.",
+        )
+        listed = [
+            s
+            for s in _rows("ls", "-a", "-g", "--background")
+            if s.get("id") == expected_id
+        ]
+        require(
+            len(listed) == 1 and listed[0].get("workspaceId") == place["workspace_id"],
+            "Missing or ambiguous placement. Reconcile the existing intent.",
+        )
+        seat = listed[0]
+        native_labels = direct._mapping(seat.get("labels"))
+        require(
+            native_labels == labels,
+            "Native placement labels changed.",
+        )
+        if correction.get("native"):
+            require(
+                not any(key.casefold() in {"operation", "attempt"} for key in native_labels),
+                "Native original engineer labels changed.",
+            )
+        identity = direct._name(seat.get("id"))
+        require(
+            re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity),
+            "Expected full native ID.",
+        )
+        require(
+            identity == expected_id and attempt.get("agent_id", identity) == identity,
+            "Native placement mismatch.",
+        )
+    else:
+        seats = [
+            s
+            for s in _native(labels["operation"])
+            if s.get("labels", {}).get("attempt") == labels["attempt"]
+        ]
+        require(
+            len(seats) == 1,
+            "Missing or ambiguous placement. Reconcile the existing intent.",
+        )
+        seat = seats[0]
+        identity = direct._name(seat.get("id"))
+        require(
+            re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity),
+            "Expected full native ID.",
+        )
+        require(
+            seat.get("workspaceId") == place["workspace_id"]
+            and all(seat["labels"].get(k) == v for k, v in labels.items())
+            and attempt.get("agent_id", identity) == identity,
+            "Native placement mismatch.",
+        )
     info = direct._mapping(_paseo("inspect", identity))
     require(
         info.get("Id") == identity
@@ -1009,7 +3432,7 @@ def _inspect(
              if reuse else
              _sha(guidance._text(info.get("Name"))) == correction["title"]
              if correction else info.get("Name") == title)
-        and info.get("Cwd") == place["cwd"]
+        and info.get("Cwd") == _session_cwd(place)
         and info.get("Archived") is False
         and info.get("ParentAgentId") == owner,
         "Native session mismatch.",
@@ -1030,12 +3453,19 @@ def _inspect(
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
-    timeline = direct._mapping(_paseo("logs", identity, "--tail", "1000"))
+    # A reserved parent input also binds its readiness probe. Long
+    # turns can displace both. Keep legacy readiness on the current page.
+    complete = bool((correction and correction.get("explicit"))
+                    or (attempt.get("parent_input") and attempt.get("ready_id")))
+    timeline = (
+        _worker_timeline(identity) if complete
+        else direct._mapping(_paseo("logs", identity, "--tail", "1000"))
+    )
     require(
         timeline.get("agentId") == identity and isinstance(timeline.get("items"), list),
         "Missing correlated timeline.",
     )
-    info["full_log_page"] = len(timeline["items"]) == 1000
+    info["full_log_page"] = not complete and len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
@@ -1055,7 +3485,11 @@ def _inspect(
     # Never infer a new reservation while reconciling work already sent.
     if (attempt.get("parent_probe") and "ready_id" not in attempt
             and "parent_input" not in attempt and rows and reply.peer(rows[0])):
-        attempt["parent_input"] = dict(owner=owner, id=str(uuid.uuid4()))
+        reserved = (correction or {}).get("order_message_id")
+        attempt["parent_input"] = dict(
+            owner=owner,
+            id=reserved if isinstance(reserved, str) and reserved else str(uuid.uuid4()),
+        )
     if parent := attempt.get("parent_input"):
         require(owner and owner == parent["owner"] and not reuse, "Parent changed.")
         rows = [_parent_input(r, owner) if reply.peer(r) else r for r in rows]
@@ -1112,7 +3546,8 @@ def _probe(info: dict, rows: list[dict], check: str, provider: str | None = None
         continuation.error_text(answer), provider or info.get("Provider")
     ):
         return "stopped"
-    raise DispatchError("No verified capacity refusal. Reconcile this seat.")
+    raise DispatchError("No verified capacity refusal. Reconcile this seat. "
+                        "Keep the reservation and confirm readiness with its owner before retrying.")
 
 
 def _pooled(attempt, policy, *, usage=True):
@@ -1340,7 +3775,7 @@ def _correlate(
                 # Recheck the active segment even after an earlier observation
                 # accepted it. An older segment has its own sealed admission.
                 if record is resumes[-1]:
-                    proof = continuation.native_resume(_effective(state), place, title, record)
+                    proof = continuation.native_resume(_effective(state), _native_place(place), title, record)
                     if "accepted_id" in record and proof != resume["admission"]:
                         raise ValueError("Changed native turn.")
                     resume["admission"] = proof
@@ -1357,7 +3792,7 @@ def _correlate(
                 receipt.update(status="switch_unconfirmed")
                 return None
             try:
-                proof = continuation.native_switch(_effective(state), place, title, record, "proof")
+                proof = continuation.native_switch(_effective(state), _native_place(place), title, record, "proof")
             except (OSError, ValueError, KeyError, TypeError):
                 receipt.update(status="switch_unconfirmed")
                 return None
@@ -1418,10 +3853,20 @@ def _wait_turn(info, place, attempt):
     return True
 
 
+def _verified_descendant(place, recovery, fallback):
+    role = _verified_bundle_role(place)
+    if role == "SWE":
+        return True
+    if role is not None:
+        return False
+    return fallback
+
+
 def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descendant=False):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
-    if _verified_bundle(place):
+    role = _verified_bundle_role(place)
+    if role is not None and role != "SWE":
         allow_descendant = False
     anchor, work = continuation.snapshot(place, allow_descendant=allow_descendant)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
@@ -1438,12 +3883,12 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descen
     extra = {"own": own} if own else {}
     if pool:
         session, seq = continuation.session(
-            place, attempt, info["Status"], rows[-2], last_input, pool, **extra
+            _native_place(place), attempt, info["Status"], rows[-2], last_input, pool, **extra
         )
     else:
         last = continuation.closing(info["Status"], rows, attempt["provider"])
         session, seq = continuation.session(
-            place, attempt, info["Status"], last, last_input, **extra
+            _native_place(place), attempt, info["Status"], last, last_input, **extra
         )
     require(
         session == recovery["session"] and seq > (recovery["attempts"] or [recovery])[-1]["seq"],
@@ -1741,8 +4186,9 @@ def _supervise(
                         and (checkpoint["work"], checkpoint["seq"])
                         == _guard_work(
                             place, attempt, info, rows, recovery,
-                            allow_descendant=False if _verified_bundle(place)
-                            else _recovery_descendant(recovery),
+                            allow_descendant=_verified_descendant(
+                                place, recovery, _recovery_descendant(recovery)
+                            ),
                         ),
                         "Checkpoint changed.",
                     )
@@ -1757,8 +4203,9 @@ def _supervise(
             try:
                 work, _ = _guard_work(
                     place, attempt, info, rows, recovery,
-                    allow_descendant=False if _verified_bundle(place)
-                    else _recovery_descendant(recovery),
+                    allow_descendant=_verified_descendant(
+                        place, recovery, _recovery_descendant(recovery)
+                    ),
                 )
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
@@ -1814,9 +4261,16 @@ def _supervise(
             # Seal the observation for the next scan without planning another send.
             if not (single and terminal and status == "checkpoint"):
                 return receipt
+        # A parent subscription is a notification, never turn evidence.
+        # Peer messages have no clientMessageId, so Paseo cannot issue a
+        # durable commitment for them. Listen while this exact input runs.
+        witness_parent = (
+            parent_watched and fields["risk"] == "consequential"
+            and attempt.get("parent_input") and _listenable(state, status, rows)
+        )
         if (
             not single
-            and not parent_watched
+            and (not parent_watched or witness_parent)
             and status in {"accepted", "uncertain", "resume_unconfirmed", "switch_unconfirmed"}
             and info["placement_unchanged"]
             and info.get("Status") == "running"
@@ -1845,6 +4299,10 @@ def _supervise(
             if terminal and _remaining(place, attempt) <= 0:
                 return {**receipt, "status": "history_unconfirmed"}
             info, rows = _inspect(place, attempt, labels, title, owner)
+            if witness_parent and not terminal and info.get("Status") == "running":
+                # The watcher still owns recovery. A lost listener neither
+                # retracts acceptance nor grants permission for a second send.
+                return _observe(state, info, rows, check, place, title, accept)
             if (terminal or continuous) and info.get("Status") == "running":
                 # A failed stream cannot start a blind wait or another subscription.
                 return {**receipt, "status": "history_unconfirmed"}
@@ -1876,7 +4334,7 @@ def _supervise(
             fields,
             "error" if silent else info["Status"],
             rows[offset + 1 :] + ([last] if silent else []),
-            cwd=place["cwd"],
+            cwd=_session_cwd(place),
             pool=attempt["provider"] if pool else None,
             provider=attempt["provider"],
         )
@@ -1892,8 +4350,8 @@ def _supervise(
         if reason == "provider_exit" and attempt["provider"] != "codex":
             return receipt
         previous = recovery["attempts"]
-        allow_descendant = (
-            False if _verified_bundle(place) else _allows_descendant(reason, state, info, rows)
+        allow_descendant = _verified_descendant(
+            place, recovery, _allows_descendant(reason, state, info, rows)
         )
         restart = False
         try:
@@ -1956,15 +4414,24 @@ def _supervise(
                     ),
                     "Ambiguous operation.",
                 )
-                _vacant(
-                    place,
-                    fields["role"],
-                    failed,
-                    ready=attempt["agent_id"],
-                    expected=info["Status"],
-                    allow_correction="correction" in attempt,
-                    project=project,
-                )
+                if _correction(place) is not None:
+                    _explicit_worker_check(
+                        place,
+                        attempt,
+                        owner,
+                        route=None,
+                        allowed=(info["Status"],),
+                    )
+                else:
+                    _vacant(
+                        place,
+                        fields["role"],
+                        failed,
+                        ready=attempt["agent_id"],
+                        expected=info["Status"],
+                        allow_correction="correction" in attempt,
+                        project=project,
+                    )
                 latest, events = _inspect(place, attempt, labels, title, owner)
                 require(
                     latest["Status"] == info["Status"]
@@ -2042,7 +4509,7 @@ def _supervise(
                     record["switch"]["pool"] = pool
                 try:
                     record["switch"]["intent"] = continuation.native_switch(
-                        attempt, place, title, record, "plan"
+                        attempt, _native_place(place), title, record, "plan"
                     )
                 except continuation.DestinationUnavailable:
                     if target["provider"] in skipped:
@@ -2121,7 +4588,7 @@ def _supervise(
             # A busy ledger vetoes release immediately. Only this cleanup of a
             # known unsent operation can wait for an unrelated writer.
             with guidance._history(project) as db:
-                _check_pending(db, goal, state["slot"], state)
+                _check_reservation(db, goal, state["slot"], state)
                 if "initiator" in state:
                     authorize(lease_only=True)
                 require(previous[-1] is record, "Continuation changed.")
@@ -2189,10 +4656,10 @@ def _supervise(
         try:
             if switching:
                 outcome = continuation.native_switch(
-                    attempt, place, title, record, "switch", reserve=reserve
+                    attempt, _native_place(place), title, record, "switch", reserve=reserve
                 )
             else:
-                outcome = continuation.native_resume(attempt, place, title, record, reserve=reserve)
+                outcome = continuation.native_resume(attempt, _native_place(place), title, record, reserve=reserve)
         except (OSError, ValueError, KeyError, TypeError):
             if not reserved:
                 raise  # No issue permission was given. The next scan starts over.
@@ -2299,7 +4766,7 @@ def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, che
         "--workspace",
         place["workspace_id"],
         "--cwd",
-        place["cwd"],
+        _session_cwd(place),
         "--provider",
         attempt["provider"] + "/" + attempt["model"],
         "--mode",
@@ -2498,6 +4965,37 @@ def _correction_receipt(receipt: dict) -> dict:
 
 
 def _check_pending(db, goal, slot, state):
+    _check_reservation(db, goal, slot, state)
+    proof = state.get("correction_proof")
+    if not proof:
+        _writer_admission(db, goal, state)
+        return
+    # Recheck the same admission under the reservation lock, including
+    # before transport recovery and provider changes. Only our own exact
+    # reservation may be absent from the pre-placement snapshot.
+    attempt = state["attempts"][-1]
+    role, task = attempt["work_key"]
+    pending = _unresolved_work(db, role, task, None, _closed_orders(db),
+                               retained=state.get("retained_work"), slot=slot, goal_id=goal,
+                               lineage=[entry[0] for entry in proof["lineage"]], scope=proof.get("original_scope"))
+    for identity in proof.get("reviewed_origins", []):
+        pin = db.execute("SELECT prompt_hash FROM pins WHERE assignment_id=?", (identity,)).fetchone()
+        require(pin and guidance.reviewed_origin(db, identity, pin[0]) == task, "Changed assignment origin.")
+    for identity, (other, prompt) in proof.get("separate_pins", {}).items():
+        # A new positive index for our ticket takes precedence over a
+        # historical witness. Never excuse an adverse audit or a new pin.
+        if identity in pending and db.execute("""SELECT 1 FROM pins p
+                LEFT JOIN pin_work w USING(assignment_id) WHERE p.assignment_id=?
+                AND p.goal_id=? AND p.prompt_hash=? AND w.assignment_id IS NULL""",
+                (identity, other, prompt)).fetchone():
+            pending.discard(identity)
+    pending.discard(attempt["assignment_id"])
+    require(_pending_digest(db, pending) == proof.get("pending_digest"),
+            "Writer history proof changed. Reconcile before continuing.")
+
+
+def _check_reservation(db, goal, slot, state):
+    """Check ownership of an existing effect without authorizing another."""
     require(
         db.execute(
             """SELECT 1 FROM dispatch JOIN slots USING(goal)
@@ -2595,6 +5093,9 @@ def _dispatch(
         "Invalid operation ID.",
     )
     bundle_role = verified_qa.bundle_role(declared)
+    intent = _correction(declared)
+    explicit_correction = intent is not None
+    initial_identity = None
     if bundle_role:
         if bundle_role == "AUD":
             require(
@@ -2603,10 +5104,16 @@ def _dispatch(
                 and binding.rsplit("/", 1)[-1] in {"audit", "inspector"},
                 "Verified AUD requires an ordinary team evidence-audit assignment.",
             )
-        else:
+        elif bundle_role == "QA":
             require(
                 role == "QA" and fields["operation"] == "independent-verification",
                 "Verified QA requires the QA independent-verification operation.",
+            )
+        else:
+            require(
+                role == "SWE"
+                and fields["operation"] not in _REVIEWER_OPERATIONS,
+                "Verified SWE requires the SWE writer role and a non-reviewer operation.",
             )
         require(
             observe or (supervise and watch),
@@ -2621,9 +5128,10 @@ def _dispatch(
             line = verified_qa.directive(
                 Path(declared[f"{bundle_role.lower()}_bundle"]), digest, role=bundle_role
             )
-            verified_qa.checkout(
-                Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
-            )
+            if bundle_role != "SWE":
+                verified_qa.checkout(
+                    Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
+                )
         except ValueError as error:
             reason = str(error)
             if reason == "Checkout read timed out.":
@@ -2631,17 +5139,79 @@ def _dispatch(
             if reason in ("Checkout or branch changed.", "Checkout is not clean."):
                 raise DispatchError("Checkout changed. Preserve work.") from None
             raise DispatchError(reason) from None
+        if bundle_role == "SWE":
+            # Only a same-goal resumption on an already admitted SWE placement
+            # may preserve proven writer progress. A new correction or an
+            # unsent placement still requires the strict clean exact checkout.
+            resume_identity = observe
+            if not resume_identity:
+                try:
+                    existing_state = _read_state(
+                        guidance._config(path)[0], goal, observe=True
+                    )
+                except (DispatchError, OSError, ValueError):
+                    existing_state = None
+                resume_identity = bool(
+                    isinstance(existing_state, dict)
+                    and existing_state.get("phase")
+                    in ("sending", "accepted", "checking", "resuming")
+                    and isinstance(
+                        (existing_state.get("recovery") or {}).get("checkout"), str
+                    )
+                )
+            initial_identity = _verified_identity(
+                declared, resume=resume_identity
+            )
         require(
             fields["brief"].endswith("\n" + line),
             f"Verified {bundle_role} brief must end with the exact directive line.",
         )
+    if explicit_correction and not observe:
+        require(
+            supervise
+            and watch
+            and watch.get("grant")
+            and watch.get("parent")
+            and watch.get("parent_proof"),
+            "Correction requires an authorized supervised placement with a "
+            "verified watcher grant and live parent.",
+        )
+    if role == "SWE":
+        require(
+            fields["operation"] not in _REVIEWER_OPERATIONS,
+            "SWE cannot perform an independent reviewer operation.",
+        )
+        require(
+            bind_review is None and sealed_review is None and review_target is None,
+            "SWE cannot be combined with a formal review.",
+        )
+        if explicit_correction or (
+            not observe and fields["risk"] == "consequential"
+            and not _has_reservation(guidance._config(path)[0], goal)
+        ):
+            require(
+                bundle_role == "SWE",
+                "Verified SWE writer instructions are required for role SWE.",
+            )
     title = fields["brief"].splitlines()[0]
     require(
-        fields["risk"] == "routine"
+        fields["risk"] in ("routine", "consequential")
         and title.startswith(f"{role} • {place['task']} • ")
         and len(title) <= 160,
-        "Require a routine assignment with an exact role and task title.",
+        "Require an assignment with an exact role, task title and supported risk.",
     )
+    if fields["risk"] == "consequential" and not observe:
+        require(
+            supervise and watch and watch.get("grant")
+            and watch.get("parent") and watch.get("parent_proof"),
+            "Consequential assignment requires an authorized supervised placement "
+            "with a verified watcher grant and live parent.",
+        )
+        require(
+            orphan is not None
+            or os.environ.get("PASEO_AGENT_ID") == watch.get("parent"),
+            "Consequential assignment requires the live parent.",
+        )
     check = _probe_text(title)
     project, _ = guidance._config(path)
     require(observe or lease == (project, goal), "Assignment owner changed.")
@@ -2651,6 +5221,17 @@ def _dispatch(
     settings = _policy(path, binding, role, live=live)
     modes = settings["modes"]
     place = _named_place(declared, settings)
+    if bundle_role == "SWE" and not explicit_correction:
+        # Derive the native folder from the pinned bundle only for a split
+        # workspace. Never take a second cwd from caller-controlled JSON.
+        spaces = [r for r in _listed("workspace", "ls") if r.get("workspaceId") == place["workspace_id"]]
+        require(len(spaces) == 1, "Workspace identity changed.")
+        if spaces[0].get("cwd") != place["cwd"]:
+            meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=resume_identity)
+            catalog = Path(meta["Workspace"])
+            require(str(catalog) == spaces[0].get("cwd") and (catalog / ".git").is_file()
+                    and catalog.resolve(strict=True) == catalog, "Workspace identity changed.")
+            place = dict(place, session_cwd=str(catalog))
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),
@@ -2674,17 +5255,43 @@ def _dispatch(
     if orphan is not None:
         require(watch and orphan == goal and not owner, "Invalid watcher owner.")
         owner = watch.get("parent")
+    consequential = fields["risk"] == "consequential" and not observe
+    if consequential:
+        require(
+            watch and watch.get("grant") and watch.get("parent") == owner
+            and watch.get("parent_proof")
+            and binding in settings.get("watch_bindings", [])
+            and (supervise or orphan is not None),
+            "Consequential assignment requires an authorized supervised placement "
+            "with a verified watcher grant and live parent.",
+        )
 
-    def check_inputs():
+    # A live issuing supervisor is expected in a shared checkout. Other
+    # running occupants still hold the workspace against concurrent changes.
+    coordinating_parent = owner if consequential and not orphan and role in ("SWE", "DEV") else None
+
+    def check_inputs(*, strict=False):
         require(
             guidance._config(path)[0] == project
             and _policy(path, binding, role, live=live) == settings
             and direct._sources(path, host)[1:] == (entry, policy, host_data)
             and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
-            and guidance._fields(placement, set(declared)) == declared
+            and _placement(placement) == declared
             and os.environ.get("PASEO_AGENT_ID") == (None if orphan is not None else owner),
             "Original assignment changed.",
         )
+        if initial_identity is not None and not observe:
+            allow_work = (
+                not strict
+                and _verified_bundle_role(place) == "SWE"
+                and state.get("phase")
+                in ("sending", "accepted", "checking", "resuming")
+                and bool((state.get("recovery") or {}).get("checkout"))
+            )
+            require(
+                _verified_identity(declared, resume=allow_work) == initial_identity,
+                "Checkout or branch changed. Preserve work.",
+            )
 
     def guard(*, lease_only=False, observing=False):
         if lease_only:
@@ -2693,10 +5300,39 @@ def _dispatch(
         if observing and initiator is not None:
             # The initiating caller owns its lease directly, without a watch grant.
             check_inputs()
-            return _release_guarded(project, goal, state, authorize)
+            check_owner = authorize()
+            with guidance._history(project, wait=False) as db:
+                _check_reservation(db, goal, state["slot"], state)
+                check_owner()
+            return
         recovering = state.get("phase") in ("checking", "resuming")
         if observing or recovering:
             check_inputs()
+        if explicit_correction and not observe:
+            validated_guard = _correction_validate(
+                intent,
+                fields=fields,
+                place=place,
+                path=path,
+                binding=binding,
+                owner=owner,
+                bundle_role=bundle_role,
+                policy_hash=policy_hash,
+            )
+            _correction_guidance(project, path, validated_guard)
+            require(
+                state.get("correction_intent_id") in (None, validated_guard["id"])
+                and isinstance(state.get("correction_proof"), (dict, type(None)))
+                and (
+                    state.get("correction_proof") is None
+                    or (
+                        state["correction_proof"].get("intent_id") == validated_guard["id"]
+                        and state["correction_proof"].get("failed_assignment_id")
+                        == validated_guard["failed_assignment_id"]
+                    )
+                ),
+                "Correction intent changed.",
+            )
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -2706,7 +5342,7 @@ def _dispatch(
         check_owner = authorize()
         # Enrollment stays binding even when the foreground caller did not require it.
         enrolled_recovery = recovering and "watch_intent" in state
-        if bundle_role or require_watch or orphan is not None or checkpoint_watch or observing or enrolled_recovery:
+        if bundle_role or consequential or explicit_correction or require_watch or orphan is not None or checkpoint_watch or observing or enrolled_recovery:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
@@ -2717,7 +5353,7 @@ def _dispatch(
                 with guidance._history(project, wait=False) as db:
                     _check_watch(db, goal, watch)
                     if observing:
-                        _check_pending(db, goal, slot, state)
+                        _check_reservation(db, goal, slot, state)
         return check_owner
 
     def watched_by_parent():
@@ -2725,6 +5361,7 @@ def _dispatch(
         return bool(
             owner
             and bind_review is None
+            and not state.get("separation_review")
             and not state.get("review_binding")
             and not state.get("review_required")
             and state.get("watch_intent")
@@ -2744,7 +5381,91 @@ def _dispatch(
         sorted(unavailable),
         sorted(excluded),
     ]
+    if initial_identity is not None:
+        scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
     state = _read_state(project, goal, observe)
+    supervisor = place.get("supervisor_predecessor")
+    require(bool(supervisor) == (fields["operation"] == "recover-supervisor"),
+            "A supervisor recovery needs the exact predecessor assignment.")
+    if supervisor:
+        require(role in ("LSA", "TPM") and fields["risk"] == "consequential"
+                and not explicit_correction and not bind_review and not review_target,
+                "Require a supervised consequential supervisor placement.")
+        require(state.setdefault("supervisor_predecessor", supervisor) == supervisor,
+                "Changed supervisor predecessor.")
+    if "supervisor_scope" in state or (
+            not state["revision"] and role in ("LSA", "TPM") and consequential
+            and owner and watch and not bind_review and not review_target):
+        if not observe:
+            context = guidance._hash([
+                project, role, binding, owner, watch["parent_proof"], watch["grant"],
+                policy_hash, host_hash, modes, sorted(excluded), sorted(unavailable),
+                {k: v for k, v in place.items() if k not in ("supervisor_predecessor", "expires_at")},
+            ])
+            require(state.setdefault("supervisor_scope", context) == context,
+                    "Changed supervisor authority.")
+        scope_fields.append(["kontor/supervisor@1", state["supervisor_scope"], place["expires_at"]])
+    if not observe and not state["revision"] and role in ("DEV", "SWE"):
+        # Only the existing selected policy, locally eligible routes and this
+        # assignment directory can witness an old order. No scans or new grants.
+        proposals = {}
+
+        def retained_routes(prior_role):
+            for key in dict.fromkeys([binding, *(k for k, v in settings["roles"].items() if v == prior_role)]):
+                if key not in proposals:
+                    try:
+                        proposal = direct.resolve_direct(path, host, key, unavailable_accounts=unavailable,
+                                                         excluded_vendors=excluded)
+                        proposals[key] = dict(proposal, binding_key=key)
+                    except ValueError:
+                        proposals[key] = None
+                if proposals[key]:
+                    yield proposals[key]
+
+        retained = guidance.retained_work(path, assignment, retained_routes)
+        if retained:
+            state["retained_work"] = retained
+    if explicit_correction and not observe and state["revision"]:
+        require(
+            state.get("correction_intent_id") == intent["id"]
+            and state.get("correction_proof", {}).get("intent_id") == intent["id"]
+            and state.get("correction_proof", {}).get("failed_assignment_id")
+            == _correction_validate(
+                intent,
+                fields=fields,
+                place=place,
+                path=path,
+                binding=binding,
+                owner=owner,
+                bundle_role=bundle_role,
+                policy_hash=policy_hash,
+            )["failed_assignment_id"],
+            "Correction intent changed.",
+        )
+    if role == "SWE" and not observe:
+        require(
+            not state.get("review_required")
+            and not state.get("review_binding")
+            and not state.get("review_input"),
+            "SWE cannot be combined with a formal review.",
+        )
+    if initial_identity is not None:
+        if state.get("swe_identity") is None:
+            require(
+                not state["revision"],
+                "Missing original SWE checkout identity.",
+            )
+            state["swe_identity"] = initial_identity
+        require(
+            state.get("swe_identity") == initial_identity,
+            "Checkout or branch changed. Preserve work.",
+        )
+        require(
+            not state.get("review_required")
+            and not state.get("review_binding")
+            and not state.get("review_input"),
+            "Verified SWE cannot be combined with a formal review.",
+        )
     terminal = None
     if witnessed is not None:
         require(initiator is not None and reconcile_only, "No recovering foreground caller.")
@@ -2812,6 +5533,35 @@ def _dispatch(
         scope_fields.append("kontor/review-owner@1")
         if state.get("phase") in (None, "placing", "capacity") and not observe:
             require(bind_review is not None, "Resume with the original review owner.")
+    # A separation audit must observe the actual answer even with a live parent.
+    # Preserve the original observation contract on existing ordinary orders.
+    if state.get("separation_review") or (
+        not state["revision"] and not observe and role == "AUD"
+        and title == f"AUD • {place['task']} • Review legacy separation"
+    ):
+        lines = fields["brief"].splitlines()
+        require(
+            len(lines) >= 5 and re.fullmatch(r"(?:SEPARATE-WORK|CONFIRM-ORIGIN)-V1 [0-9a-f]{64}", lines[1])
+            and lines[2].startswith("Contributor vendor: ") and lines[3].startswith("Evidence: ")
+            and lines[3].removeprefix("Evidence: ").strip()
+            and fields["operation"] == "evidence-audit" and not state.get("review_required")
+            and (observe or (supervise and _writer_watch(watch, owner) and direct._names(excluded))),
+            "Require a supervised independent separation audit.",
+        )
+        vendor = lines[2].removeprefix("Contributor vendor: ")
+        basis = _sha(lines[3].removeprefix("Evidence: "))
+        require(vendor in excluded and vendor in {
+            direct._mapping(model).get("vendor") for model in direct._mapping(definition["models"]).values()
+        }, "Exclude the original contributor vendor from this audit.")
+        if not state["revision"]:
+            state["audit_basis"] = basis
+            state["audit_exclusion"] = vendor
+            state["separation_review"] = _sha(lines[1])
+            state["audit_owner"] = guidance._hash(owner.casefold())
+            state["audit_parent_proof"] = watch["parent_proof"]
+        require(state["separation_review"] == _sha(lines[1]) and state["audit_basis"] == basis
+                and state["audit_exclusion"] == vendor, "Audit decision changed.")
+        scope_fields.append(["kontor/separation-review@1", state["separation_review"], state["audit_owner"]])
     # Only prospective watches may recognize repaired final turns. A
     # rollback cannot silently reinterpret their observation contract.
     if state.get("watch_rechecks") is True or (
@@ -2914,11 +5664,13 @@ def _dispatch(
         guard()
         if not (state.get("review_binding") and "terminal_commit_sha256" in proof):
             _deadline({"expires_at": attempts[-1]["send_expiry"]})
-        if checkpoint is None and state.get("parent_delivery"):
-            # Keep an ordinary lead job watched until its result is recorded.
+        if (checkpoint is None and state.get("parent_delivery") and not consequential
+                and not state.get("separation_review")):
+            # Preserve ordinary asynchronous delivery. A consequential
+            # observation is retained separately from independent settlement.
             return
         with guidance._history(project, wait=False) as db:
-            _check_pending(db, goal, slot, state)
+            _check_reservation(db, goal, slot, state)
             _check_watch(db, goal, watch)
             sealed = dict(state, revision=state["revision"] + 1)
             if checkpoint is None:
@@ -2963,6 +5715,13 @@ def _dispatch(
         switching = reason in _SWITCH_REASONS
         active = _effective(state)
         rejected = set(unavailable + failed)
+        prior = state.get("correction_proof") or {}
+        if prior.get("retired") or prior.get("switch_chain"):
+            orders = _ledger_read(project, lambda db: _slot_orders(db, slot, goal, role, place["task"]))
+            chain, retired_accounts = _switch_chain(orders, prior, state["attempts"][-1], settings, binding)
+            require(chain and chain == prior.get("switch_chain") and retired_accounts == prior.get("retired"),
+                    "Provider history must be reconciled before renewal.")
+            rejected.update(retired_accounts)
         recovery = state["recovery"]
         for step in recovery["attempts"]:
             if "switch" in step:
@@ -3082,15 +5841,45 @@ def _dispatch(
         return check_route, target, route, refresh_route
 
     def correction_allowed():
-        return bool(
+        if supervisor:
+            return False
+        allowed = bool(
             owner
             and watch
             and bind_review is None
             and not state.get("review_required")
             and not state.get("review_binding")
             and state.get("watch_intent") == guidance._hash(watch)
-            and eligible()
+            and (eligible() or orphan is not None)
         )
+        if explicit_correction:
+            allowed = allowed and _writer_watch(watch, owner) and binding in settings.get("watch_bindings", [])
+            if orphan is not None:
+                authorize()
+        elif role == "SWE":
+            # A verified writer may take independent follow-up work only
+            # under its existing lead. Never turn a failure into ordinary reuse.
+            allowed = allowed and _writer_watch(watch, owner)
+        return allowed
+
+    def recheck_orders(*, final=False):
+        if explicit_correction:
+            require(explicit_validated is not None, "Missing correction history proof.")
+            reserved = {state.get("correction_message_id"), state.get("correction_order_message_id")}
+            return _reconcile_orders(
+                project, place, explicit_validated, owner, goal, reserved, final=final,
+                expected_hints=state["correction_proof"].get("dispatch_hints"),
+                expected_handoff=state["correction_proof"].get("handoff"),
+                expected_chain=state["correction_proof"].get("switch_chain", ()),
+            )
+
+    def unavailable_routes():
+        # Keep the exhausted sources out only on this proved continuation.
+        proof = explicit_proof or state.get("correction_proof") or {}
+        # Preserve duplicate-input rejection while allowing a caller to name
+        # an account already excluded by the authenticated switch history.
+        blocked = unavailable + failed
+        return blocked + tuple(account for account in proof.get("retired", []) if account not in blocked)
 
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
@@ -3100,40 +5889,151 @@ def _dispatch(
             try:
                 check_handoff(path, host, route_value)
                 guard()
-                check_inputs()
+                check_inputs(strict=True)
                 _deadline(place)
-                _checkout(place)
-                candidate = _vacant(
-                    place,
-                    role,
-                    {a["agent_id"] for a in attempts if a is not attempt_value},
-                    allow_correction=True,
-                    project=project,
-                )
-                require(
-                    candidate is not None
-                    and candidate.get("id") == attempt_value["agent_id"],
-                    "The worker changed. Run the command again.",
-                )
+                identity = _checkout(place)
+                if initial_identity is not None:
+                    require(
+                        identity == initial_identity,
+                        "Checkout or branch changed. Preserve work.",
+                    )
+                if explicit_correction:
+                    fresh = direct.resolve_direct(
+                        path,
+                        host,
+                        binding,
+                        unavailable_accounts=unavailable_routes(),
+                        excluded_vendors=excluded,
+                    )
+                    require(
+                        all(
+                            fresh[key] == route_value[key]
+                            for key in (
+                                "account",
+                                "provider",
+                                "model",
+                                "effort",
+                                "policy_hash",
+                                "host_hash",
+                            )
+                        )
+                        and fresh["policy_hash"] == policy_hash
+                        and fresh["host_hash"] == host_hash,
+                        "Placement changed before readiness.",
+                    )
+                    if bundle_role:
+                        _deadline(
+                            {
+                                "expires_at": fresh["receipt"]["body"][
+                                    "selected_validity"
+                                ]["valid_until"]
+                            },
+                            _CHECKS_EXPIRED,
+                        )
+                    _explicit_worker_check(
+                        place, attempt_value, owner, route=fresh
+                    )
+                    recheck_orders()
+                else:
+                    candidate = _vacant(
+                        place,
+                        role,
+                        {a["agent_id"] for a in attempts if a is not attempt_value},
+                        coordinating_parent=coordinating_parent,
+                        allow_correction=True,
+                        project=project,
+                    )
+                    require(
+                        candidate is not None
+                        and candidate.get("id") == attempt_value["agent_id"],
+                        "The worker changed. Run the command again.",
+                    )
                 if bundle_role:
                     check_handoff(path, host, route_value)
                     guard()
-                    check_inputs()
+                    check_inputs(strict=True)
                     _deadline(place)
+                    identity = _check_verified_qa(place)
+                    if initial_identity is not None:
+                        require(
+                            identity == initial_identity,
+                            "Checkout or branch changed. Preserve work.",
+                        )
             except Exception as error:
                 release_error = error
                 raise
 
+        if (
+            attempt_value.get("correction", {}).get("explicit")
+            and attempt_value.get("correction_retry")
+        ):
+            present = True
+            try:
+                info_now, rows_now = _inspect(
+                    place, attempt_value, labels, title, owner
+                )
+            except DispatchError as error:
+                if str(error) != "Readiness message missing.":
+                    raise
+                present = False
+            if present:
+                try:
+                    probe = _probe(
+                        info_now, rows_now, check, attempt_value.get("provider")
+                    )
+                except DispatchError:
+                    probe = None
+                if probe == "ready":
+                    guard()
+                    require(
+                        orphan is not None or eligible(),
+                        "Watch authorization changed.",
+                    )
+                    check_inputs(strict=True)
+                    _deadline(place)
+                    identity = _checkout(place)
+                    if initial_identity is not None:
+                        require(
+                            identity == initial_identity,
+                            "Checkout or branch changed. Preserve work.",
+                        )
+                    _explicit_worker_check(
+                        place, attempt_value, owner, route=route_value
+                    )
+                    return False
+                if probe == "capacity":
+                    raise DispatchError(
+                        "The original engineer reached a usage limit; the original "
+                        "engineer remains reserved and no replacement worker starts."
+                    )
+                if probe == "stopped":
+                    raise DispatchError(
+                        "The original engineer is unavailable; the original engineer "
+                        "remains reserved and no replacement worker starts."
+                    )
+                raise DispatchError(
+                    "Placement is not settled. Run the same correction command again."
+                )
         try:
             result = _send_ready(place, attempt_value, check, owner, ready_release)
         except (ValueError, OSError):
+            if explicit_correction:
+                raise DispatchError(
+                    "The readiness message is not confirmed; the order was not sent. "
+                    "Run the same correction command again; the original engineer is "
+                    "preserved and no replacement worker starts."
+                ) from None
             raise DispatchError(
                 "The readiness message is not confirmed; the order was not sent. "
-                "Run the command again. If you see this message twice, archive "
-                "the worker if it is yours and run the command again. A fresh "
-                "worker starts then."
+                "Run the same command again. If readiness remains uncertain, preserve "
+                "the worker and ask the original placement owner to reconcile it."
             ) from None
         if result == {"unusable": True}:
+            if explicit_correction:
+                raise DispatchError(
+                    "The original engineer is unavailable; the original engineer remains "
+                    "reserved and no replacement worker starts."
+                )
             if closed and not correction_retry:
                 return True
             raise DispatchError(_WORKER_FRESH)
@@ -3150,6 +6050,9 @@ def _dispatch(
             pass
         return False
 
+    explicit_validated = None
+    explicit_proof = None
+    explicit_seat = None
     correction_worker = None
     correction_retry = False
     skip_correction = False
@@ -3185,13 +6088,25 @@ def _dispatch(
             and state.get("phase") == "placing"
             and attempts
             and "correction" in attempts[-1]
+            and not attempts[-1].get("replacement_launch")
         ):
             if not correction_allowed():
                 raise DispatchError(
                     "The watcher authorization changed. Record this job as failed "
                     "and dispatch a new goal."
                 )
-            correction_worker = attempts[-1].get("agent_id")
+            previous_attempt = attempts[-1]
+            previous_correction = previous_attempt.get("correction") or {}
+            correction_worker = previous_attempt.get("agent_id")
+            if explicit_correction:
+                require(
+                    state.get("correction_intent_id") == intent["id"],
+                    "Correction intent changed.",
+                )
+                if isinstance(previous_correction.get("message_id"), str):
+                    state["correction_message_id"] = previous_correction["message_id"]
+                if isinstance(previous_correction.get("order_message_id"), str):
+                    state["correction_order_message_id"] = previous_correction["order_message_id"]
             correction_retry = True
             attempts.clear()
             state["phase"] = None
@@ -3201,6 +6116,9 @@ def _dispatch(
             return _correction_receipt({**state, "status": "capacity"})
         if placing:
             require(not observe, "No pending effect to observe.")
+            if supervisor:
+                require(live and owner and not attempts, "Only the live owner can recover a supervisor once.")
+                supervision.check_supervisor(project, goal, state, place, role)
             _fresh_listing()
             _deadline(place)
             require(
@@ -3214,29 +6132,111 @@ def _dispatch(
             allow_correction = bool(
                 not attempts and correction_allowed() and not skip_correction
             )
-            seat = _vacant(
-                place, role, {a["agent_id"] for a in attempts},
-                known=_last_seat(project, state) if not attempts and "seat_scope" in state else None,
-                allow_reuse=bool(
-                    not attempts and not owner and "seat_scope" in state and watch
-                    and state.get("watch_intent") == guidance._hash(watch) and eligible()
-                ),
-                allow_correction=allow_correction,
-                project=project,
-            )
-            if correction_worker and (
-                seat is None or seat.get("id") != correction_worker
-            ):
-                listed = _rows("ls", "-a", "-g", "--background")
-                matches = [row for row in listed if row.get("id") == correction_worker]
+            if explicit_correction:
                 require(
-                    len(matches) == 1 and bool(matches[0].get("archivedAt")),
-                    "Paseo does not show this worker as archived, so no second worker "
-                    "starts. Run the command again. If the worker was deleted, record "
-                    "this job as failed and dispatch a new goal.",
+                    not attempts and not skip_correction,
+                    "Correction predecessor cannot be replaced.",
                 )
-                seat = None
-            correction_worker = None
+            if explicit_correction and not attempts and not skip_correction:
+                require(
+                    state.get("correction_intent_id") in (None, intent["id"])
+                    and (
+                        state.get("correction_proof") is None
+                        or isinstance(state.get("correction_proof"), dict)
+                    ),
+                    "Correction intent changed.",
+                )
+                used = _ledger_correction_intent_used(project, intent["id"], goal, intent["failed_assignment_id"])
+                require(
+                    used is None,
+                    "Correction intent already belongs to another goal.",
+                )
+                require(
+                    owner and watch and watch.get("grant")
+                    and watch.get("parent") == owner
+                    and watch.get("parent_proof")
+                    and binding in settings.get("watch_bindings", [])
+                    and state.get("watch_intent") == guidance._hash(watch)
+                    and (orphan is not None or eligible()),
+                    "Correction requires the original supervised watcher and live parent.",
+                )
+                if orphan is not None:
+                    authorize()
+                require(
+                    supervision.parent_identity(owner) == watch.get("parent_proof"),
+                    "Original parent changed.",
+                )
+                retry_proof = bool(state.get("correction_proof")) or correction_retry
+                validated = _correction_validate(
+                    intent,
+                    fields=fields,
+                    place=place,
+                    path=path,
+                    binding=binding,
+                    owner=owner,
+                    bundle_role=bundle_role,
+                    policy_hash=policy_hash,
+                )
+                if state.get("retained_work"):
+                    validated["retained_work"] = state["retained_work"]
+                reserved_ids = {
+                    value
+                    for value in (
+                        state.get("correction_message_id"),
+                        state.get("correction_order_message_id"),
+                        validated.get("message_id"),
+                    )
+                    if isinstance(value, str) and value
+                }
+                proof, seat = _explicit_predecessor(
+                    project,
+                    path,
+                    fields,
+                    place,
+                    validated,
+                    binding=binding,
+                    owner=owner,
+                    bundle_role=bundle_role,
+                    policy_hash=policy_hash,
+                    settings=settings,
+                    watch=watch,
+                    retry=retry_proof,
+                    reserved_ids=reserved_ids,
+                )
+                proof, seat = _authorize_recovery(
+                    place, validated, proof, seat, fields, owner, retry_proof, reserved_ids)
+                require(
+                    state.get("correction_proof") in (None, proof),
+                    "Correction predecessor changed.",
+                )
+                explicit_validated = validated
+                explicit_proof = proof
+                explicit_seat = seat
+            else:
+                seat = _vacant(
+                    place, role, {a["agent_id"] for a in attempts},
+                    coordinating_parent=coordinating_parent,
+                    known=_last_seat(project, state) if not attempts and "seat_scope" in state else None,
+                    allow_reuse=bool(
+                        not attempts and not owner and role != "SWE" and "seat_scope" in state and watch
+                        and state.get("watch_intent") == guidance._hash(watch) and eligible()
+                    ),
+                    allow_correction=allow_correction,
+                    project=project,
+                )
+                if correction_worker and (
+                    seat is None or seat.get("id") != correction_worker
+                ):
+                    listed = _rows("ls", "-a", "-g", "--background")
+                    matches = [row for row in listed if row.get("id") == correction_worker]
+                    require(
+                        len(matches) == 1 and bool(matches[0].get("archivedAt")),
+                        "Paseo does not show this worker as archived, so no second worker "
+                        "starts. Run the command again. If the worker was deleted, record "
+                        "this job as failed and dispatch a new goal.",
+                    )
+                    seat = None
+                correction_worker = None
         else:
             attempt = _effective(state)
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
@@ -3312,6 +6312,8 @@ def _dispatch(
                       else _probe(info, rows, check, attempt.get("provider")))
             if observe:
                 return _correction_receipt({**state, "status": status})
+            if attempt.get("replacement_launch"):
+                require(status == "ready", "The replacement is not ready. Reconcile its original launch.")
             if status == "capacity":
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
@@ -3325,7 +6327,7 @@ def _dispatch(
             path,
             host,
             binding,
-            unavailable_accounts=unavailable + failed,
+            unavailable_accounts=unavailable_routes(),
             excluded_vendors=excluded,
         )
         require(
@@ -3339,7 +6341,8 @@ def _dispatch(
             mode in {"auto", "auto-review", "build", "default"},
             "No eligible native permission mode for this provider.",
         )
-        guide = guidance.prepare(path, route, assignment)
+        pins = []
+        guide = guidance.prepare(path, route, assignment, reserve=pins)
         require(
             guide["goal_id"] == goal
             and guide["prompt"].startswith(fields["brief"] + "\n\n")
@@ -3355,13 +6358,94 @@ def _dispatch(
             attempt = dict(pin, nonce=os.urandom(16).hex())
             if state.get("parent_delivery"):
                 attempt["parent_probe"] = True
-            if seat:
+            if role in ("DEV", "SWE"):
+                original = {k: fields[k] for k in ("role", "operation", "risk")}
+                guidance_scope = guidance._hash(guidance._scope(path, route, original))
+                attempt["guidance_scope"] = guidance_scope
+                if not explicit_correction:
+                    witnesses = _legacy_witnesses(project, place, role, guidance_scope)
+                    for prior, proof in witnesses.items():
+                        state.setdefault("retained_work", {}).setdefault(prior, proof)
+            if explicit_correction:
+                require(
+                    explicit_validated is not None and explicit_proof is not None,
+                    "Missing correction predecessor proof.",
+                )
+                validated = _correction_validate(
+                    explicit_validated["intent"],
+                    fields=fields,
+                    place=place,
+                    path=path,
+                    binding=binding,
+                    owner=owner,
+                    bundle_role=bundle_role,
+                    policy_hash=policy_hash,
+                    route=route,
+                    mode=mode,
+                )
+                require(
+                    validated["id"] == explicit_proof["intent_id"]
+                    and validated["failed_assignment_id"]
+                    == explicit_proof["failed_assignment_id"],
+                    "Correction intent changed.",
+                )
+                message_id = (
+                    state.get("correction_message_id")
+                    or validated.get("message_id")
+                    or str(uuid.uuid4())
+                )
+                _uuid4(message_id, "Invalid correction message ID.")
+                if validated.get("message_id"):
+                    require(
+                        message_id == validated["message_id"],
+                        "Correction reserved message ID changed.",
+                    )
+                order_message_id = (
+                    state.get("correction_order_message_id") or str(uuid.uuid4())
+                )
+                _uuid4(order_message_id, "Invalid correction order message ID.")
+                state["correction_message_id"] = message_id
+                state["correction_readiness_hash"] = _sha(check)
+                state["correction_order_message_id"] = order_message_id
+                state["correction_intent_id"] = validated["id"]
+                state["correction_proof"] = explicit_proof
+                attempt.update(
+                    correction=dict(
+                        labels=explicit_proof["labels"],
+                        title=explicit_proof["title"],
+                        message_id=message_id,
+                        order_message_id=order_message_id,
+                        native=explicit_proof["native"],
+                        explicit=True,
+                        agent_id=explicit_proof["agent_id"],
+                    ),
+                    agent_id=explicit_proof["agent_id"],
+                )
+                if "original_agent_id" in explicit_proof:
+                    attempt["correction"]["original_agent_id"] = explicit_proof["original_agent_id"]
+                if explicit_proof.get("replacement_launch"):
+                    # The nonce reserves exactly one native readiness launch.
+                    # No identity is invented before its labelled readback.
+                    attempt.pop("agent_id")
+                    attempt.pop("correction")
+                    attempt["replacement_launch"] = True
+                if correction_retry:
+                    attempt["correction_retry"] = True
+            elif seat:
+                if role == "SWE" and allow_correction:
+                    with guidance._history(project, wait=False) as db:
+                        prospective = dict(pin, work_key=[role, place["task"]], nonce=None)
+                        _writer_admission(db, goal, dict(state, revision=state["revision"] + 1,
+                                                        attempts=[prospective]))
                 if allow_correction:
                     try:
-                        _settled(project, state, seat, pin, owner, goal)
+                        if role == "SWE":
+                            _settled(project, state, seat, pin, owner, goal, verified_only=True)
+                        else:
+                            _settled(project, state, seat, pin, owner, goal)
                     except DispatchError as error:
                         if (
-                            seat.get("status") == "closed"
+                            role != "SWE" and seat.get("status") == "closed"
                             and not correction_retry
                             and str(error) == _WORKER_FRESH
                         ):
@@ -3383,7 +6467,7 @@ def _dispatch(
                             current.get("Id") == seat["id"]
                             and current.get("Archived") is False
                             and current.get("ParentAgentId") == owner
-                            and current.get("Cwd") == place["cwd"]
+                            and current.get("Cwd") == _session_cwd(place)
                             and all(
                                 current.get(key.title()) == attempt[key]
                                 for key in ("provider", "model", "mode")
@@ -3412,7 +6496,7 @@ def _dispatch(
                     _same_checkout(place, reuse)
                     require(
                         continuation.session(
-                            place, attempt, "idle", events[-1], events[0]["messageId"]
+                            _native_place(place), attempt, "idle", events[-1], events[0]["messageId"]
                         )
                         == (reuse["anchor"]["session_sha256"], reuse["anchor"]["through"]),
                         "Retained native session changed.",
@@ -3427,25 +6511,49 @@ def _dispatch(
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
         if placing:
             if bundle_role and "reuse" not in attempt:
-                _check_verified_qa(place)
+                identity = _check_verified_qa(place)
+                if initial_identity is not None:
+                    require(
+                        identity == initial_identity,
+                        "Checkout or branch changed. Preserve work.",
+                    )
             check_handoff(path, host, route)
             if bundle_role and "reuse" not in attempt:
                 # The handoff read can outlive an instruction or checkout change.
-                _require_clean_checkout(place)
+                identity = _require_clean_checkout(place)
+                if initial_identity is not None:
+                    require(
+                        identity == initial_identity,
+                        "Checkout or branch changed. Preserve work.",
+                    )
             if require_watch:
                 guard()
+            if consequential or explicit_correction:
+                guard()
+                require(
+                    orphan is not None or eligible(),
+                    "Watch authorization changed.",
+                )
+                _deadline(place)
             if bundle_role and watch and not require_watch:
                 require(
                     eligible() and state.get("watch_intent") == guidance._hash(watch),
                     "Watch authorization changed.",
                 )
-            check_inputs()
+            check_inputs(strict=True)
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
+            attempt["placement_commit"] = place["commit"]
+            attempt["work_key"] = [role, place["task"]]
+            attempt["brief_hash"] = guidance._hash(fields["brief"])
+            if consequential and role in ("DEV", "SWE"):
+                attempt["consequential_writer"] = True
+            if bundle_role == "SWE":
+                attempt["instruction_scope"] = _instruction_scope(place)
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
-            _save(project, goal, state, "placing")
+            _save(project, goal, state, "placing", pins=pins)
             if initiator is not None:
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
@@ -3459,14 +6567,45 @@ def _dispatch(
                 )
             if "reuse" not in attempt:
                 if "correction" in attempt:
+                    if explicit_correction:
+                        guard()
+                        require(
+                            orphan is not None or eligible(),
+                            "Watch authorization changed.",
+                        )
+                        _deadline(place)
                     if correction_ready(
                         attempt, route, closed=seat.get("status") == "closed"
                     ):
+                        if explicit_correction:
+                            raise DispatchError(
+                                "The original engineer is unavailable; the original "
+                                "engineer remains reserved and no replacement worker starts."
+                            )
                         attempts.clear()
                         state["phase"] = None
                         skip_correction = True
                         continue
                 else:
+                    if consequential or explicit_correction:
+                        guard()
+                        require(
+                            orphan is not None or eligible(),
+                            "Watch authorization changed.",
+                        )
+                        _deadline(place)
+                    if attempt.get("replacement_launch"):
+                        require(_select_builder(place, explicit_validated) == "new",
+                                "A builder became available before launch.")
+                        _vacant(place, role, {explicit_validated["agent_id"]}, project=project,
+                                coordinating_parent=owner)
+                        recheck_orders()
+                        guard()
+                        _deadline(place)
+                    if supervisor:
+                        supervision.check_supervisor(project, goal, state, place, role)
+                        guard()
+                        _deadline(place)
                     _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
         while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
@@ -3476,25 +6615,71 @@ def _dispatch(
         outcome = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                    else _probe(info, rows, check, attempt.get("provider")))
         attempt["agent_id"] = info["Id"]
+        if attempt.get("replacement_launch"):
+            require(outcome == "ready" and owner and attempt.get("parent_input"),
+                    "Expected a single owner-bound readiness response.")
+            if explicit_validated is None:
+                # Resume only the nonce found by _inspect. Never run a second launch.
+                explicit_validated = _correction_validate(
+                    intent, fields=fields, place=place, path=path, binding=binding,
+                    owner=owner, bundle_role=bundle_role, policy_hash=policy_hash,
+                    route=route, mode=mode)
+                explicit_validated["target"] = "new"
+                if state.get("retained_work"):
+                    explicit_validated["retained_work"] = state["retained_work"]
+                original, old = _explicit_predecessor(
+                    project, path, fields, place, explicit_validated, binding=binding,
+                    owner=owner, bundle_role=bundle_role, policy_hash=policy_hash,
+                    settings=settings, watch=watch, retry=True)
+                restored, _ = _authorize_recovery(
+                    place, explicit_validated, original, old, fields, owner, True, set())
+                require(restored == state["correction_proof"], "Replacement predecessor changed.")
+            proof = state["correction_proof"]
+            target = _uuid4(info["Id"], "Invalid replacement identity.")
+            ready_id = _uuid4(rows[0]["messageId"], "Missing native readiness identity.")
+            explicit_validated["target"] = target
+            state["correction_message_id"] = ready_id
+            launched = [seat for seat in _native(goal) if seat.get("id") == target]
+            require(len(launched) == 1, "Missing or ambiguous replacement launch.")
+            proof.update(agent_id=target, native=False, title=_sha(title), labels=launched[0]["labels"])
+            attempt["parent_input"]["id"] = state["correction_order_message_id"]
+            attempt["correction"] = dict(
+                labels=proof["labels"], title=proof["title"], explicit=True, native=False,
+                agent_id=target, original_agent_id=proof["original_agent_id"],
+                message_id=ready_id, order_message_id=state["correction_order_message_id"])
         if outcome == "stopped":
             start_again(attempt, info, rows)
             continue
         if outcome == "capacity":
+            if explicit_correction:
+                raise DispatchError(
+                    "The original engineer reached a usage limit; the original engineer "
+                    "remains reserved and no replacement worker starts."
+                )
             if "correction" in attempt:
                 raise DispatchError(_WORKER_LIMIT)
             check_refusal(attempt)
             attempt["refusal_id"] = rows[0]["messageId"]
             _save(project, goal, state, "capacity")
             continue
-        _checkout(place)
-        _vacant(
-            place,
-            role,
-            {a["agent_id"] for a in attempts[:-1]},
-            ready=info["Id"],
-            allow_correction="correction" in attempt,
-            project=project,
-        )
+        identity = _checkout(place)
+        if initial_identity is not None:
+            require(
+                identity == initial_identity,
+                "Checkout or branch changed. Preserve work.",
+            )
+        if explicit_correction:
+            _explicit_worker_check(place, attempt, owner, route=route)
+        else:
+            _vacant(
+                place,
+                role,
+                {a["agent_id"] for a in attempts[:-1]},
+                coordinating_parent=coordinating_parent,
+                ready=info["Id"],
+                allow_correction="correction" in attempt,
+                project=project,
+            )
         require(_policy(path, binding, role) == settings, "Permission settings changed.")
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]
@@ -3502,7 +6687,10 @@ def _dispatch(
         readiness = dict(ready_id=attempt["ready_id"], history=guidance._hash(rows))
         attempt.pop("unissued", None)
         if supervise:
-            state["recovery"] = continuation.enroll(place, attempt, rows[-1])
+            # The native session can be in the catalog. Snapshot the actual writer target.
+            state["recovery"] = continuation.enroll(
+                dict(place, session_cwd=_session_cwd(place)), attempt, rows[-1]
+            )
             if state["recovery"]:
                 if watch and state.get("watch_intent") == guidance._hash(watch) and eligible():
                     guard()
@@ -3555,14 +6743,19 @@ def _dispatch(
             slow_started = time.monotonic()
             if bundle_role:
                 _workspace(place)
-                _check_verified_qa(place)
+                identity = _check_verified_qa(place)
+                if initial_identity is not None:
+                    require(
+                        identity == initial_identity,
+                        "Checkout or branch changed. Preserve work.",
+                    )
             else:
                 _checkout(place)
             if "reuse" in attempt:
                 _same_checkout(place, attempt["reuse"])
             expected = {a["agent_id"] for a in attempts}
             seats = _native(goal)
-            retained = "reuse" in attempt or "correction" in attempt
+            retained = "reuse" in attempt or ("correction" in attempt and not attempt.get("replacement_launch"))
             require(
                 len(expected) == len(attempts)
                 and len(seats) == len(attempts) - int(retained)
@@ -3570,14 +6763,20 @@ def _dispatch(
                 == (expected - {info["Id"]} if retained else expected),
                 "Ambiguous placement.",
             )
-            _vacant(
-                place,
-                role,
-                expected - {info["Id"]},
-                ready=info["Id"],
-                allow_correction="correction" in attempt,
-                project=project,
-            )
+            if explicit_correction:
+                _explicit_worker_check(place, attempt, owner, route=route)
+            else:
+                _vacant(
+                    place,
+                    role,
+                    expected - {info["Id"]},
+                    coordinating_parent=coordinating_parent,
+                    ready=info["Id"],
+                    allow_correction="correction" in attempt,
+                    project=project,
+                )
+            if supervisor:
+                supervision.check_supervisor(project, goal, state, place, role, ready=info["Id"])
             latest, events = _inspect(place, attempt, labels, title, owner)
             require(
                 latest["placement_unchanged"]
@@ -3592,7 +6791,7 @@ def _dispatch(
                 path,
                 host,
                 binding,
-                unavailable_accounts=unavailable + failed,
+                unavailable_accounts=unavailable_routes(),
                 excluded_vendors=excluded,
             )
             for key in (
@@ -3607,7 +6806,12 @@ def _dispatch(
             check_handoff(path, host, fresh)
             if bundle_role:
                 # Recheck after native readiness and route reads, before final authorization.
-                _require_clean_checkout(place)
+                identity = _require_clean_checkout(place)
+                if initial_identity is not None:
+                    require(
+                        identity == initial_identity,
+                        "Checkout or branch changed. Preserve work.",
+                    )
             if enrolled:
                 guard()
                 if not require_watch:
@@ -3620,11 +6824,14 @@ def _dispatch(
                     lead_subscribed = follow.subscribe(owner, info["Id"]) is True
                 except Exception:
                     lead_subscribed = False
-            check_inputs()
+            check_inputs(strict=True)
+            history_check = recheck_orders(final=True)
             with guidance._history(project, wait=False) as db:
                 if enrolled:
                     _check_watch(db, goal, watch)
                 _check_pending(db, goal, slot, state)
+                if history_check:
+                    history_check(db)
             if initiator is not None:
                 _release_guarded(project, goal, state, authorize)
             _deadline(
@@ -3670,6 +6877,8 @@ def _dispatch(
                     result = reply.send(
                         state,
                         attempt,
+                        # reply.send validates the module and resolves the native
+                        # directory once, just as reply.proof does.
                         place,
                         info["Name"] if "correction" in attempt else title,
                         rows[-1],

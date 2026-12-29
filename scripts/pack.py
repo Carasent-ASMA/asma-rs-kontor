@@ -1050,6 +1050,9 @@ def _rendered_skills(
             if path.is_dir():
                 continue
             relative = path.relative_to(directory).as_posix()
+            # Local Python caches are neither instruction sources nor portable.
+            if "__pycache__" in Path(relative).parts or path.suffix in (".pyc", ".pyo"):
+                continue
             data = path.read_bytes()
             label = f"{name}/{relative}"
             text = _decode_pack_text(label, data)

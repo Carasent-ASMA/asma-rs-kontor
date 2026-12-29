@@ -1419,6 +1419,50 @@ class LeadCorrections(unittest.TestCase):
         agent["backgroundWork"] = dict(count=1, runningCount=1)
         self.assertEqual(set(self.world.seat(agent)), REAL_LS_FIELDS)
 
+    def _writer_pair(self, outcome, *, closed=False, archived=False, next_role="SWE"):
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(TOOLING.replace("make: DEV", "make: SWE"))
+        self.define_goal("build-01", "SWE", BINDING_BUILD, "SWE • SYN-2 • First\nBuild it.")
+        self.assertEqual(self.deliver("build-01")["status"], "accepted")
+        worker = next(iter(self.world.agents))
+        self.world.commit_file("first.txt", "change\n")
+        self.world.finish_turn(worker, "Committed.")
+        self.assertTrue(self.record("build-01", outcome)["recorded"])
+        if closed or archived:
+            self.world.close_worker(worker)
+        if archived:
+            self.world.archive_worker(worker)
+        if next_role == "DEV":
+            tooling.write_text(TOOLING)
+        self.define_goal("build-02", next_role, BINDING_BUILD, f"{next_role} • SYN-2 • Next\nDo the next job.")
+        count = len(self.world.requests())
+        if outcome == "failed":
+            with self.assertRaisesRegex(d.DispatchError, "explicit correction"):
+                self.deliver("build-02")
+            self.assertEqual(len(self.world.requests()), count)
+            self.assertEqual(len(self.world.agents), 1)
+        else:
+            self.assertEqual(self.deliver("build-02")["status"], "accepted")
+            self.assertEqual(len(self.world.agents), 2 if archived else 1)
+
+    def test_archived_failure_cannot_start_a_new_writer(self):
+        self._writer_pair("failed", archived=True)
+
+    def test_archived_failure_cannot_move_to_dev(self):
+        self._writer_pair("failed", archived=True, next_role="DEV")
+
+    def test_archived_success_allows_new_work(self):
+        self._writer_pair("verified", archived=True)
+
+    def test_verified_writer_followup_closed(self):
+        self._writer_pair("verified", closed=True)
+
+    def test_verified_writer_followup_idle(self):
+        self._writer_pair("verified")
+
+    def test_failed_writer_followup_idle(self):
+        self._writer_pair("failed")
+
     def test_correction_to_closed_worker_with_cleared_attention(self):
         worker = self.prepare_build("build-cleared")
         self.world.close_worker(worker)
@@ -1484,13 +1528,18 @@ class LeadCorrections(unittest.TestCase):
         self.world.write()
         self.assert_fresh_build("build-no-record", (worker,))
 
-    def test_first_order_with_closed_worker_after_inconclusive_result_starts_fresh(self):
+    def test_inconclusive_writer_cannot_be_replaced_without_settlement(self):
         worker = self.prepare_build("build-inconclusive", record=False)
         self.assertTrue(
             self.record("build-inconclusive", outcome="inconclusive")["recorded"]
         )
         self.world.close_worker(worker)
-        self.assert_fresh_build("build-after-inconclusive", (worker,))
+        self.define_goal("build-after-inconclusive", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(d.DispatchError, "reconciliation"):
+            self.deliver("build-after-inconclusive")
+        self.assertEqual(before, len(self.world.requests()))
+        self.assertEqual(set(self.world.agents), {worker})
 
     def test_first_order_with_two_closed_workers_uses_newest_job(self):
         older = self.prepare_build("build-older")
@@ -2570,7 +2619,7 @@ class LeadCorrections(unittest.TestCase):
         self.define_goal("fix-parent", "DEV", BINDING_BUILD, FIX_BRIEF)
         with patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD_OTHER}):
             error = self.refused("fix-parent")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD_OTHER)
 
     def test_refuses_correction_after_non_settling_outcome(self):
@@ -2578,7 +2627,7 @@ class LeadCorrections(unittest.TestCase):
         self.assertTrue(self.record("build-outcome", outcome="inconclusive")["recorded"])
         self.define_goal("fix-outcome", "DEV", BINDING_BUILD, FIX_BRIEF)
         error = self.refused("fix-outcome")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.state("build-outcome")["attempts"][-1]["agent_id"], worker)
 
     def test_withholds_correction_when_worker_changes_between_bridge_reads(self):
@@ -3061,7 +3110,7 @@ class LeadCorrections(unittest.TestCase):
         self.world.write()
         with patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD_OTHER}):
             error = self.refused("fix-other-lead")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD)
 
     def test_refuses_correction_on_another_route(self):
@@ -3069,7 +3118,7 @@ class LeadCorrections(unittest.TestCase):
         self.world.account_override = "acct-red2"
         self.define_goal("fix-route", "DEV", BINDING_BUILD, FIX_BRIEF)
         error = self.refused("fix-route")
-        self.assertIn("Archive this worker", str(error))
+        self.assertIn("Preserve this worker", str(error))
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD)
 
     def test_refuses_correction_with_a_dirty_checkout(self):
@@ -3087,7 +3136,7 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(
             str(error),
             "This workspace has more than one worker with this role. "
-            "Archive those you no longer need and run the command again.",
+            "Preserve every worker until the original placement owner reconciles the orders.",
         )
         self.assertNotEqual(worker, other)
 

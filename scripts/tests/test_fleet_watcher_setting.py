@@ -186,7 +186,8 @@ def test_machine_resolve_refuses_selection_change_without_policy_change(
     tooling = folder / "orchestration/tooling.yml"
     assignment, _ = inputs(tmp_path)
 
-    def prepare(*args):
+    def prepare(*args, preview):
+        assert preview is True
         tooling.write_bytes(tooling.read_bytes() + b"# changed during guidance\n")
         return {"brief": "Check tests"}
 

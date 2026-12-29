@@ -294,6 +294,53 @@ class NativeReply(unittest.TestCase):
         self.assertEqual(d.continuation.read_timeout(60), 60)
         self.assert_unresolved()
 
+    def test_parent_turn_pages_back_to_probe_on_one_snapshot(self):
+        parent = "00000000-0000-4000-8000-000000000041"
+        probe = "00000000-0000-4000-8000-000000000042"
+        work = "00000000-0000-4000-8000-000000000043"
+        state = self.state()
+        attempt = state["attempts"][-1]
+        attempt.update(ready_id=probe, accepted_id=work, parent_input={"owner": parent, "id": work})
+        labels = self.a["seat"]["labels"]
+        labels.update({"paseo.parent-agent-id": parent})
+        self.inputs[0] = delivery(parent, self.inputs[0]["text"], probe)
+        self.inputs[2] = delivery(parent, fixture.PROMPT, work)
+        self.write(*(dict(READ, callId=f"t{i}") for i in range(1100)), answer())
+        rows = [d._parent_input(r, parent) if reply.peer(r) else r for r in self.a["rows"]]
+        sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
+        sdk.write_text(sdk.read_text().replace(
+            "async fetchAgentTimeline(){",
+            """
+            async fetchAgentTimeline(id, options){
+              const page = await this.snapshot();
+              const before = options.direction === "before";
+              const end = before ? options.cursor.seq - 1 : page.entries.length;
+              const entries = page.entries.slice(Math.max(0, end - options.limit), end);
+              const startCursor = {epoch: page.epoch, seq: entries[0].seqStart};
+              return {...page, entries, retirements: [], startCursor, direction: options.direction,
+                hasOlder: startCursor.seq > 1, hasNewer: before, ...(before ? load().older : {})};
+            },
+            async snapshot(){
+              if (this.callback && this.requested && !this.done) {
+                this.done = true;
+                return load().before;
+              }
+            """
+        ))
+        event = reply.wait(state, attempt, labels, rows, 8)
+        self.assertTrue(event)
+        def prove():
+            return reply.proof(state, attempt, self.owner.placement, fixture.TITLE,
+                               labels, rows, terminal=event)
+        self.assertEqual(prove()["through"], len(rows))
+        path = self.cli / "page.json"
+        doc = json.loads(path.read_text())
+        for change in (dict(epoch="changed"), dict(reset=True), dict(gap=True),
+                       dict(agentId="different"), dict(hasNewer=False)):
+            path.write_text(json.dumps(dict(doc, older=change)))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                prove()
+
     def test_watched_parent_work_requires_both_native_inputs_and_real_completion(self):
         # A native peer delivery uses the queue UUID as its call ID suffix.
         # Never infer a review decision or a durable completion from it.
@@ -440,6 +487,21 @@ class NativeReply(unittest.TestCase):
             detail=dict(shell, exitCode=0, output="OK"),
         )
         return state, attempt, self.a["seat"]["labels"], self.owner.placement, failed, passed
+
+    def test_split_recheck_cannot_combine_commands_from_different_directories(self):
+        _, _, _, place, failed, passed = self.guarded_calls()
+        native = "/fixture/catalog"
+        self.assertNotEqual(native, place["cwd"])
+        start = dict(type="user_message")
+        def run(first, last):
+            rows = [start, dict(failed, detail=dict(failed["detail"], cwd=first)),
+                    dict(passed, detail=dict(passed["detail"], cwd=last))]
+            return reply._rechecked_tools(rows, place["cwd"], native)
+        for path in (native, place["cwd"]):
+            self.assertTrue(run(path, path))
+        for paths in ((native, place["cwd"]), ("/unknown", "/unknown")):
+            with self.assertRaisesRegex(ValueError, "Unresolved tool failure"):
+                run(*paths)
 
     def test_guarded_recheck_requires_the_same_finished_command_on_both_surfaces(self):
         state, attempt, labels, place, failed, passed = self.guarded_calls()

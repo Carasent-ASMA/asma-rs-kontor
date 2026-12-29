@@ -176,6 +176,9 @@ class PackCase(unittest.TestCase):
         for name in PUBLIC_DOCS:
             shutil.copy(REPO_ROOT / "_docs" / name, docs / name)
         shutil.copytree(REPO_ROOT / "_docs" / "decisions", docs / "decisions")
+        reference = Path("workflow/skills/epic-orchestration/references/fleet-selection.md")
+        (project / reference).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO_ROOT / reference, project / reference)
 
     def router(self, project: Path, extra: list[tuple[str, str]] | None = None) -> None:
         rows = [
@@ -1302,10 +1305,10 @@ class ConfigRefusalRenderTests(PackCase):
                         "__init__.py", "__main__.py", "apply.py", "continuation.py", "defaults.py",
                         "edit.py",
                         "project_checkpoint.py", "tpm_supervision.py",
-                        "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "project.py",
+                        "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "legacy.py", "project.py",
                         "notice.py", "release.py",
                         "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
-                        "plan_graph.py", "plan_graph_scope.py",
+                        "plan_graph.py", "plan_graph_scope.py", "verified_qa.py",
                     )
                 }
                 additions = {

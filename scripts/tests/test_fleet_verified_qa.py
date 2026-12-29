@@ -247,6 +247,65 @@ class PinTests(Fixture):
 
 
 class CheckoutTests(Fixture):
+    def test_writer_checkout_rejects_ignored_native_overrides(self):
+        for relative in ("pkg/GEMINI.md", "pkg/.gemini/settings.json",
+                         "pkg/.github/hooks/pre.json", ".github/chatmodes/role.md",
+                         "pkg/.VSCode/MCP.json"):
+            with self.subTest(relative=relative):
+                path = self.checkout / "build" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("override")
+                try:
+                    with self.assertRaisesRegex(ValueError, "Ignored native"):
+                        verified_qa.writer_checkout(self.checkout, self.commit)
+                    with self.assertRaisesRegex(ValueError, "ignored instruction"):
+                        verified_qa._swe_workspace_clean(self.checkout, timeout=15)
+                finally:
+                    path.unlink()
+        for relative in ("build/node_modules/pkg/GEMINI.md", ".vscode/tasks.json"):
+            path = self.checkout / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("ordinary data")
+        verified_qa.writer_checkout(self.checkout, self.commit, allow_work_changes=True)
+
+    def test_swe_requires_evidence_in_each_scope_and_the_pinned_manifest(self):
+        workspace_commit = self.git("rev-parse", "HEAD", cwd=self.main)
+        manifest = self.checkout / ".github/agentic-config.lock.json"
+        manifest.parent.mkdir()
+        manifest.write_text("{}\n")
+        self.git("add", ".github/agentic-config.lock.json")
+        self.git("commit", "-qm", "pin generated instructions")
+        head = self.git("rev-parse", "HEAD")
+        doc = self.bundle / "SWE.md"
+        self.qa.unlink()
+        doc.touch(mode=0o600)
+        self.link("0001", self.main / "module.txt")
+        self.link("0002", self.checkout / "module.txt")
+        content = hashlib.sha256((self.checkout / "module.txt").read_bytes()).hexdigest()
+        actual = hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+        def check(claim, include_project=True):
+            doc.write_text(
+                f"Verified SWE v1\nCheckout: {self.checkout}\nCommit: {head}\n"
+                f"Workspace: {self.main}\nWorkspace-Commit: {workspace_commit}\n"
+                f"Layout: materialized\nMaterialization-Source-Commit: {workspace_commit}\n"
+                f"Manifest-SHA256: {claim}\nWorkspace-Guidance-Digest: {DIGEST}\n"
+                f"Module-Guidance-Digest: {DIGEST}\n\n"
+                f"## Workspace instruction sources ({self.main})\n"
+                f"- links/0001: module.txt (sha256 {content})\n"
+                f"## Project instruction sources ({self.checkout})\n"
+                + (f"- links/0002: module.txt (sha256 {content})\n" if include_project else "")
+            )
+            digest = verified_qa.pin(self.bundle, self.checkout, head, role="SWE")
+            return verified_qa.swe_metadata(self.bundle, self.checkout, head, digest)
+
+        self.assertEqual(check(actual)["Manifest-SHA256"], actual)
+        with self.subTest("manifest"), self.assertRaisesRegex(ValueError, "manifest"):
+            check("0" * 64)
+        (self.links / "0002").unlink()
+        with self.subTest("empty project"), self.assertRaisesRegex(ValueError, "guidance"):
+            check(actual, include_project=False)
+
     def test_clean_exact_linked_checkout_passes_and_dirty_paths_fail(self):
         anchor, clean = continuation.snapshot(self.place())
         self.assertEqual(clean, hashlib.sha256(b"").hexdigest())
@@ -745,7 +804,7 @@ class WatchedReviewFixture(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         ).decode().strip()
 
-    def guide(self, path, route, assignment):
+    def guide(self, path, route, assignment, *, reserve=None):
         return dict(
             goal_id=GOAL,
             assignment_id=dispatch._sha(route["account"]),

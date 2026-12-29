@@ -174,7 +174,7 @@ def _observe_turn(child, channel, stream, request, fd, project, arguments, lease
         _check_lease(fd, lease, inputs)
         require(inputs == _inputs(project, arguments), "Original inputs changed.")
         with guidance._history(lease[0], wait=False) as db:
-            dispatch._check_pending(db, lease[1], state["slot"], state)
+            dispatch._check_reservation(db, lease[1], state["slot"], state)
         fields = guidance._fields(arguments[3], guidance._ASSIGNMENT)
         title = fields["brief"].splitlines()[0]
         settings = dispatch._policy(arguments[0], arguments[2], fields["role"])
@@ -358,7 +358,7 @@ def record_acceptance(
         _check_lease(fd, lease, inputs)
         if before["phase"] == "resuming":
             with guidance._history(project.identity) as db:
-                dispatch._check_pending(db, goal, before["slot"], before)
+                dispatch._check_reservation(db, goal, before["slot"], before)
                 _check_lease(fd, lease, inputs)
                 before.update(
                     recovery=receipt["recovery"],
