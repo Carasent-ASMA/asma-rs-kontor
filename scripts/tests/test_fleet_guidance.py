@@ -367,6 +367,9 @@ class GuidanceTests(unittest.TestCase):
         with guidance._history(guidance._config(self.root)[0]) as db:
             self.assertEqual(db.execute("SELECT goal_id FROM pins").fetchall(), [("prior",)])
         self.assertEqual(dispatch.direct_guidance(self.root, ROUTE, path), proposal)
+        guarded = dispatch.direct_guidance(self.root, ROUTE, path, issue=True)
+        self.assertTrue(guarded["dispatch_required"])
+        self.assertNotIn("prompt", guarded)
 
     def test_delayed_reservation_rechecks_advice_before_publication(self):
         pending = []

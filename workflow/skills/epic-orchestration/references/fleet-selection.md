@@ -72,11 +72,15 @@ or uncertain work as consequential.
 }
 ```
 
-When a new writer request overlaps unresolved work, the proposal returns
-`dispatch_required: true` without a prompt. It creates no new assignment.
-Keep the original goal and use the supervised dispatcher for an approved
-correction. Reconcile uncertain delivery with its owner. A manual prompt
-already issued has a real pin. Never mark a draft verified to remove a hold.
+By default, previewing a SWE or DEV assignment returns
+`dispatch_required: true` without a prompt or assignment ID. Fleet dispatch
+reserves the prompt and the job together. Use the same goal as the preview.
+An approved correction needs its own new goal and the original failure chain.
+For a separately authorized manual handoff after placement verification, use
+`kontor fleet resolve --issue-guidance` with the binding, host and assignment.
+This issues a real pin unless prior work requires supervised reconciliation.
+Reconcile uncertain delivery with the original owner. Never mark a draft
+verified to remove a hold.
 New SWE and DEV orders require the matching role and ticket on the first line.
 
 For a manual handoff with a prompt, after placement readback, send
@@ -221,6 +225,13 @@ order in authorized history or the original immutable evidence. An absent
 verdict is not proof of non-delivery. Uncertain orders remain held. Only
 a proven unused reservation can be excluded on that basis.
 
+For a first placement on a new seat, Fleet inventories pre-existing
+unclassified direct records with no matching goal, dispatch, brief or prompt.
+Those records stay open for recovery. Their fingerprints are saved with the
+reservation so that a new record or changed evidence cannot be overlooked
+before delivery. This exception never establishes closure, authorizes seat
+reuse or proves that a correction is independent.
+
 Dispatch publishes a new assignment pin and its reservation in one local
 transaction. A recorded readiness refusal applies only to the matching
 attempt. Accounts sharing an assignment must each have an exact refusal
@@ -291,6 +302,11 @@ native order may start at the immediately preceding rejected commit when
 Git confirms revision continuity. Reuse after verified work is allowed.
 An ordinary correction with an unresolved earlier failure stays with its
 owner for reconciliation. Never restart its count at round one.
+After a supervised provider switch, name the last admitted route on the
+same worker. Fleet checks the original route and policy, each admitted
+handoff and the current route. Missing evidence or a changed handoff stops
+the correction. A switch cannot change the deadline or remaining budget.
+
 The new brief must contain the confirmed findings and rejected
 revision, and its placement must pin the rejected commit. Its original expiry
 and remaining budget cannot exceed the original assignment, and the

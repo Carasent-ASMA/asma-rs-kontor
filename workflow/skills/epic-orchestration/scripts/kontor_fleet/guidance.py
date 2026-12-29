@@ -262,6 +262,14 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
     scope["effort"] = None if effort is None else _text(effort)
     scope_id = _hash(scope)
     identity = _hash([scope_id, goal])
+    if preview is True and fields["role"] in ("SWE", "DEV"):
+        if not _order_header(fields["role"], brief):
+            raise GuidanceError("Writer orders need a matching role and ticket in the first line.")
+        # A route preview must neither publish an executable prompt nor
+        # create a ledger. Issue manual guidance explicitly after placement.
+        return dict(goal_id=goal, proposal_only=True, dispatch_required=True,
+                    native_actuation_authorized=False,
+                    reason="Use supervised dispatch for this assignment.")
     with _history(project) as db:
         pin = db.execute(
             "SELECT brief_hash, cutoff, profile, level, prompt_hash FROM pins WHERE assignment_id=?",
@@ -272,7 +280,7 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
             raise GuidanceError("Writer orders need a matching role and ticket in the first line.")
         if pin and pin[0] != _hash(brief):
             raise GuidanceError("The assignment brief differs from its pin.")
-        if (not pin and preview and fields["role"] in ("SWE", "DEV")
+        if (not pin and callable(preview) and fields["role"] in ("SWE", "DEV")
                 and preview(db, fields["role"], header[1])):
             # No prompt or new durable claim for an order that only the
             # supervised dispatcher can reserve. Manual orders still pin.

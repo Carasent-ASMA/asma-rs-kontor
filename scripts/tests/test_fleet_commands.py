@@ -160,7 +160,7 @@ def test_saved_snapshot_commands_use_it_without_moving_selection(
     monkeypatch.setattr(direct, "resolve_direct", resolve)
     monkeypatch.setattr(
         guidance, "prepare",
-        lambda where, proposal, assignment_path: prepared.append(where) or {"brief": "Check"},
+        lambda where, proposal, assignment_path, *, preview: preview is True and prepared.append(where) or {"brief": "Check"},
     )
     code, out, _ = invoke(
         monkeypatch, capsys, "--config-dir", str(pin), "resolve",
@@ -742,7 +742,8 @@ def test_resolve_assignment_prepares_guidance_and_rechecks_host_and_policy(world
     fleet = chosen / "orchestration/fleet.yml"
     calls = []
 
-    def prepare(selected, proposal, assignment_path):
+    def prepare(selected, proposal, assignment_path, *, preview):
+        assert preview is True
         calls.append((selected, assignment_path))
         return {"brief": "Check tests"}
 
@@ -760,7 +761,8 @@ def test_resolve_assignment_prepares_guidance_and_rechecks_host_and_policy(world
     assert calls == [(chosen, assignment)]
     assert machine.selected() == pin
 
-    def edit_fleet(*args):
+    def edit_fleet(*args, preview):
+        assert preview is True
         fleet.write_bytes(fleet.read_bytes() + b"# edited during guidance\n")
         return {"brief": "Check tests"}
 
@@ -774,7 +776,8 @@ def test_resolve_assignment_prepares_guidance_and_rechecks_host_and_policy(world
     assert "selected policy changed during guidance" in err
     assert machine.selected() == pin
 
-    def edit_host(*args):
+    def edit_host(*args, preview):
+        assert preview is True
         host.write_bytes(host.read_bytes() + b"# changed host\n")
         return {"brief": "Check tests"}
 

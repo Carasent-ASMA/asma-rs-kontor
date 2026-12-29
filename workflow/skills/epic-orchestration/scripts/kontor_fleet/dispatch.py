@@ -1071,6 +1071,49 @@ def _correction_scope(
     }
 
 
+_ROUTE_KEYS = ("account", "provider", "model", "mode", "effort")
+
+
+def _admitted_route(row, intent):
+    """A supervisor can change the provider, never the worker or the pin."""
+    recovery = row.get("recovery") or {}
+    steps = recovery.get("attempts", [])
+    if not any("switch" in step for step in steps):
+        return intent, []
+    reason = "Missing original provider switch proof."
+    attempt = row["attempts"][-1]
+    require(row.get("phase") == "accepted" and attempt.get("accepted_id")
+            and attempt.get("assignment_id") == intent["failed_assignment_id"]
+            and attempt.get("agent_id") == intent["agent_id"]
+            and row.get("watch_intent") and row["watch_intent"] == recovery.get("watch")
+            and row.get("switch_intent") and row["switch_intent"] == recovery.get("switch_policy"), reason)
+    source = {key: attempt[key] for key in _ROUTE_KEYS}
+    origin = dict(intent, **source)
+    retired = []
+    session = None
+    for step in steps:
+        switch = step.get("switch")
+        if not switch:
+            continue
+        admission = switch.get("admission") or {}
+        plan = switch.get("intent") or {}
+        destination = admission.get("destination") or {}
+        target = switch.get("target") or {}
+        require(step.get("accepted_id") and step["accepted_id"] == switch.get("id")
+                and source == switch.get("source") and target.get("provider") != source["provider"]
+                and all(k in target for k in _ROUTE_KEYS)
+                and plan.get("composed") and plan["composed"] == admission.get("composed")
+                and plan.get("blocks") and plan["blocks"] == destination.get("blocks")
+                and admission.get("session") and (session is None or session == switch.get("session"))
+                and all(target[k] == destination.get(k) for k in ("model", "provider")), reason)
+        session = admission["session"]
+        retired.append(source["account"])
+        source = {key: target[key] for key in _ROUTE_KEYS}
+    require(session == recovery.get("session") and all(intent[k] == source[k] for k in _ROUTE_KEYS),
+            "Correction must name the last admitted provider on the original worker.")
+    return origin, [account for account in retired if account != source["account"]]
+
+
 def _correction_guidance(
     project: str, path: Path, validated: dict
 ) -> dict:
@@ -1108,8 +1151,10 @@ def _correction_guidance(
         and review.get("revision") == validated["rejected_commit"],
         "Review evidence must identify the independent verifier, worker and rejected revision.",
     )
+    previous = _ledger_dispatch_row(project, validated["failed_goal_id"])
+    original, retired = _admitted_route(previous or {}, intent)
     reconstructed = _correction_scope(
-        project, path, intent, validated["failed_goal_id"]
+        project, path, original, validated["failed_goal_id"]
     )
     if (
         pin["scope"] != reconstructed["scope"]
@@ -1126,7 +1171,7 @@ def _correction_guidance(
     }
     if roots.get(validated["failed_assignment_id"]) != validated["failed_goal_id"]:
         raise DispatchError("Rejection history does not end at this failed goal.")
-    return {**pin, "reconstructed_scope": reconstructed["scope"]}
+    return {**pin, "reconstructed_scope": reconstructed["scope"], "retired": retired}
 
 
 def _structured_parent_text(row: dict) -> tuple[str, str, str] | None:
@@ -1623,11 +1668,26 @@ def _hint_text(text, title=None):
     return header == title and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
 
 
+def _writer_watch(watch, owner):
+    return bool(owner and watch and watch.get("grant") and watch.get("parent") == owner
+                and watch.get("parent_proof"))
+
+
 def _readiness_text(text, *, legacy=False):
-    if legacy and text == "Placement check only. Reply READY and stop.":
+    if legacy and text in (
+        "Placement check only. Reply READY and stop.",
+        "Placement check only. No tools or task effects. Reply READY and end this turn.",
+    ):
         return True
     title, _, body = text.partition("\n")
-    return bool(re.fullmatch(r"[A-Z][A-Z0-9_-]* • [A-Z][A-Z0-9_]*-[0-9]+ • .+", title)) and body in (
+    if not re.fullmatch(r"[A-Z][A-Z0-9_-]* • [A-Z][A-Z0-9_]*-[0-9]+ • .+", title):
+        return False
+    if legacy and (body == "Readiness only for your next assignment. No tools or task effects yet. Reply READY."
+                   or re.fullmatch(r"Placement and handoff readiness only\. Reply ACK [0-9a-f]{40} for the "
+                                   r"independent read-only handoff at this revision\. No tools or work until "
+                                   r"the initial assignment\.", body)):
+        return True
+    return body in (
         "Placement check only. Reply READY and stop.",
         "Placement check only. No tools or task effects. Reply READY and end this turn.",
         "Placement and handoff readiness only. Reply ACK with the revision. "
@@ -1720,8 +1780,9 @@ def _unused_refusal(state, identity, prompt):
     # attempt using it must independently prove a pre-work refusal.
     return bool(matches) and all(
         attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
-        and attempt.get("agent_id") and isinstance(attempt.get("refusal_id"), str)
-        and attempt["refusal_id"].strip()
+        and attempt.get("agent_id") and "send_expiry" not in attempt
+        and any(isinstance(attempt.get(field), str) and attempt[field].strip()
+                for field in ("refusal_id", "stopped_id"))
         and (attempt is not state["attempts"][-1] or state.get("phase") == "capacity")
         for attempt in matches
     )
@@ -1783,15 +1844,33 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
     return required
 
 
-def direct_guidance(path, route, assignment):
+def direct_guidance(path, route, assignment, *, issue=False):
     """Do not turn a preview into an unresolved second writer on the same work."""
     def needs_dispatch(db, role, task):
         return _unresolved_work(db, role, task, None, _closed_orders(db))
 
-    return guidance.prepare(path, route, assignment, preview=needs_dispatch)
+    return guidance.prepare(path, route, assignment, preview=needs_dispatch if issue else True)
 
 
-def _writer_admission(db, goal, state):
+def _unplaced_history(db, goal, attempt):
+    """Fingerprint unclassified direct pins outside this initial reservation.
+
+    Never use this inventory for a correction, manual handoff or seat reuse.
+    A matching goal, brief, prompt or dispatched job has a possible link.
+    """
+    rows = db.execute("""
+        SELECT p.assignment_id,p.goal_id,p.scope,p.brief_hash,p.prompt_hash,
+               r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
+        FROM pins p LEFT JOIN pin_work w USING(assignment_id)
+        LEFT JOIN results r USING(assignment_id)
+        LEFT JOIN reassessments a USING(assignment_id)
+        WHERE w.assignment_id IS NULL AND p.goal_id<>? AND p.prompt_hash<>?
+          AND p.brief_hash<>? AND NOT EXISTS (SELECT 1 FROM dispatch d WHERE d.goal=p.goal_id)
+    """, (goal, attempt["prompt_hash"], attempt["brief_hash"]))
+    return {row[0]: guidance._hash(row) for row in rows}
+
+
+def _writer_admission(db, goal, state, *, reserving=False):
     """Apply the same failure boundary to a replacement and to ordinary reuse."""
     attempts = state.get("attempts")
     if not attempts or state.get("correction_proof"):
@@ -1801,6 +1880,16 @@ def _writer_admission(db, goal, state):
     if role not in ("DEV", "SWE"):
         return
     pending = _unresolved_work(db, role, task, None, _closed_orders(db))
+    if pending and "brief_hash" in attempt and (reserving or "unplaced_history" in state):
+        outside = _unplaced_history(db, goal, attempt)
+        if (reserving and state["revision"] == 1 and len(attempts) == 1
+                and not {"agent_id", "reuse", "correction"} & attempt.keys()):
+            # Pin the exact pre-existing inventory in this reservation. A new
+            # unknown pin or a changed outcome during delivery must still stop it.
+            state["unplaced_history"] = {key: outside[key] for key in pending if key in outside}
+        for key, digest in state.get("unplaced_history", {}).items():
+            if outside.get(key) == digest:
+                pending.discard(key)
     # A manual pin on its own is not a reservation. Only the exact pending
     # reservation being rechecked can account for the current order.
     if state.get("revision", 0) and db.execute(
@@ -1810,6 +1899,11 @@ def _writer_admission(db, goal, state):
         if row:
             prior_state = json.loads(row[0], object_pairs_hook=direct._unique)
             saved = prior_state["attempts"][-1]
+            if (prior_state["phase"] == "capacity" and prior_state["slot"] == state["slot"]
+                    and prior_state["scope"] == state["scope"] and prior_state["revision"] + 1 == state["revision"]
+                    and prior_state["attempts"] == attempts[:-1]
+                    and _unused_refusal(prior_state, attempt["assignment_id"], attempt["prompt_hash"])):
+                pending.discard(attempt["assignment_id"])
             # A readiness retry allocates a new nonce before the order has
             # been reserved. It can account only for its own unsent pin.
             same_pin = all(saved.get(k) == attempt.get(k)
@@ -1820,23 +1914,8 @@ def _writer_admission(db, goal, state):
                      and prior_state["scope"] == state["scope"] and prior_state["slot"] == state["slot"])
             if same_pin and (saved["nonce"] == attempt["nonce"] or retry):
                 pending.discard(attempt["assignment_id"])
-    # Ordinary DEV follow-ups can refer only to this same worker's settled
-    # routine orders. A separate direct failure or another worker still holds.
-    if role == "DEV" and attempt.get("correction") and pending:
-        rows = db.execute("""SELECT d.goal, d.body FROM dispatch d
-                             WHERE json_extract(d.body,'$.slot')=? AND d.goal!=?""",
-                          (state["slot"], goal)).fetchall()
-        for earlier, body in rows:
-            job = json.loads(body, object_pairs_hook=direct._unique)
-            previous = job["attempts"][-1]
-            if (job.get("phase") == "accepted" and previous.get("accepted_id")
-                    and previous.get("agent_id") == attempt.get("agent_id")
-                    and previous.get("work_key") == [role, task] and not job.get("correction_proof")
-                    and db.execute("""SELECT 1 FROM pins p JOIN results r USING(assignment_id)
-                                      WHERE p.assignment_id=? AND p.goal_id=? AND p.prompt_hash=?
-                                      AND r.outcome='failed'""",
-                                   (previous["assignment_id"], earlier, previous["prompt_hash"])).fetchone()):
-                pending.discard(previous["assignment_id"])
+    # A same-seat follow-up is not proof of a correction. Any unresolved
+    # failure requires the explicit chain, even when the deadline is unchanged.
     for prior in attempts[:-1]:
         if _unused_refusal(state, prior["assignment_id"], prior["prompt_hash"]):
             pending.discard(prior["assignment_id"])
@@ -1917,7 +1996,7 @@ def _recovery_inputs(row):
 
 
 def _reconcile_orders(project, place, validated, owner, current, reserved, *,
-                      final=False, expected_hints=None):
+                      final=False, expected_hints=None, expected_handoff=None):
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
@@ -1925,6 +2004,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         db.execute("BEGIN")
         return _slot_orders(db, slot, current, role, task), _closed_orders(db)
     orders, completed = _ledger_read(project, snapshot)
+    if expected_handoff is not None:
+        previous = orders.get(validated["failed_goal_id"], {})
+        require(guidance._hash(previous.get("recovery")) == expected_handoff,
+                "Provider switch changed during correction.")
     agents = _matching_workers(place, role)
     require(worker in agents, "Missing current worker history proof.")
     deliveries = {}
@@ -2148,7 +2231,7 @@ def _dispatch_predecessor(
         or attempt.get("assignment_id") != validated["failed_assignment_id"]
         or attempt.get("prompt_hash") != pin["prompt_hash"]
         or row.get("phase") != "accepted"
-        or any(attempt.get(key) != intent[key] for key in ("account", "provider", "model", "effort", "mode"))
+        or any(_effective(row).get(key) != intent[key] for key in _ROUTE_KEYS)
     ):
         raise DispatchError("Correction does not match the recorded failed assignment.")
     parent = attempt.get("parent_input")
@@ -2269,6 +2352,13 @@ def _explicit_predecessor(
         retry=retry,
         watch=watch,
     )
+    if pin["retired"]:
+        require(binding in settings.get("native_switch_bindings", [])
+                and row["switch_intent"] == guidance._hash(settings)
+                and _admitted_route(row, validated["intent"])[1] == pin["retired"],
+                "Provider switch policy or admission changed.")
+        proof["retired"] = pin["retired"]
+        proof["handoff"] = guidance._hash(row["recovery"])
     proof["dispatch_hints"] = hints
     return proof, seat
 
@@ -2496,7 +2586,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
         if phase == "placing" and pins:
-            _writer_admission(db, goal, state)
+            _writer_admission(db, goal, state, reserving=True)
         for persist in pins:
             persist(db)
         if accepting is not None:
@@ -4200,7 +4290,7 @@ def _supervise(
             # A busy ledger vetoes release immediately. Only this cleanup of a
             # known unsent operation can wait for an unrelated writer.
             with guidance._history(project) as db:
-                _check_pending(db, goal, state["slot"], state)
+                _check_reservation(db, goal, state["slot"], state)
                 if "initiator" in state:
                     authorize(lease_only=True)
                 require(previous[-1] is record, "Continuation changed.")
@@ -4577,7 +4667,12 @@ def _correction_receipt(receipt: dict) -> dict:
 
 
 def _check_pending(db, goal, slot, state):
+    _check_reservation(db, goal, slot, state)
     _writer_admission(db, goal, state)
+
+
+def _check_reservation(db, goal, slot, state):
+    """Check ownership of an existing effect without authorizing another."""
     require(
         db.execute(
             """SELECT 1 FROM dispatch JOIN slots USING(goal)
@@ -4927,7 +5022,7 @@ def _dispatch(
                 with guidance._history(project, wait=False) as db:
                     _check_watch(db, goal, watch)
                     if observing:
-                        _check_pending(db, goal, slot, state)
+                        _check_reservation(db, goal, slot, state)
         return check_owner
 
     def watched_by_parent():
@@ -5171,7 +5266,7 @@ def _dispatch(
             # Keep an ordinary lead job watched until its result is recorded.
             return
         with guidance._history(project, wait=False) as db:
-            _check_pending(db, goal, slot, state)
+            _check_reservation(db, goal, slot, state)
             _check_watch(db, goal, watch)
             sealed = dict(state, revision=state["revision"] + 1)
             if checkpoint is None:
@@ -5345,19 +5440,13 @@ def _dispatch(
             and (eligible() or orphan is not None)
         )
         if explicit_correction:
-            allowed = allowed and bool(
-                watch.get("grant")
-                and watch.get("parent") == owner
-                and watch.get("parent_proof")
-                and binding in settings.get("watch_bindings", [])
-            )
+            allowed = allowed and _writer_watch(watch, owner) and binding in settings.get("watch_bindings", [])
             if orphan is not None:
                 authorize()
         elif role == "SWE":
             # A verified writer may take independent follow-up work only
             # under its existing lead. Never turn a failure into ordinary reuse.
-            allowed = allowed and bool(watch.get("grant") and watch.get("parent") == owner
-                                       and watch.get("parent_proof"))
+            allowed = allowed and _writer_watch(watch, owner)
         return allowed
 
     def recheck_orders(*, final=False):
@@ -5367,7 +5456,13 @@ def _dispatch(
             return _reconcile_orders(
                 project, place, explicit_validated, owner, goal, reserved, final=final,
                 expected_hints=state["correction_proof"].get("dispatch_hints"),
+                expected_handoff=state["correction_proof"].get("handoff"),
             )
+
+    def unavailable_routes():
+        # Keep the exhausted sources out only on this proved continuation.
+        proof = explicit_proof or state.get("correction_proof") or {}
+        return unavailable + failed + tuple(proof.get("retired", []))
 
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
@@ -5390,7 +5485,7 @@ def _dispatch(
                         path,
                         host,
                         binding,
-                        unavailable_accounts=unavailable + failed,
+                        unavailable_accounts=unavailable_routes(),
                         excluded_vendors=excluded,
                     )
                     require(
@@ -5804,7 +5899,7 @@ def _dispatch(
             path,
             host,
             binding,
-            unavailable_accounts=unavailable + failed,
+            unavailable_accounts=unavailable_routes(),
             excluded_vendors=excluded,
         )
         require(
@@ -6006,6 +6101,8 @@ def _dispatch(
             attempt["placement_expiry"] = place["expires_at"]
             attempt["placement_commit"] = place["commit"]
             attempt["work_key"] = [role, place["task"]]
+            if role in ("DEV", "SWE") and not explicit_correction:
+                attempt["brief_hash"] = guidance._hash(fields["brief"])
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
@@ -6199,7 +6296,7 @@ def _dispatch(
                 path,
                 host,
                 binding,
-                unavailable_accounts=unavailable + failed,
+                unavailable_accounts=unavailable_routes(),
                 excluded_vendors=excluded,
             )
             for key in (

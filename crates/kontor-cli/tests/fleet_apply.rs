@@ -138,10 +138,11 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "red",
                 "--assignment",
                 "assignment.json",
+                "--issue-guidance",
             ],
             "[resolve]\n[--binding-key=team/example/make]\n[--host-file=host.yml]\n\
              [--unavailable-account=one]\n[--unavailable-account=two]\n\
-             [--excluded-vendor=red]\n[--assignment=assignment.json]\n"
+             [--excluded-vendor=red]\n[--assignment=assignment.json]\n[--issue-guidance]\n"
                 .to_owned(),
         ),
         (

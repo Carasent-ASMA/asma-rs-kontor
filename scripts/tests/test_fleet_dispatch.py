@@ -495,6 +495,25 @@ class Dispatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "explicit correction"):
                 d._vacant(dict(workspace_id="w"), "SWE", set())
 
+    def test_connection_restart_with_pinned_guidance(self):
+        self.reject = False
+        self.real_pins()
+        original = self.paseo
+
+        def interrupt(*args):
+            response = original(*args)
+            if args[0] == "run" and len(self.agents) == 1:
+                agent = self.agents[0]
+                agent["info"]["Status"] = agent["seat"]["status"] = "error"
+                agent["rows"][-1]["text"] = "[System Error] Connection reset by peer"
+            return response
+
+        with patch.object(d, "_paseo", side_effect=interrupt), patch.object(d.continuation, "QUIET", 0):
+            self.assertEqual(self.deliver()["status"], "accepted")
+            self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends.count(PROMPT), 1)
+
     def test_all_attempts_sharing_a_pin_must_prove_refusal(self):
         attempts = [dict(assignment_id="pin", prompt_hash="hash", refusal_id=str(i),
                          agent_id=str(i)) for i in range(2)]
