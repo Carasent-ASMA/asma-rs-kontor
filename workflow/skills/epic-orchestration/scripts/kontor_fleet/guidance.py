@@ -578,9 +578,16 @@ def _verify_supervised_result(db, fields, payload):
         # The builder may neither perform nor verify that assignment.
         if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
                 or payload.get("verdict") not in ("pass", "reject", "hold")
+                or (fields["outcome"] == "inconclusive") != (payload["verdict"] == "hold")
                 or (fields["outcome"] != "verified" and payload["verdict"] == "pass")
                 or fields["executor"] in (review["builder"], owner) or not attempt.get("accepted_id")):
             raise GuidanceError("Require the independent review role, revision and pass, reject or hold verdict.")
+        from . import lifecycle
+
+        if "original_evidence_hash" not in fields:
+            lifecycle.verify_reply(state, attempt, payload)
+        elif payload["verdict"] != "reject":
+            raise GuidanceError("Only a counterexample can reassess a review.")
         owner = review["builder"]
     if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
             or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)

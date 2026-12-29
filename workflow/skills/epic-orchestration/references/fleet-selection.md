@@ -248,9 +248,13 @@ uncertain replies before replacing an unavailable reviewer.
 
 Record each assignment outcome and the distinct gate verdict. For a
 delivered review, include `role`, `revision` and `verdict` (lowercase
-`pass`, `reject` or `hold`) alongside the report evidence in the receipt's
+`pass`, `reject` or `hold`) and `answer` (the exact terminal message) alongside
+the reporting assignment ID and report evidence in the receipt's
 `evidence` object. The parent may verify the reviewer's delivery. The
-builder cannot settle that review. Preserve
+builder cannot settle that review. Require a retained native reply
+ending in a line with the matching uppercase verdict. A confirmed
+`HOLD` requires outcome `inconclusive` and permits a new cycle on the
+unchanged revision, as does a proven unsent failed reservation. Preserve
 a rejection even when the auditor performed its job correctly. For a
 confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected

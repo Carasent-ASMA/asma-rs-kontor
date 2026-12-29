@@ -2,6 +2,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 import test_fleet_delivery as leases
 import test_fleet_goal as goals
@@ -13,6 +14,7 @@ QA = "team/example/check"
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.wait = leases.d.reply.wait
         case = self.case = leases.DeliveryTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -66,6 +68,22 @@ class LifecycleTests(unittest.TestCase):
             files.append(path)
         return files
 
+    def terminal(self, job, placement, binding, verdict):
+        h = self.h
+        sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
+        original = sdk.read_bytes()
+
+        def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
+            h.terminal_event(attempt["agent_id"], verdict.upper())
+            return self.wait(state, attempt, labels, rows, 8)
+
+        try:
+            with patch.object(leases.d.reply, "wait", new=complete):
+                response = h.deliver(job, placement, binding=binding, excluded=("red",))
+                self.assertEqual(response["status"], "reply_observed")
+        finally:
+            sdk.write_bytes(original)
+
     def verify(self, role, verdict):
         h = self.h
         proposal = self.propose(role)
@@ -80,9 +98,9 @@ class LifecycleTests(unittest.TestCase):
         reviewer = h.state(goal)["attempts"][-1]["agent_id"]
         self.assertNotEqual(reviewer, self.case.worker)
         h.world.process_requests()
-        h.finish(reviewer, verdict)
+        self.terminal(job, placement, binding, verdict)
         result, digest = h.record(goal, outcome="verified", executor=reviewer,
-                                  evidence={"revision": self.commit, "verdict": verdict, "role": role})
+                                  evidence={"revision": self.commit, "verdict": verdict, "role": role, "answer": verdict.upper()})
         self.assertTrue(result["recorded"])
         h.world.close_worker(reviewer)
         h.world.write()
@@ -157,9 +175,9 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, status):
                 self.propose()
         self.goal.write_text(json.dumps(record))
-        for patch in ({"task": "SYN-3"}, {"cwd": "/"}, {"commit": self.h.original_commit},
+        for change in ({"task": "SYN-3"}, {"cwd": "/"}, {"commit": self.h.original_commit},
                       {"writer_receipt": str(self.goal)}, {"writer_receipt": ""}):
-            job, place = self.files(dict(proposal, placement=dict(proposal["placement"], **patch)))
+            job, place = self.files(dict(proposal, placement=dict(proposal["placement"], **change)))
             self.assertNotEqual(delivery.preflight(self.h.root, AUD, job, place)["status"], "ready")
         self.receipt.write_text(self.receipt.read_text()+" ")
         with self.assertRaisesRegex(ValueError, "checkpoint_mismatch"):
@@ -218,8 +236,12 @@ class LifecycleTests(unittest.TestCase):
         self.h.deliver(job, placement, binding=AUD, excluded=("red",))
         worker = self.h.state(goal)["attempts"][-1]["agent_id"]
         self.h.world.process_requests()
-        self.h.finish(worker, "Verdict delivered.")
-        payload = dict(role="AUD", revision=self.commit, verdict="reject")
+        payload = dict(role="AUD", revision=self.commit, verdict="reject", answer="REJECT")
+        with self.assertRaises(ValueError):
+            self.h.record(goal, outcome="verified", executor=worker, evidence=payload)
+        self.terminal(job, placement, AUD, "reject")
+        with self.assertRaises(ValueError):
+            self.h.record(goal, outcome="verified", executor=worker, evidence=dict(payload, verdict="pass", answer="PASS"))
         for change in (dict(role="QA"), dict(verdict="unknown"), dict(revision="f"*40)):
             with self.assertRaises(ValueError):
                 self.h.record(goal, executor=worker, evidence=dict(payload, **change))
@@ -227,3 +249,31 @@ class LifecycleTests(unittest.TestCase):
             self.h.record(goal, executor=worker, verifier=self.case.worker, evidence=payload)
         self.assertTrue(self.h.record(goal, outcome="verified", executor=worker, verifier=leases.LEAD,
                                      evidence=payload)[0]["recorded"])
+
+    def test_confirmed_hold_replaces_reviewer_but_no_counter_approves_spending(self):
+        from kontor_fleet import recovery_events
+
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        first = self.propose()
+        job, placement = self.files(first)
+        self.h.deliver(job, placement, binding=AUD, excluded=("red",))
+        self.h.world.process_requests()
+        goal = first["assignment"]["goal_id"]
+        state = self.h.state(goal)
+        reviewer = state["attempts"][-1]["agent_id"]
+        self.terminal(job, placement, AUD, "hold")
+        self.h.record(goal, outcome="inconclusive", executor=reviewer, verifier=leases.LEAD,
+                      evidence=dict(revision=self.commit, role="AUD", answer="HOLD", verdict="hold"))
+        self.h.world.close_worker(reviewer)
+        successor = self.propose()
+        self.assertNotEqual(first["assignment"]["goal_id"], successor["assignment"]["goal_id"])
+        self.assertEqual(self.propose(), successor)
+        self.assertEqual(self.case.charges(), 2)
+        parked = dict(state, correction_proof=dict(lineage=[1, 2, 3, 4]))
+        event = recovery_events._incident(parked, dict(status="active"), ("failed", "evidence"), None)
+        self.assertEqual(event[0], "parked")
+        with self.assertRaisesRegex(ValueError, "financial_exhausted"):
+            with delivery._snapshot(self.h.project) as db:
+                delivery._budget(db, self.goal.stem, self.terms, debit=8)

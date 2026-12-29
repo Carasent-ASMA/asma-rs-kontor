@@ -205,8 +205,26 @@ def anchor(db, identity, task, role, commit, path):
                                     evidence=digest, ceiling=ceiling))
 
 
+def verify_reply(state, attempt, payload):
+    """Input acceptance is not a verdict. Bind the result to the retained native answer."""
+    proof = dict(state.get("reply_proof") or {})
+    seal = proof.pop("return_readback_sha256", None)
+    active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
+    answer = guidance._text(payload.get("answer"))
+    terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
+    if (seal != guidance._hash(proof) or len(terminals) != 1
+            or proof.get("scope") != state["scope"] or proof.get("goal_id") != state["delivery"]["goal"]
+            or proof.get("assignment_id") != attempt["assignment_id"]
+            or proof.get("reviewer", {}).get("native_id") != attempt["agent_id"]
+            or proof.get("input_id") != active["accepted_id"] or proof.get("input_sha256") != active["prompt_hash"]
+            or proof.get("result_sha256") != hashlib.sha256(answer.encode()).hexdigest()
+            or answer.strip().splitlines()[-1] != payload["verdict"].upper()):
+        raise guidance.GuidanceError("Require the exact terminal answer and matching independent verdict.")
+    guidance._sha(proof[terminals.pop()])
+
+
 def _next(db, identity, review):
-    """Only proven non-delivery can allocate a successor for the same verdict."""
+    """Only proven non-delivery or a confirmed refusal can allocate a successor."""
     from .dispatch import _settled_unsent
 
     while True:
@@ -217,7 +235,15 @@ def _next(db, identity, review):
         state = json.loads(row[0])
         prior = _settled_unsent(db, goal, state)
         if not prior:
-            return review
+            # An independently confirmed refusal to decide is not an adverse
+            # verdict. Only a sealed HOLD result can license a replacement.
+            attempt = state["attempts"][-1]
+            if (not state.get("reply_proof")
+                    or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
+                        WHERE goal_id=? AND assignment_id=? AND outcome='inconclusive'""",
+                        (goal, attempt["assignment_id"])).fetchone()):
+                return review
+            prior = attempt
         d._require(state.get("delivery", {}).get("review") == review, "checkpoint_mismatch")
         review = dict(review, predecessor=prior["assignment_id"])
 
@@ -302,6 +328,8 @@ def cycle(pin, epic, task, role, brief, bundle, evidence):
     line = verified_qa.directive(bundle, digest, role=role)
     body = guidance._read_bytes(brief, 96 * 1024).decode().rstrip()
     d._require(body.startswith(f"{role} • {task} • "))
+    body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
+             "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
     job = dict(goal_id=child_id(identity, review), role=role, risk="consequential",
                operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
     place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
