@@ -193,8 +193,77 @@ failure receipt digest), `baseline` and `revision` (the independently
 rejected commit). Bind the new correction as the root goal. Carry forward
 all prior spend. This requires a single verified original failure, exact
 order provenance and proven ancestry. Every known deadline still applies.
-An unproven rejected revision requires an independent checkpoint review.
 Never use a proposed correction as proof of the earlier order.
+
+### Recover an unlabelled historical failure
+
+Keep the failed result and every adverse decision. For a native order
+without a dispatcher record, obtain independent confirmation of the exact
+rejected commit, original baseline and reviewed descendant. The reviewer
+must verify the changes between these commits and the authority for each
+intervening correction. Git ancestry alone cannot authorize that work.
+
+Put three private, single-link regular files in one private directory.
+
+- `order.txt` contains the byte-exact pinned UTF-8 native order.
+- `report.md` records the independent sources, findings and unresolved effects.
+- `review.json` uses `schema=kontor/checkpoint-review@1`,
+  `outcome=failure_confirmed` and `reviewer=codex:/root/<independent-reviewer>`.
+  Include exactly these additional fields. Copy `assignment_id`, `goal_id`,
+  integer result `sequence`, `prompt_hash`, original receipt SHA-256
+  `evidence`, `executor` and `verifier` from the original evidence. Bind
+  `epic`, `task`, `project_id`, `workspace_id`, canonical `cwd`, literal
+  local origin URL `repository`, full ref `branch`, commit IDs `baseline`,
+  `revision` (rejected) and `current` (reviewed descendant), and
+  `report_sha256`. Each missing structured commit must occur among the
+  receipt artifacts. Never infer its meaning from array position.
+
+For a legacy parent conversation with nonstandard readiness or scope
+messages, the reviewer must also inspect the complete native history.
+Save its original parent message rows as the private JSON array
+`messages.json`. Add `context` to the review and issuer checkpoint, with
+one chronological object per message containing `message_id` (the native
+UUID), `sha256` of the exact UTF-8 text and `kind`. The supported prefix
+is optional `readiness`, one `order`, then zero or more `clarification`
+messages on that exact assignment. Confirm that every clarification
+preserves the same goal and authority. Resolve any stop or other order
+first. Fleet checks the owner, message sequence, title and text against
+native history. A readiness message must have received only READY before
+the original order. No other pinned order can be classified as context.
+
+Add the absolute `checkpoint_path` of review.json and the original
+`prompt_hash` to the correction. Keep `original_commit` at the baseline
+and `rejected_commit` and history at the rejection. Pin the placement and
+fresh SWE instructions at `current`. Name both revisions in the brief.
+Keep the original route and policy hash to prove the old scope. The live
+grant, current policy, instructions and worker still govern execution.
+
+Inspect first with the preflight below. For this inspection alone omit the
+unissued delivery ID and missing time limits. If
+`history_to_reconcile` lists other pins, inspect each original order.
+Use the existing `recover-work-v1` procedure below for exact retained
+evidence. Confirm the derived indexes on a disposable ledger first.
+Keep genuine same-task writer failures and uncertain deliveries open.
+A `bounded_continuation_required` response returns a proposed `checkpoint`.
+The issuer must independently authenticate the reviewer, report, known
+limits, previous spend and outstanding effects before pinning this exact
+object as `fresh_checkpoint`. It extends the four fields above with
+`current`, `reviewer` and `review_sha256` of the exact review.json bytes.
+A name or local digest alone confers no authority. Never issue a mandate
+if the remaining allocation cannot be established.
+
+Bind one new root goal and brief with a finite deadline. Set the
+correction ceiling `original_expires_at` to the earliest applicable
+deadline and `remaining_budget` to the permitted remaining seconds.
+Use a placement expiry within both. Preflight the complete order with its
+delivery ID before supervised dispatch. Preserve the same ID, charges
+and complete lineage on later corrections. A missing terminal proof
+requires reconciliation. An independently observed live completion may
+seal a watched Claude parent turn after a correlated missing-file lookup
+and later success. It cannot establish compliance or repair an earlier
+failed audit retroactively.
+
+### Read-only inspection
 
 Use `kontor fleet resolve --preflight --binding-key KEY --host-file HOST`
 for read-only inspection with the saved selection. Include
@@ -527,10 +596,13 @@ handoff and the current route. Missing evidence or a changed handoff stops
 the correction. A switch cannot change the deadline or remaining budget.
 
 The new brief must contain the confirmed findings and rejected
-revision, and its placement must pin the rejected commit. Its original expiry
+revision. The placement and SWE bundle normally pin that rejected commit.
+For a [reviewed historical checkpoint](#recover-an-unlabelled-historical-failure)
+pin both at the authorized descendant instead and keep the original
+instruction baseline. Its original expiry
 and remaining budget cannot exceed the original assignment, and the
 placement window cannot exceed that budget. A SWE correction additionally
-requires a fresh SWE bundle qualified at the rejected revision with the
+requires a fresh SWE bundle qualified at the placement revision with the
 original qualified commit as its instruction baseline and matching original
 workspace/module guidance digests. The predecessor is either the recorded
 dispatch reservation for that failed goal or, for a native SWE incident with

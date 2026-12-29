@@ -93,7 +93,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
         raise GuidanceError("Cannot verify the selected guidance configuration.") from None
 
 
-def _json(path: Path, limit: int = 128 * 1024, *, private=False, recovery=False) -> tuple[dict, str]:
+def _read_bytes(path: Path, limit: int, *, private=False) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
@@ -105,6 +105,14 @@ def _json(path: Path, limit: int = 128 * 1024, *, private=False, recovery=False)
             raw = source.read(limit + 1)
             if len(raw) != info.st_size:
                 raise GuidanceError("The file changed while reading.")
+        return raw
+    except OSError:
+        raise GuidanceError("Expected a readable regular file.") from None
+
+
+def _json(path: Path, limit: int = 128 * 1024, *, private=False, recovery=False) -> tuple[dict, str]:
+    try:
+        raw = _read_bytes(path, limit, private=private)
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=direct._unique)
         if recovery and len(raw) > 128 * 1024 and not _recovery_request(direct._mapping(value)):
             raise GuidanceError("Expected a bounded result file.")

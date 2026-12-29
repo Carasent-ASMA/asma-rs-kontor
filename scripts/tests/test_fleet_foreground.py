@@ -148,8 +148,8 @@ def test_guarded_turn_keeps_one_listener_through_owner_checks(local, resumed, ev
         assert recheck() == "idle"
         return witness
 
-    def prove(*args, terminal, guarded_final, issuing_final):
-        assert guarded_final and not issuing_final
+    def prove(*args, terminal, guarded_final, issuing_final, parent_final):
+        assert guarded_final and not issuing_final and not parent_final
         assert terminal == witness
         if event == "stop":
             (local.project.state / "STOP").touch()

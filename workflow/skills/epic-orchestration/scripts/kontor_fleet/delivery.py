@@ -7,6 +7,7 @@ An execution is charged conservatively before releasing its first effect.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -122,6 +123,10 @@ def _binding(terms, project, binding, owner, place, fields):
     if "correction" in place:
         intent = json.loads(place["correction"])
         _require(terms["baseline"] == intent["original_commit"])
+        if "checkpoint_path" in intent:
+            _require(terms.get("fresh_checkpoint") and terms["deadline"]
+                     and fields["goal_id"] == terms["root_goal"]
+                     and _utc(place["expires_at"]) <= _utc(intent["original_expires_at"]) <= _utc(terms["deadline"]))
         if decision := intent.get("recovery_authorization"):
             _require(terms["replacement"] or decision["worker"] == intent["agent_id"],
                      "transfer_not_delegated")
@@ -284,8 +289,8 @@ def reconcile(project, goal, state, request):
         return Hold("ledger_unavailable", "Recheck the original reservation.").fact
 
 
-def _preview(db, project, binding, fields, place):
-    from . import reconciliation
+def _preview(db, project, binding, fields, place, *, config_dir=None):
+    from . import direct, dispatch, reconciliation
 
     goal = fields["goal_id"]
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} if db else set()
@@ -320,9 +325,45 @@ def _preview(db, project, binding, fields, place):
     if "correction" in place:
         if not db:
             raise Hold("missing_history", "Recover the original order and independent failure receipt.")
+        intent = dispatch._correction(place)
+        if "checkpoint_path" in intent:
+            if "dispatch" in tables and db.execute("""
+                    SELECT 1 FROM dispatch
+                    WHERE json_extract(body,'$.correction_proof.failed_assignment_id')=?
+                    AND json_extract(body,'$.phase') IN ('placing','sending','accepted','resuming','checking')
+                    """, (intent["failed_assignment_id"],)).fetchone():
+                raise Hold("checkout_occupied", "Reconcile the earlier correction and its delivery.")
+            if config_dir is not None and "policy_hash" in intent:
+                scope = dispatch._correction_scope(project, config_dir, intent, intent["failed_goal_id"])
+                if (scope["assignment_id"] != intent["failed_assignment_id"]
+                        or intent["binding_key"] != binding or any(intent[k] != fields[k] for k in _ORDER)):
+                    raise Hold("authority_mismatch", "Restore the exact original assignment route and policy.")
         decision = reconciliation.inspect(db, place, fresh_checkpoint=terms.get("fresh_checkpoint"))
         if decision:
+            if decision["reason"] == "bounded_continuation_required":
+                if reconciliation._git(place["cwd"], "rev-parse", "HEAD").decode().strip() != place["commit"]:
+                    raise Hold("checkout_changed", "Verify the reviewed descendant at the named checkout.")
+                # This is an inventory, not a disposition. Native orders and
+                # retained witnesses can still prove separation at admission.
+                if {"legacy_pins", "reassessments", "dispatch"} <= tables:
+                    identity = intent["failed_assignment_id"]
+                    scope, = db.execute("SELECT scope FROM pins WHERE assignment_id=?", (identity,)).fetchone()
+                    pending = dispatch._unresolved_work(
+                        db, fields["role"], place["task"], goal, dispatch._closed_orders(db),
+                        slot=guidance._hash([place["project_id"], place["workspace_id"]]),
+                        lineage=[identity], scope=scope)
+                    if pending - {identity}:
+                        decision.update(history_to_reconcile=sorted(pending - {identity}),
+                                        history_action="verify_native_orders_or_restore_original_work_indexes")
             return decision
+        if "checkpoint_path" in intent:
+            try:
+                dispatch._correction_validate(
+                    intent, fields=fields, place=place, path=config_dir, binding=binding,
+                    owner=terms["owner"], bundle_role=dispatch._verified_bundle_role(place),
+                    policy_hash=hashlib.sha256(direct._fleet_bytes(config_dir)).hexdigest())
+            except ValueError as error:
+                raise Hold("invalid_placement", str(error)) from None
     _time(place["expires_at"])
     root = Path(place["cwd"])
     if (not root.is_absolute() or root.resolve(strict=True) != root
@@ -341,10 +382,10 @@ def preflight(config_dir, binding, assignment, placement):
         fields = guidance._fields(assignment, guidance._ASSIGNMENT)
         project = guidance._config(config_dir)[0]
         settings = dispatch._policy(config_dir, binding, fields["role"], live=False)
-        place = dispatch._resolved_place(placement, settings)
+        place = dispatch._resolved_place(placement, settings, inspection=True)
         _require(fields["brief"].startswith(f"{fields['role']} • {place['task']} • "))
         with _snapshot(project) as db:
-            return _preview(db, project, binding, fields, place)
+            return _preview(db, project, binding, fields, place, config_dir=config_dir)
     except Hold as error:
         return error.fact
     except (KeyError, TypeError, ValueError, OSError, OverflowError, sqlite3.Error):

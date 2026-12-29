@@ -1166,8 +1166,12 @@ try {
         if (invalid || !now || !isSameDaemonInstance(instance,now) ||
             item?.type!=="assistant_message" || !item.messageId || tail.turnId!==turn ||
             tail.provider!==a.provider || pluginHash(tail.turnMetrics)!==outcome.footer) throw Error();
+        const calls=parent && a.provider==="claude"
+          ? after.entries.filter(e=>e.turnId===turn && e.item.type==="tool_call") : [];
+        const intermediate=calls.some(e=>e.item.status==="failed") ?
+          pluginHash(calls.map(e=>e.item)) : undefined;
         result={session,input,prompt,turn,first:user.seqStart,provider:a.provider,footer:outcome.footer,
-          destination,pendingTurn,
+          destination,pendingTurn,intermediate,
           seq:tail.seqEnd,message:item.messageId,last:hash(item.text),
           event:pluginHash(["turn_completed",id,session,input,turn,a.provider,outcome.timestamp,outcome.footer])};
       }
@@ -1440,11 +1444,19 @@ try {
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
     // A live foreground reply can contain a previously failed shell check.
     // Verify the exact CLI tool sequence and never pair overlapping attempts.
-    const rechecked=operation.rechecked;
-    if (rechecked) {
+    const {rechecked,intermediate}=operation;
+    if (rechecked || intermediate) {
       const calls=segment.filter(e=>e.item.type==="tool_call");
-      if (operation.reviewId || operation.commit || operation.through || operation.following ||
-          !sameRecheck(calls,rechecked)) throw Error();
+      if (operation.reviewId || operation.commit || operation.through || operation.following) throw Error();
+      if (intermediate) {
+        // A parallel call finishing later does not prove that execution
+        // continued after a failed lookup. Require a subsequent start.
+        const failed=calls.filter(e=>e.item.status==="failed");
+        if (!parent || parent.id!==input.messageId || rechecked || !failed.length ||
+            pluginHash(calls.map(e=>e.item))!==intermediate ||
+            calls.some(e=>e.sourceSeqRanges.some((r,j,ranges)=>j && r.startSeq<=ranges[j-1].endSeq)) ||
+            !failed.every(f=>f.seqEnd<calls.at(-1).seqStart)) throw Error();
+      } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
     const spans=[];
     for (const e of segment) {
@@ -1456,7 +1468,7 @@ try {
           (e!==accepted && e.seqStart<=accepted.seqEnd) ||
           (e!==accepted && !["assistant_message","reasoning","tool_call","todo"].includes(item.type)) ||
           (item.type==="tool_call" && item.status!=="completed" &&
-            !(rechecked && item.status==="failed")))
+            !((rechecked || intermediate) && item.status==="failed")))
         throw Error();
       for (const range of ranges) spans.push(range);
     }
