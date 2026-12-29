@@ -681,3 +681,19 @@ fn legacy_data_volume_records_preserve_physical_ownership() {
         assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn traversal_only_working_directory_keeps_workspace_selection() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let b = world.project("two", "TWO", &[("project", "org/two")], true);
+    world.register("one", &a);
+    world.register("two", &b);
+    let cwd = a.root.join("traverse");
+    fs::create_dir(&cwd).unwrap();
+    fs::set_permissions(&cwd, fs::Permissions::from_mode(0o111)).unwrap();
+    let selected = world.resolve(None, Some(&cwd));
+    fs::set_permissions(&cwd, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(selected.unwrap().root, a.config);
+}

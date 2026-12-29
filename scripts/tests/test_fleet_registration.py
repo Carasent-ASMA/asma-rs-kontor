@@ -833,3 +833,43 @@ def test_retired_owner_requires_its_original_backup(tmp_path, monkeypatch):
     assert original.selector.read_bytes() == selector and not original.record.exists()
     backup.rename(original.record)
     assert enrolled() == original.config
+
+
+@pytest.mark.parametrize("source", ["local", "tracked"])
+def test_bind_unrelated_projects_despite_symlink_loop(tmp_path, monkeypatch, source):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    a = Project(configure(root / "a/config", "A"))
+    b = Project(configure(root / "b/config", "B"))
+    a.bind()
+    b.bind()
+    write_record(a, dict(binding_record(a), source=source))
+    saved = a.record.read_bytes()
+    old = a.config.parent
+    old.rename(root / "moved")
+    old.symlink_to(old, target_is_directory=True)
+    b.bind()
+    c = Project(configure(root / "c/config", "C"))
+    c.bind()
+    assert b.selected().is_dir() and c.selected().is_dir()
+    assert old.is_symlink() and a.record.read_bytes() == saved
+    with pytest.raises((SelectionError, OSError)):
+        enrolled()
+
+
+def test_bind_propagates_unexpected_filesystem_errors(tmp_path, monkeypatch):
+    import errno
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    a = Project(configure(root / "a/config", "A"))
+    b = Project(configure(root / "b/config", "B"))
+    a.bind()
+
+    def io_failure(left, right):
+        raise OSError(errno.EIO, "storage unavailable")
+
+    monkeypatch.setattr(Path, "samefile", io_failure)
+    with pytest.raises(OSError) as exc:
+        b.bind()
+    assert exc.value.errno == errno.EIO and not b.record.exists()

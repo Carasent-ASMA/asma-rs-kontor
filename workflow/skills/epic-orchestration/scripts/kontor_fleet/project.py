@@ -8,6 +8,7 @@ runtime authority, account state or machine credentials are copied from peers.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import re
@@ -88,6 +89,12 @@ def _same_folder(left: Path, right: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         # An unreachable old location cannot identify a separate live
         # directory. The literal path comparison still reserves that name.
+        return False
+    except OSError as exc:
+        # A link cycle also has no reachable target. Keep unexpected I/O
+        # errors fatal so an uncertain comparison cannot transfer ownership.
+        if exc.errno != errno.ELOOP:
+            raise
         return False
 
 

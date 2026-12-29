@@ -154,12 +154,23 @@ fn explicit_root(selected: &Path, cwd: Option<&Path>) -> Result<PathBuf, String>
 /// macOS canonicalize can retain a second name under /System/Volumes/Data.
 #[cfg(target_os = "macos")]
 fn physical_root(root: PathBuf) -> Result<PathBuf, String> {
+    macos_directory(root, false)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_directory(root: PathBuf, working_directory: bool) -> Result<PathBuf, String> {
     use rustix::fs::{Mode, OFlags, getpath, open};
     use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};
 
     let problem = || format!("cannot verify physical directory: {}", root.display());
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
-    let dir = fs::File::from(open(&root, flags, Mode::empty()).map_err(|_| problem())?);
+    let dir = match open(&root, flags, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        // The invocation directory only establishes workspace membership.
+        // A searchable directory need not be listable. Keep config roots strict.
+        Err(rustix::io::Errno::ACCESS) if working_directory => return Ok(unavailable_scope(root)),
+        Err(_) => return Err(problem()),
+    };
     let name = getpath(&dir).map_err(|_| problem())?;
     let path = PathBuf::from(OsString::from_vec(name.into_bytes()));
     let held = dir.metadata().map_err(|_| problem())?;
@@ -449,11 +460,13 @@ fn choose_registered<'a>(
     choices: &[&'a Candidate],
 ) -> Result<&'a Candidate, String> {
     let list = choice_list(choices);
-    let Some(cwd) = cwd.and_then(|path| physical_root(path.canonicalize().ok()?).ok()) else {
+    let Some(cwd) = cwd.and_then(|path| path.canonicalize().ok()) else {
         return Err(format!(
             "several project config folders are registered; choose one with --config-dir: {list}"
         ));
     };
+    #[cfg(target_os = "macos")]
+    let cwd = macos_directory(cwd, true)?;
     let mut matches = Vec::new();
     for candidate in choices {
         let Some(root) = project_root(candidate) else {
