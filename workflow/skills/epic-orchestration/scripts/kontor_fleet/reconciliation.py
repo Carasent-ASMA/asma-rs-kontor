@@ -222,8 +222,8 @@ def _historical(db, place, intent, receipt, prompt, fresh, gap):
     except ValueError:
         return gap("checkpoint_limits_changed", "original_limits_preserved", "verify_pinned_native_limits")
     if fresh is None:
-        return dict(gap("bounded_continuation_required", "independently_issued_mandate",
-                        "bind_checkpoint_deadline_and_remaining_allocations"), checkpoint=anchor)
+        return dict(gap("bounded_continuation_required", "verified_goal_or_legacy_mandate",
+                        "locate_approved_goal_and_verify_review_and_resource_coverage"), checkpoint=anchor)
     if fresh != anchor:
         return gap("checkpoint_mismatch", "authorized_review_digest", "restore_the_authorized_checkpoint")
     try:

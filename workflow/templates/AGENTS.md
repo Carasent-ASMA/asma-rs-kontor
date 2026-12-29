@@ -42,7 +42,12 @@ Use mini-project kickoff for a new backlog and epic-orchestration to
 deliver a scoped epic. Keep scope, dependencies, holds and evidence in
 the owning plan or tracker item.
 
-Agreed work goes to a Kontor team by default: a builder makes the change and
+Keep the approved goal through worker changes and rejection. Use
+[goal delegation](.agents/skills/epic-orchestration/references/fleet-selection.md#delegate-from-one-approved-goal)
+for supervised direct writers. Reconcile uncertain effects before retry.
+Keep independent checks and explicit stops in force.
+
+Agreed work goes to the Kontor AI team by default: a builder makes the change and
 an independent tester checks it; the lead architect (LSA) does it personally
 only when the owner asks in the same session, for a very small change without
 program logic, for merging, release or installation that the owner has

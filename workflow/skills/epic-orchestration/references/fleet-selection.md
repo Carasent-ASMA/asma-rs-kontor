@@ -128,13 +128,64 @@ of support, never to the permission tier.
 
 ### Keep delivery active across expired worker leases
 
-Use a durable placement for supervised consequential SWE and DEV work
-when the operator or an existing delegated issuer has authorized the
-objective and allocated its budget. Allocate each task a disjoint share
-of the epic budget once. Keep the same delivery ID across every provider,
-worker, goal retry and correction. Do not allocate a new share after a
-failure or restart. A worker lease controls the next input. It cannot
-cancel the epic, authorize a second writer or prove an earlier turn ended.
+For consequential SWE and DEV work, the authorized coordinator records
+the approved scope once at kickoff. A rejection, idle worker, expired
+lease or restart leaves that objective intact. A new scope, a higher
+spending limit or a change to a reserved permission goes to its owner.
+Keep working on unaffected tasks. Never ask the human team to calculate a
+lease, reconstruct a receipt or approve the same correction twice.
+
+#### Delegate from one approved goal
+
+Use the private delivery directory and file protections below. The trusted
+publisher records the existing authorization independently of the worker.
+Use exactly `status` and `terms`. The initial status is `active`. Set
+`paused` to suspend new effects and restore `active` only on authorized
+resume. Respect stopped, cancelled, revoked and completed states. Do not
+delete a stop or change terms in place. A status change stops new effects.
+Reconcile any work already running through the original supervisor.
+
+In terms set `schema` to `kontor/goal@1`. Copy `project`, `project_id`,
+`epic`, `owner` and `grant` from the approved project and existing
+supervised placement. Include `lease_seconds`, `replacement`, `deadline`
+and `limits` as defined below. Add `tasks`, keyed by approved task ID.
+Each value names the exact `workspace_id`, `cwd`, `baseline`, `binding`,
+`role` and `operation`. Add `brief_hash` to restrict the initial order
+to an exact brief. For a reviewed historical rejection add `review_sha256`
+of the authenticated independent review. Fleet reconstructs its checkpoint
+and rechecks it against the original evidence at dispatch.
+
+Use `kontor_fleet.delivery.goal_id(project, epic)` as the filename stem,
+the canonical JSON digest of the array `["kontor/goal@1", project, epic]`.
+For migration of just one historical task in an existing epic, append
+the task ID to the array and bind both review and brief digests. This
+keeps other tasks on their current contracts. Never overlap these records.
+The first reservation pins the terms. Retain the private file with the
+ledger during upgrades and rollback. Reconcile a changed goal before
+executing. A missing file after admission cannot release its work.
+
+Use the same financial and compute limits across all children. Where the
+original authorization expressly uses provider-enforced resources alone,
+`limits` may instead contain only `provider_route`, with the exact
+`account`, `provider`, `model`, `mode` and `effort`. Verify funding and
+the provider's enforcement before using this option. Fleet counts effects
+and rejects route changes. The count cannot establish a balance. Never
+select this option for an unknown allocation, an explicit allowance with
+missing usage, or a provider without the required external controls.
+
+Omit `delivery_id`, `expires_at`, `original_expires_at` and
+`remaining_budget` on inherited orders unless carrying an earlier limit.
+Use a new goal ID per correction and retain the complete rejection chain.
+Fleet derives the applicable ceiling and reserves the effect under the
+original delivery ID. The same live parent, watch grant, verified
+instructions, current policy, independent checks and P12 rules apply.
+A static preflight does not send work or prove available provider funds.
+
+#### Existing single-order records
+
+Keep these records and their original allocations for work already
+admitted under this format. Never move a running placement to a new
+record to restore capacity.
 
 Before dispatch, the authorized issuer publishes a private JSON record
 under `$XDG_STATE_HOME/kontor/delivery/<delivery_id>.json` (default state
@@ -244,7 +295,9 @@ unissued delivery ID and missing time limits. If
 Use the existing `recover-work-v1` procedure below for exact retained
 evidence. Confirm the derived indexes on a disposable ledger first.
 Keep genuine same-task writer failures and uncertain deliveries open.
-A `bounded_continuation_required` response returns a proposed `checkpoint`.
+If no goal is present, `bounded_continuation_required` includes a proposed
+`checkpoint`. Locate the approved goal first. Under the older single-order
+contract use the following procedure.
 The issuer must independently authenticate the reviewer, report, known
 limits, previous spend and outstanding effects before pinning this exact
 object as `fresh_checkpoint`. It extends the four fields above with
