@@ -613,6 +613,8 @@ def send(state, attempt, place, title, ready, prompt, release):
     expiry = datetime.strptime(attempt["send_expiry"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
+    if "delivery" in state:
+        expiry = min(expiry, datetime.fromtimestamp(state["delivery"]["lease_until"], timezone.utc))
     parent = attempt.get("parent_input")
     operation = dict(
         step="resume" if parent else "review",

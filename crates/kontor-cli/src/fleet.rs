@@ -213,7 +213,30 @@ const COMMANDS: &[CommandSpec] = &[
                     "assignment",
                     "assignment",
                     "PATH",
-                    "Preview a writer assignment",
+                    "Inspect with --preflight or request assignment guidance",
+                ),
+                ValueHint::FilePath,
+            ),
+            flag(
+                "preflight",
+                "preflight",
+                "Inspect the saved route without refreshing or issuing guidance",
+            ),
+            hint(
+                value(
+                    "placement",
+                    "placement",
+                    "PATH",
+                    "Inspect an existing placement",
+                ),
+                ValueHint::FilePath,
+            ),
+            hint(
+                value(
+                    "workflow_pair",
+                    "workflow-pair",
+                    "PATH",
+                    "Check two workflow revisions",
                 ),
                 ValueHint::FilePath,
             ),
@@ -455,6 +478,14 @@ pub(crate) fn group() -> ClapCommand {
         let mut sub = ClapCommand::new(command.name).about(command.about);
         for option in command.options {
             sub = sub.arg(build_arg(option));
+        }
+        if command.name == "resolve" {
+            sub = sub
+                .mut_arg("preflight", |arg| arg.conflicts_with("issue_guidance"))
+                .mut_arg("placement", |arg| {
+                    arg.requires_all(["preflight", "assignment"])
+                })
+                .mut_arg("workflow_pair", |arg| arg.requires("preflight"));
         }
         group = group.subcommand(sub);
     }

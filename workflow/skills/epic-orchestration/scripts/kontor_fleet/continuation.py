@@ -844,14 +844,25 @@ try {
     // or unbound seat, or create a new session when persistence is missing.
     const ready=a=>a.status==="idle" || (a.status==="closed" && a.attentionReason==="finished" &&
       !a.lastError && !a.providerUnavailable);
+    // Delivery recovery carries only the original parent commitment.
+    // A fresh session with the same native ID cannot inherit an old wake.
+    const bound=a=>{
+      const sid=a.persistence?.sessionId;
+      if (!named(sid) || a.runtimeInfo?.sessionId!==sid) return false;
+      if (operation.parentProof===undefined) return named(session) && sid===session;
+      return session===undefined && named(a.workspaceId) && named(a.cwd) && named(a.model) &&
+        operation.parentProof===hash(JSON.stringify(
+          [instance.serverId,id,sid,a.workspaceId,a.cwd,a.provider,a.model]
+        ));
+    };
     const owner=a=>a?.id===id && !a.archivedAt && !a.internal && (ready(a) || a.status==="running") &&
-      a.runtimeInfo?.sessionId===session && a.persistence?.sessionId===session &&
+      bound(a) &&
       named(a.provider) && a.runtimeInfo.provider===a.provider && a.persistence.provider===a.provider &&
       (!sending || (ready(a) && !a.lastError && !a.providerUnavailable &&
         !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 && a.pendingPermissions?.length===0 &&
         (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0));
     async function inspectNotice() {
-      if (!named(id) || !named(session) || !named(text) || process.env.PASEO_AGENT_ID ||
+      if (!named(id) || !named(text) || process.env.PASEO_AGENT_ID ||
           (sending && typeof client.sendAgentMessage!=="function") ||
           !named(messageId) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(messageId) ||
           features?.agentMessageQueue!==true || features.agentMessageProvenance!==true) return;

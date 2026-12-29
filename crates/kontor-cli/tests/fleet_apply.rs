@@ -112,6 +112,24 @@ fn a_missing_or_blocked_program_is_named() {
 }
 
 #[test]
+fn preflight_rejects_execution_options_before_starting_the_program() {
+    let home = installed();
+    for flags in [
+        &["--preflight", "--issue-guidance"][..],
+        &["--placement", "place.json"],
+        &["--preflight", "--placement", "place.json"],
+        &["--workflow-pair", "pair.json"],
+    ] {
+        kontor(home.path())
+            .args(["fleet", "resolve", "--binding-key", "team/example/audit"])
+            .args(flags)
+            .assert()
+            .code(2)
+            .stdout("");
+    }
+}
+
+#[test]
 fn every_agent_work_command_forwards_explicit_options_one_by_one() {
     let home = installed();
     let folder = home.path().canonicalize().expect("a folder");
@@ -143,6 +161,25 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
             "[resolve]\n[--binding-key=team/example/make]\n[--host-file=host.yml]\n\
              [--unavailable-account=one]\n[--unavailable-account=two]\n\
              [--excluded-vendor=red]\n[--assignment=assignment.json]\n[--issue-guidance]\n"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "resolve",
+                "--config-dir",
+                "--binding-key",
+                "team/example/audit",
+                "--assignment",
+                "audit.json",
+                "--preflight",
+                "--placement",
+                "place.json",
+                "--workflow-pair",
+                "pair.json",
+            ],
+            "[resolve]\n[--binding-key=team/example/audit]\n[--assignment=audit.json]\n\
+             [--preflight]\n[--placement=place.json]\n[--workflow-pair=pair.json]\n"
                 .to_owned(),
         ),
         (
