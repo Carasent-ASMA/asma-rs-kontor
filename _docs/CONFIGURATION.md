@@ -93,12 +93,19 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   For a single mistaken change, restore the original key and roots. For a
   deliberate change or duplicate local or tracked registrations, first
   confirm the intended identity with `kontor config resolve --config-dir <path>`.
-  Compare its digest and path with the candidate records in the error.
+  Compare its digest and path with the candidate records named by the
+  Fleet binding refusal. The Rust resolver reports the affected folder.
   Never retire an active registration or guess when ownership is uncertain.
   With the affected consumers stopped and the owner's approval, move only
   the confirmed stale `source.json` into a new private backup directory
   outside `kontor/projects` on the same volume. Preserve its original path,
   permissions, selectors, snapshots and history. Never overwrite a backup.
+  To return to a retired identity, first verify the original key and roots,
+  the original backup, and its recorded path. Keep consumers stopped and
+  retire any confirmed conflicting registration as above. Restore only the
+  original backed-up `source.json` to its original empty location. Keep the
+  existing selector, history and backups. If the file or ownership evidence
+  is missing, leave those records intact and ask the owner to reconcile them.
   For a local project, check the surviving binding or repeat the intended
   bind. For a followed release, keep the existing release pin and verify
   `fleet selection` and the task dry-run inside its repository.

@@ -435,7 +435,8 @@ def test_missing_workspace_never_selects_a_foreign_default(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_nested_or_tracked_project_never_inherits_parent(tmp_path, monkeypatch, tracked):
+@pytest.mark.parametrize("alias", [False, True])
+def test_nested_or_tracked_project_never_inherits_parent(tmp_path, monkeypatch, tracked, alias):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
     for key, root in [("OUTER", tmp_path/"outer"), ("INNER", tmp_path/"outer/app")]:
         config = configure(root / "ops/kontor", key).resolve()
@@ -446,9 +447,16 @@ def test_nested_or_tracked_project_never_inherits_parent(tmp_path, monkeypatch, 
         file.write_text(yaml.safe_dump(doc))
         owner = Project(config)
         owner.bind()
-    if tracked:
+    if alias:
+        upper = tmp_path.resolve() / "OUTER"
+        if not upper.is_dir() or not upper.samefile(root.parent):
+            pytest.skip("case-sensitive volume")
+        spelling = upper / config.relative_to(root.parent.resolve())
+        write_record(owner, dict(binding_record(owner), config_dir=str(spelling),
+                                 source="tracked" if tracked else "local"))
+    elif tracked:
         write_record(owner, dict(binding_record(owner), source="tracked"))
-    else:
+    if alias or not tracked:
         config.rename(config.with_name("offline"))
     monkeypatch.chdir(root)
     with pytest.raises(SelectionError):
@@ -728,6 +736,11 @@ def test_physical_owner_and_reversible_recovery(tmp_path, monkeypatch, tracked, 
     # A previous release could persist either spelling.
     record["config_dir"] = str(alias)
     write_record(original, record)
+    if not tracked:
+        assert enrolled() == original.config
+        original.bind()
+        assert registration.read(original.record)["config_dir"] == str(original.config)
+        write_record(original, record)
     saved = original.record.read_bytes()
     entry = normal / "orchestration/orchestration.yml"
     doc = yaml.safe_load(entry.read_text())
@@ -749,3 +762,74 @@ def test_physical_owner_and_reversible_recovery(tmp_path, monkeypatch, tracked, 
     backup.rename(original.record)
     with pytest.raises(SelectionError):
         enrolled()
+
+
+@pytest.mark.parametrize("obstacle", ["link", "file", "denied"])
+def test_invalid_tracked_path_only_holds_its_own_workspace(tmp_path, monkeypatch, obstacle):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    old = Project(configure(root / "a/work/config", "A"))
+    old.bind()
+    write_record(old, dict(binding_record(old), source="tracked"))
+    saved = old.record.read_bytes()
+    other = configure(root / "b/config", "B")
+    (other.parent / "modules.yml").write_text("version: 1\nmodules: []\n")
+    entry = other / "orchestration/orchestration.yml"
+    doc = yaml.safe_load(entry.read_text())
+    doc["project"]["repository_catalog"] = "modules.yml"
+    entry.write_text(yaml.safe_dump(doc))
+    project = Project(other)
+    project.bind()
+    moved = old.config.parent.rename(root / "moved")
+    if obstacle == "link":
+        old.config.parent.symlink_to(moved, target_is_directory=True)
+    elif obstacle == "file":
+        old.config.parent.touch()
+    else:
+        old.config.parent.mkdir()
+        stat_path = Path.stat
+        def inaccessible(path, *args, **kwargs):
+            if path == old.config:
+                raise PermissionError("unsearchable")
+            return stat_path(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "stat", inaccessible)
+    monkeypatch.chdir(other.parent)
+    assert enrolled() == other
+    project.bind()
+    assert enrolled(published=(other.parent, other), task=True) == other
+    monkeypatch.chdir(root / "a")
+    with pytest.raises(SelectionError):
+        enrolled()
+    assert old.record.read_bytes() == saved
+
+
+def test_explicit_rebind_after_move_preserves_old_link(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    old = Project(configure(root / "a/config", "A"))
+    old.bind()
+    moved = old.config.rename(root / "moved")
+    old.config.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(SelectionError):
+        enrolled()
+    new = Project(moved)
+    with pytest.raises(SelectionError):
+        new.bind()
+    new.bind(rebind=True)
+    assert enrolled() == moved and old.config.is_symlink()
+    assert registration.read(old.record)["config_dir"] == str(moved)
+
+
+def test_retired_owner_requires_its_original_backup(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    original = Project(configure(root / "a/config", "A"))
+    original.bind()
+    backup = original.record.rename(root / "backup")
+    selector = original.selector.read_bytes()
+    for rebind in (False, True):
+        with pytest.raises(SelectionError, match="original backup"):
+            original.bind(rebind=rebind)
+    assert original.selector.read_bytes() == selector and not original.record.exists()
+    backup.rename(original.record)
+    assert enrolled() == original.config

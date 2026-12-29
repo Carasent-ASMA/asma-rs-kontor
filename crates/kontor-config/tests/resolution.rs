@@ -512,6 +512,17 @@ fn missing_nested_or_tracked_project_never_inherits_another_default() {
         json!({"source":"local","project":other.identity,"config_dir":inner.join("ops/kontor")}),
     );
     assert!(world.resolve(None, Some(&inner)).is_err());
+    let alias = outer.root.with_file_name("WORKSPACE-OUTER");
+    if alias.canonicalize().ok().as_ref() == Some(&outer.root) {
+        for source in ["local", "tracked"] {
+            world.record(
+                "other",
+                json!({"source":source,"project":other.identity,
+                "config_dir":alias.join("inner/ops/kontor")}),
+            );
+            assert!(world.resolve(None, Some(&inner)).is_err());
+        }
+    }
     world.record(
         "other",
         json!({"source":"tracked","project":other.identity,"config_dir":other.config}),
@@ -621,4 +632,52 @@ fn physical_alias_of_an_existing_registration_keeps_its_owner() {
     world.register("changed", &changed);
     assert!(world.resolve(None, Some(&a.root)).is_err());
     assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_tracked_path_does_not_hide_an_unrelated_workspace() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let b = world.project("two", "TWO", &[("project", "org/two")], true);
+    world.register("two", &b);
+    world.record(
+        "one",
+        json!({"source":"tracked","project":a.identity,"config_dir":a.config}),
+    );
+    let moved = world.base.join("moved");
+    fs::rename(&a.config, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &a.config).unwrap();
+    assert!(world.resolve(None, Some(&a.root)).is_err());
+    assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn legacy_data_volume_records_preserve_physical_ownership() {
+    for source in ["local", "tracked"] {
+        let world = World::new();
+        let a = world.project("one", "ONE", &[("project", "org/one")], true);
+        let b = world.project("two", "TWO", &[("project", "org/two")], true);
+        let alias = Path::new("/System/Volumes/Data").join(a.config.strip_prefix("/").unwrap());
+        if !alias.is_dir() {
+            return;
+        }
+        world.record(
+            "one",
+            json!({"source":source,"project":a.identity,"config_dir":alias}),
+        );
+        world.register("two", &b);
+        if source == "local" {
+            assert_eq!(world.resolve(None, Some(&a.root)).unwrap().root, a.config);
+            assert_eq!(
+                world.resolve(Some(&alias), Some(&b.root)).unwrap().root,
+                a.config
+            );
+        }
+        let changed = world.project("one", "ONE", &[("project", "org/new")], true);
+        world.register("changed", &changed);
+        assert!(world.resolve(None, Some(&a.root)).is_err());
+        assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+    }
 }

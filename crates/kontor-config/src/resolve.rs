@@ -147,6 +147,31 @@ fn explicit_root(selected: &Path, cwd: Option<&Path>) -> Result<PathBuf, String>
     if !root.is_dir() {
         return Err("selected config folder is not a directory".to_owned());
     }
+    physical_root(root)
+}
+
+/// Use the filesystem's spelling for both current and older registrations.
+/// macOS canonicalize can retain a second name under /System/Volumes/Data.
+#[cfg(target_os = "macos")]
+fn physical_root(root: PathBuf) -> Result<PathBuf, String> {
+    use rustix::fs::{Mode, OFlags, getpath, open};
+    use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};
+
+    let problem = || format!("cannot verify physical directory: {}", root.display());
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let dir = fs::File::from(open(&root, flags, Mode::empty()).map_err(|_| problem())?);
+    let name = getpath(&dir).map_err(|_| problem())?;
+    let path = PathBuf::from(OsString::from_vec(name.into_bytes()));
+    let held = dir.metadata().map_err(|_| problem())?;
+    let actual = fs::symlink_metadata(&path).map_err(|_| problem())?;
+    if !actual.is_dir() || (held.dev(), held.ino()) != (actual.dev(), actual.ino()) {
+        return Err(problem());
+    }
+    Ok(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn physical_root(root: PathBuf) -> Result<PathBuf, String> {
     Ok(root)
 }
 
@@ -238,15 +263,13 @@ fn registered_config(
         let registration = read_registration(&record)?;
         if registration.source != "local" {
             let path = registration.config_dir;
-            if path.is_dir() {
-                tracked.push(registered_root(&path)?);
-            } else {
-                tracked.push(path);
-            }
+            // An unusable tracked source reserves its original location.
+            // It must neither become a default nor disable an unrelated one.
+            tracked.push(registered_root(&path).unwrap_or_else(|_| unavailable_scope(path)));
             continue;
         }
         match verified_folder(registration)? {
-            VerifiedFolder::Missing(folder) => missing.push(folder),
+            VerifiedFolder::Missing(folder) => missing.push(unavailable_scope(folder)),
             VerifiedFolder::Changed(folder) => changed.push(folder),
             VerifiedFolder::Good(candidate) => {
                 candidates
@@ -329,6 +352,19 @@ enum VerifiedFolder {
     Good(Candidate),
 }
 
+// A missing child still belongs to the physical workspace above it.
+fn unavailable_scope(folder: PathBuf) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    for parent in folder.ancestors().skip(1) {
+        if let Ok(root) = registered_root(parent)
+            && let Ok(rest) = folder.strip_prefix(parent)
+        {
+            return root.join(rest);
+        }
+    }
+    folder
+}
+
 fn registered_root(folder: &Path) -> Result<PathBuf, String> {
     let root = folder.canonicalize().map_err(|_| {
         format!(
@@ -349,7 +385,7 @@ fn registered_root(folder: &Path) -> Result<PathBuf, String> {
             folder.display()
         ));
     }
-    Ok(root)
+    physical_root(root)
 }
 
 fn verified_folder(registration: Registration) -> Result<VerifiedFolder, String> {
@@ -413,7 +449,7 @@ fn choose_registered<'a>(
     choices: &[&'a Candidate],
 ) -> Result<&'a Candidate, String> {
     let list = choice_list(choices);
-    let Some(cwd) = cwd.and_then(|path| path.canonicalize().ok()) else {
+    let Some(cwd) = cwd.and_then(|path| physical_root(path.canonicalize().ok()?).ok()) else {
         return Err(format!(
             "several project config folders are registered; choose one with --config-dir: {list}"
         ));

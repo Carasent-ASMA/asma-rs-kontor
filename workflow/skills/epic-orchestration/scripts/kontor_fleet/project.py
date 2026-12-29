@@ -64,6 +64,17 @@ def physical_folder(path: Path) -> Path:
         os.close(fd)
 
 
+def _unavailable_scope(path: Path) -> Path:
+    """Keep the spelling of the nearest accessible parent, never follow links."""
+    if sys.platform == "darwin":
+        for parent in path.parents:
+            try:
+                return physical_folder(parent) / path.relative_to(parent)
+            except (OSError, SelectionError, RuntimeError):
+                continue
+    return path
+
+
 def _record_folder(path: Path) -> Path:
     try:
         return physical_folder(path)
@@ -74,8 +85,17 @@ def _record_folder(path: Path) -> Path:
 def _same_folder(left: Path, right: Path) -> bool:
     try:
         return left == right or left.samefile(right)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        # An unreachable old location cannot identify a separate live
+        # directory. The literal path comparison still reserves that name.
         return False
+
+
+_RETIRED = (
+    "Unidentified selector state. Keep consumers stopped. If this identity was "
+    "retired, verify its original backup and restore only its source.json to "
+    "the original empty location. Preserve the selector and history."
+)
 
 
 def _recovery(records: list[Path]) -> str:
@@ -235,7 +255,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
 
     Missing registrations still count toward ambiguity. Only a positive
     workspace match can select another project while a folder is absent.
-    Malformed, mismatched or linked records and folders refuse the selection.
+    Malformed and linked records refuse selection. Unavailable tracked paths reserve their own scope.
     """
     found: set[Path] = set()
     missing: set[Path] = set()
@@ -256,14 +276,22 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         value = registration.read(record)
         folder = Path(value["config_dir"])
         if value["source"] != "local":
-            folder = _record_folder(folder)
+            try:
+                folder = physical_folder(folder)
+            except FileNotFoundError:
+                folder = _unavailable_scope(folder)
+            except (OSError, SelectionError, RuntimeError):
+                # Never select a tracked path. Keep the recorded location
+                # as an unavailable scope even if it is now a link.
+                missing.add(_unavailable_scope(folder))
+                continue
             records.setdefault(folder, []).append(record)
             tracked.setdefault(folder, set()).add(value["project"])
             continue
         try:
             info = folder.lstat()
         except FileNotFoundError:
-            missing.add(folder)
+            missing.add(_unavailable_scope(folder))
             continue
         except OSError:
             raise SelectionError(
@@ -431,10 +459,16 @@ class Project:
             raise SelectionError("This folder is not a retained snapshot.")
         return owner
 
-    def _raw_profile(self) -> dict:
+    def _raw_profile(self, *, replacing_local: bool = False) -> dict:
         _private(self.state)
         value = registration.read(self.record)
-        value["config_dir"] = str(_record_folder(Path(value["config_dir"])))
+        try:
+            value["config_dir"] = str(_record_folder(Path(value["config_dir"])))
+        except (OSError, SelectionError, RuntimeError):
+            if not replacing_local or value["source"] != "local" or value["config_dir"] == str(self.config):
+                raise
+            # The old path supplies no authority. An explicit rebind still
+            # requires the same registered identity and a verified new path.
         if value["source"] == "tracked" and "repo" in value:
             value["repo"] = str(_record_folder(Path(value["repo"])))
         return value
@@ -533,14 +567,14 @@ class Project:
                             "Pass --rebind to replace it explicitly."
                         )
                     raise SelectionError("A tracked source change requires a separate verified enrollment.")
-                elif registration.is_legacy(existing):
+                elif registration.is_legacy(existing) or existing != registration.read(self.record):
                     previous_bytes = self.record.read_bytes()
                     registration.write(self.record, registration.with_version(existing))
             else:
                 if os.path.lexists(self.selector) or os.path.lexists(
                     self.state / "releases/follow.json"
                 ):
-                    raise SelectionError("Unidentified selector state.")
+                    raise SelectionError(_RETIRED)
                 registration.write(self.record, source)
             try:
                 if repo:
@@ -568,9 +602,9 @@ class Project:
         with tracking.selection_lock(self.selector):
             if created:
                 if os.path.lexists(self.selector) or os.path.lexists(self.state / "releases/follow.json"):
-                    raise SelectionError("Unidentified selector state.")
+                    raise SelectionError(_RETIRED)
             else:
-                existing = self._raw_profile()
+                existing = self._raw_profile(replacing_local=rebind)
                 if existing["project"] != self.identity:
                     raise OtherConfiguration("This identity belongs to another configuration directory.")
                 if not registration.same_binding(existing, source):
@@ -581,7 +615,7 @@ class Project:
                         )
                     if existing["source"] != "local":
                         raise SelectionError("A tracked source requires a separate verified enrollment.")
-                elif not registration.is_legacy(existing):
+                elif not registration.is_legacy(existing) and existing == registration.read(self.record):
                     return self.current(force=True, _locked=True)
             if os.path.lexists(self.selector):
                 _regular(self.selector)
