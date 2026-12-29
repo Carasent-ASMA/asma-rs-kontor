@@ -359,7 +359,7 @@ class SweBundleGuardTests(unittest.TestCase):
             workspace_commit=self.workspace_commit,
             layout="materialized",
             source_commit=source,
-            manifest="c" * 64,
+            manifest=sha_file(self.cwd / ".github/agentic-config.lock.json"),
         )
         metadata = verified_qa.swe_metadata(
             self.bundle, self.cwd, materialized_commit, digest
@@ -838,6 +838,10 @@ class SupervisedCorrectionTests(unittest.TestCase):
             "workspace_guidance_digest": wd,
             "module_guidance_digest": md,
         }
+        if round_number >= 2:
+            intent["recovery_authorization"] = dict(
+                owner=LEAD, worker=worker, goal=goal, evidence=intent["evidence"],
+                reason="New independent evidence identifies the remaining defect.")
         if message_id is not None:
             intent["message_id"] = message_id
         placement = self.write_placement(
@@ -1063,6 +1067,78 @@ class SupervisedCorrectionTests(unittest.TestCase):
         )
         return step
 
+    def test_unrelated_recovery(self):
+        case = self.make_native_case(hints=())
+        old = self.write_assignment("old", "SWE", "implementation", "consequential",
+                                    "SWE • SYN-9 • Separate job")
+        pin = d.guidance.prepare(self.root, self.route(), old)
+        old.unlink()
+        other = self.native_worker(title="SWE • SYN-9 • Separate job", task="SYN-9",
+                                   prompt=pin["prompt"], terminal="Done")
+        self.record("old", assignment_id=pin["assignment_id"], executor=other)
+        with d.guidance._history(self.project) as db:
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+        self.world.process_requests()
+        with d.guidance._history(self.project) as db:
+            db.execute("INSERT INTO pin_work VALUES (?,?,?)", (pin["assignment_id"],
+                       pin["prompt_hash"], d.guidance.work_hash("SWE", "SYN-9")))
+        self.transport_recovery(case["worker"], case["correction_goal"], other_agents=1)
+
+    def test_pre_upgrade(self):
+        route = self.route(lead.BINDING_BUILD)
+        old = self.write_assignment("syn-9-old", "DEV", "implementation", "routine",
+                                    "DEV • SYN-9 • Historical task")
+        pin = d.guidance.prepare(self.root, route, old)
+        old.unlink()
+        with d.guidance._history(self.project) as db:
+            db.execute("DROP TABLE pin_work")
+            db.execute("DROP TABLE IF EXISTS legacy_pins")
+        job = self.write_assignment("new", "DEV", "implementation", "routine", lead.BUILD_BRIEF)
+        place = self.write_placement("new", commit=self.original_commit, bundle=None,
+                                     digest=None, expires=utc_after(3300))
+        self.assertEqual(self.deliver(job, place, binding=lead.BINDING_BUILD)["status"], "accepted")
+        self.assertIn(pin["assignment_id"], d.guidance._inventory(self.root)["unclassified"])
+        with d.guidance._history(self.project) as db:
+            self.assertIn(pin["assignment_id"], d._unresolved_work(db, "DEV", "SYN-9", None, set()))
+
+    def test_second_rejection_parks_once(self):
+        self.consecutive_rejections("park")
+
+    def test_archived_replacement(self):
+        case = self.make_native_case(hints=())
+        original = case["worker"]
+        self.world.archive_worker(original)
+        target = str(uuid.uuid4())
+        seat = self.world.agents[original]
+        self.world.worker(target, seat["title"], seat["labels"], parent=LEAD,
+                          **{k: seat[k] for k in ("provider", "model", "effort", "mode")})
+        self.world.close_worker(target)
+        place = json.loads(case["placement"].read_text())
+        intent = place["correction"]
+        decision = dict(owner=LEAD, worker=target, goal=case["correction_goal"],
+                        evidence=intent["evidence"], reason="Archived with terminal result")
+        intent["recovery_authorization"] = dict(decision, owner=target)
+        case["placement"].write_text(json.dumps(place))
+        with self.assertRaises(ValueError):
+            self.deliver(case["assignment"], case["placement"])
+        self.assertFalse(self.world.requests())
+        intent["recovery_authorization"] = decision
+        case["placement"].write_text(json.dumps(place))
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+        state = self.state(case["correction_goal"])
+        self.assertEqual(state["attempts"][-1]["agent_id"], target)
+        self.assertEqual(state["correction_proof"]["original_agent_id"], original)
+        self.assertEqual(self.world.agents[original]["messages"], [])
+        self.assertEqual(state["correction_proof"]["original_expires_at"], self.original_deadline)
+        self.finish(target, "Corrected.")
+        for invalid in (original, LEAD, "a display name"):
+            with self.assertRaisesRegex(ValueError, "independent"):
+                self.record(case["correction_goal"], executor=target, outcome="verified", verifier=invalid)
+        self.record(case["correction_goal"], executor=target, outcome="verified")
+        with d.guidance._history(self.project) as db:
+            self.assertIn(intent["failed_assignment_id"], d._closed_orders(db))
+
     def test_consecutive_rejections_keep_original_engineer_and_history(self):
         self.consecutive_rejections()
 
@@ -1196,7 +1272,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(self.state(first)["correction_proof"]["failed_assignment_id"],
                              failed["assignment_id"])
         self.assertIn("order", [m["kind"] for m in self.world.agents[worker]["messages"]])
-        if recovery:
+        if recovery and recovery != "park":
             step = self.transport_recovery(worker, first)
             inputs = [row["item"] for row in self.world.agents[worker]["entries"]
                       if row["item"].get("messageId") == step["accepted_id"]]
@@ -1246,6 +1322,22 @@ class SupervisedCorrectionTests(unittest.TestCase):
             original_expires_at=intent1["original_expires_at"],
         )
         before = set(self.world.agents)
+        if recovery == "park":
+            self.assertTrue(recorded["escalated"])
+            self.assertEqual(recorded["status"], "parked")
+            self.assertIn(evidence_hash, recorded["note"])
+            replay = d.guidance.record(self.root, self.root / f"{first}.result.json")
+            self.assertFalse(replay["escalated"])
+            self.assertEqual(recorded["episode"], replay["episode"])
+            data = json.loads(placement2.read_text())
+            data["correction"].pop("recovery_authorization", None)
+            placement2.write_text(json.dumps(data))
+            sent = len(self.world.requests())
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "parked"):
+                    self.deliver(assignment2, placement2)
+            self.assertEqual(len(self.world.requests()), sent)
+            return
         if recovery == "tampered":
             sent = len(self.world.requests())
             with self.assertRaisesRegex(ValueError, "Unconfirmed worker history proof"):
@@ -2438,6 +2530,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
                           evidence_path=str(self.root / "explicit-03.evidence.json"), remaining_budget=900)
             assignment = self.write_assignment("explicit-04", "DEV", "implementation", "routine",
                 lead.FIX_BRIEF + f"\nFindings: {findings}\nRejected revision: {revision}")
+            intent["recovery_authorization"] = dict(
+                owner=LEAD, worker=worker, goal="explicit-04", evidence=evidence,
+                reason="The second review isolates a remaining case.")
             if outcome == "extend":
                 intent["original_expires_at"] = (first_expiry + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
             placement = self.write_placement("explicit-04", commit=revision, bundle=None,
@@ -2506,6 +2601,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
         if outcome in ("complete", "complete-other", "descendant", "unlinked", "deadline-other", "receipt"):
             placement = json.loads(case["placement"].read_text())
             correction = placement["correction"]
+            correction["recovery_authorization"] = dict(
+                owner=LEAD, worker=worker, goal=case["correction_goal"], evidence=correction["evidence"],
+                reason="The retained receipts identify the earlier failure.")
             correction["round"] = 2
             correction["rejection_history"][0]["round"] = 2
             correction["rejection_history"].insert(0, dict(
@@ -3346,7 +3444,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             baseline=materialized_base,
             layout="materialized",
             source_commit=self.workspace_commit,
-            manifest="7" * 64,
+            manifest=sha_file(self.cwd / ".github/agentic-config.lock.json"),
             workspace_digest=wd,
             module_digest=md,
         )

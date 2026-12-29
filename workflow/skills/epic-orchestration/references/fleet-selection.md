@@ -191,6 +191,35 @@ same correction reuses that goal, intent ID and reserved readiness/order
 message IDs. Reconcile the existing reservation and timeline before repeating;
 a changed intent, placement, route or message ID is refused without an effect.
 
+A second rejection parks the assignment. The result identifies the episode
+by its original assignment, records the failed goals and evidence digests,
+and reports `escalated=true` once. Replays return the same episode. Keep
+one decision brief with the owner. Do not post running review updates.
+A changed goal, worker, role or provider cannot reset the counter. The live
+placement owner may authorize at most two further executions under P12
+when new evidence supports a safe correction. After the fourth rejection
+keep the episode parked for human disposition.
+
+For a bounded follow-up or an authorized transfer, the original live
+parent includes `recovery_authorization` inside the correction. Set
+`owner` to the original parent ID, `goal` to the new goal, `evidence`
+to the exact failure receipt digest, `reason` to the evidence-backed
+decision, and `worker` to the original worker ID. For transfer only,
+use the designated replacement ID for `worker` and keep `agent_id`
+on the rejected engineer. Fleet verifies that the original worker is
+closed and either archived or unavailable and that the replacement is
+an empty eligible session of the same parent in the same workspace on
+the approved route. A missing timeline, pending permission or expired
+deadline holds the order. Use the assigned worker ID and an independent
+native verifier ID for settlement. Keep the decision with the placement.
+
+A ledger upgrade freezes the identities of pre-index guidance pins. Those
+advisory records keep their own unresolved status. They hold related work
+when a goal, exact brief, checkout reservation, native order, review or
+rejection chain connects it. A ticket in a historical goal can add a hold
+but cannot prove clearance. Unlinked pre-index records have no authority
+over another assignment. Newly missing indexes require reconciliation.
+
 If the worker session lives in a separate catalog worktree, include the same
 `module_placement` object in the failed review evidence and correction intent.
 Its `catalog` and `catalog_commit` must match the verified workspace and
@@ -846,8 +875,11 @@ permissions before any replacement. Keep compatible checkpoint and workflow
 readers until the outstanding generation has been reconciled.
 
 Supervised dispatch (the project default) waits on the native turn until
-the original deadline. A lead inside Paseo gets the receipt back as soon
-as the work is accepted and is woken later. After a caller restart,
+the original deadline. Routine lead delivery returns on acceptance.
+For consequential parent delivery the dispatcher listens for the
+correlated terminal event and keeps the lead subscribed until independent
+settlement. A notification alone cannot verify the result. A missed event
+leaves the history unconfirmed and cannot authorize another send. After a caller restart,
 repeat the command with the original inputs. It checks the existing
 reservation and timeline
 before considering a continuation. Callers outside a Paseo agent may

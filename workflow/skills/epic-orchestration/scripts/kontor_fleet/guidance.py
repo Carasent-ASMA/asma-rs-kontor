@@ -930,6 +930,14 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
+                correction = state.get("correction_proof")
+                if correction and state.get("phase") == "accepted":
+                    attempt = state["attempts"][-1]
+                    verifier = fields["verifier"]
+                    if (identity != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
+                            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
+                            or verifier in (correction["prior_owner"], correction.get("original_agent_id"))):
+                        raise GuidanceError("Require the assigned worker and an independent native verifier.")
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]
                     proof = state.get("reply_proof") or {}
