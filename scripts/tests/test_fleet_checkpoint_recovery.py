@@ -298,3 +298,15 @@ class CheckpointRecovery(unittest.TestCase):
         self.anchor["context"][2]["kind"] = "order"
         self.grant()
         self.refused("checkpoint_mismatch")
+
+    def test_unreviewed_later_parent_text_cannot_shorten_or_change_the_order(self):
+        import uuid
+
+        agent = self.with_context()
+        world = self.host.world
+        world.add_entry(agent, world.peer(fixture.LEAD, "Stop.\nExpires: 2000-01-01T00:00:00Z",
+                                          str(uuid.uuid4())), "late")
+        world.write()
+        with self.assertRaisesRegex(ValueError, "supersedes|Unknown parent"):
+            self.host.deliver(self.job, self.place)
+        self.assertFalse(world.requests())

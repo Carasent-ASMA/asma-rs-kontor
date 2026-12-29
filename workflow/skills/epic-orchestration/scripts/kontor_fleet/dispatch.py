@@ -1727,7 +1727,8 @@ def _native_predecessor(
                 if matches:
                     require(_prior_native_order(project, text, place["task"]) is None
                             and (context.get(message_id) == "clarification"
-                                 or _hint_text(text, _structured_parent_text(matches[0][1])[1].splitlines()[0])),
+                                 or ("checkpoint_path" not in validated["intent"]
+                                     and _hint_text(text, _structured_parent_text(matches[0][1])[1].splitlines()[0]))),
                             "A later order supersedes the failed assignment.")
                     hints.append(_sha(text))
                 else:
@@ -2361,8 +2362,13 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                             require(pending_owner is None, "Ambiguous readiness history proof.")
                             pending_owner = sender
                         continue
+                    # New free-form parent text may contain a stop or a shorter
+                    # deadline. Only reviewed clarifications belong to this order.
+                    sealed = (checkpoint and "review_sha256" in checkpoint
+                              and active == checkpoint["assignment_id"])
                     require(active and sender == active_owner and not pending_owner
-                            and (context.get(message) == "clarification" or _hint_text(text, active_title)),
+                            and (context.get(message) == "clarification"
+                                 or (not sealed and _hint_text(text, active_title))),
                             "Unknown parent input in dispatched history proof.")
                     hints.append([agent, active, message, _sha(text)])
                     continue

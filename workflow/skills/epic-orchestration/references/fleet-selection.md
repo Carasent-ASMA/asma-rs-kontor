@@ -596,10 +596,13 @@ handoff and the current route. Missing evidence or a changed handoff stops
 the correction. A switch cannot change the deadline or remaining budget.
 
 The new brief must contain the confirmed findings and rejected
-revision, and its placement must pin the rejected commit. Its original expiry
+revision. The placement and SWE bundle normally pin that rejected commit.
+For a [reviewed historical checkpoint](#recover-an-unlabelled-historical-failure)
+pin both at the authorized descendant instead and keep the original
+instruction baseline. Its original expiry
 and remaining budget cannot exceed the original assignment, and the
 placement window cannot exceed that budget. A SWE correction additionally
-requires a fresh SWE bundle qualified at the rejected revision with the
+requires a fresh SWE bundle qualified at the placement revision with the
 original qualified commit as its instruction baseline and matching original
 workspace/module guidance digests. The predecessor is either the recorded
 dispatch reservation for that failed goal or, for a native SWE incident with
