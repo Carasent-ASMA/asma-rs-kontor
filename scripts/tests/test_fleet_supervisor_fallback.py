@@ -49,6 +49,17 @@ class SupervisorFallback(unittest.TestCase):
             self.dispatch("invented")
         self.assertFalse(self.host.world.agents)
 
+    def test_supervisor_cannot_certify_its_own_replacement(self):
+        self.original(None)
+        with self.assertRaisesRegex(ValueError, "independent native verifier"):
+            self.host.record("initial", verifier=self.worker)
+        with self.assertRaisesRegex(ValueError, "independent native verifier"):
+            self.host.record("initial", executor=self.worker, verifier=fixture.LEAD)
+        self.retire()
+        with self.assertRaises(ValueError):
+            self.dispatch("forged", supervisor_predecessor=self.prior)
+        self.assertEqual(len(self.host.world.agents), 1)
+
     def test_authorized_fallback_is_single_and_only_after_census(self):
         host = self.host
         self.original()

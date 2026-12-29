@@ -542,8 +542,8 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
     return {}
 
 
-def _verify_writer_result(db, fields):
-    """A supervised writer may never attest to its own work under an alias."""
+def _verify_supervised_result(db, fields):
+    """A supervised worker may never attest to its own work under an alias."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return
     row = db.execute("""SELECT d.body FROM pins p JOIN dispatch d ON p.goal_id=d.goal
@@ -551,7 +551,9 @@ def _verify_writer_result(db, fields):
     state = json.loads(row[0]) if row else {}
     correction = state.get("correction_proof") or {}
     attempt = (state.get("attempts") or [{}])[-1]
-    if not (correction or attempt.get("consequential_writer")) or state.get("phase") != "accepted":
+    if not (correction or state.get("supervisor_scope") or attempt.get("consequential_writer")):
+        return
+    if state.get("phase") != "accepted":
         return
     verifier = fields["verifier"]
     owner = (attempt.get("parent_input") or {}).get("owner")
@@ -927,7 +929,7 @@ def record(config_dir: Path, result: Path) -> dict:
     payload_hash = _hash(payload)
     project, _ = _config(config_dir)
     with _history(project) as db:
-        _verify_writer_result(db, fields)
+        _verify_supervised_result(db, fields)
         if "original_evidence_hash" in fields:
             return _reassess(db, fields, digest, payload_hash)
         row = db.execute(
