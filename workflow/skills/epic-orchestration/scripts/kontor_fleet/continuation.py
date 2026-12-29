@@ -580,6 +580,27 @@ try {
     checkParent(page.agent);
     if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
     let raw=page.entries;
+    // A turn can displace its own probe from the last page. Follow only
+    // contiguous earlier pages on this exact snapshot, stopping at the
+    // reservation. Keep page.source as the native provider-switch tail.
+    const probeCall="paseo-agent-message:"+parent.probe;
+    let part=page;
+    while (part.hasOlder===true && !part.entries.some(e=>e.item.callId===probeCall)) {
+      const cursor=part.startCursor;
+      if (raw.length>=64000 || page.direction!=="tail" || page.agentId!==id ||
+          !cursor || cursor.epoch!==page.epoch || !Number.isSafeInteger(cursor.seq) ||
+          cursor.seq!==part.entries[0]?.seqStart || cursor.seq<=page.window?.minSeq) throw Error();
+      part=await client.fetchAgentTimeline(id,{...args[1],direction:"before",cursor});
+      if (part.agentId!==id || part.direction!=="before" || part.projection!=="projected" ||
+          part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
+          [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
+          part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
+          pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
+          part.entries.at(-1)?.seqEnd!==cursor.seq-1 || part.entries[0]?.seqStart>=cursor.seq ||
+          part.hasOlder!==(part.entries[0].seqStart>page.window.minSeq) ||
+          part.entries.some(e=>e.item.type==="parent_input")) throw Error();
+      raw=part.entries.concat(raw);
+    }
     const seen=new Map(), kept=[];
     const isErrorItem=i=>i.type==="assistant_message" && typeof i.text==="string" &&
       i.text.startsWith("[System Error] ");

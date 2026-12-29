@@ -434,7 +434,11 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     check_handoff(*args)
                     verify()
 
-                if "reply_proof" in state:
+                sealed_parent = (
+                    "reply_proof" in state and state.get("parent_delivery")
+                    and not state.get("separation_review") and "review_binding" not in state
+                )
+                if "reply_proof" in state and not sealed_parent:
                     # Only an originally bound notice may reach the owner.
                     # Never issue another assignment after the first reply.
                     status = notice.reconcile(project, goal, state, request, verify, review_target)
@@ -480,6 +484,10 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 verify()
 
+                if sealed_parent:
+                    # Keep the lead subscribed until independent settlement.
+                    # An observed reply never authorizes another worker input.
+                    continue
                 if goal in moved:
                     results.append({"goal_id": goal, "status": "provider_continuation"})
                     continue
