@@ -305,6 +305,10 @@ class GuidanceTests(unittest.TestCase):
         self.prepare("unrelated", operation="other")
         self.assertEqual(self.requests[-1]["history"], [])
 
+    def original_scope(self):
+        return dict(ROUTE, project=guidance._config(self.root)[0], settings={}, role="DEV",
+                    operation="build", risk="routine")
+
     def test_recover_original_work_without_reissuing_or_recomputing_route(self):
         brief = "DEV • SYN-3 • Original assignment"
         pin = self.prepare("recover", role="DEV", brief=brief)
@@ -313,10 +317,11 @@ class GuidanceTests(unittest.TestCase):
         with guidance._history(project) as db:
             db.execute("DROP TABLE pin_work")
             before = list(db.execute("SELECT * FROM results"))
-        values = dict(kind="recover-work-v1", assignment_id=pin["assignment_id"], goal_id="recover",
+        values = dict(kind="recover-work-v1", scope=self.original_scope(), assignment_id=pin["assignment_id"], goal_id="recover",
                       prompt=pin["prompt"], brief=brief)
         proof = self.root / "scope.json"
         for change in (dict(goal_id="other"), dict(assignment_id="c"*64),
+                       dict(scope=dict(self.original_scope(), role="QA")),
                        dict(prompt="changed"), dict(brief=brief.replace("3", "4"))):
             write(proof, dict(values, **change))
             proof.chmod(0o600)
@@ -335,11 +340,49 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
         self.assertEqual(len(self.requests), 1)
 
+    def test_delayed_reservation_rechecks_advice_before_publication(self):
+        pending = []
+        fields = dict(goal_id="later", role="DEV", operation="build", risk="routine",
+                      brief="DEV • SYN-3 • Later")
+        guidance.prepare(self.root, ROUTE, write(self.root / "later.json", fields), reserve=pending)
+        self.prepare("competing", role="DEV")
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            with self.assertRaisesRegex(ValueError, "history changed"):
+                pending[0](db)
+            self.assertEqual(list(db.execute("SELECT goal_id FROM pins")), [("competing",)])
+
+    def test_mismatched_role_cannot_recover_a_different_family(self):
+        brief = "BE-SWE • SYN-3 • Original assignment"
+        pin = self.prepare("mismatch", role="DEV", brief=brief)
+        proof = write(self.root / "mismatch.json", dict(
+            kind="recover-work-v1", scope=self.original_scope(), assignment_id=pin["assignment_id"], goal_id="mismatch",
+            brief=brief, prompt=pin["prompt"]))
+        proof.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "Original role"):
+            guidance.record(self.root, proof)
+        data = json.loads(proof.read_text())
+        data["scope"]["role"] = "BE-SWE"
+        write(proof, data)
+        with self.assertRaisesRegex(ValueError, "Original role"):
+            guidance.record(self.root, proof)
+
+    def test_inventory_lists_missing_evidence_without_disclosing_prompts(self):
+        pins = [self.prepare(goal) for goal in ("lost", "unknown", "closed")]
+        self.record(pins[0], outcome="failed")
+        self.record(pins[2])
+        proof = write(self.root / "inventory.json", dict(kind="inventory-work-v1"))
+        proof.chmod(0o600)
+        before = guidance._state_file(guidance._config(self.root)[0]).read_bytes()
+        inventory = guidance.record(self.root, proof)
+        self.assertEqual(inventory, dict(recorded=False, unclassified=sorted(
+            pin["assignment_id"] for pin in pins[:2])))
+        self.assertEqual(before, guidance._state_file(guidance._config(self.root)[0]).read_bytes())
+
     def test_recovery_cannot_invent_an_untyped_ticket(self):
         brief = "No task metadata"
         pin = self.prepare("untyped", role="DEV", brief=brief)
         proof = write(self.root / "untyped.json", dict(
-            kind="recover-work-v1", assignment_id=pin["assignment_id"], goal_id="untyped",
+            kind="recover-work-v1", scope=self.original_scope(), assignment_id=pin["assignment_id"], goal_id="untyped",
             brief=brief, prompt=pin["prompt"]))
         proof.chmod(0o600)
         with self.assertRaisesRegex(ValueError, "no proven role"):

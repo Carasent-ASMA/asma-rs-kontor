@@ -205,11 +205,27 @@ order in authorized history or the original immutable evidence. An absent
 verdict is not proof of non-delivery. Uncertain orders remain held. Only
 a proven unused reservation can be excluded on that basis.
 
+Dispatch publishes a new assignment pin and its reservation in one local
+transaction. A recorded readiness refusal applies only to the matching
+attempt. A missing result alone leaves an order unresolved. Never reuse
+an earlier goal identifier to request a different correction.
+
+To inventory unclassified open pins, the local ledger owner can supply
+a JSON file containing only `{"kind":"inventory-work-v1"}` to
+`kontor fleet result --result <file>` in the original project. This reads
+the local ledger without changing it and returns assignment IDs only.
+It includes uncertain pins that still require reconciliation. No native
+session is queried. Compare each ID with retained original evidence.
+
 For an old pin, the local ledger owner can restore the work digest offline.
 Use a private regular JSON file owned by the ledger owner (mode 0600,
-one link). Supply exactly five fields. Set `kind` to `recover-work-v1` and
-copy the original `assignment_id`, `goal_id`, `brief` and `prompt` byte for
-byte from retained evidence. Run `kontor fleet result --result <file>` in
+one link). Supply exactly six fields. Set `kind` to `recover-work-v1` and
+copy the original `assignment_id`, `goal_id`, `brief`, `prompt` and `scope`
+from retained evidence. The original guidance scope object contains
+`project` (the project identity digest), `settings` (the original guidance
+overrides), `role`, `operation`, `risk`, `policy_hash`, `provider`, `model`,
+`binding_key` and `effort`. Its digest must match the stored assignment,
+and the original role must match the first line of the brief. Run `kontor fleet result --result <file>` in
 the original project. Keep this file private. Never put prompt text on
 the command line. This checks the original scope, goal, brief and full
 prompt hashes without regenerating guidance under changed settings. It

@@ -1322,7 +1322,7 @@ def _prior_native_order(project, text):
     return _ledger_read(project, lambda db: _pinned_order(db, text))
 
 
-def _pinned_order(db, text, assignment=None):
+def _pinned_order(db, text, assignment=None, *, separate_from=None):
     rows = db.execute(
         """SELECT p.assignment_id,p.scope,p.goal_id,r.outcome,r.evidence_hash,
                   a.original_evidence_hash,a.evidence_hash
@@ -1338,8 +1338,21 @@ def _pinned_order(db, text, assignment=None):
     require(isinstance(prior_scope, str) and _CORRECTION_DIGEST.fullmatch(prior_scope)
             and guidance._hash([prior_scope, goal]) == identity, "Unproven earlier scope.")
     outcome, evidence = _effective_result(outcome, evidence, original, revised)
-    require(outcome in ("verified", "failed"), "Native history contains an earlier unsettled order.")
+    if outcome not in ("verified", "failed"):
+        # Only a typed, digest-bound order can establish separate work.
+        require(separate_from is not None and _separate_order(db, identity, text, separate_from),
+                "Native history contains an earlier unsettled order.")
     return identity, goal, evidence, outcome
+
+
+def _separate_order(db, identity, text, task):
+    header = text.split("\n", 1)[0].split(" • ", 2)
+    if len(header) != 3 or header[1] == task or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pin_work'"
+    ).fetchone():
+        return False
+    return db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
+                      (identity,)).fetchone() == (_sha(text), guidance.work_hash(*header[:2]))
 
 
 def _history_digest(history):
@@ -1653,7 +1666,19 @@ def _closed_orders(db):
     return closed
 
 
-def _unresolved_work(db, role, task, current, closed):
+def _unused_refusal(state, identity, prompt):
+    """A readiness refusal leaves no work on that route, even after fallback."""
+    matches = [a for a in state.get("attempts", []) if a.get("assignment_id") == identity]
+    if len(matches) != 1:
+        return False
+    attempt = matches[0]
+    return bool(attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
+                and attempt.get("agent_id") and isinstance(attempt.get("refusal_id"), str)
+                and attempt["refusal_id"].strip()
+                and (attempt is not state["attempts"][-1] or state.get("phase") == "capacity"))
+
+
+def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=None):
     """Read pins first. Neither missing results nor missing workers prove non-delivery.
 
     Account for uncertain delivery, adverse results and reassessments in
@@ -1675,7 +1700,19 @@ def _unresolved_work(db, role, task, current, closed):
     required = set()
     key = guidance.work_hash(role, task)
     for identity, goal, prompt, outcome, evidence, original, revised, work, pinned in rows:
-        if identity in closed or (goal == current and outcome is None):
+        if goal == current:
+            job = dispatch and db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+            state = direct._mapping(json.loads(job[0], object_pairs_hook=direct._unique)) if job else {}
+            attempt = (state.get("attempts") or [{}])[-1]
+            proof = state.get("correction_proof") or {}
+            require(slot is not None and state.get("slot") == slot and intent_id
+                    and proof.get("intent_id") == state.get("correction_intent_id") == intent_id
+                    and state.get("phase") in ("placing", "sending") and outcome is None
+                    and attempt.get("assignment_id") == identity and attempt.get("prompt_hash") == prompt
+                    and attempt.get("work_key") == [role, task] and work == key and pinned == prompt,
+                    "Missing history proof for an existing correction goal.")
+            continue
+        if identity in closed:
             continue
         if work is not None:
             require(prompt == pinned, "Changed assignment history proof.")
@@ -1688,6 +1725,8 @@ def _unresolved_work(db, role, task, current, closed):
             job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
             if job:
                 state = direct._mapping(json.loads(job[0], object_pairs_hook=direct._unique))
+                if outcome is None and _unused_refusal(state, identity, prompt):
+                    continue
                 unused = _settled_unsent(db, goal, state)
                 if unused and unused["assignment_id"] == identity:
                     continue
@@ -1798,8 +1837,9 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             db.execute("BEGIN")
         require(orders == _slot_orders(db, slot, current, role, task), "Dispatch history changed during readback.")
         closed = _closed_orders(db)
-        require(closed == completed, "Changed closure history proof.")
-        unresolved = _unresolved_work(db, role, task, current, closed)
+        relevant_ids = set(deliveries.values()) | {item["assignment_id"] for item in validated["history"]}
+        require(not ((closed ^ completed) & relevant_ids), "Changed closure history proof.")
+        unresolved = _unresolved_work(db, role, task, current, closed, slot=slot, intent_id=validated["id"])
         relevant = set()
         hints = []
         latest = None
@@ -1843,7 +1883,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     require(sender == owner, "Correction reservation has another owner.")
                     continue
                 assignment = deliveries.get(message)
-                order = _pinned_order(db, text, assignment)
+                order = _pinned_order(db, text, assignment, separate_from=task)
                 if assignment:
                     require(order is not None, "Timeline does not match the accepted dispatch.")
                 if order is None:
@@ -1878,15 +1918,19 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                 provider = attempt["provider"] if row else (
                     validated["provider"] if identity == validated["failed_assignment_id"] else None
                 )
-                unresolved.discard(identity)
                 if not related:
+                    # Do not infer a different role from an unindexed title.
+                    # Only a separately proven ticket can discharge this pin.
+                    if identity in unresolved and _separate_order(db, identity, text, task):
+                        unresolved.remove(identity)
                     continue
+                unresolved.discard(identity)
                 require(sender == owner and identity not in seen_ids,
                         "Ambiguous order ownership or repeated history proof.")
                 seen_ids.add(identity)
                 if agent == worker:
                     latest = identity
-                if row and identity not in closed:
+                if row:
                     relevant.add(goal)
                 if outcome == "failed":
                     outstanding.append([identity, goal, evidence])
@@ -1904,8 +1948,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     "Ordinary correction or later reassessment lacks a complete history proof.")
         if unresolved:
             raise DispatchError(
-                "Missing history proof for an unresolved prior assignment. Reconcile the original "
-                "pin with its owner before retrying: " + min(unresolved)
+                "Missing history proof for unresolved prior assignments. Reconcile the original "
+                "pins with their owners before retrying: " + ", ".join(sorted(unresolved))
             )
         sequence = [goal for goal in orders if goal in relevant]
         if validated["failed_goal_id"] in orders:
@@ -2312,13 +2356,15 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
 
 
-def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None) -> None:
+def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None, pins=()) -> None:
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
     # Never queue a validated continuation behind another writer. On contention
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
+        for persist in pins:
+            persist(db)
         if accepting is not None:
             # A slow native admission must not commit after settlement or revocation.
             before, check_owner = accepting
@@ -5619,7 +5665,8 @@ def _dispatch(
             mode in {"auto", "auto-review", "build", "default"},
             "No eligible native permission mode for this provider.",
         )
-        guide = guidance.prepare(path, route, assignment)
+        pins = []
+        guide = guidance.prepare(path, route, assignment, reserve=pins)
         require(
             guide["goal_id"] == goal
             and guide["prompt"].startswith(fields["brief"] + "\n\n")
@@ -5801,7 +5848,7 @@ def _dispatch(
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
-            _save(project, goal, state, "placing")
+            _save(project, goal, state, "placing", pins=pins)
             if initiator is not None:
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)

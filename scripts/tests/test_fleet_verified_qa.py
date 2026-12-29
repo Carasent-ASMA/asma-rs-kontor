@@ -745,7 +745,7 @@ class WatchedReviewFixture(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         ).decode().strip()
 
-    def guide(self, path, route, assignment):
+    def guide(self, path, route, assignment, *, reserve=None):
         return dict(
             goal_id=GOAL,
             assignment_id=dispatch._sha(route["account"]),

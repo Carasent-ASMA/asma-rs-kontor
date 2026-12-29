@@ -1509,6 +1509,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_pending_other_task(self):
         self.ordinary_reuse("other-pending")
 
+    def test_pending_identical_goal_different_policy(self):
+        self.ordinary_reuse("pending-collision")
+
+    def test_pending_other_ticket_visible(self):
+        self.ordinary_reuse("other-visible")
+
     def test_legacy_recovered_other_task(self):
         self.ordinary_reuse("other-restored")
 
@@ -1675,7 +1681,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             "changed-role-verified", "other-hint", "other-restart", "other-lead", "other-unknown",
             "other-failed", "legacy-moved",
         )
-        historical = historical or outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored")
+        historical = historical or outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored", "other-visible", "pending-collision")
         if historical:
             previous = str(uuid.uuid4())
             prior_role = "SWE" if outcome in ("prior-role", "changed-role-verified") else "DEV"
@@ -1684,9 +1690,11 @@ class SupervisedCorrectionTests(unittest.TestCase):
                                    "moved-reassessed", "other-hint", "other-restart", "other-lead",
                                    "other-unknown")
             brief = f"{prior_role} • {ticket} • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
-            prior = self.write_assignment("prior-direct", prior_role, "implementation", "routine", brief)
-            prepared = d.guidance.prepare(self.root, route, prior)
-            self.record("prior-direct", executor=previous, assignment_id=prepared["assignment_id"],
+            goal = "explicit-03" if outcome == "pending-collision" else "prior-direct"
+            prior = self.write_assignment(goal, prior_role, "implementation", "routine", brief)
+            previous_route = dict(route, policy_hash="e"*64) if outcome == "pending-collision" else route
+            prepared = d.guidance.prepare(self.root, previous_route, prior)
+            self.record(goal, executor=previous, assignment_id=prepared["assignment_id"],
                         outcome="verified" if verified else "failed",
                         evidence={"revision": revision})
             self.native_worker(title=f"{prior_role} • {ticket} • Previous job", identity=previous, task=ticket,
@@ -1697,19 +1705,24 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 prior_seat["workspaceId"] = "old-workspace"
             if outcome == "prior-label":
                 del prior_seat["labels"]["task"]
-            if outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored"):
+            if outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored", "other-visible", "pending-collision"):
                 with d.guidance._history(d.guidance._config(self.root)[0]) as db:
                     if outcome == "other-restored":
                         db.execute("DELETE FROM pin_work WHERE assignment_id=?", (prepared["assignment_id"],))
                     else:
                         db.execute("DELETE FROM results WHERE assignment_id=?", (prepared["assignment_id"],))
-                if outcome != "pending-hidden":
+                if outcome == "other-visible":
+                    pass
+                elif outcome != "pending-hidden":
                     prior_seat["workspaceId"] = "w0"
                 else:
                     prior_seat["labels"]["role"] = "QA"
                 if outcome == "other-restored":
                     recovery = self.root / "scope-recovery.json"
-                    recovery.write_text(json.dumps(dict(kind="recover-work-v1", goal_id="prior-direct",
+                    project, settings = d.guidance._config(self.root, include_settings=True)
+                    scope = {key: route[key] for key in ("provider", "model", "effort", "binding_key", "policy_hash")}
+                    scope.update(project=project, settings=settings, role=prior_role, operation="implementation", risk="routine")
+                    recovery.write_text(json.dumps(dict(kind="recover-work-v1", goal_id="prior-direct", scope=scope,
                         assignment_id=prepared["assignment_id"], brief=brief, prompt=prepared["prompt"])))
                     recovery.chmod(0o600)
                     self.assertTrue(d.guidance.record(self.root, recovery)["recovered"])
@@ -1872,7 +1885,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(len(self.world.requests()), before + 1)
         elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before",
                          "other-restart", "other-hint", "other-lead", "other-failed", "moved-verified",
-                         "changed-role-verified", "other-pending", "other-restored"):
+                         "changed-role-verified", "other-pending", "other-restored", "other-visible"):
             expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)

@@ -91,7 +91,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
         raise GuidanceError("Cannot verify the selected guidance configuration.") from None
 
 
-def _json(path: Path, limit: int = 128 * 1024, *, private=False) -> tuple[dict, str]:
+def _json(path: Path, limit: int = 128 * 1024, *, private=False, recovery=False) -> tuple[dict, str]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
@@ -104,7 +104,11 @@ def _json(path: Path, limit: int = 128 * 1024, *, private=False) -> tuple[dict, 
             if len(raw) != info.st_size:
                 raise GuidanceError("The file changed while reading.")
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=direct._unique)
+        if recovery and len(raw) > 128 * 1024 and direct._mapping(value).keys() != _RECOVER:
+            raise GuidanceError("Expected a bounded result file.")
         return direct._mapping(value), hashlib.sha256(raw).hexdigest()
+    except GuidanceError:
+        raise
     except (OSError, ValueError, RecursionError):
         raise GuidanceError("Expected a regular file containing one JSON object.") from None
 
@@ -207,7 +211,15 @@ def work_hash(role: str, ticket: str) -> str:
     return _hash(["work-v1", family, ticket])
 
 
-def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
+def _scope_version(db, scope):
+    # Only this scope affects the guidance trial and the advice for a new goal.
+    return db.execute("""SELECT count(*),max(r.sequence),max(a.sequence) FROM pins p
+                         LEFT JOIN results r USING(assignment_id)
+                         LEFT JOIN reassessments a USING(assignment_id)
+                         WHERE p.scope=?""", (scope,)).fetchone()
+
+
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
     goal, brief = fields.pop("goal_id"), fields.pop("brief")
@@ -306,26 +318,38 @@ def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
         values = (body["profile"], body["level"], body["prompt_hash"])
         if pin and pin[2:] != values:
             raise GuidanceError("Guidance changed for an existing assignment.")
-        if not pin:
-            db.execute(
-                "INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
-                (identity, scope_id, goal, _hash(brief), cutoff, *values),
-            )
-            if reviewed:
-                db.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
-        # Only index an exact, typed order. A legacy pin can acquire this
-        # evidence on an exact replay after both hashes have been checked.
-        header = brief.splitlines()[0].split(" • ", 2)
-        if (len(header) == 3 and header[0] == fields["role"]
-                and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip()
-                and body["prompt"].splitlines()[0] == brief.splitlines()[0]):
-            work = (body["prompt_hash"], work_hash(header[0], header[1]))
-            prior = db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
-                               (identity,)).fetchone()
-            if prior is None:
-                db.execute("INSERT INTO pin_work VALUES (?,?,?)", (identity, *work))
-            elif prior != work:
-                raise GuidanceError("Assignment work scope changed.")
+        version = _scope_version(db, scope_id)
+
+        def persist(connection):
+            # Dispatch checks may take time. Publish the pin in the reservation
+            # transaction only if no input to the decision has changed.
+            if _scope_version(connection, scope_id) != version:
+                raise GuidanceError("Assignment history changed before reservation. Retry.")
+            if not pin:
+                connection.execute(
+                    "INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
+                    (identity, scope_id, goal, _hash(brief), cutoff, *values),
+                )
+                if reviewed:
+                    connection.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
+            # Only index an exact, typed order. A legacy pin can acquire this
+            # evidence on an exact replay after both hashes have been checked.
+            header = brief.splitlines()[0].split(" • ", 2)
+            if (len(header) == 3 and header[0] == fields["role"]
+                    and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip()
+                    and body["prompt"].splitlines()[0] == brief.splitlines()[0]):
+                work = (body["prompt_hash"], work_hash(header[0], header[1]))
+                prior = connection.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
+                                   (identity,)).fetchone()
+                if prior is None:
+                    connection.execute("INSERT INTO pin_work VALUES (?,?,?)", (identity, *work))
+                elif prior != work:
+                    raise GuidanceError("Assignment work scope changed.")
+
+        if reserve is None:
+            persist(db)
+        else:
+            reserve.append(persist)
         return {**body, "assignment_id": identity}
 
 
@@ -422,7 +446,31 @@ def _review_write(db, goal, effect):
         db.execute("DELETE FROM review_writes WHERE goal=?", (goal,))
 
 
-_RECOVER = {"kind", "assignment_id", "goal_id", "brief", "prompt"}
+_RECOVER = {"kind", "assignment_id", "goal_id", "brief", "prompt", "scope"}
+
+
+def _inventory(config_dir):
+    """List unknown open pins for the ledger owner without reading native sessions."""
+    project = _config(config_dir)[0]
+    try:
+        path = _state_file(project, create=False)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            where = []
+            if "pin_work" in tables:
+                where.append("NOT EXISTS (SELECT 1 FROM pin_work w WHERE w.assignment_id=p.assignment_id "
+                             "AND w.prompt_hash=p.prompt_hash)")
+            settled = "r.outcome='verified'"
+            if "reassessments" in tables:
+                settled += " AND NOT EXISTS (SELECT 1 FROM reassessments a WHERE a.assignment_id=p.assignment_id)"
+            where.append("NOT EXISTS (SELECT 1 FROM results r WHERE r.assignment_id=p.assignment_id AND "
+                         + settled + ")")
+            rows = db.execute("SELECT p.assignment_id FROM pins p WHERE " + " AND ".join(where)
+                              + " ORDER BY p.assignment_id")
+            return dict(recorded=False, unclassified=[_sha(row[0]) for row in rows])
+    except (OSError, sqlite3.Error):
+        raise GuidanceError("Could not inspect the original guidance history.") from None
 
 
 def _recover_work(config_dir: Path, result: Path) -> dict:
@@ -448,6 +496,10 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
                 or not re.fullmatch(r"[A-Z][A-Z0-9_-]*", header[0])
                 or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1])):
             raise GuidanceError("Original order has no proven role and ticket. Hold for its owner.")
+        scope = direct._mapping(fields["scope"])
+        if (_hash(scope) != row[0] or scope.get("project") != project
+                or scope.get("role") != header[0]):
+            raise GuidanceError("Original role and assignment scope must match the pin and title.")
         work = (digest, work_hash(header[0], header[1]))
         prior = db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
                            (identity,)).fetchone()
@@ -460,7 +512,9 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
 
 def record(config_dir: Path, result: Path) -> dict:
     """Settle once or append an adverse reassessment. Exact retries are no-ops."""
-    request, _ = _json(result)
+    request, _ = _json(result, _MAX_EVIDENCE_BYTES, recovery=True)
+    if request == {"kind": "inventory-work-v1"}:
+        return _inventory(config_dir)
     if request.keys() == _RECOVER:
         return _recover_work(config_dir, result)
     if request.keys() not in (_RESULT, _REASSESSMENT):
