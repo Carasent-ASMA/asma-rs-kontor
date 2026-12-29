@@ -276,6 +276,8 @@ Agree on what the Kontor AI team can do without asking again. It can try a quali
 
 The [six levels](../../_docs/GLOSSARY.md#delegation-levels) describe what you delegate. You can keep using Paseo-direct with launch checks, fleet rules and independent review. For a governed epic, [`kontord` adds enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) for supported actions. Check actual capabilities before relying on automatic recovery.
 
+On Paseo-direct, the coordinator checks which assignments have [authorized supervision](../../workflow/skills/epic-orchestration/references/fleet-selection.md#recovery-after-a-supervisor-or-provider-stops). A `kontord` realm can add optional daemon supervision from `paseo-supervision.yml`. The [configuration reference](../../_docs/CONFIGURATION.md#seat-supervision) describes it. The [shipped example](../../config/examples/paseo-supervision.yml) enables it, and an absent file starts no supervisor.
+
 Record the project default in your setup record. Choose explicitly for each new or amended epic plan. Keep `workflow: kontor` for the common method. Add one YAML field, the matching marker near the start and a short italic explanation.
 
 | Choice | YAML field | Plan marker | Tracker epic label |
@@ -321,6 +323,6 @@ Use the ticket from step 6 and check its [acceptance criteria](../../workflow/sk
 - [ ] The implementer demonstrates the failure and the fix. An independent reviewer checks the exact revision and confirms the result.
 - [ ] The human team can see the outcome, decisions, remaining risks and evidence. Any merge or release follows the project’s grants.
 
-**Before leaving work unattended**, rehearse an interruption on a disposable task. Verify that the supervisor resumes the right work or completes an authorized takeover with one writer. Confirm that the last action is not repeated, unaffected work continues and a real exception reaches the human team. [See the overnight example](2026-12-16-21-29-runbook-adopt-kontor.md#what-happens-while-you-are-away).
+**Before leaving work unattended**, rehearse an interruption on a disposable task. Verify that the supervisor resumes the right work or completes an authorized takeover with one writer. Confirm that the last action is not repeated, unaffected work continues and a real exception reaches the human team. [See the overnight example](2026-12-16-21-29-runbook-adopt-kontor.md#what-happens-while-you-are-away) and the [rehearsal steps](2026-12-16-21-29-runbook-adopt-kontor.md#rehearse-an-interruption).
 
 Report the [highest result you can prove](../../_docs/GLOSSARY.md#the-evidence-ladder). If the change merged, name the commit. If it reached users, identify the release and the check that confirmed the running version and behavior.
