@@ -697,3 +697,29 @@ fn traversal_only_working_directory_keeps_workspace_selection() {
     fs::set_permissions(&cwd, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(selected.unwrap().root, a.config);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn traversal_only_config_is_refused_for_explicit_and_registered_selection() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    world.register("one", &a);
+    let original = fs::metadata(&a.config).unwrap().permissions();
+    fs::set_permissions(&a.config, fs::Permissions::from_mode(0o111)).unwrap();
+    let access = fs::File::open(&a.config);
+    let explicit = world.resolve(Some(&a.config), Some(&a.root));
+    let registered = world.resolve(None, Some(&a.root));
+    fs::set_permissions(&a.config, original).unwrap();
+
+    // Privileged users and volumes that ignore mode bits can still open it.
+    if access.is_ok() {
+        return;
+    }
+    assert_eq!(
+        access.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(explicit.is_err(), "an explicit config must be readable");
+    assert!(registered.is_err(), "a registered config must be readable");
+    assert_eq!(world.resolve(None, Some(&a.root)).unwrap().root, a.config);
+}
