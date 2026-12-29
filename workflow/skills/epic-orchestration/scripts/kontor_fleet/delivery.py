@@ -340,6 +340,21 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
                     raise Hold("authority_mismatch", "Restore the exact original assignment route and policy.")
         decision = reconciliation.inspect(db, place, fresh_checkpoint=terms.get("fresh_checkpoint"))
         if decision:
+            if decision["reason"] == "bounded_continuation_required":
+                if reconciliation._git(place["cwd"], "rev-parse", "HEAD").decode().strip() != place["commit"]:
+                    raise Hold("checkout_changed", "Verify the reviewed descendant at the named checkout.")
+                # This is an inventory, not a disposition. Native orders and
+                # retained witnesses can still prove separation at admission.
+                if {"legacy_pins", "reassessments", "dispatch"} <= tables:
+                    identity = intent["failed_assignment_id"]
+                    scope, = db.execute("SELECT scope FROM pins WHERE assignment_id=?", (identity,)).fetchone()
+                    pending = dispatch._unresolved_work(
+                        db, fields["role"], place["task"], goal, dispatch._closed_orders(db),
+                        slot=guidance._hash([place["project_id"], place["workspace_id"]]),
+                        lineage=[identity], scope=scope)
+                    if pending - {identity}:
+                        decision.update(history_to_reconcile=sorted(pending - {identity}),
+                                        history_action="verify_native_orders_or_restore_original_work_indexes")
             return decision
         if "checkpoint_path" in intent:
             try:

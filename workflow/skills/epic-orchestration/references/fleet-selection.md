@@ -226,8 +226,12 @@ Keep the original route and policy hash to prove the old scope. The live
 grant, current policy, instructions and worker still govern execution.
 
 Inspect first with the preflight below. For this inspection alone omit the
-unissued delivery ID and missing time limits. A
-`bounded_continuation_required` response returns a proposed `checkpoint`.
+unissued delivery ID and missing time limits. If
+`history_to_reconcile` lists other pins, inspect each original order.
+Use the existing `recover-work-v1` procedure below for exact retained
+evidence. Confirm the derived indexes on a disposable ledger first.
+Keep genuine same-task writer failures and uncertain deliveries open.
+A `bounded_continuation_required` response returns a proposed `checkpoint`.
 The issuer must independently authenticate the reviewer, report, known
 limits, previous spend and outstanding effects before pinning this exact
 object as `fresh_checkpoint`. It extends the four fields above with

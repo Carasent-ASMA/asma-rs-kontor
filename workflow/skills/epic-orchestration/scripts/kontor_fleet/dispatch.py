@@ -6889,6 +6889,12 @@ def _dispatch(
                     lead_subscribed = False
             check_inputs(strict=True)
             history_check = recheck_orders(final=True)
+            if explicit_correction and "checkpoint_path" in intent:
+                # Subscription and timeline readback are external operations.
+                # Reconfirm the attested files, repository and current checkout
+                # after both, before the last ledger and lease fences.
+                guard()
+                check_inputs(strict=True)
             with guidance._history(project, wait=False) as db:
                 if enrolled:
                     _check_watch(db, goal, watch)

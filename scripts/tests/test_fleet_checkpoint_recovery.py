@@ -225,3 +225,17 @@ class CheckpointRecovery(unittest.TestCase):
         for line in ("Expires: 2000-01-01T00:00:00Z", " expires: unknown", "Baseline: " + "f" * 40):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 native_limits(p, data, [line])
+
+    def test_revalidate_after_subscription_before_release(self):
+        self.grant()
+
+        def invalidate(*_):
+            (self.host.root / "report.md").write_text("Superseded during subscription.")
+            return True
+
+        with patch.object(dispatch.follow, "subscribe", side_effect=invalidate):
+            with self.assertRaisesRegex(ValueError, "checkpoint_unproven"):
+                self.host.deliver(self.job, self.place)
+        self.host.world.process_requests()
+        messages = self.host.world.agents[self.case["worker"]]["messages"]
+        self.assertFalse(any(item["kind"] == "order" for item in messages))
