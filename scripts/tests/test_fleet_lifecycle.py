@@ -113,7 +113,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(delivery.preflight(h.root, binding, job, placement)["reason"], "existing_order")
         return reviewer, digest
 
-    def correct(self, auditor, digest, strategy):
+    def reassess(self, auditor, digest):
         h = self.h
         receipt = json.loads(self.receipt.read_text())
         failed = dict(assignment_id=receipt["assignment_id"], outcome="failed", executor=self.case.worker,
@@ -125,6 +125,55 @@ class LifecycleTests(unittest.TestCase):
         guidance.record(h.root, request)
         with self.assertRaisesRegex(ValueError, "writer_unsettled"):
             self.propose()
+        return receipt, path
+
+    def test_reassessment_before_adverse_observation(self):
+        from test_fleet_intermediate_tools import success
+
+        h = self.h
+        config = h.config / "fleet.yml"
+        config.write_text(config.read_text().replace(
+            "check: [[check-model@high], [build-model@high]]", "check: [[claude-model@high]]"))
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        proposal = self.propose()
+        job, placement = self.files(proposal)
+        goal = proposal["assignment"]["goal_id"]
+
+        def attach():
+            return h.deliver(job, placement, binding=AUD, excluded=("red",))["status"]
+
+        attach()
+        reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        agent = h.world.agents[reviewer]
+        h.world.add_entry(agent, success(), agent["current_turn"])
+        answer = "Adverse finding\nREJECT"
+        h.finish(reviewer, answer)
+        digest = "a"*64
+        self.reassess(reviewer, digest)
+        before = len(h.world.requests())
+        self.assertEqual(attach(), "review_unconfirmed")
+        self.assertTrue(h.state(goal)["review_end"]["adverse"])
+        self.assertNotIn("reply_proof", h.state(goal))
+        self.assertEqual(len(h.world.requests()), before)
+        receipt, _ = h.record(goal, outcome="intervention", verifier=leases.LEAD, executor=reviewer,
+                              evidence=dict(role="AUD", revision=self.commit, answer=answer,
+                                            verdict="unconfirmed_reject"))
+        self.assertTrue(receipt["recorded"])
+        with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+            self.propose()
+        h.world.close_worker(reviewer)
+        h.world.write()
+        self.case.now += 301
+        self.correct(reviewer, digest, "Correct independently confirmed defect")
+        self.assertEqual(h.state("correct-1")["attempts"][-1]["agent_id"], self.case.worker)
+        self.assertNotEqual(self.propose()["assignment"]["goal_id"], goal)
+
+    def correct(self, auditor, digest, strategy):
+        h = self.h
+        receipt, path = self.reassess(auditor, digest)
         n = len(self.history)+1
         self.history.append(dict(assignment_id=receipt["assignment_id"], goal_id=self.writer,
                                  evidence=leases.fixture.sha_file(path), rejected_commit=self.commit,

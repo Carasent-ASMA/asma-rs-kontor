@@ -20,6 +20,7 @@ _REASONS = {
     "needs_human": ("operator_decision", "keep_episode_parked"),
     "verification": ("independent_result_recorded", "verify_delivered_work"),
     "review_unconfirmed": ("exact_report_retained", "record_inconclusive_and_recheck"),
+    "review_adverse": ("exact_report_retained", "preserve_rejection_and_record_intervention"),
     "unconfirmed_input": ("exact_input_observed", "reconcile_reserved_input_without_resend"),
     "provider": ("eligible_route_and_no_pending_move", "reconcile_provider_and_worker"),
     "interrupted": ("effects_and_checkpoint_verified", "resume_if_authorized"),
@@ -98,6 +99,8 @@ def _incident(state, decision, outcome, status):
             return ("parked" if prior else "failed"), None
         return "verification", None
     if status == "review_unconfirmed":
+        if state.get("review_end", {}).get("adverse") is True:
+            return "review_adverse", None
         return "review_unconfirmed", None
     if status in ("reply_observed", "reply_candidate"):
         return "verification", None

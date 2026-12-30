@@ -582,8 +582,13 @@ def _verify_supervised_result(db, fields, payload):
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.
         if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
-                or payload.get("verdict") not in ("pass", "reject", "hold", "unreadable", "unconfirmed")
-                or (payload["verdict"] == "unconfirmed" and (not owner or verifier != owner or owner != _review_owner()))
+                or payload.get("verdict") not in (
+                    "pass", "reject", "hold", "unreadable", "unconfirmed", "unconfirmed_reject")
+                or (payload["verdict"] in ("unconfirmed", "unconfirmed_reject")
+                    and (not owner or verifier != owner or owner != _review_owner()))
+                # An adverse observation releases custody only. It cannot earn
+                # credit, count as a worker failure or permit a repeat review.
+                or (payload["verdict"] == "unconfirmed_reject" and fields["outcome"] != "intervention")
                 or (fields["outcome"] == "inconclusive") != (
                     payload["verdict"] in ("hold", "unreadable", "unconfirmed"))
                 or (fields["outcome"] != "verified" and payload["verdict"] == "pass")

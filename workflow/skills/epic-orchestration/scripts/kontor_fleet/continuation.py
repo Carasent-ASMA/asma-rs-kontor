@@ -1418,7 +1418,7 @@ try {
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
             !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
     // Closed replies require a durable tail for verdicts. A separate
-    // end marker can only support inconclusive retirement. Keep
+    // end marker can only support non-verdict retirement. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
     if (closed && (prefix || following || later || inputs.length!==2 ||

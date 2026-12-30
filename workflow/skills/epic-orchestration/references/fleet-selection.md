@@ -314,8 +314,21 @@ ending in `PASS` and the exact assignment, role and revision. Use verdict
 `unconfirmed` with outcome `inconclusive`. Keep every finding and hold.
 Recheck the same revision with a new independent cycle that reconciles
 the predecessor. Never resubmit the old order or use the observation
-as approval. Missing evidence, a rejection or conflicting history still
-requires reconciliation before proceeding.
+as approval.
+
+For a retained report ending in `REJECT`, keep the exact answer, assignment,
+reviewer, role and revision. Only the original lead may record verdict
+`unconfirmed_reject` with outcome `intervention`. Preserve the adverse
+evidence and the integration hold. If the writer was already reassessed,
+new review admission remains blocked by `writer_unsettled`. Use the
+original registered watch or reattach to that exact accepted review.
+Only its adverse observation can be retained on this path. It cannot
+start, resume or replace work. This settles custody without certifying
+a verdict, charging a new failure or opening a same-revision retry. Confirm
+the defect separately and reconcile the writer result as described above.
+A correction still needs its own authority, original worker, remaining
+budget and deadline. Require fresh independent checks on the corrected
+revision. Missing evidence and conflicting histories remain held.
 
 Continue to [formal review](#supervised-formal-review) through its own
 authorized operation where required. Keep approval, release, installation,

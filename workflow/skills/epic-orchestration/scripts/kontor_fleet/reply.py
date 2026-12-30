@@ -292,7 +292,7 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
         or len(rows) < 4 or rows[0].get("messageId") != attempt["ready_id"]
         or rows[2].get("messageId") != attempt["accepted_id"]
         or rows[-1]["type"] != "assistant_message"
-        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] != "PASS"
+        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] not in ("PASS", "REJECT")
         or continuation.snapshot(place)[0] != watch["checkout"]
     ):
         raise ValueError("Keep the original review pending.")
@@ -529,6 +529,8 @@ def proof(
         if data.get("reviewEnd") != end_trace:
             raise ValueError("Review activity changed.")
         source = {"review_end_sha256": end_trace}
+        if rows[-1]["text"].strip().splitlines()[-1] == "REJECT":
+            source["adverse"] = True
     elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
         if saved is not None and (
