@@ -7,11 +7,20 @@
  */
 import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings, topicOfferSnapshot, subscribeTopicOffer, saveTopicOffer } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureAgentsVersion, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, subscribeFixtureAgents, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings, topicOfferSnapshot, subscribeTopicOffer, saveTopicOffer } from "./runtime";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../../../paseo-plugin/shared/organization";
 import { logHostEvent } from "./event-log";
 
-export { usePaseo, useAgent, useWorkspace, useRpc } from "paseo-sdk/client";
+export { usePaseo, useWorkspace, useRpc } from "paseo-sdk/client";
+
+/** Fixture stand-in for the host's useAgent hook; the real hook needs a host state provider this prototype does not supply. */
+export function useAgent<T = Record<string, unknown>>(ref: string | { readonly id: string }, selector?: (agent: Record<string, unknown>) => T): T | null {
+  useSyncExternalStore(subscribeFixtureAgents, fixtureAgentsVersion);
+  const id = typeof ref === "string" ? ref : ref.id;
+  const agent = fixtureSessions().find((row) => row.agent.id === id)?.agent ?? null;
+  if (!agent) return null;
+  return (selector ? selector(agent as unknown as Record<string, unknown>) : agent) as T;
+}
 
 type HostSummary = { readonly serverId: string; readonly label: string; readonly status: "idle" | "connecting" | "online" | "offline" | "error" };
 let hostsCache: { status: string; value: readonly HostSummary[] } | null = null;

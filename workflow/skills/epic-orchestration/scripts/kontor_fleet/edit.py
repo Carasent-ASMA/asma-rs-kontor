@@ -642,6 +642,39 @@ def read(config: Path) -> dict:
         return {"status": "held", "operation": "edit", "reason": "Stopped."}
 
 
+def _policy_models(policy: dict) -> list[dict]:
+    raw_unavailable = policy.get("unavailable")
+    unavailable = direct._mapping(raw_unavailable) if isinstance(raw_unavailable, dict) else {}
+    disabled = set(str(name) for name in unavailable.get("domains", [])
+                   if isinstance(unavailable.get("domains"), list))
+    raw_domains = policy.get("domains")
+    domains = direct._mapping(raw_domains) if isinstance(raw_domains, dict) else {}
+    raw_models = policy.get("models")
+    if not isinstance(raw_models, dict):
+        raise ApplyError("Invalid fleet policy.")
+    models = []
+    for alias, raw in raw_models.items():
+        model = direct._mapping(raw)
+        model_id, domain, efforts = model.get("id"), model.get("domain"), model.get("efforts", [])
+        domain_config = domains.get(domain)
+        provider = domain_config.get("provider") if isinstance(domain_config, dict) else None
+        entry = {
+            "alias": alias,
+            "id": model_id,
+            "vendor": model.get("vendor"),
+            "efforts": [str(item) for item in efforts] if isinstance(efforts, list) else [],
+            "free": ((isinstance(model_id, str) and model_id.endswith(":free"))
+                     or (isinstance(domain, str) and domain.endswith("-free"))),
+            "usable": domain not in disabled,
+        }
+        if isinstance(domain, str):
+            entry["domain"] = domain
+        if isinstance(provider, str):
+            entry["provider"] = provider
+        models.append(entry)
+    return models
+
+
 def _read(config: Path) -> dict:
     project = Project(config, create_state=False)
     profile = project._profile()
@@ -662,25 +695,11 @@ def _read(config: Path) -> dict:
         raise ApplyError(apply._reason(reason) if not isinstance(reason, OSError)
                          else "Kontor's record of the active fleet changed.") from None
     _require(_sha(running) == policy_hash, "Kontor's record of the active fleet changed.")
-    unavailable = direct._mapping(policy.get("unavailable", {}))
-    disabled = set(str(name) for name in unavailable.get("domains", [])
-                   if isinstance(unavailable.get("domains"), list))
-    models = []
-    raw_models = policy.get("models")
-    if not isinstance(raw_models, dict):
-        raise ApplyError("Invalid fleet policy.")
-    for alias, raw in raw_models.items():
-        model = direct._mapping(raw)
-        model_id, domain, efforts = model.get("id"), model.get("domain"), model.get("efforts", [])
-        models.append({
-            "alias": alias,
-            "id": model_id,
-            "vendor": model.get("vendor"),
-            "efforts": [str(item) for item in efforts] if isinstance(efforts, list) else [],
-            "free": ((isinstance(model_id, str) and model_id.endswith(":free"))
-                     or (isinstance(domain, str) and domain.endswith("-free"))),
-            "usable": domain not in disabled,
-        })
+    active_policy = _yaml(running)
+    if not isinstance(active_policy, dict):
+        raise ApplyError("Kontor's record of the active fleet changed.")
+    models = _policy_models(policy)
+    active_models = _policy_models(active_policy)
     rules = direct._mapping(policy.get("rules", {}))
     independent = rules.get("independent_of", {})
     return {
@@ -692,6 +711,11 @@ def _read(config: Path) -> dict:
         "bindings": copy.deepcopy(policy.get("bindings", {})),
         "independent_of": copy.deepcopy(independent) if isinstance(independent, dict) else {},
         "groups": _group_headings(data),
+        "active_policy": {
+            "models": active_models,
+            "chains": copy.deepcopy(active_policy.get("chains", {})),
+            "bindings": copy.deepcopy(active_policy.get("bindings", {})),
+        },
     }
 
 

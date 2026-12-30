@@ -187,26 +187,35 @@ def test_read_is_a_policy_view_without_writes_or_selection_move(kontor, monkeypa
     before = state_of(kontor)
     code, view, err = run_cli(monkeypatch, capsys, "--config-dir", str(kontor.config), "edit")
     assert code == 0 and err == ""
-    assert set(view) == {"revision", "active", "folder", "models", "chains", "bindings", "independent_of", "groups"}
+    assert set(view) == {"revision", "active", "folder", "models", "chains", "bindings", "independent_of", "groups", "active_policy"}
     assert view["groups"] == {}
     assert view["revision"] == hashlib.sha256(kontor.fleet.read_bytes()).hexdigest()
     assert view["active"] is True and view["folder"] == str(kontor.config)
     models = {item["alias"]: item for item in view["models"]}
     assert models["sol"] == {"alias": "sol", "id": "gpt-5.6", "vendor": "openai",
+                             "domain": "codex", "provider": "codex",
                              "efforts": [], "free": False, "usable": True}
     assert models["free-a"]["free"] is True and models["old"]["usable"] is False
     assert models["opus"]["efforts"] == ["high", "xhigh"]
+    active_models = {item["alias"]: item for item in view["active_policy"]["models"]}
+    assert active_models["sol"]["provider"] == "codex"
+    assert view["active_policy"]["chains"]["lead"][0] == ["opus@xhigh"]
     assert view["chains"]["review"][0] == ["free-a", "free-b"]
     assert view["bindings"]["team/t/verify"] == "verify"
     assert view["independent_of"] == {"team/t/verify": "team/t/implement"}
     text = json.dumps(view)
     assert "accounts" not in text and "claude-a" not in text and "launchd" not in text
     assert state_of(kontor) == before
-    # A folder edit is not active until it is applied; reading still moves nothing.
-    kontor.fleet.write_bytes(kontor.fleet.read_bytes() + b"# local note\n")
+    # A folder edit is not active until it is applied; reading still moves nothing and keeps the active shares separate.
+    changed = kontor.fleet.read_bytes().replace(b"  lead: # lead roles use this first\n", b"  lead: # lead roles use this first\n")
+    edited = changed.replace(b"    - [opus@xhigh] # strongest first\n", b"    - [sol] # local edit only\n", 1)
+    assert edited != changed
+    kontor.fleet.write_bytes(edited)
     before = state_of(kontor)
     view = edit.read(kontor.config)
     assert view["active"] is False and state_of(kontor) == before
+    assert view["chains"]["lead"][0] == ["sol"]
+    assert view["active_policy"]["chains"]["lead"][0] == ["opus@xhigh"]
 
 
 def test_round2_point3_free_models_follow_domain_suffix_and_id_suffix(tmp_path, monkeypatch):

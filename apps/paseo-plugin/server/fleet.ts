@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  applyFleet, checkFleet, draftKey, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
+  applyFleet, chatProviders, checkFleet, draftKey, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
   type FleetApplied, type FleetCheck, type FleetDraft, type FleetView, type VendorRoom,
 } from "../shared/fleet";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
@@ -12,7 +12,7 @@ import { readConfig, type KontorPluginConfig } from "./config";
 import { sourceCatalog } from "./read-sources";
 import { createTeamsSourceAdapter } from "./teams-source-adapter";
 import { connected, openLocal, type Open } from "./capacity-host";
-import { zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./limit-switch";
+import { zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./zerosub";
 
 export const FLEET_OUTPUT_LIMIT = 256 * 1024;
 export const FLEET_CALL_WAIT_MS = 20_000;
@@ -127,13 +127,21 @@ export const spawnApplyCommand: SpawnApply = (command, args, stdin) => new Promi
 });
 
 const fileModelSchema = z.object({
-  alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean(),
+  alias: z.string(), id: z.string(), vendor: z.string(),
+  domain: z.string().optional(), provider: z.string().optional(),
+  efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean(),
 });
+const activeModelSchema = fileModelSchema.extend({ domain: z.string(), provider: z.string() });
+const activePolicySchema = z.object({
+  models: z.array(activeModelSchema), chains: fleetChainsSchema, bindings: z.record(z.string(), z.string()),
+});
+export type ActiveFleetPolicy = z.infer<typeof activePolicySchema>;
 const policySchema = z.object({
   revision: z.string(), active: z.boolean(), folder: z.string(),
   models: z.array(fileModelSchema), chains: fleetChainsSchema,
   bindings: z.record(z.string(), z.string()), independent_of: z.record(z.string(), z.string()),
   groups: z.record(z.string(), z.string()).optional(),
+  active_policy: activePolicySchema.optional(),
 });
 type PolicyView = z.infer<typeof policySchema>;
 
@@ -334,6 +342,31 @@ async function zerosubAccounts(hostId: string, open: Open): Promise<ZeroSubAccou
   }
 }
 
+function activePolicyOf(policy: PolicyView): ActiveFleetPolicy | null {
+  if (policy.active_policy) return policy.active_policy;
+  // An older reader has no separate active projection; its file fields represent the active fleet only while fresh.
+  if (policy.active) {
+    const fallback = activePolicySchema.safeParse({
+      models: policy.models, chains: policy.chains, bindings: policy.bindings,
+    });
+    if (fallback.success) return fallback.data;
+  }
+  return null;
+}
+
+/** Reads the active fleet's plain steps and model providers fresh, for a chat that reached a usage limit. */
+export async function readActiveFleetPolicy(config: Pick<KontorPluginConfig, "cliCommand">, runEdit: RunEdit = runEditCommand): Promise<ActiveFleetPolicy> {
+  const outcome = await runEdit(fleetCommand(config), ["edit"], "");
+  const result = programDocument(outcome, false);
+  if ("problem" in result) throw new Error(result.problem);
+  if (result.document.status === "held") throw new Error(messageOf(result.document.reason, READ_UNCLEAR_MESSAGE));
+  const parsed = policySchema.safeParse(result.document);
+  if (!parsed.success) throw new Error(READ_UNCLEAR_MESSAGE);
+  const active = activePolicyOf(parsed.data);
+  if (active) return active;
+  throw new Error(READ_UNCLEAR_MESSAGE);
+}
+
 export function contributeFleet(server: PluginServerContext, deps: FleetDependencies = {}): () => void {
   const config = deps.config ?? readConfig();
   const runEdit = deps.runEdit ?? runEditCommand;
@@ -355,10 +388,11 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
     if (document.status === "held") throw new Error(messageOf(document.reason, READ_UNCLEAR_MESSAGE));
     const parsed = policySchema.safeParse(document);
     if (!parsed.success) throw new Error(READ_UNCLEAR_MESSAGE);
-    const policy: PolicyView = parsed.data;
+    const policy: PolicyView = parsed.data, active = activePolicyOf(policy);
     return {
       revision: policy.revision, active: policy.active, activeSince: null, folder: policy.folder,
       models: policy.models, chains: policy.chains,
+      ...(active ? { activeProviders: chatProviders(active) } : {}),
       roles: rolesFromBindings(policy.bindings, policy.independent_of, await templates(), policy.groups ?? {}), room: [],
     };
   }

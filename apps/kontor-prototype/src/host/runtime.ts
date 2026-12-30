@@ -15,6 +15,7 @@ import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSession
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
 import { recoverySessions } from "../fixtures/recovery";
+import { LIMIT_CHAT_AGENT_ID, LIMIT_CHAT_ASK_ID, LIMIT_CHAT_BACK_ID, isLimitChatState, limitChatItems, limitChatSession, type FixtureTimelineItem, type LimitChatState } from "../fixtures/limit-chat";
 import { fixtureLifecycle } from "./session-lifecycle";
 import { fixtureCreate, fixtureDesk } from "./session-create";
 import { fixtureNavigator } from "./session-navigator";
@@ -44,6 +45,11 @@ const takeoverSim = isTakeoverSimMode(params.get("takeoverSim")) ? params.get("t
 const switches = [takeoverSim && takeoverSim !== "success" ? `takeoverSim=${takeoverSim}` : null, params.get("clipboard") === "denied" ? "clipboard=denied" : null, params.get("create") === "pending" ? "create=pending" : null].filter(Boolean);
 if (switches.length) logHostEvent("simulated.switch", `SIMULATED outcomes: ${switches.join(", ")}`);
 
+/** The fictional limit chat state shown by the chat scenarios; a `chat` query parameter can override the scenario's own. */
+const limitChatState: LimitChatState | null = scenario.inventory === "limit"
+  ? (isLimitChatState(params.get("chat")) ? params.get("chat") as LimitChatState : scenario.start?.chat ?? "wait")
+  : null;
+
 type HostStatus = "idle" | "connecting" | "online" | "offline" | "error";
 let hostStatus: HostStatus = "online";
 const hostListeners = new Set<() => void>();
@@ -67,6 +73,7 @@ if (scenario.inventory === "captured") {
   try { globalThis.localStorage?.setItem(recentStorageKey(HOST_ID), JSON.stringify({ clearedAt: null, visits: captured?.visits ?? [] })); } catch { /* storage refused: Last visited starts empty */ }
 }
 const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, integration: integrationSessions, recovery: recoverySessions,
+  limit: (): FixtureSession[] => limitChatState ? [limitChatSession(limitChatState)] : [],
   captured: (): FixtureSession[] => captured?.sessions ?? [], "separate-work": separateWorkSessions }[scenario.inventory];
 for (const value of inventory()) sessions.set(value.agent.id, value);
 
@@ -77,9 +84,23 @@ export function fixtureSessions(): FixtureSession[] {
   return [...sessions.values()];
 }
 
+let agentVersion = 0;
+const agentListeners = new Set<() => void>();
+export function subscribeFixtureAgents(listener: () => void): () => void {
+  agentListeners.add(listener);
+  return () => { agentListeners.delete(listener); };
+}
+export function fixtureAgentsVersion(): number { return agentVersion; }
+/** The fixture timeline items of one fictional chat, empty for every other session. */
+export function fixtureTimeline(agentId: string): readonly FixtureTimelineItem[] {
+  return limitChatState && agentId === LIMIT_CHAT_AGENT_ID ? limitChatItems(limitChatState) : [];
+}
+
 /** Stores a row and streams it like an agent_update. */
 function upsert(row: FixtureSession): void {
   sessions.set(row.agent.id, row);
+  agentVersion += 1;
+  for (const listener of agentListeners) listener();
   for (const observer of observers) observer.update?.({ type: "agent_update", payload: { kind: "upsert", agent: row.agent, project: row.project } });
 }
 
@@ -206,6 +227,52 @@ export async function invokeOtherRpc(method: string, input: unknown): Promise<un
   if (method === "sessions.create-options" || method === "sessions.create" || method === "sessions.create-check" || method === "sessions.create-features") return otherCreateRpc(method, input);
   return invokeRpc(method, input);
 }
+const limitAnswers = new Map<string, "moved" | "stayed">();
+/** Fixture-memory stand-in for limit-switch.ask and limit-switch.back: answers change the fictional chat only. */
+function limitSwitchFixtureRpc(method: string, raw: unknown): unknown {
+  const input = (raw ?? {}) as { agentId?: string; id?: string; action?: string };
+  const agent = input.agentId ? sessions.get(input.agentId)?.agent : undefined;
+  const state = limitChatState;
+  const id = state === "ask" ? LIMIT_CHAT_ASK_ID : state === "back" ? LIMIT_CHAT_BACK_ID : null;
+  if (!state || !agent || input.agentId !== LIMIT_CHAT_AGENT_ID || input.id !== id || !id)
+    return { state: "continued", message: "This offer is no longer in the chat." };
+  const key = `${method}:${input.id}`, answered = limitAnswers.get(key);
+  if (method === "limit-switch.ask") {
+    if (state !== "ask") return { state: "continued", message: "This offer is no longer in the chat." };
+    if (answered === "moved") return { state: "moved", message: "Continued on sol." };
+    if (answered === "stayed") return { state: "stayed", message: "Stayed on Claude." };
+    if (agent.provider !== "claude") return { state: "continued", message: "The chat went on. Kontor did not move it." };
+    if (input.action === "read") return { state: "open", message: null };
+    if (input.action === "stay") {
+      limitAnswers.set(key, "stayed");
+      logHostEvent("simulated.switch", "SIMULATED limit-switch.ask stay: nothing was moved");
+      return { state: "stayed", message: "Stayed on Claude." };
+    }
+    if (input.action === "continue") {
+      limitAnswers.set(key, "moved");
+      simulateUpdate(agent.id, { provider: "codex", model: "gpt-6.2-sol", currentModeId: "fixture-mode" }, "Continued on sol (SIMULATED limit-switch.ask; no real move)");
+      return { state: "moved", message: "Continued on sol." };
+    }
+    return { state: "open", message: null };
+  }
+  if (state !== "back") return { state: "continued", message: "This offer is no longer in the chat." };
+  if (answered === "moved") return { state: "moved", message: "Moved back to Claude." };
+  if (answered === "stayed") return { state: "stayed", message: "Stayed here." };
+  if (agent.provider !== "codex") return { state: "continued", message: "The chat moved on." };
+  if (input.action === "read") return { state: "open", message: null };
+  if (input.action === "stay") {
+    limitAnswers.set(key, "stayed");
+    logHostEvent("simulated.switch", "SIMULATED limit-switch.back stay: nothing was moved");
+    return { state: "stayed", message: "Stayed here." };
+  }
+  if (input.action === "back") {
+    limitAnswers.set(key, "moved");
+    simulateUpdate(agent.id, { provider: "claude", model: "claude-opus-5-6", currentModeId: "default" }, "Moved back to Claude (SIMULATED limit-switch.back; no real move)");
+    return { state: "moved", message: "Moved back to Claude." };
+  }
+  return { state: "open", message: null };
+}
+
 export async function invokeRpc(method: string, input: unknown): Promise<unknown> {
   await new Promise((resolve) => setTimeout(resolve, 60));
   if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");
@@ -226,6 +293,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   if (method === "sessions.topic-choice" && scenario.id === "separate-work") return separateWorkRpc(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
   if (method.startsWith("fleet.")) return fleetRpc(method, input);
+  if (method === "limit-switch.ask" || method === "limit-switch.back") return limitSwitchFixtureRpc(method, input);
   if (method === "pr-desk.read") {
     const mode = params.get("desk") ?? "normal";
     return scenario.id === "desk-review" && mode !== "missing" ? deskFixture(mode) : null;
@@ -365,8 +433,10 @@ export async function saveHostMonitor(values: unknown, revision: string): Promis
   return true;
 }
 
-// The Limit switch settings document lives in fixture memory; it starts empty (off).
-let limitSwitchValues: LimitSwitchSettings = limitSwitchSettingsSchema.parse({});
+// The Limit switch settings document lives in fixture memory; `limit=` picks the choice and `modes=saved` fills Claude and ChatGPT.
+const limitChoice = params.get("limit") === "move" || params.get("limit") === "ask" ? params.get("limit") as "move" | "ask" : "wait";
+const savedModes = params.get("modes") === "saved" ? { claude: "auto", codex: "auto-review" } : {};
+let limitSwitchValues: LimitSwitchSettings = limitSwitchSettingsSchema.parse({ atLimit: limitChoice, modes: savedModes });
 let limitSwitchRevision = 1;
 let limitSwitchSaving = false;
 const limitSwitchListeners = new Set<SettingsListener>();
@@ -384,7 +454,7 @@ export async function saveLimitSwitch(values: unknown, revision: string): Promis
   limitSwitchSaving = true; for (const listener of limitSwitchListeners) listener();
   await new Promise((resolve) => setTimeout(resolve, 40));
   limitSwitchValues = parsed.data; limitSwitchRevision += 1; limitSwitchSaving = false;
-  logHostEvent("limit-switch.save", `rev-${limitSwitchRevision} · next ${parsed.data.next.length}`);
+  logHostEvent("limit-switch.save", `rev-${limitSwitchRevision} · ${parsed.data.atLimit} · ${Object.keys(parsed.data.modes).join(", ") || "no permission modes"}`);
   for (const listener of limitSwitchListeners) listener();
   return true;
 }

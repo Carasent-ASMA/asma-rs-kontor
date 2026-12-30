@@ -80,6 +80,10 @@ describe("Fleet page fixture", () => {
     expect(vendors).not.toContain("unknown");
     expect(vendors).not.toContain("zhipu");
     expect(vendors).not.toContain("example");
+    expect(view.models.find((model) => model.alias === "opus")).toMatchObject({ domain: "claude", provider: "claude" });
+    expect(view.models.find((model) => model.alias === "sol")).toMatchObject({ domain: "codex", provider: "codex" });
+    expect([...new Set(view.models.filter((model) => !model.free && model.usable && model.provider).map((model) => model.provider))].sort())
+      .toEqual(["claude", "codex", "cursor", "opencode"]);
   });
 
   it("offers a model used by several roles and groups the replacement review by the same change", async () => {
@@ -92,7 +96,7 @@ describe("Fleet page fixture", () => {
 
     const replaced = replaceModel(view, draft, "flash", "grok");
     expect(replaced.chains.lead).toEqual([["opus@xhigh"], ["grok@xhigh"], ["tiny"]]);
-    expect(replaced.chains.build).toEqual([["grok@xhigh"], ["sol@xhigh"]]);
+    expect(replaced.chains.build).toEqual([["grok@xhigh"], ["sol@xhigh"], ["composer@high"]]);
     expect(replaced.chains.check).toEqual([["sol@xhigh"], ["opus@xhigh"], ["grok@xhigh"]]);
     expect(replaced.chains.judge).toBe(draft.chains.judge);
     expect(changedRoles(view, replaced).map((role) => role.ref).sort()).toEqual(shared.map((role) => role.ref).sort());

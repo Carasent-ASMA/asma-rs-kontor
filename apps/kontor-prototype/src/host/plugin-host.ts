@@ -42,7 +42,6 @@ export function contributedSidebarView() {
 export function pillsFor(agentId: string): Pill[] {
   return [...pills.values()].filter((pill) => pill.agentId === agentId && pill.button.visible !== false);
 }
-
 let openScreenHandler: (route: HostRoute) => void = () => undefined;
 export function setOpenScreenHandler(handler: (route: HostRoute) => void) { openScreenHandler = handler; }
 

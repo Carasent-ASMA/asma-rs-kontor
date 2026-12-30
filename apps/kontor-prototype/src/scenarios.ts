@@ -3,6 +3,7 @@ import type { OrganizationSettings } from "../../paseo-plugin/shared/organizatio
 import type { KeyboardSettings } from "../../paseo-plugin/shared/keyboard";
 import type { SessionGrouping } from "../../paseo-plugin/client/session-view-store";
 import type { TakeoverSimMode } from "./host/session-takeover";
+import type { LimitChatState } from "./fixtures/limit-chat";
 import type { TopicOfferSettings } from "../../paseo-plugin/shared/session-create";
 
 /**
@@ -14,7 +15,7 @@ export type Scenario = {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
-  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured" | "separate-work";
+  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured" | "limit" | "separate-work";
   readonly sources: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
@@ -33,6 +34,8 @@ export type Scenario = {
     readonly grouping?: SessionGrouping;
     /** A Kontor screen param the first screen opens with, such as the start-or-switch sheet. */
     readonly sheet?: "switch";
+    /** Opens one fictional limit-switch chat instead of the Kontor Sessions page. */
+    readonly chat?: LimitChatState;
     /** Initial Overview selection for the synthetic Tokenomics stage scenario. */
     readonly tokenomicsUsage?: Partial<TokenomicsQuery["usage"]>;
   };
@@ -72,6 +75,10 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "compact-icons", title: "Compact controls: combined review", summary: "Fictional combined inventory: configured/reported/missing/custom models, absent/zero token reports, stale cases, roles and long titles. Hover or focus controls for help; touch opens exact Details. Source and status semantics remain unchanged.", inventory: "integration", sources: true, start: { grouping: "flat", query: "Model report" } },
   { id: "compact-icons-stale", title: "Compact controls: stale inventory", summary: "The combined fixture host goes offline at 3 seconds; model and counter report age remains unknown. Details preserves all source limits.", inventory: "integration", sources: true, start: { grouping: "flat", query: "Model report" }, hostOfflineAfterMs: 3000 },
   { id: "fleet", title: "Fleet: roles and steps", summary: "Roles, their model steps, room and what changes before it applies. The Kontor answers are SIMULATED; append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`, `&fleet=room-unknown`, `&fleet=slow` or `&fleet=other-files` (other files go live too, with restart).", inventory: "base", sources: true, start: { tab: "Fleet" } },
+  { id: "limit-chat-wait", title: "Limit chat: waiting note", summary: "Fictional LSA chat at Claude's limit. At 15:46 it goes on with Claude if it has room again, otherwise with ChatGPT. The chat is fixture data only; no Paseo host or account is contacted.", inventory: "limit", sources: false, start: { chat: "wait" } },
+  { id: "limit-chat-resume", title: "Limit chat: resumed after the wait", summary: "Fictional LSA chat at Claude's limit after its wait: Claude has room again and Kontor sent the resume message in the same chat. Fixture memory only.", inventory: "limit", sources: false, start: { chat: "resume" } },
+  { id: "limit-chat-ask", title: "Limit chat: question", summary: "Fictional LSA chat at Claude's limit with the ask offer: Continue on sol or Stay. Pressing Continue shows Continued on sol.; pressing Stay shows Stayed on Claude. Fixture memory only.", inventory: "limit", sources: false, start: { chat: "ask" } },
+  { id: "limit-chat-back", title: "Limit chat: back offer", summary: "Fictional LSA chat moved by Kontor from Claude to ChatGPT; Claude has room again and the chat offers Back to Claude or Stay here. Pressing Back shows Moved back to Claude.; Stay here shows Stayed here. Fixture memory only.", inventory: "limit", sources: false, start: { chat: "back" } },
   { id: "baseline", title: "Baseline", summary: "Default inventory in a plain list; Grouped view opens with one epic open.", inventory: "base", sources: true, settings: EXPANDED },
   { id: "desk-review", title: "PR desk", summary: "Synthetic PRs, evidence, limits and blockers.", inventory: "base", sources: true, start: { tab: "Overview" } },
   { id: "source-health", title: "Source health", summary: "Large synthetic plan catalog with incomplete reads.", inventory: "base", sources: true, start: { tab: "Settings" } },

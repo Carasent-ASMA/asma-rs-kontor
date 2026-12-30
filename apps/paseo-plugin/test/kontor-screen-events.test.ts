@@ -92,7 +92,6 @@ import { ReadOnlyPage } from "../client/read-only-pages";
 import { TeamsSourcePage } from "../client/teams-source-page";
 import { OrganizationSettingsPage } from "../client/organization-settings-page";
 import { KeyboardSettingsCard } from "../client/keyboard-settings-card";
-import { LimitSwitchSettingsCard } from "../client/limit-switch";
 import { TopicOfferSettingsCard } from "../client/topic-offer-settings";
 import { HideChatTabsCard } from "../client/hide-chat-tabs";
 import { StartSwitchSheet, switchList } from "../client/start-switch-sheet";
@@ -625,11 +624,11 @@ describe("Kontor shell native actions", () => {
     const settings = screen.elements().find((node) => node.type === OrganizationSettingsPage)!;
     expect((settings.props.hideChatTabs as ReactElement<Record<string, unknown>>).type).toBe(HideChatTabsCard);
   });
-  it("gives Settings the Separate-work time card beside the vendor limit card", () => {
+  it("gives Settings the Separate-work time card and leaves the limit switch card on Fleet", () => {
     const screen = mount(false, { tab: "Settings" });
     const settings = screen.elements().find((node) => node.type === OrganizationSettingsPage)!;
-    expect((settings.props.limitSwitch as ReactElement<Record<string, unknown>>).type).toBe(LimitSwitchSettingsCard);
     expect((settings.props.topicOffer as ReactElement<Record<string, unknown>>).type).toBe(TopicOfferSettingsCard);
+    expect(settings.props.limitSwitch).toBeUndefined();
   });
   it("restores the Plan reader view through Back and keeps it per plan", () => {
     model.sources = ["plan-a", "plan-b"].map((id) => ({ id, title: id, kind: "plan", path: `/configured/${id}.md`, workstream: null, epic: null, projectId: null, revisionKind: "working copy" }));

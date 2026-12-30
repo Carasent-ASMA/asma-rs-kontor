@@ -54,6 +54,39 @@ write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
 `&fleet=room-unknown`, `&fleet=slow` or `&fleet=other-files` (two other
 changes, one long, and a service restart) to exercise those states.
 
+The real card **When a vendor is used up** below the room line shows the host
+`limit-switch` setting. Its first line is **Your own chats, not Kontor's
+workers.**, it shows the chosen choice's sentence on a phone too, and its one
+wrapping chip line after **Moves to** lists the LSA and TPM chain vendors
+without free and unavailable models: **ChatGPT · auto-review**, **Claude ·
+auto**, **OpenCode · choose mode**, plus the muted note **Cursor cannot be used:
+Paseo does not say how strict its modes are.** because the synthetic Cursor
+host lists no ranked mode. A tap opens that vendor's ranked modes below the
+line, also to change a saved mode; modes without a rank are not offered. On an
+embed (`?embed=1&scenario=fleet`), add `&limit=wait`, `&limit=move` or
+`&limit=ask` to open with that choice selected, and `&modes=saved` to start
+with modes saved for Claude and ChatGPT (`auto` and `auto-review`); without it
+every chip says **choose mode**. Choosing a choice or a permission mode saves
+to the simulated host setting and logs `limit-switch.save`.
+
+The chat scenarios draw the real plugin timeline renderers in the host chat
+shim:
+
+- `?scenario=limit-chat-wait` shows the waiting note with made-up times that
+  fit together: the limit says **resets 15:30**, and at 15:46 the chat goes on
+  with Claude if it has room again, otherwise with ChatGPT.
+- `?scenario=limit-chat-resume` shows the same chat after the wait, with
+  Claude's room back and Kontor's resume message in the same chat.
+- `?scenario=limit-chat-ask` shows **Continue on sol** and **Stay**; pressing
+  Continue changes fixture memory only and shows **Continued on sol.**;
+  pressing Stay shows **Stayed on Claude.** and drops the buttons.
+- `?scenario=limit-chat-back` shows **Claude has room again** with **Back to
+  Claude** and **Stay here**; pressing Back changes fixture memory only and
+  shows **Moved back to Claude.**; Stay here shows **Stayed here.**
+
+`limit-switch.ask` and `limit-switch.back` are simulated fixture answers, never
+a real vendor or chat move.
+
 ## Tokenomics report preview
 
 The candidate targets Paseo 0.13.2 or later, matching the SDK used for the native
@@ -164,8 +197,9 @@ scenarios and light/dark appearance. Query parameters:
 
 ## Host substitutions
 
-- `sdk-client.ts`: fixture host discovery and settings; reuses real SDK hooks/RPC
-  validation, supplied with an in-memory Paseo API.
+- `sdk-client.ts`: fixture host discovery and settings; reuses real SDK
+  hooks/RPC validation, supplied with an in-memory Paseo API, and replaces
+  `useAgent` with a fixture chat reader so timeline choice cards update.
 - `sdk-react-native.tsx`, `sdk-ui.tsx`, `theme.ts`: approximate host chrome,
   icons, modals, toasts and palette. Clipboard and links only enter the host log.
 - `react-native.ts`: React Native Web, a web-only hardware Back no-op, the unused
@@ -180,8 +214,10 @@ scenarios and light/dark appearance. Query parameters:
 - `task-team-source.ts`: delegates to the production reader except for explicitly
   marked simulated team scenarios. Those declarations are not an authoritative
   production assignment source.
-- `shell.tsx`, `plugin-host.ts`: call the real contribution entry and render its
-  screen. Opening a session/workspace shows a host shim instead of a conversation.
+- `shell.tsx`, `plugin-host.ts`: call the real contribution entry, render its
+  screen and registered timeline renderers. Opening a session/workspace shows a
+  host shim instead of a conversation; the limit chat scenarios render their
+  fixture timeline items through the real renderers.
 
 ## Project switch and host selection
 
@@ -233,7 +269,11 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
-| `fleet` | Fleet: fictional roles, full names, replace a model and grouped review (simulated) |
+| `fleet` | Fleet: fictional roles, full names, replace a model, grouped review and When a vendor is used up choices and mode chips (simulated) |
+| `limit-chat-wait` | Limit chat: fictional waiting note (simulated) |
+| `limit-chat-resume` | Limit chat: fictional resumed chat after the wait (simulated) |
+| `limit-chat-ask` | Limit chat: fictional Continue on sol / Stay question and messages after a press (simulated) |
+| `limit-chat-back` | Limit chat: fictional Claude has room again back offer and messages after a press (simulated) |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data; timed Overview opens on Hours and Role with live-type role timing and bounded PR-only task timelines |
 | `tokenomics-stages` | Synthetic Overview: interactive role time by row on Hours and Role, coverage, and rich synthetic ticket timelines with QA rounds, waits, verified releases and missing-release example |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |

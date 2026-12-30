@@ -17,7 +17,6 @@ import { useBackShortcut } from "./keyboard-shortcuts";
 import { KeyboardSettingsCard } from "./keyboard-settings-card";
 import { useHostMonitorSettings } from "./use-host-monitor-settings";
 import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
-import { LimitSwitchSettingsCard } from "./limit-switch";
 import { TopicOfferSettingsCard } from "./topic-offer-settings";
 import { FleetPage } from "./fleet-page";
 import { HideChatTabsCard } from "./hide-chat-tabs";
@@ -411,7 +410,6 @@ function HostScreen(props: PluginScreenProps) {
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
     hideChatTabs={<HideChatTabsCard colors={colors} />}
-    limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
     topicOffer={<TopicOfferSettingsCard colors={colors} />}
     hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
   else if (route.tab === "Fleet") page = <FleetPage key={host.id} colors={colors} compact={layout.compact} hostId={host.id} />;

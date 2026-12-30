@@ -22,7 +22,7 @@ import { contributeSessionPage } from "./server/session-page";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
 import { contributeLimitSwitch } from "./server/limit-switch";
-import { contributeFleet } from "./server/fleet";
+import { contributeFleet, readActiveFleetPolicy } from "./server/fleet";
 import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -78,7 +78,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const sessionConfig = readConfig();
   contributeSessionRename(server, sessionConfig);
   const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
-  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);
+  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession, { readFleet: () => readActiveFleetPolicy(sessionConfig) });
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
   const stopFleet = contributeFleet(server);

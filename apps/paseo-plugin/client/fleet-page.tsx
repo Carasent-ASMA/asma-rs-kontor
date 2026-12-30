@@ -1,15 +1,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
-import { useRpc } from "@getpaseo/plugin/client";
-import { applyErrorResult, applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, pollCheck, readFleet, readFleetRoom, replaceModel, rolesWith, roomVendors, sharedWith, stepRoom, stepsOf, stepWith, vendorLabel,
+import { useRpc, useSettings } from "@getpaseo/plugin/client";
+import { applyErrorResult, applyFleet, changedRoles, chatProviders, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, pollCheck, readFleet, readFleetRoom, replaceModel, rolesWith, roomVendors, sharedWith, stepRoom, stepsOf, stepWith, vendorLabel,
   type FleetApplied, type FleetApplyResult, type FleetCheck, type FleetDraft, type FleetModel, type FleetRole, type FleetRoomResult, type FleetView } from "../shared/fleet";
-import { Choices } from "./model-picker";
+import { Choices, modeLabel } from "./model-picker";
 import { Action, Card, CONTROL_HEIGHT, Copy, IconButton, pressFeedback, type Colors } from "./page-controls";
+import { limitSwitchSettings, permissionLevel, providerLabel, type AtLimit } from "../shared/limit-switch";
+import { readCreateOptions, type CreateProvider } from "../shared/session-create";
 import { modelAlias, modelVendor } from "./session-usage";
 import { VendorMark } from "./vendor-mark";
 
 const day = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+/** The approved texts of the three choices for what happens when every account of a chat's vendor is used up. */
+const AT_LIMIT: Record<AtLimit, { label: string; text: string }> = {
+  wait: { label: "Wait 30 min, then move", text: "Stays on its vendor when an account frees up within 30 minutes." },
+  move: { label: "Move at once", text: "Continues on the next step right away." },
+  ask: { label: "Ask me", text: "Stops and shows a button for the next step." },
+};
+const AT_LIMIT_ORDER: readonly AtLimit[] = ["wait", "move", "ask"];
 const problemOf = (error: unknown, fallback: string) => error instanceof Error && error.message.trim() ? error.message : fallback;
 const NOT_ACTIVE = "The file has changes that are not active yet";
 
@@ -175,6 +184,98 @@ export function Review({ view, check, wide, colors }: { view: FleetView; check: 
   </Card>;
 }
 
+/** Older views without the active projection fall back to the file's LSA and TPM chains. */
+const fileChatProviders = (view: FleetView): string[] => chatProviders({
+  models: view.models,
+  chains: view.chains,
+  bindings: Object.fromEntries(view.roles.map((role) => [role.ref, role.chain])),
+});
+const rankedModes = (provider: CreateProvider | undefined) =>
+  provider ? provider.modes.filter((mode) => permissionLevel(provider, mode.id) >= 0) : [];
+
+/** The host setting for chats at a limit; saved directly, without fleet review or apply. */
+export function YourChatsCard({ view, compact, colors }: { view: FleetView; compact: boolean; colors: Colors }) {
+  const settingsState = useSettings(limitSwitchSettings), readOptions = useRpc(readCreateOptions);
+  const [picking, setPicking] = useState<string | null>(null);
+  const [hostProviders, setHostProviders] = useState<readonly CreateProvider[] | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const ready = settingsState.status === "ready";
+  const saved = ready ? settingsState.values : { atLimit: "wait" as AtLimit, modes: {} as Record<string, string> };
+  useEffect(() => {
+    if (!ready) return;
+    let active = true;
+    readOptions({}).then((reply) => { if (active) setHostProviders(reply.providers); },
+      () => { if (active) { setHostProviders(null); setProblem("This host's permission modes could not be read. Try again."); } });
+    return () => { active = false; };
+  }, [ready]);
+  const labelFor = (provider: string) => providerLabel(provider, hostProviders?.find((entry) => entry.id === provider)?.label);
+  const providers = view.activeProviders ?? fileChatProviders(view);
+  const rankedFor = (provider: string) => rankedModes(hostProviders?.find((entry) => entry.id === provider));
+  const chips = providers.filter((provider) => rankedFor(provider).length > 0);
+  const unranked = providers.filter((provider) => rankedFor(provider).length === 0);
+  const picked = picking && chips.includes(picking) ? picking : null;
+  const saveMode = async (provider: string, mode: string) => {
+    if (!ready || busy) return;
+    const entry = hostProviders?.find((item) => item.id === provider);
+    if (permissionLevel(entry, mode) < 0) {
+      setProblem("Not saved. Paseo does not rank this mode's permissions, so Kontor would never move a chat to it.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const ok = await settingsState.save({ atLimit: saved.atLimit, modes: { ...saved.modes, [provider]: mode } }, settingsState.revision);
+      setProblem(ok ? null : "Your chat setting was not saved. Try again.");
+      if (ok) setPicking(null);
+    } finally { setBusy(false); }
+  };
+  const chooseAtLimit = async (atLimit: AtLimit) => {
+    if (!ready || busy || atLimit === saved.atLimit) return;
+    setBusy(true);
+    try {
+      const ok = await settingsState.save({ atLimit, modes: { ...saved.modes } }, settingsState.revision);
+      setProblem(ok ? null : "Your chat setting was not saved. Try again.");
+    } finally { setBusy(false); }
+  };
+  return <Card title="When a vendor is used up" colors={colors}>
+    <Copy colors={colors} muted small>Your own chats, not Kontor's workers.</Copy>
+    {!ready ? <Copy colors={colors} muted small>{settingsState.status === "loading" ? "Reading your chat setting…" : "Your chat setting could not be read."}</Copy>
+      : <>
+        <Choices bare label="When every account is used up" options={AT_LIMIT_ORDER.map((id) => ({ id, label: AT_LIMIT[id].label, note: AT_LIMIT[id].text }))}
+          selected={saved.atLimit} layout={compact ? "wrap" : "segmented"} dense tall={false} colors={colors}
+          onSelect={(id) => { void chooseAtLimit(id as AtLimit); }} />
+        <Copy colors={colors} muted small>{AT_LIMIT[saved.atLimit].text}</Copy>
+        {hostProviders === null ? <Copy colors={colors} muted small>{problem ?? "Reading permission modes…"}</Copy>
+          : <View style={{ gap: 4 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Moves to</Text>
+              {chips.map((provider) => {
+                const label = labelFor(provider), mode = saved.modes[provider];
+                return <Pressable key={provider} accessibilityRole="button" accessibilityLabel={`${label}: ${mode ?? "choose mode"}`} accessibilityState={{ expanded: picked === provider }}
+                  onPress={() => { setPicking(picked === provider ? null : provider); setProblem(null); }}
+                  style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 16, borderWidth: 1,
+                    ...pressFeedback(colors, pressed), borderColor: mode ? colors.border : colors.statusWarning, backgroundColor: pressed || !mode ? colors.surface2 : undefined })}>
+                  <Text style={{ color: mode ? colors.foreground : colors.statusWarning, fontSize: 12, lineHeight: 16, fontWeight: mode ? "400" : "600" }}>{`${label} · ${mode ?? "choose mode"}`}</Text>
+                </Pressable>;
+              })}
+            </View>
+            {unranked.map((provider) => <Copy key={provider} colors={colors} muted small>{`${labelFor(provider)} cannot be used: Paseo does not say how strict its modes are.`}</Copy>)}
+            {picked ? (() => {
+              const label = labelFor(picked), options = rankedFor(picked).map((mode) => ({ id: mode.id, label: modeLabel(mode) }));
+              return <View style={{ gap: 4 }}>
+                <Copy colors={colors} small>{`Choose a permission mode for ${label}`}</Copy>
+                <Choices bare label={`Permission mode for ${label}`} dense layout="wrap" tall={false} colors={colors}
+                  options={options} selected={options.some((option) => option.id === saved.modes[picked]) ? saved.modes[picked]! : null}
+                  onSelect={(id) => { void saveMode(picked, id); }} />
+                {problem ? <Copy colors={colors} small>{problem}</Copy> : null}
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}><Action small label="Close" colors={colors} disabled={busy} onPress={() => { setPicking(null); setProblem(null); }} /></View>
+              </View>;
+            })() : null}
+            {problem && picked === null ? <Copy colors={colors} small>{problem}</Copy> : null}
+          </View>}
+      </>}
+  </Card>;
+}
 /** Roles, their model steps and the room each step has. An edit changes nothing until the reviewed change is applied. */
 export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact: boolean; hostId: string }) {
   const read = useRpc(readFleet), readRoom = useRpc(readFleetRoom), check = useRpc(checkFleet), apply = useRpc(applyFleet);
@@ -282,6 +383,7 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
         {room.label} {room.state === "ready" ? "has room" : `full${room.until ? ` until ${day(room.until)}` : ""}`}</Text>)}
         {silent.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Limit not reported: {silent.map((room) => room.label).join(", ")}</Text> : null}</View>
     </View>
+    <YourChatsCard view={view} compact={compact} colors={colors} />
     {teams.map((team) => <Card key={team} title={team} colors={colors}>{view.roles.filter((item) => item.team === team).map((item) => row(item))}</Card>)}
     <Copy colors={colors} muted small>File: {view.folder}{view.activeSince ? ` · active since ${day(view.activeSince)}` : ""}</Copy>
   </View>;
