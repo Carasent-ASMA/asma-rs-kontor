@@ -105,6 +105,7 @@ import {
   type ScrollAccumulator,
   type ToolbarVisibility,
 } from "./toolbar-visibility";
+import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { DEFAULT_ORGANIZATION_SETTINGS, type OrganizationSettings } from "../shared/organization";
 import type { useOrganizationSettings } from "./use-organization-settings";
@@ -1490,7 +1491,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   liveDirectory.current = rawState.status === "ready" && rawState.live && rawState.inventoryComplete === true;
   const availability = useSessionAvailability(host.id, rawState.entries, hostOnline && rawState.status === "ready" && view.status === "attention");
   // Keep the complete host inventory for lifecycle, child and archive preflight.
-  const inFolder = useMemo(() => folder ? availability.entries.filter(folder.includes) : availability.entries, [folder, availability.entries]);
+  const visibleEntries = useGoalRows(availability.entries, hostOnline);
+  const inFolder = useMemo(() => folder ? visibleEntries.filter(folder.includes) : visibleEntries, [folder, visibleEntries]);
   const state = useMemo(() => ({ ...rawState, entries: inFolder.filter((entry) => matchesMembership(entry, view.status)) }), [rawState, inFolder, view.status]);
   const lifecycleChanged = (rows: Parameters<Parameters<typeof useSessionLifecycle>[1]>[0]) => {
     // The settled rows' own dispositions hide or update them at once; only a directory without a complete live

@@ -10,7 +10,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 32, Action: "Action", Copy: "Copy", Disclosure: "Disclosure", IconButton: "IconButton" }));
 vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: (listener: (state: unknown) => void) => { directory.listener = listener; return () => { directory.listener = null; }; } }));
 
-import { contributeGoalControl, goalChip, hasGoal } from "../client/goal-control";
+import { contributeGoalControl, goalChip, hasGoal, pendingGoal } from "../client/goal-control";
 import { changes, utcOf, when } from "../client/goal-view";
 
 const GOAL: Goal = { owner: "lead", id: "goal-1", version: 1, status: "working", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
@@ -18,7 +18,7 @@ const GOAL: Goal = { owner: "lead", id: "goal-1", version: 1, status: "working",
 const entry = (id: string, patch: Partial<DirectoryEntry> = {}) => ({ id, labels: { role: "LSA" }, parentAgentId: null, archivedAt: null, workspaceId: "wks", ...patch }) as DirectoryEntry;
 const state = (entries: DirectoryEntry[], complete = true) => ({ entries, status: "ready", inventoryComplete: complete }) as unknown as DirectoryState;
 
-function setup() {
+function setup(removeFooter?: () => void) {
   const chips = new Map<string, { button: { label: string; title: string }; removed: boolean }>();
   let feed!: (event: { goals: Goal[] }) => void;
   const closed: { onClosed?: () => void } = {};
@@ -28,6 +28,7 @@ function setup() {
       chips.set(agentId, chip);
       return { update: (patch: object) => Object.assign(chip.button, patch), remove: () => { chip.removed = true; chips.delete(agentId); } };
     }),
+    addChatFooterItem: removeFooter ? vi.fn(() => removeFooter) : undefined,
     addTimelineRenderer: vi.fn(() => () => {}),
     subscribe: vi.fn((_contract: unknown, _input: unknown, onEvent: typeof feed, options: typeof closed) => { feed = onEvent; Object.assign(closed, options); return { ready: Promise.resolve(), release: async () => {} }; }),
   };
@@ -37,6 +38,17 @@ function setup() {
 
 describe("goal chip", () => {
   beforeEach(() => { vi.useRealTimers(); });
+
+  it("registers a live review only for open proposals and releases the footer on teardown", () => {
+    const remove = vi.fn(), f = setup(remove);
+    expect(f.client.addChatFooterItem).toHaveBeenCalledWith({ id: "goal-review", Component: expect.any(Function) });
+    expect(pendingGoal(null)).toBe(false);
+    expect(pendingGoal(GOAL)).toBe(false);
+    expect(pendingGoal({ ...GOAL, status: "start" })).toBe(true);
+    expect(pendingGoal({ ...GOAL, suggested: { why: "Extend", draft: GOAL } })).toBe(true);
+    f.stop();
+    expect(remove).toHaveBeenCalledOnce();
+  });
 
   it("puts the status first, and an open suggestion needs the person", () => {
     expect(goalChip(null).label).toBe("Goal");

@@ -477,7 +477,7 @@ export function workspaceLabel(entry: DirectoryEntry): string {
 }
 
 export function sessionState(entry: DirectoryEntry): OrganizationState {
-  if (entry.needsInput) {
+  if (entry.needsInput || entry.goal?.question) {
     return "needs_input";
   }
   if (entry.status === "error") {
