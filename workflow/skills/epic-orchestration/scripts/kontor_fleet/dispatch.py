@@ -386,6 +386,9 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         if role in ("QA", "AUD"):
             reviews = [item for item in base if role.lower()+"_bundle" in item]
             base = [item | {"writer_receipt"} for item in reviews]
+            if role == "QA" and "pending_writer" in fields:
+                guidance._sha(fields["pending_writer"])
+                base = [item | {"pending_writer"} for item in reviews if "epic" in item]
             if role == "AUD" and not intents and "tasks" not in delivery._read(fields["delivery_id"]):
                 base = [item for item in reviews if "epic" in item]
                 if "verification_of" in fields:
@@ -2894,6 +2897,21 @@ def _probe_text(title):
     return title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
 
 
+def _writer_session(place, *, resume=False):
+    if _verified_bundle_role(place) == "SWE" and "correction" not in place:
+        # Derive the native folder from the pinned bundle only for a split
+        # workspace. Never take a second cwd from caller-controlled JSON.
+        spaces = [r for r in _listed("workspace", "ls") if r.get("workspaceId") == place["workspace_id"]]
+        require(len(spaces) == 1, "Workspace identity changed.")
+        if spaces[0].get("cwd") != place["cwd"]:
+            meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=resume)
+            catalog = Path(meta["Workspace"])
+            require(str(catalog) == spaces[0].get("cwd") and (catalog / ".git").is_file()
+                    and catalog.resolve(strict=True) == catalog, "Workspace identity changed.")
+            place = dict(place, session_cwd=str(catalog))
+    return place
+
+
 def _session_cwd(place: dict) -> str:
     """A separate catalog must match both the failed review and the SWE bundle."""
     intent = _correction(place) or {}
@@ -2928,6 +2946,8 @@ def _workspace(place: dict) -> None:
     topic = place.get("ticket_topic")
     project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
     space = "TSW • " + place["task"]
+    if "pending_writer" in place:
+        space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
         space = f"ASW • {place['task']} • FAILURE VERIFICATION"
     if topic:
@@ -5602,17 +5622,8 @@ def _dispatch(
     settings = _policy(path, binding, role, live=live)
     modes = settings["modes"]
     place = _named_place(declared, settings)
-    if bundle_role == "SWE" and not explicit_correction:
-        # Derive the native folder from the pinned bundle only for a split
-        # workspace. Never take a second cwd from caller-controlled JSON.
-        spaces = [r for r in _listed("workspace", "ls") if r.get("workspaceId") == place["workspace_id"]]
-        require(len(spaces) == 1, "Workspace identity changed.")
-        if spaces[0].get("cwd") != place["cwd"]:
-            meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=resume_identity)
-            catalog = Path(meta["Workspace"])
-            require(str(catalog) == spaces[0].get("cwd") and (catalog / ".git").is_file()
-                    and catalog.resolve(strict=True) == catalog, "Workspace identity changed.")
-            place = dict(place, session_cwd=str(catalog))
+    if bundle_role == "SWE":
+        place = _writer_session(place, resume=resume_identity)
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),
@@ -5772,12 +5783,14 @@ def _dispatch(
         scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
     state = _read_state(project, goal, observe)
     adverse_only = False
+    delegated_team = False
     if "delivery_id" in place or "delivery" in state:
         require(observe or consequential and watch and (supervise or orphan is not None)
                 and not bind_review,
                 "A durable delivery requires an authorized supervised placement.")
         try:
-            delivery.bind(project, fields, place, binding, watch, state, observe=observe)
+            terms = delivery.bind(project, fields, place, binding, watch, state, observe=observe)
+            delegated_team = bool(terms and "parent_proof" in terms)
         except delivery.Hold as error:
             # A later adverse reassessment blocks all admissions. Only reconcile
             # an already accepted, still watched rejection on that exact writer.
@@ -5786,7 +5799,7 @@ def _dispatch(
                 raise
             delivery.bind(project, fields, place, binding, watch, state, observe=False, adverse_only=True)
             adverse_only = True
-        if not observe and "writer_receipt" in place:
+        if not observe and ("writer_receipt" in place or "pending_writer" in place):
             with delivery._reader(project, False) as db:
                 contributors = delivery.lifecycle.contributors(db, path, place["delivery_id"], place["task"])
                 require(contributors <= direct._names(excluded), "Exclude all recorded contributor vendors.")
@@ -6883,7 +6896,13 @@ def _dispatch(
             "No eligible native permission mode for this provider.",
         )
         pins = []
-        guide = guidance.prepare(path, route, assignment, reserve=pins)
+        # Fresh writers validate their own reservation. Same-session
+        # corrections continue through the existing correction protocol.
+        proof = explicit_proof or state.get("correction_proof") or {}
+        fresh = not explicit_correction or "original_agent_id" in proof
+        intake = delegated_team and role in ("SWE", "DEV") and bool(fresh)
+        guide = guidance.prepare(path, route, assignment, reserve=pins,
+                                 **({"intake": True} if intake else {}))
         require(
             guide["goal_id"] == goal
             and guide["prompt"].startswith(fields["brief"] + "\n\n")

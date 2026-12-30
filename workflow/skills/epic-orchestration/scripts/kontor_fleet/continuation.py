@@ -1396,6 +1396,8 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
+  if (operation?.requireIdle && (agent.status!=="idle" || agent.lastError || agent.providerUnavailable ||
+      (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0)) throw Error();
   const anchor=reuse ? reuseBoundary(page,agent) : 0;
   const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),

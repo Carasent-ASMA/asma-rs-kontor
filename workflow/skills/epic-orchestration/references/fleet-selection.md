@@ -185,6 +185,52 @@ original delivery ID. The same live parent, watch grant, verified
 instructions, current policy, independent checks and P12 rules apply.
 A static preflight does not send work or prove available provider funds.
 
+#### Staff a full delivery from the original decision
+
+For a new full delivery on one approved Direct team, include staffing
+when the trusted publisher records the original decision. The authorized
+coordinator can assign the builder, independent QA and audit within that
+scope. Keep existing TPM admission where required. Use the same mandate
+for corrections and supervised recovery. A replacement requires the
+original replacement permission and the ordinary recovery evidence.
+
+The trusted publisher independently authenticates the operator's full
+delivery request, its exact tasks, reviewers, routes, limits and owner.
+From protected issuer custody it calls
+`kontor_fleet.team.publish(supervisor, terms, authorization=digest)`
+with the registered watcher, the approved `kontor/goal@1` terms above
+and the SHA-256 of that evidence. This is a single initial publication.
+The digest alone cannot authenticate the decision. Never expose issuer
+writes to the lead or children. A Paseo identity check alone cannot
+isolate unrestricted processes sharing a local user account.
+
+The publisher resolves one watched QA and one ordinary AUD binding from
+the writer's selected team, checks the active grant and pins the native
+parent session. Supply `routes` keyed by reviewer role when constrained,
+including the approved exact reviewer routes for provider-route limits.
+Use `excluded_vendors` for additional contributors. If the original
+procedure needs independent QA before the writer can settle, also pass
+`initial_qa` keyed by the approved task. Each entry pins the absolute
+`cwd` and distinct registered `workspace_id` of its linked QA checkout.
+These inputs belong to the same original decision.
+
+The coordinator can inspect the authorized bindings and shared allocation
+without spending a placement or creating credentials.
+
+```sh
+python -I -B -m kontor_fleet --config-dir "$CONFIG" team --epic "$EPIC" --task "$TASK"
+```
+
+Use the trusted project interpreter. This answer is a proposal. Use the
+existing supervised dispatcher for the approved writer. Fresh writers
+and replacement sessions receive the intake instruction automatically.
+Each new worker must validate its own assignment before work. A retained
+worker follows the existing correction or continuation protocol. Do not
+repeat the operator request in a child chat. Missing authority, ambiguous
+bindings, protected choices and unsupported actions stay held. Preserve
+the original approval and spending across upgrades. A restricted or
+historical order cannot acquire new permissions by republishing it.
+
 #### Receive a delegated verification
 
 Use an attached, supervised QA or AUD worker for work inside the goal.
@@ -262,9 +308,28 @@ spent. An independently delegated goal can cover the next check without
 extending that grant. On upgrade use [read-only inspection](#read-only-inspection)
 to verify the workflow pair and pending work before switching readers.
 
-A delegated Fleet review requires a settled writer. For the first QA
-needed to settle that writer, use the independent project procedure
-outside that review order. Settle the exact clean writer revision under its own instruction rules.
+For an initial check explicitly covered by the original publication,
+keep the writer's reservation. Use its exact clean revision in the
+approved linked checkout of the same repository. Its registered name is
+`ASW • <task> • INITIAL QA`. Prepare the verified QA bundle there and an
+independent review brief. Use the writer's pinned assignment ID.
+
+```sh
+python -I -B -m kontor_fleet --config-dir "$CONFIG" cycle --epic "$EPIC" --task "$TASK" \
+  --role QA --pending-writer "$ASSIGNMENT_ID" --brief "$BRIEF" --bundle "$BUNDLE_DIRECTORY"
+```
+
+Dispatch the returned order through the ordinary supervised review path
+with all contributor exclusions. Require a sealed, independently recorded
+QA result. For a confirmed pass the original owner records the writer
+result with that QA executor as verifier, the same `evidence.revision`
+and the absolute QA evidence path in `evidence.initial_qa_receipt`.
+A failed, inconclusive, unsealed or reassessed review cannot support
+success. Preserve all further QA, audit, security and release gates.
+
+Regular lifecycle reviews require a settled writer. For goals without
+a delegated initial check, retain the independent project procedure.
+Settle the exact clean writer revision under its own instruction rules.
 Pinned writer adapters and allowed dependency files confer no reviewer
 exception. Reconcile the checkout before a strict QA or AUD placement.
 While the writer holds the checkout, verify a frozen commit in a

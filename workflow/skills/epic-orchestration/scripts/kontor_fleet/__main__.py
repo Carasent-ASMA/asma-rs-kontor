@@ -76,14 +76,20 @@ def _commands() -> argparse.ArgumentParser:
     authorize.add_argument("--label", help="Name the authorized watcher job.")
     authorize.add_argument("--standing-sha256", required=True)
     authorize.add_argument("--binding-key", required=True, action="append")
+    roles = commands.add_parser("team", allow_abbrev=False, help="Inspect the original goal’s delegated roles and remaining allocation.")
+    for name in ("epic", "task"):
+        roles.add_argument("--" + name, required=True, action=_Once)
     accept = commands.add_parser("accept", allow_abbrev=False, help="Validate this child's supervised delivery.")
     accept.add_argument("--goal", required=True, action=_Once)
     cycle = commands.add_parser("cycle", allow_abbrev=False, help="Prepare a delegated review without sending.")
     for name in ("epic", "task"):
         cycle.add_argument("--" + name, required=True, action=_Once)
     cycle.add_argument("--role", choices=("QA", "AUD"), required=True, action=_Once)
-    for name in ("brief", "bundle", "evidence"):
+    for name in ("brief", "bundle"):
         cycle.add_argument("--" + name, type=Path, required=True, action=_Once)
+    source = cycle.add_mutually_exclusive_group(required=True)
+    source.add_argument("--evidence", type=Path, action=_Once)
+    source.add_argument("--pending-writer", action=_Once)
     finish = commands.add_parser("result", help="Record independent guidance evidence.")
     finish.add_argument("--result", type=Path, required=True)
     route = commands.add_parser("resolve", help="Select an eligible route without sending.")
@@ -449,18 +455,24 @@ def run(args: argparse.Namespace):
         if args.action == "recover":
             return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
-    if args.action == "accept":
+    if args.action in ("accept", "team"):
         from .delegation import accept
 
         setting = watcher_setting(config) if machine is not None else None
         if not setting:
             raise ValueError("Require a registered project and its selected watcher.")
-        return accept(target.selected() if target else folder, args.goal, _watch_owner(machine, *setting))
+        owner = _watch_owner(machine, *setting)
+        pin = target.selected() if target else folder
+        if args.action == "team":
+            from .team import inspect
+
+            return inspect(pin, args.epic, args.task, owner)
+        return accept(pin, args.goal, owner)
     if args.action == "cycle":
         from .lifecycle import cycle
 
         return cycle(target.selected() if target else folder, args.epic, args.task, args.role,
-                     args.brief, args.bundle, args.evidence)
+                     args.brief, args.bundle, args.evidence, pending_writer=args.pending_writer)
     if args.action == "result":
         if target is None:
             if args.pin:
