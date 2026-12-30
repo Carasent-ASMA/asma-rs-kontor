@@ -166,6 +166,24 @@ describe("contributeGoals", () => {
     expect(await quiet()).toBe(0);
   });
 
+  it("acknowledges a dependency notice only after Paseo accepts its stable ID", async () => {
+    const f = setup();
+    f.write({ status: "checking" });
+    f.follow();
+    await f.goals.look();
+    f.answer({ notice: "Inspect the reply.", notice_id: "same-id", acknowledge: true });
+    const ref = f.paseo.agents.ref;
+    vi.spyOn(f.paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id), send: async () => { throw new Error("temporarily offline"); },
+    }));
+    await f.goals.remind();
+    expect(f.args()).toHaveLength(1);
+    vi.restoreAllMocks();
+    await f.goals.remind();
+    expect(f.sent).toHaveLength(1);
+    expect(f.args().at(-1)).toEqual(["goal", "remind", "--lead", LEAD, "--received", "same-id"]);
+  });
+
   it("refreshes a question without a reminder, and stops one whose chat is archived", async () => {
     const f = setup();
     f.follow();

@@ -147,7 +147,8 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction }: { goa
       </View>)}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}</View>
     </View> : null}
-    <Copy colors={colors} muted small>{[`Team may: ${may(goal)}`, limitText(goal),
+    <Copy colors={colors} muted small>{[goal.status === "done" || goal.status === "stopped" ? "No new work" : `Team may: ${may(goal)}`,
+      goal.status === "done" || goal.status === "stopped" ? "" : limitText(goal),
       goal.started ? `${runsText(goal.runs)} under this goal since ${when(goal.started, false)}` : "", goal.verified ? `Last verified Fleet result ${goal.verified}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
     {stopping ? <View style={{ gap: 8 }}>
       <Copy colors={colors}>Stop this goal? Your approval ends and nothing new starts. Finished work stays.</Copy>

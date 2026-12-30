@@ -185,6 +185,7 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     """
     d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     record = d._read(identity, envelope=True, publisher_status=d._raw(identity)["status"])
+    d._require(record["status"] not in ("revoked", "cancelled"), record["status"])
     old, pinned = record["terms"], record["lifecycle"]
     tasks = json.loads(json.dumps({**terms["tasks"], **old["tasks"]}))
     d._require(all(tasks[name] == task for name, task in terms["tasks"].items()), "task_fixed")

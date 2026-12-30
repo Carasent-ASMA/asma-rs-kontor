@@ -126,6 +126,7 @@ def _commands() -> argparse.ArgumentParser:
     tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
     tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
     ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")
+    ping.add_argument("--received", help="Acknowledge a delivered dependency notice by its exact message ID.")
     ping.add_argument("--quiet", type=int, default=0, help="Seconds since the lead's last turn ended.")
     ping.add_argument("--archived", action="store_true")
     work = steps.add_parser("run", help="Kontor plugin only: carry out the waiting orders of a lead.")
@@ -538,7 +539,7 @@ def run(args: argparse.Namespace):
         if args.step == "run":
             return lead_goal.run(args.lead, owner)
         if args.step == "remind":
-            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived)
+            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived, received=args.received)
         return lead_goal.act(args.lead, args.tap, owner, version=args.version,
                              draft=json.load(sys.stdin) if args.draft else None)
     if args.action in ("accept", "team"):

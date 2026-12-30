@@ -137,6 +137,7 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.finish(qa, aud)["status"], "done")
         goal = self.goal()
         self.assertEqual((goal["status"], goal["runs"]), ("done", 3))
+        self.assertTrue(lead_goal.status(self.watch)["goal"]["proven"])
         with self.assertRaisesRegex(ValueError, "completed"):
             delivery._read(result["delivery_id"])
         # Extending a finished goal is one edit. Its history stays.
@@ -299,6 +300,44 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.goal()["status"], "working")
         self.suite.verify("QA", "pass")
 
+    def test_an_expired_suggestion_cannot_start_or_expand_the_goal(self):
+        end = delivery.now() + 60
+        limit = dict(until=delivery.stamp(end))
+        self.propose(limit=limit)
+        with patch.object(delivery, "now", return_value=end), self.assertRaisesRegex(ValueError, "goal_limit"):
+            self.tap("start")
+        self.assertEqual(self.goal()["status"], "start")
+        self.propose()
+        self.tap("start")
+        self.change(release=True, limit=limit, why="Release needs a window.")
+        with patch.object(delivery, "now", return_value=end), self.assertRaisesRegex(ValueError, "future"):
+            self.tap("accept")
+        self.assertFalse(self.goal()["release"])
+
+    def test_revocation_survives_a_new_goal_for_the_same_epic(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        self.outside(lifecycle.set_status, key, "revoked")
+        self.tap("stop")
+        self.begin(name="Another goal")
+        self.assertEqual(self.plan()["reason"], "revoked")
+        self.assertEqual(self.saved(key)["status"], "revoked")
+
+    def test_delayed_taps_never_finish_paused_work_or_resume_another_goal(self):
+        self.begin()
+        self.finish()
+        shown = self.goal()["version"]
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("done", version=shown)
+        paused = self.goal()["version"]
+        self.tap("stop")
+        self.begin(name="Next goal")
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("resume", version=paused)
+        self.assertEqual(self.goal()["status"], "paused")
+
     def test_a_goal_also_holds_direct_orders_without_a_record(self):
         self.begin()
         self.tap("pause")
@@ -421,11 +460,9 @@ class LeadGoal(unittest.TestCase):
         self.assertIn("Add --check", self.finish(qa)["action"])
         self.assertIn("The audit of SYN-7 is not a PASS", self.finish(qa, bad)["action"])
         good = answered(newest, "c", "pass")
-        self.assertEqual(self.finish(qa, good)["status"], "done")
-
-        self.assertEqual(self.saved(first)["status"], "stopped")
-        self.assertEqual(self.saved(newest)["status"], "completed")
-        self.assertTrue(self.goal()["proven"])
+        self.assertIn("sealed AUD answer", self.finish(qa, good)["action"])
+        self.assertEqual(self.saved(newest)["status"], "active")
+        self.assertNotEqual(self.goal()["status"], "done")
 
     def test_manual_close_stops_unanswered_audits_and_preserves_extension(self):
         self.begin()
@@ -441,6 +478,7 @@ class LeadGoal(unittest.TestCase):
         self.finish()
         self.tap("done")
         self.assertFalse(self.goal()["proven"])
+        self.assertFalse(lead_goal.status(self.watch)["goal"]["proven"])
         self.assertEqual([self.saved(k)["status"] for k in (audit, plan)], ["stopped", "stopped"])
         self.tap("save", draft=dict(DRAFT, result="Also deliver the second change."))
         self.assertEqual(self.saved(audit)["status"], "active")
@@ -843,6 +881,33 @@ class LeadGoal(unittest.TestCase):
         self.assertIsNone(self.remind(9999)["notice"])
         self.assertEqual(self.goal()["button"], "done")
 
+    def test_wait_cycle_and_owner_end_before_dispatch(self):
+        self.begin()
+        a = self.goal()
+        b = dict(a, id="second", owner="00000000-0000-4000-8000-000000000001")
+        b["waiting"] = dict(owner=a["owner"], source=a["id"])
+        self.assertTrue(lead_goal._cycle(lead_goal.folder(), a, b))
+        wait = dict(owner=a["owner"], source=a["id"], task="SYN-2", epic="SYN-1", role="QA", after=0)
+        self.tap("stop")
+        self.assertIn("owning goal ended", lead_goal._check_wait(lead_goal.folder(), None, dict(b, waiting=wait)))
+
+    def test_final_run_notice_does_not_grant_another_run(self):
+        self.begin(limit=dict(runs=2))
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        wait = dict(kind="waiting", text="Check the build.", epic="SYN-1", task="SYN-2", role="QA")
+        self.assertEqual(lead_goal.submit("say", wait)["status"], "waiting")
+        self.checked("QA")
+        reply = self.remind()
+        self.assertIn("verified reply", reply["notice"])
+        self.assertIn("No new orders", reply["notice"])
+        self.remind(received=reply["notice_id"])
+        self.assertEqual(self.goal()["button"], "limit")
+        self.assertNotIn("waiting", self.goal())
+        with self.assertRaisesRegex(ValueError, "goal_limit"):
+            self.suite.verify("AUD", "pass")
+
     def test_external_wait_binds_owner_and_task_without_inheriting_rights(self):
         self.begin(merge=True, release=True)
         self.plan()
@@ -860,7 +925,9 @@ class LeadGoal(unittest.TestCase):
         self.suite.settle(self.case.root, 0)
         self.checked("QA")
         with patch.dict(os.environ, PASEO_AGENT_ID=peer), patch.object(self, "lead", peer):
-            self.assertIn("verified reply", self.remind()["notice"])
+            reply = self.remind()
+            self.assertIn("verified reply", reply["notice"])
+            self.remind(received=reply["notice_id"])
             self.assertEqual((self.goal()["runs"], self.goal()["verified"]), (0, 0))
             self.assertFalse(self.goal()["release"] or self.goal()["merge"])
             self.assertIsNone(self.remind()["notice"])
@@ -877,7 +944,10 @@ class LeadGoal(unittest.TestCase):
         self.tap("pause")
         self.assertIsNone(self.remind(9999)["notice"])
         self.tap("resume")
-        self.assertIn("verified reply", self.remind()["notice"])
+        reply = self.remind()
+        self.assertIn("verified reply", reply["notice"])
+        self.assertEqual(self.remind()["notice_id"], reply["notice_id"])
+        self.remind(received=reply["notice_id"])
         self.assertIsNone(self.remind()["notice"])
         self.assertEqual(self.finish(qa, aud)["reason"], "check_unproven")
         answer = lead_goal.submit("say", wait)
