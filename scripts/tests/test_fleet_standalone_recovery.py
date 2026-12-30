@@ -885,6 +885,131 @@ class StandaloneRecoveryTests(unittest.TestCase):
             self.h.deliver(case["job4"], case["place4"])
         self.assertFalse(d._has_reservation(self.h.project, case["goals"][-1]))
 
+    def test_reserved_route_retry_across_pack_revision(self):
+        import shutil
+        from unittest.mock import Mock
+        from kontor_fleet.project import Project
+
+        c = self.template
+        digest = self._publish()
+        h = self.h
+        goal = c["goals"][-1]
+        pins = []
+        for ch in "ab":
+            folder = self.root / "history" / (ch * 64)
+            shutil.copytree(h.config, folder / "orchestration")
+            (folder / "orchestration/workflow-pack.yml").write_text(
+                "repository: example/pack\nrevision: " + ch * 40 + "\n"
+            )
+            pins.append(folder)
+        previous, active = pins
+        project = Mock(history=previous.parent)
+        project.selected.return_value = active
+        project.retained.side_effect = lambda name: active.parent / name
+
+        def deliver(pin):
+            with patch.object(h, "root", pin):
+                return h.deliver(c["job4"], c["place4"])
+
+        original = d.dispatch
+
+        def refused(*a, **kw):
+            def check(*args):
+                if d._has_reservation(h.project, goal):
+                    raise ValueError("Expired proposal after reservation")
+
+            return original(*a[:7], check, **kw)
+
+        def count():
+            return sum(
+                m["kind"] == "order" for m in h.world.agents[c["worker"]]["messages"]
+            )
+
+        before = count()
+        with (
+            patch.object(d, "dispatch", refused),
+            self.assertRaisesRegex(ValueError, "Expired proposal"),
+        ):
+            deliver(previous)
+        prior = h.state(goal)
+        self.assertEqual(prior["phase"], "placing")
+        self.assertNotIn("ready_id", prior["attempts"][0])
+        with patch.object(Project, "snapshot_owner", return_value=project):
+            changed = active / "orchestration/other.yml"
+            changed.write_text("new: true\n")
+            with self.assertRaises(ValueError):
+                deliver(active)
+            changed.unlink()
+            self.assertEqual(h.state(goal), prior)
+            self.assertEqual(count(), before)
+            self.assertEqual(deliver(active)["status"], "accepted")
+        current = h.state(goal)
+        self.assertEqual(
+            current["placement_pins"],
+            [
+                dict(
+                    pin=previous.name, scope=prior["scope"], watch=prior["watch_intent"]
+                )
+            ],
+        )
+        for key in (
+            "slot",
+            "correction_message_id",
+            "correction_order_message_id",
+            "correction_proof",
+        ):
+            self.assertEqual(prior[key], current[key])
+        for key in ("nonce", "agent_id", "assignment_id"):
+            self.assertEqual(prior["attempts"][0][key], current["attempts"][0][key])
+        self.assertEqual(
+            current["correction_proof"]["standalone_disposition"]["sha256"], digest
+        )
+        self.assertEqual(count(), before + 1)
+
+    def test_post_readiness_placement_cannot_change_pin(self):
+        from kontor_fleet.project import Project
+
+        watch = dict(grant="active", parent_proof="owner", config=str(self.root))
+        state = dict(
+            phase="placing",
+            attempts=[
+                dict(
+                    correction=dict(
+                        explicit=True, message_id="probe", order_message_id="work"
+                    ),
+                    unissued=dict(ready_id="probe", history="retained"),
+                )
+            ],
+            correction_message_id="probe",
+            correction_order_message_id="work",
+            correction_proof=dict(standalone_disposition=dict(sha256="a" * 64)),
+        )
+        before = deepcopy(state)
+        with patch.object(Project, "snapshot_owner") as lookup:
+            self.assertIsNone(
+                standalone.placement_pin(state, watch, self.root, lambda p: "unused")
+            )
+            lookup.assert_not_called()
+        self.assertEqual(state, before)
+
+    def test_only_pack_revision_may_change(self):
+        key = Path("orchestration/workflow-pack.yml")
+
+        def pin(ch):
+            return b"repository: example/pack\nrevision: " + ch * 40 + b"\n"
+
+        old = {key: pin(b"a")}
+        self.assertTrue(standalone._pack_revision_only(old, {key: pin(b"b")}))
+        for changed in (
+            {},
+            old,
+            {key: pin(b"!")},
+            {key: pin(b"b") * 2},
+            {key: pin(b"b").replace(b"example", b"other")},
+        ):
+            with self.subTest(changed=changed):
+                self.assertFalse(standalone._pack_revision_only(old, changed))
+
     def test_interrupted_dispatch_replay_keeps_same_disposition(self):
         case = self.template
         digest = self._publish()

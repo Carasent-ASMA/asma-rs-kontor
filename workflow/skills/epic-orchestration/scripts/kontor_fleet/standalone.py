@@ -1803,6 +1803,79 @@ def revoke(config_dir: Path, failed_assignment_id: str) -> dict:
     return dict(identity=key, digest=digest, revoked=True)
 
 
+def _pack_revision_only(previous, current):
+    key = Path("orchestration/workflow-pack.yml")
+    if {
+        k for k in previous.keys() | current.keys() if previous.get(k) != current.get(k)
+    } != {key}:
+        return False
+    pattern = rb"(?m)^revision: [0-9a-f]{40}$"
+    old, new = previous.get(key, b""), current.get(key, b"")
+    return len(re.findall(pattern, old)) == len(
+        re.findall(pattern, new)
+    ) == 1 and re.sub(pattern, b"", old) == re.sub(pattern, b"", new)
+
+
+def placement_pin(state, watch, path, original_scope):
+    """Recognize the exact reserved IDs after a workflow-only local release.
+
+    No historical authority is used. Only the current foreground parent,
+    fresh grant and current policy can reach the existing placement CAS.
+    """
+    from .project import Project, _read_local
+
+    attempts = state.get("attempts", [])
+    if (
+        state.get("phase") != "placing"
+        or len(attempts) != 1
+        or not watch
+        or "delivery" in state
+        or "recovery" in state
+        or not (state.get("correction_proof") or {}).get("standalone_disposition")
+        or not watch.get("grant")
+        or not watch.get("parent_proof")
+        or watch.get("config") != str(path)
+    ):
+        return None
+    attempt = attempts[0]
+    correction = attempt.get("correction") or {}
+    if (
+        not correction.get("explicit")
+        or "accepted_id" in attempt
+        or "ready_id" in attempt
+        or "unissued" in attempt
+        or "send_expiry" in attempt
+        or "parent_input" in attempt
+        or not state.get("correction_message_id")
+        or not state.get("correction_order_message_id")
+        or state["correction_message_id"] != correction.get("message_id")
+        or state["correction_order_message_id"] != correction.get("order_message_id")
+    ):
+        return None
+    project = Project.snapshot_owner(path)
+    if (
+        not project
+        or project.history != path.parent
+        or project.selected() != path
+        or project.retained(path.name) != path
+    ):
+        return None
+    for prior in project.history.iterdir():
+        if (
+            prior == path
+            or not re.fullmatch(r"[0-9a-f]{64}", prior.name)
+            or guidance._hash(dict(watch, config=str(prior)))
+            != state.get("watch_intent")
+            or original_scope(prior) != state.get("scope")
+        ):
+            continue
+        if project.retained(prior.name) == prior and _pack_revision_only(
+            _read_local(prior, None), _read_local(path, None)
+        ):
+            return prior.name
+    return None
+
+
 def fence(db, goal: str, state: dict, *, project: str, watch: dict | None) -> None:
     """Transaction fence: one immutable disposition admits only one order."""
     disposition = (state.get("correction_proof") or {}).get("standalone_disposition")

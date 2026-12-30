@@ -9,6 +9,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A standalone correction reserved before readiness can survive a workflow-only update with the same operator decision, original IDs and current authority. Readiness checks retain a matching live route through the final release.
+
 - The original lead can preserve a finished adverse peer report when completion evidence is missing. The intervention settles the reservation without approving work or allowing a repeat review on the rejected revision.
 
 - A trusted operator can authorize one correction for a parked standalone ticket after checking the same worker, rejection chain, current supervision and remaining limits. Settled reviews and retired watches no longer prevent an eligible recovery.

@@ -5902,6 +5902,17 @@ def _dispatch(
     # can renew the UTC window only, with the same owner and exact work.
     if state.get("scope") != guidance._hash(scope_fields):
         scope_fields[1] = {k: v for k, v in place.items() if k != "expires_at"}
+    if (live and explicit_correction and supervise and standalone.is_standalone(place)
+            and state.get("phase") == "placing" and state.get("scope") != guidance._hash(scope_fields)):
+        def prior_scope(pin):
+            return guidance._hash([*scope_fields[:4], str(pin), *scope_fields[5:]])
+
+        previous = standalone.placement_pin(state, watch, path, prior_scope)
+        if previous:
+            # Nothing is persisted until the normal guarded placement transaction.
+            state.setdefault("placement_pins", []).append(dict(
+                pin=previous, scope=state["scope"], watch=state["watch_intent"]))
+            state.update(scope=guidance._hash(scope_fields), watch_intent=guidance._hash(watch))
     scope = guidance._hash(scope_fields)
     require(
         state.setdefault("scope", scope) == scope,
@@ -6212,6 +6223,7 @@ def _dispatch(
         def ready_release():
             nonlocal release_error
             try:
+                readiness_route = route_value
                 check_handoff(path, host, route_value)
                 guard()
                 check_inputs(strict=True)
@@ -6255,6 +6267,11 @@ def _dispatch(
                             },
                             _CHECKS_EXPIRED,
                         )
+                    if (state.get("correction_proof") or {}).get("standalone_disposition"):
+                        # The first proposal must still be live when the independently
+                        # verified identical readiness route takes over. Never revive it.
+                        check_handoff(path, host, route_value)
+                        readiness_route = fresh
                     _explicit_worker_check(
                         place, attempt_value, owner, route=fresh
                     )
@@ -6274,7 +6291,7 @@ def _dispatch(
                         "The worker changed. Run the command again.",
                     )
                 if bundle_role:
-                    check_handoff(path, host, route_value)
+                    check_handoff(path, host, readiness_route)
                     guard()
                     check_inputs(strict=True)
                     _deadline(place)
@@ -6284,6 +6301,9 @@ def _dispatch(
                             identity == initial_identity,
                             "Checkout or branch changed. Preserve work.",
                         )
+                if (state.get("correction_proof") or {}).get("standalone_disposition"):
+                    check_handoff(path, host, readiness_route)
+                    standalone.send_window(state, place["expires_at"])
                 delivery.check(state, release=True)
             except Exception as error:
                 release_error = error
@@ -6429,7 +6449,7 @@ def _dispatch(
                     state.get("correction_intent_id") == intent["id"],
                     "Correction intent changed.",
                 )
-                if "delivery" in state:
+                if "delivery" in state or (state.get("correction_proof") or {}).get("standalone_disposition"):
                     # This exact readiness/order pair already owns its debit.
                     correction_nonce = previous_attempt["nonce"]
                 if isinstance(previous_correction.get("message_id"), str):
