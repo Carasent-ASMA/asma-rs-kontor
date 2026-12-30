@@ -13,6 +13,7 @@ import { registerTopicOffer } from "./client/topic-offer";
 import { registerLimitNote } from "./client/limit-switch";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
+import { handOffOpen } from "./client/session-actions";
 import { contributeGoalControl } from "./client/goal-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
 import { readPagesUntilJoined } from "./client/session-pages";
@@ -163,7 +164,11 @@ export default function contribute(client: PluginClientContext): () => void {
   };
   offerFooter();
   const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
-  const stopGoalControl = contributeGoalControl(client);
+  const stopGoalControl = contributeGoalControl(client, agentId => {
+    if (!ownServerId) return "Kontor is still connecting to this host.";
+    const key = handOffOpen(ownServerId, { kind: "session", agentId });
+    return openKontor(input => client.openScreen(input), SESSIONS_SCREEN_ID, key, ownServerId);
+  });
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;

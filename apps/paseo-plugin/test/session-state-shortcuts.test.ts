@@ -114,8 +114,13 @@ describe("Goals in Questions", () => {
       const native = { ...lead, needsInput: true, pendingPermissionCount: 1 };
       for (const change of [patch, {}]) expect(startSwitchCounts({ ...state, entries: rows(change, [native]) }, "Live").needs_input.text).toBe("1");
     }
+    const report = { now: "Waiting for goal TEST-12 to finish." };
+    const both = [...rows(report), { ...lead, id: "other", goal: { question: true, label: "Goal · Needs you", proposal: true } }];
+    expect(both[0]?.goal?.label).toBe("Goal · Waiting");
+    expect(startSwitchCounts({ ...state, entries: both }, "Live").needs_input.text).toBe("1");
+    expect(filterDirectoryEntries(both, { ...VIEW, status: "needs_input" }).map(entry => entry.id)).toEqual(["other"]);
     expect(rows({})[0]?.goal?.label).toBe("Goal · Working");
-    expect(rows({ status: "needs", button: "resume" })[0]?.goal).toEqual({ label: "Goal · Waiting", question: false });
+    expect(rows({ status: "needs", button: "resume" })[0]?.goal).toEqual({ label: "Goal · Waiting", question: false, proposal: false });
     for (const status of ["working", "checking", "paused", "done", "stopped"] as const)
       expect(filterDirectoryEntries(rows({ status }), { ...VIEW, status: "needs_input" })).toHaveLength(0);
   });

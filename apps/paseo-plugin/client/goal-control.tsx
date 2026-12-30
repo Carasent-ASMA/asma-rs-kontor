@@ -1,16 +1,45 @@
-import { useState, type ComponentType } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { useRpc, type PluginButtonContentProps, type PluginButtonIconProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
 import { goalCard, goalCardKind, goalTap, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
-import { hasGoal } from "./goal-status";
+import { hasGoal, goalActionLabel, relatedChat, relatedLead } from "./goal-status";
 export { hasGoal } from "./goal-status";
 import { followGoals, goalOf, subscribeGoals, useGoal } from "./goal-store";
 import { GoalForm, GoalMark, GoalReviewCard, GoalSurface, GoalView, goalWord, shownStatus } from "./goal-view";
-import { Copy, type Colors } from "./page-controls";
+import { Action, Copy, type Colors } from "./page-controls";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { bindHostDirectory } from "./use-session-directory";
 
 export const GOAL_CONTROL_ID = "goal";
+
+type OpenLead = (id: string) => string | null;
+let openLead: OpenLead | undefined;
+
+/** The link only opens the owning session. The destination renders its own versioned controls. */
+function GoalLink({ goal, colors, close }: { goal: Goal; colors: Colors; close?(): void }) {
+  const [directory, setDirectory] = useState<DirectoryState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => bindHostDirectory(setDirectory), []);
+  const ref = relatedChat(goal)!;
+  const entry = directory?.status === "ready" && directory.inventoryComplete && directory.live
+    ? relatedLead(goal, directory.entries) : null;
+  const other = useGoal(entry?.id ?? "");
+  function open() {
+    if (!entry || !openLead) return;
+    const problem = openLead(entry.id);
+    if (problem) setError(problem);
+    else close?.();
+  }
+  return <View testID="goal-dependency" style={{ marginVertical: 6, padding: 10, gap: 6, borderWidth: 1, borderColor: colors.border, borderRadius: 10 }}>
+    <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{other?.name ?? entry?.title ?? ref.key}</Text>
+    <Copy colors={colors} small>{!entry || !openLead ? `Search Kontor for ${ref.key}. A single open lead chat could not be confirmed.`
+      : pendingGoal(other) ? "Open that chat and review its proposal there."
+      : other && shownStatus(other) === "needs" ? "Open that chat to see what the lead needs."
+      : other ? `${goalWord(other)} · No proposal to approve there. ${other.now}` : "Open the lead chat to check its progress."}</Copy>
+    {entry && openLead ? <Action small colors={colors} icon="ArrowUpRight" label={`Open ${ref.key}`} onPress={open} /> : null}
+    {error ? <Copy colors={colors} small>{error}</Copy> : null}
+  </View>;
+}
 
 /** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. */
 export function GoalPanel({ agentId, colors, close, sheet }: { sheet?: boolean; agentId: string; colors: Colors; close?(): void }) {
@@ -30,6 +59,7 @@ export function GoalPanel({ agentId, colors, close, sheet }: { sheet?: boolean; 
   const warning = message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message"
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
   return goal ? <GoalView key={goal.id + goal.version} goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
+    dependency={relatedChat(goal) ? <GoalLink goal={goal} colors={colors} close={close} /> : null}
     onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
     : <GoalSurface sheet={sheet} colors={colors}>
       {warning}
@@ -47,12 +77,19 @@ type FooterProps = { agentId: string; theme: { colors: Colors } };
 type FooterHost = { addChatFooterItem?(item: { id: string; Component: ComponentType<FooterProps> }): () => void };
 export const pendingGoal = (goal: Goal | null) => !!goal && (goal.status === "start" || !!goal.suggested);
 
-function PendingGoal({ agentId, theme: { colors } }: FooterProps) {
+/** Bind the review to this exact chat and revision, never to the active chat or an ID found in a message. */
+export function GoalQuestion({ agentId, colors, chat, shortcut }: { agentId: string; colors: Colors; chat?: string; shortcut?: boolean }) {
   const goal = useGoal(agentId);
-  if (!goal || !pendingGoal(goal)) return null;
-  return <GoalReviewCard key={goal.id + goal.version} goal={goal} colors={colors}>
+  if (!goal || goal.owner !== agentId || (!pendingGoal(goal) && (shortcut || shownStatus(goal) !== "needs"))) return null;
+  return <GoalReviewCard key={JSON.stringify([agentId, goal.id, goal.version])} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
     <GoalPanel sheet agentId={agentId} colors={colors} />
   </GoalReviewCard>;
+}
+
+function PendingGoal({ agentId, theme: { colors } }: FooterProps) {
+  const goal = useGoal(agentId);
+  if (goal && shownStatus(goal) === "waiting" && relatedChat(goal)) return <GoalLink goal={goal} colors={colors} />;
+  return <GoalQuestion agentId={agentId} colors={colors} />;
 }
 
 // One component per status keeps an unchanged icon mounted.
@@ -64,11 +101,12 @@ const ICONS = { waiting: iconFor("waiting"), closed: iconFor("closed"), none: ic
 
 export function goalChip(goal: Goal | null) {
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
-  const label = goal ? `${goalWord(goal)} · ${goal.name}` : "Goal";
+  const label = goal ? `${goalActionLabel(goal)} · ${goal.name}` : "Goal";
   return { label, title: goal ? `Goal: ${label}` : "Set a goal for this chat", icon: ICONS[goal ? shownStatus(goal) : "none"] };
 }
 /** One chip above the message box of every lead chat, the same on phone and desktop. */
-export function contributeGoalControl(client: PluginClientContext): () => void {
+export function contributeGoalControl(client: PluginClientContext, navigate?: OpenLead): () => void {
+  openLead = navigate;
   const chips = new Map<string, { workspaceId: string; registration: PluginButtonRegistration; shown: ReturnType<typeof goalChip> }>();
   let stopped = false, entries = new Map<string, DirectoryEntry>();
   const remove = (id: string) => { const chip = chips.get(id); chips.delete(id); chip?.registration.remove(); };
@@ -107,5 +145,5 @@ export function contributeGoalControl(client: PluginClientContext): () => void {
         <GoalPanel agentId={agentId} colors={colors} /></View>
         : <Text testID="kontor-goal-past" style={{ color: colors.foregroundMuted }}>{`Goal suggested: ${data.name}. The chip below shows the current goal.`}</Text>;
     } });
-  return () => { stopped = true; stopDirectory(); stopGoals(); stopFeed(); stopFooter?.(); stopCard?.(); for (const id of [...chips.keys()]) remove(id); };
+  return () => { if (openLead === navigate) openLead = undefined; stopped = true; stopDirectory(); stopGoals(); stopFeed(); stopFooter?.(); stopCard?.(); for (const id of [...chips.keys()]) remove(id); };
 }

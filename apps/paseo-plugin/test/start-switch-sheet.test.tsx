@@ -94,6 +94,8 @@ import { SessionLayoutControl } from "../client/session-layout-control";
 import type { OrganizationGroup } from "../client/session-organization";
 import { joinInstallations } from "../client/installations";
 import { selectSessionServer, ServerChoices, sessionServer } from "../client/session-server";
+import { setGoals } from "../client/goal-store";
+import { GoalQuestion } from "../client/goal-control";
 import { sessionEntry } from "./session-fixtures";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -859,6 +861,25 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     expect(byTestId(s.tree, "kontor-switch-archive-result")).toBeUndefined();
     expect(s.props.directory.entries[0]!.archivedAt).toBeNull();
+  });
+
+  it("shows an unvisited proposal before filtering, then keeps each Questions card with its own chat", () => {
+    const goal = { owner: "proposal", id: "a", version: 4, status: "start" as const, name: "Publish", result: "Test it", merge: false,
+      release: false as const, limit: null, now: "", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
+    const message = { ...goal, owner: "message", id: "b", status: "needs" as const, now: "Ask the other lead." };
+    const entries = [message, goal].map(g => sessionEntry(g.owner, { labels: { role: "LSA" }, workspaceId: "wks" }));
+    setGoals([message, goal]);
+    try {
+      const s = sheet({ directory: directory(entries) });
+      const cards = () => s.tree.filter(node => node.type === GoalQuestion).map(node => node.props);
+      expect(cards()).toMatchObject([{ agentId: "proposal", shortcut: true }]);
+      measure(s, 366);
+      choose(s, "kontor-switch-state-needs_input");
+      expect(cards().map(c => c.agentId).sort()).toEqual(["message", "proposal"]);
+      setGoals([message, { ...goal, status: "working" }]);
+      s.render();
+      expect(cards()).toMatchObject([{ agentId: "message" }]);
+    } finally { setGoals([]); }
   });
 
   const STATES = ["recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "favorites", "archived"];

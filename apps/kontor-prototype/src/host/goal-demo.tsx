@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native-web";
-import { GoalForm, GoalMark, GoalSurface, GoalReviewCard, GoalView, goalWord, shownStatus } from "../../../paseo-plugin/client/goal-view";
+import { GoalForm, GoalMark, GoalSurface, GoalReviewCard, GoalView, goalActionLabel, shownStatus } from "../../../paseo-plugin/client/goal-view";
 import type { Goal, GoalAction, GoalDraft } from "../../../paseo-plugin/shared/goal";
 import { GOAL_STATES, goalIn, type GoalState } from "../fixtures/goal";
 import { logHostEvent } from "./event-log";
@@ -44,7 +44,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
   const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onSave={save} />
     : <GoalSurface sheet={sheet} colors={colors}><GoalForm colors={colors} starts onSave={save} onCancel={() => setOpen(false)} /></GoalSurface>;
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
-  const label = goal ? `${goalWord(goal)} · ${goal.name}` : "Goal";
+  const label = goal ? `${goalActionLabel(goal)} · ${goal.name}` : "Goal";
   const pickState = (next: GoalState) => { setState(next); setGoal(goalIn(next)); setOpen(false); };
   const states = <ScrollView horizontal showsHorizontalScrollIndicator={false} accessibilityLabel="state" contentContainerStyle={{ gap: 6, paddingHorizontal: 8 }}>
     {GOAL_STATES.map((option) => <Pressable key={option.id} accessibilityRole="button" accessibilityState={{ selected: option.id === state }} testID={`goal-state-${option.id}`} onPress={() => pickState(option.id)}
