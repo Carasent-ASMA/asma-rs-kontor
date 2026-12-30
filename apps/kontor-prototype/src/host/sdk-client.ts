@@ -67,31 +67,36 @@ function cachedSnapshot(read: () => SettingsSnapshot): () => SettingsSnapshot {
     return cache;
   };
 }
+/** Settings without a scenario: they live in page memory and reset on reload. */
+function memoryDocument(name: "other" | "hide-chat-tabs", initial: unknown): SettingsDocument {
+  let current: SettingsSnapshot = { values: initial, revision: `${name}-1`, saving: false };
+  const listeners = new Set<() => void>();
+  return {
+    snapshot: () => current,
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    async save(values, revision) {
+      if (revision !== current.revision) return false;
+      current = { values, revision: `${name}-${Number(revision.slice(name.length + 1)) + 1}`, saving: false };
+      logHostEvent(`${name}.settings.save`, current.revision);
+      for (const listener of listeners) listener();
+      return true;
+    },
+  };
+}
 const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
   "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
   "topic-offer": { snapshot: cachedSnapshot(topicOfferSnapshot), subscribe: subscribeTopicOffer, save: saveTopicOffer },
   "limit-switch": { snapshot: cachedSnapshot(limitSwitchSnapshot), subscribe: subscribeLimitSwitch, save: saveLimitSwitch },
+  "hide-chat-tabs": memoryDocument("hide-chat-tabs", { hideChatTabs: false }),
 };
 
 /** The server whose Kontor draws a surface; Paseo gives each installation its own settings. */
 export const InstallationServer = createContext(HOST_ID);
-let otherOrganization: SettingsSnapshot = { values: DEFAULT_ORGANIZATION_SETTINGS, revision: "other-1", saving: false };
-const otherListeners = new Set<() => void>();
-const OTHER_ORGANIZATION: SettingsDocument = {
-  snapshot: () => otherOrganization,
-  subscribe(listener) { otherListeners.add(listener); return () => { otherListeners.delete(listener); }; },
-  async save(values, revision) {
-    if (revision !== otherOrganization.revision) return false;
-    otherOrganization = { values, revision: `other-${Number(revision.slice(6)) + 1}`, saving: false };
-    logHostEvent("other.settings.save", otherOrganization.revision);
-    for (const listener of otherListeners) listener();
-    return true;
-  },
-};
+const OTHER_ORGANIZATION = memoryDocument("other", DEFAULT_ORGANIZATION_SETTINGS);
 
-/** The plugin's settings documents — organization, keyboard, host-monitor, topic-offer and limit-switch — exist in the fixture host. */
+/** The plugin's settings documents — organization, keyboard, host-monitor, topic-offer, limit-switch and hide-chat-tabs — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
   const other = useContext(InstallationServer) === otherServer;
   const document = other && definition.id === "organization" ? OTHER_ORGANIZATION : DOCUMENTS[definition.id];
