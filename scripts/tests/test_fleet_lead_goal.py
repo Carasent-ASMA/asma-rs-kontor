@@ -143,6 +143,7 @@ class LeadGoal(unittest.TestCase):
         self.tap("save", draft=dict(DRAFT, result="The synthetic change also works on the phone."))
         self.assertEqual((self.goal()["status"], self.goal()["runs"]), ("working", 3))
         self.assertIn("changed after", self.finish(qa, aud)["action"])
+        self.finish()
         self.tap("done")
         self.tap("save", draft=dict(DRAFT, name="Another name", result=self.goal()["result"]))
         self.assertIn("changed after", self.finish(qa, aud)["action"])
@@ -290,13 +291,132 @@ class LeadGoal(unittest.TestCase):
         self.assertFalse(self.h.world.agents)
         self.tap("save", draft=dict(DRAFT, limit=dict(runs=1)))
         self.case.start()
-        self.assertEqual(self.remind()["goal"]["status"], "needs")
+        self.assertEqual(self.remind(quiet=120)["goal"]["status"], "needs")
         self.suite.settle(self.case.root, 0)
         with self.assertRaisesRegex(ValueError, "limit of 1 agent run is used"):
             self.suite.verify("QA", "pass")
         self.tap("save", draft=dict(DRAFT, limit=dict(runs=2)))
         self.assertEqual(self.goal()["status"], "working")
         self.suite.verify("QA", "pass")
+
+    def test_limit_explains_a_single_change_and_can_clear_only_on_live_capacity(self):
+        dispatch._read_state(self.h.project, "unplaced")
+        self.begin(limit=dict(runs=1))
+        attempt = dict(assignment_id="e" * 64, goal_run=self.goal()["id"])
+        def record(phase):
+            with guidance._history(self.h.project) as db:
+                db.execute("INSERT OR REPLACE INTO dispatch VALUES ('unplaced',1,?)",
+                           (json.dumps(dict(phase=phase, attempts=[attempt])),))
+
+        record("placing")
+        self.assertIn("propose --runs", lead_goal.status(self.watch)["next"])
+        self.assertIn("--why", self.remind(quiet=120)["notice"])
+        self.assertIsNone(self.remind(quiet=120)["notice"])
+        self.assertTrue(self.change(limit=dict(runs=2), why="Independent QA needs one run.")["card"])
+        self.assertNotIn("propose --runs", lead_goal.status(self.watch)["next"])
+        self.assertFalse(self.change(limit=dict(runs=2), why="Independent QA needs one run.")["card"])
+        self.tap("keep")
+        self.assertEqual(self.goal()["limit"], dict(runs=1))
+        self.assertIsNone(self.remind()["notice"])
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("resume")
+        # Losing the reservation proves nothing. A retained, unsent attempt releases its run.
+        with guidance._history(self.h.project) as db:
+            db.execute("DELETE FROM dispatch WHERE goal='unplaced'")
+        with self.assertRaisesRegex(ValueError, "ledger_unavailable"):
+            self.remind()
+        self.assertEqual(self.goal()["button"], "limit")
+        record("capacity")
+        self.assertNotIn("used", lead_goal.status(self.watch)["next"])
+        self.assertEqual(self.remind()["goal"]["status"], "working")
+        self.assertEqual(self.goal()["limit"], dict(runs=1))
+        lead_goal.submit("say", dict(kind="needs", text="Which target?"))
+        self.assertIsNone(self.remind()["notice"])
+        self.assertEqual(self.goal()["now"], "Which target?")
+
+    def test_a_tighter_goal_still_allows_fresh_qa_inside_the_original_window(self):
+        self.built()
+        until = delivery.stamp(delivery._utc(self.case.hard) - 120)
+        self.tap("save", draft=dict(DRAFT, limit=dict(until=until)))
+        with patch.object(delivery, "now", return_value=delivery._utc(until)):
+            with self.assertRaisesRegex(ValueError, "goal_limit.*propose --until"):
+                self.suite.propose("QA")
+        proposal = self.suite.propose("QA")
+        self.assertEqual(proposal["placement"]["expires_at"], until)
+        self.checked("QA")
+        self.change(limit=None, why="Remove the goal date.")
+        self.tap("accept")
+        job, place = self.suite.files(proposal)
+        self.assertEqual(delivery.preflight(self.h.root, proposal["binding"], job, place)["reason"], "existing_order")
+        self.assertEqual(self.suite.propose("AUD")["placement"]["expires_at"], self.case.hard)
+
+    def test_no_history_is_not_free_capacity(self):
+        self.begin(limit=dict(runs=1))
+        self.plan()
+        self.case.start()
+        self.remind(quiet=120)
+        with patch.object(lead_goal, "_tables", return_value=set()):
+            with self.assertRaisesRegex(ValueError, "ledger_unavailable"):
+                self.tap("save", draft=dict(DRAFT, release=True, limit=dict(runs=1)))
+            with self.assertRaisesRegex(ValueError, "ledger_unavailable"):
+                self.remind()
+        self.assertEqual((self.goal()["status"], self.goal()["runs"]), ("needs", 1))
+        self.assertFalse(self.goal()["release"])
+
+    def test_an_expired_suggestion_cannot_start_or_expand_the_goal(self):
+        end = delivery.now() + 60
+        limit = dict(until=delivery.stamp(end))
+        self.propose(limit=limit)
+        with patch.object(delivery, "now", return_value=end), self.assertRaisesRegex(ValueError, "goal_limit"):
+            self.tap("start")
+        self.assertEqual(self.goal()["status"], "start")
+        self.propose()
+        self.tap("start")
+        self.change(release=True, limit=limit, why="Release needs a window.")
+        with patch.object(delivery, "now", return_value=end), self.assertRaisesRegex(ValueError, "future"):
+            self.tap("accept")
+        self.assertFalse(self.goal()["release"])
+
+    def test_owner_approval_of_release_never_answers_another_question_or_resumes_a_delivery(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        self.finish()
+        version = self.goal()["version"]
+        lead_goal.submit("say", dict(kind="needs", text="Which target?"))
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("done", version=version)
+        self.outside(lifecycle.set_status, key, "paused")
+        self.change(release=True, why="The agreed result requires installation on this Mac.")
+        self.assertFalse(self.goal()["release"])
+        self.tap("accept")
+        self.assertTrue(self.goal()["release"])
+        self.assertFalse(self.goal()["merge"])
+        self.assertEqual(self.goal()["now"], "Which target?")
+        self.assertEqual(self.saved(key)["status"], "paused")
+
+    def test_revocation_survives_a_new_goal_for_the_same_epic(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        self.outside(lifecycle.set_status, key, "revoked")
+        self.tap("stop")
+        self.begin(name="Another goal")
+        self.assertEqual(self.plan()["reason"], "revoked")
+        self.assertEqual(self.saved(key)["status"], "revoked")
+
+    def test_delayed_taps_never_finish_paused_work_or_resume_another_goal(self):
+        self.begin()
+        self.finish()
+        shown = self.goal()["version"]
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("done", version=shown)
+        paused = self.goal()["version"]
+        self.tap("stop")
+        self.begin(name="Next goal")
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("resume", version=paused)
+        self.assertEqual(self.goal()["status"], "paused")
 
     def test_a_goal_also_holds_direct_orders_without_a_record(self):
         self.begin()
@@ -339,6 +459,7 @@ class LeadGoal(unittest.TestCase):
         self.begin()
         key = self.plan()["delivery_id"]
         first = self.goal()["id"]
+        self.finish()
         self.tap("done")
         self.begin(name="Second goal")
         self.assertNotEqual(self.goal()["id"], first)
@@ -439,6 +560,8 @@ class LeadGoal(unittest.TestCase):
             with self.subTest(end=end):
                 if end != "decline":
                     self.tap("start")
+                if end == "done":
+                    self.finish()
                 self.tap(end)
                 shown = self.goal()["version"]
                 self.propose(name="Next after " + end)
@@ -456,6 +579,7 @@ class LeadGoal(unittest.TestCase):
         for more in (dict(excluded_vendors=["green"]), dict(initial_qa={"SYN-2": {k: check[k] for k in ("cwd", "workspace_id")}})):
             self.assertEqual(self.plan(dict(self.order, **more))["status"], "active")
             self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.finish()
         self.tap("done")
         self.begin(name="Second goal")
         self.plan()
@@ -473,6 +597,7 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual([self.saved(key)["status"] for key in (audit, plan["delivery_id"])], ["paused", "active"])
         self.tap("stop")
         self.tap("start")
+        self.finish()
         self.tap("done")
         self.tap("save", draft=dict(DRAFT, result="More of the same work."))
         self.assertEqual(self.goal()["status"], "working")
@@ -509,7 +634,7 @@ class LeadGoal(unittest.TestCase):
         self.assertIn("limit of 1 agent run is used", seen[0])
         self.assertEqual(self.remind()["goal"]["runs"], 1)
         with guidance._history(self.h.project) as db:
-            other = dict(self.goal(), id="another goal")
+            other = dict(self.goal(), id="another goal", runs=0)
             self.assertEqual(lead_goal._count(db, other), 0)
 
     def test_only_a_finished_goal_gives_its_epic_away(self):
@@ -561,6 +686,7 @@ class LeadGoal(unittest.TestCase):
             self.tap("start", version=shown)
         self.tap("start")
         self.assertEqual(self.propose(epic="SYN-1")["reason"], "epic_fixed")
+        self.finish()
         self.tap("done")
         self.begin()
         self.assertIn("goal plan", self.propose(epic="SYN-1")["action"])
@@ -583,7 +709,7 @@ class LeadGoal(unittest.TestCase):
         lead_goal.submit("say", dict(kind="working", text="On it."))
         self.tap("save", draft=dict(DRAFT, limit=dict(runs=1)))
         self.case.start()
-        self.assertEqual(self.remind()["goal"]["button"], "limit")
+        self.assertEqual(self.remind(quiet=120)["goal"]["button"], "limit")
         self.tap("save", draft=dict(DRAFT, limit=dict(runs=5)))
         self.assertEqual((self.goal()["status"], self.goal()["now"]), ("working", "The lead continues with the changed goal."))
 
@@ -651,10 +777,167 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
         self.assertIn("changed after the QA check of SYN-2", self.finish(qa)["action"])
 
+    def test_a_new_wanted_result_allows_a_new_check_of_the_same_revision(self):
+        self.built()
+        first = self.suite.propose("QA")
+        qa = self.checked("QA")
+        self.assertEqual(self.suite.propose("QA"), first)  # Nothing changed, so nobody may ask again.
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        self.assertIn("Order a new one", self.finish(qa)["action"])
+        second = self.suite.propose("QA")
+        self.assertNotEqual(second["assignment"]["goal_id"], first["assignment"]["goal_id"])
+        self.assertIn("That verdict does not count", second["assignment"]["brief"])
+        job, place = self.suite.files(first)
+        self.assertEqual(delivery.preflight(self.h.root, first["binding"], job, place)["reason"], "existing_order")
+        new = self.checked("QA")
+        self.assertEqual(self.suite.propose("QA"), second)
+        self.tap("stop")
+        self.tap("start")
+        self.assertEqual(self.suite.propose("QA"), second)  # The chain of orders stays the same.
+        self.assertIn("Add --check", self.finish(qa)["action"])
+        self.assertEqual(self.finish(new)["status"], "done")
+
+    def test_the_next_goal_may_check_finished_work_again(self):
+        self.built()
+        order = self.suite.propose("QA")
+        self.assertEqual(self.finish(self.checked("QA"))["status"], "done")
+        self.begin(name="Second goal", result="It also works on the phone.")
+        with self.assertRaisesRegex(ValueError, "completed"):  # The epic belongs to the new goal only after its plan.
+            self.suite.propose("QA")
+        self.plan()
+        self.assertNotEqual(self.suite.propose("QA"), order)
+        self.assertEqual(self.finish(self.checked("QA"))["status"], "done")
+
+    def test_the_next_reviewer_sees_an_earlier_rejection(self):
+        self.built()
+        self.checked("QA", "reject")
+        rejected = self.suite.propose("QA")
+        self.change(result="It only works on the Mac.")
+        self.assertEqual(self.suite.propose("QA"), rejected)  # A suggestion of the lead changes nothing.
+        self.tap("accept")
+        again = self.suite.propose("QA")
+        self.assertIn("Read its findings and check each open one again", again["assignment"]["brief"])
+        self.assertIn("is not a PASS", self.finish(self.checked("QA", "reject"))["action"])
+        self.assertEqual(self.suite.propose("QA"), again)
+
+    def test_a_planned_audit_must_answer_before_the_goal_is_done(self):
+        self.begin(epic="SYN-1")
+        first = self.audit()["delivery_id"]
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        self.assertIn("The audit of SYN-7 that you planned has no confirmed result", self.finish(qa)["action"])
+        self.assertEqual(self.saved(first)["status"], "active")
+        newest = self.audit(expires=delivery.stamp(delivery._utc(self.case.hard) - 60))["delivery_id"]
+
+        def answered(key, name, verdict):
+            receipt = self.h.root / (name + ".json")
+            receipt.write_text(json.dumps(dict(assignment_id=name * 64, outcome="verified", executor="auditor",
+                                               verifier="somebody else", evidence=dict(verdict=verdict))))
+            with guidance._history(self.h.project) as db:
+                db.execute("INSERT INTO dispatch VALUES (?,?,?)", (name, "slot-" + name, json.dumps(dict(
+                    phase="accepted", delivery=dict(id=key), attempts=[dict(assignment_id=name * 64, agent_id="auditor")]))))
+                db.execute("INSERT INTO results(assignment_id,outcome,evidence_hash) VALUES (?,'verified',?)",
+                           (name * 64, fixture.leases.fixture.sha_file(receipt)))
+            return receipt
+
+        old = answered(first, "a", "pass")
+        self.assertIn("SYN-7", self.finish(qa, old)["action"])  # A newer audit of the ticket replaced it.
+        bad = answered(newest, "b", "reject")
+        self.assertIn("Add --check", self.finish(qa)["action"])
+        self.assertIn("The audit of SYN-7 is not a PASS", self.finish(qa, bad)["action"])
+        good = answered(newest, "c", "pass")
+        self.assertEqual(self.finish(qa, good)["status"], "done")
+
+    def test_an_audit_that_confirmed_another_check_has_answered(self):
+        self.begin(epic="SYN-1")
+        self.audit()
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        with guidance._history(self.h.project) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS verification_delegations (
+                assignment_id TEXT PRIMARY KEY, audit_goal TEXT NOT NULL UNIQUE, accepted_receipt TEXT)""")
+            db.execute("INSERT INTO verification_delegations VALUES ('x','old-audit',NULL)")
+        self.assertIn("SYN-7", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE verification_delegations SET accepted_receipt='receipt'")
+        self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_one_ticket_is_never_in_two_plans(self):
+        other = "00000000-0000-4000-8000-000000000000"
+        self.begin()
+        self.plan()
+        task = self.second_task("SYN-3")
+        with patch.dict(os.environ, PASEO_AGENT_ID=other), patch.object(supervision, "parent_identity", return_value="2" * 64), \
+                patch.object(lead_goal, "time", Mock(wraps=time, sleep=lambda _: self.outside(lead_goal.run, other, self.watch))):
+            self.propose()
+            self.outside(lead_goal.act, other, "start", self.watch, version=1)
+            self.assertEqual(self.plan(dict(self.order, epic="SYN-10", tasks=task))["status"], "active")
+        records = {key: self.saved(key) for key in self.records()}
+        grown = dict(self.order, tasks={**self.order["tasks"], **task})
+        self.assertEqual(self.plan(grown)["reason"], "overlapping_goals")
+        self.assertEqual({key: self.saved(key) for key in self.records()}, records)
+        self.assertEqual(self.plan(dict(self.order, tasks=self.second_task("SYN-4")))["status"], "active")
+
+    def test_a_plan_never_grows_over_a_registered_audit(self):
+        self.begin(epic="SYN-1")
+        self.assertEqual(self.audit("SYN-3")["status"], "active")
+        self.plan()
+        self.assertEqual(self.plan(dict(self.order, tasks=self.second_task("SYN-3")))["reason"], "existing_order")
+
+    def test_a_revoked_record_stops_a_start_before_anything_changes(self):
+        self.begin(epic="SYN-1")
+        audit, plan = self.audit()["delivery_id"], self.plan()["delivery_id"]
+        self.tap("pause")
+        for revoked, kept in ((audit, plan), (plan, audit)):
+            record = self.saved(revoked)
+            self.outside(lifecycle.set_status, revoked, "revoked", expected="paused")
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                self.tap("resume")
+            self.assertEqual((self.goal()["status"], self.saved(kept)["status"]), ("paused", "paused"))
+            (delivery._folder() / (revoked + ".json")).write_text(json.dumps(record))
+
+    def test_the_last_run_works_undisturbed_and_the_limit_is_told_once(self):
+        self.begin(limit=dict(runs=1))
+        self.plan()
+        self.case.start()
+        self.assertEqual((self.remind()["notice"], self.goal()["status"]), (None, "working"))
+        self.assertIn("propose --runs", self.remind(quiet=120)["notice"])
+        self.assertEqual((self.goal()["status"], self.goal()["button"]), ("needs", "limit"))
+        for _ in range(3):
+            lead_goal.submit("say", dict(kind="working", text="The last run is still at work."))
+            self.assertIsNone(self.remind(quiet=120)["notice"])
+            self.assertEqual(self.goal()["button"], "limit")
+        self.assertEqual(sum("1 of 1" in row["text"] or "agent run" in row["text"] for row in self.goal()["history"]), 1)
+
+    def test_a_new_epic_is_shown_on_a_new_card(self):
+        self.propose(epic="SYN-1")
+        self.assertTrue(self.change()["card"] is False)
+        self.assertTrue(lead_goal.submit("propose", dict(draft={}, epic="SYN-2", why=None))["card"])
+
+    def test_the_result_of_a_goal_that_never_started_can_change(self):
+        self.propose()
+        self.assertEqual(self.change(result="Something quite different.")["status"], "waiting")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        self.tap("start")
+        self.assertEqual((self.goal()["result"], self.goal()["status"]), ("It also works on the phone.", "working"))
+
+    def test_a_builder_of_every_kind_must_be_in_the_plan(self):
+        self.built()
+        qa = self.checked("QA")
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO dispatch VALUES ('apart','slot-apart',?)", (json.dumps(dict(phase="accepted", attempts=[dict(
+                work_key=["DEV", "SYN-9"], goal_run=self.goal()["id"], parent_input={}, assignment_id="d" * 64)])),))
+        self.assertIn("SYN-9 outside the plan", self.finish(qa)["action"])
+
     def test_a_builder_of_an_earlier_goal_needs_a_new_check_too(self):
         self.begin()
         self.plan()
         self.case.start()
+        self.finish()
         self.tap("done")
         self.begin(name="Second goal")
         self.plan()
@@ -697,11 +980,29 @@ class LeadGoal(unittest.TestCase):
             self.tap("save", draft=dict(DRAFT, release=False))
             self.change(release=given)
             self.assertEqual(self.goal()["suggested"]["draft"]["release"], shown)
+        for given, shown in (("Igor's Mac", "Igor's Mac"), ("Igor\u2019s Mac.", "Igor\u2019s Mac"), ("milj\u00f8, A\u030alesund", "milj\u00f8, \u00c5lesund")):
+            self.change(release=given)
+            self.assertEqual(self.goal()["suggested"]["draft"]["release"], shown)
+        for wrong in ("-", "/", "_", "'dev'", "."):
+            self.assertEqual(self.change(release=wrong)["reason"], "goal_invalid")
         self.change(result="It works\u202e and is \u200bchecked." + hidden)
         self.assertEqual(self.goal()["suggested"]["draft"]["result"], "It works and is checked.")
 
+    def test_hidden_text_of_an_earlier_version_is_never_approved(self):
+        self.built()
+        qa = self.checked("QA")
+        path = lead_goal.folder() / (self.lead + ".json")
+        goal = json.loads(path.read_text())
+        goal["result"] += "\ufe0f"
+        goal["suggested"] = dict(draft={**{key: goal[key] for key in DRAFT}, "release": "dev\u200b", "name": "Synthetic\u0007 change"}, why="")
+        path.write_text(json.dumps(goal))
+        self.tap("accept")
+        self.assertEqual([self.goal()[key] for key in ("name", "result", "release")], [DRAFT["name"], DRAFT["result"], "dev"])
+        self.assertEqual(self.finish(qa)["status"], "done")  # The wanted result is still the same.
+
     def test_a_new_goal_starts_without_the_old_rights(self):
         self.begin(merge=True, release=True, limit=dict(runs=9))
+        self.finish()
         self.tap("done")
         self.change(name="Second goal", result="The next step works.")
         self.assertEqual([self.goal()[key] for key in ("status", "merge", "release", "limit")], ["start", False, False, None])

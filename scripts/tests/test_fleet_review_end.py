@@ -167,6 +167,38 @@ class ReviewEnd(unittest.TestCase):
                 self.read(alter=change)
         self.assertFalse((self.cli / "requests").exists())
 
+    def test_finished_tools_can_end_and_everything_else_is_held(self):
+        def tool(name, kind, status="completed", **error):
+            return dict(type="tool_call", name=name, callId="toolu_other", status=status, detail=dict(type=kind, filePath="a.md"),
+                        error=error and dict(dict(type="tool_result", tool_use_id="toolu_other", is_error=True, content="Not found."), **error))
+
+        def end(row, closed):
+            def alter(doc):
+                for agent in (doc["agent"], doc["page"]["agent"]) if closed else ():
+                    agent.update(status="closed", attentionReason="finished")
+
+            row = dict(row, error=row["error"] or None)
+            native.NativeReply.write(self, row, success(), native.answer("Report\nREJECT"), alter=alter)
+            rows = [dispatch._parent_input(r, PARENT) if reply.peer(r) else r for r in self.a["rows"]]
+            return reply.review_end(self.state, self.attempt, self.place, self.title, self.labels, rows, closed=closed)
+
+        for closed in (False, True):
+            for name, kind in dict(Read="read", Write="write", Edit="edit", Grep="search", Glob="search", WebFetch="fetch",
+                                   WebSearch="search", ToolSearch="unknown").items():
+                with self.subTest(name=name, closed=closed):
+                    self.assertTrue(end(tool(name, kind), closed)["adverse"])
+                    self.assertTrue(end(tool(name, kind, "failed", content="File does not exist."), closed)["adverse"])
+            for wrong in (tool("Agent", "sub_agent"), tool("Task", "unknown"), tool("task_notification", "plain_text"),
+                          tool("mcp__other__write", "unknown"), tool("Read", "shell"), tool("Read", "unknown"), tool("Other", "read"),
+                          tool("Read", "read", "running"), tool("Read", "read", "canceled"),
+                          tool("Read", "read", "failed", tool_use_id="another"), tool("Read", "read", "failed", is_error=False),
+                          tool("Bash", "shell", "failed", content="Exit code 137\nkilled")):
+                with self.subTest(wrong=wrong, closed=closed), self.assertRaises((ValueError, KeyError, TypeError)):
+                    end(wrong, closed)
+        with patch.object(continuation, "snapshot", return_value=("changed", "work")), self.assertRaises(ValueError):
+            end(tool("Write", "write"), True)
+        self.assertFalse((self.cli / "requests").exists())
+
     def test_registered_watcher_retains_no_verdict(self):
         expected = self.read()
         self.a["info"].update(

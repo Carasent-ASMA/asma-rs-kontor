@@ -24,6 +24,7 @@ import sqlite3
 import stat
 import tempfile
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -47,10 +48,10 @@ RESTORE = ("Kontor may have just restarted. Repeat the same command in two minut
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Characters that a screen does not show. The operator must see everything that a tap approves.
-_HIDDEN = re.compile(r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164"
+_HIDDEN = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164"
                      r"\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
 # One place has at most three plain words, so it cannot read like a sentence of Kontor. The app has the same rule in shared/goal.ts.
-_WORD = r"[0-9A-Za-z\u00c0-\u024f_/-]+(\.[0-9A-Za-z\u00c0-\u024f_/-]+)*"
+_WORD = r"[0-9A-Za-z\u00c0-\u024f][0-9A-Za-z\u00c0-\u024f_/'\u2019-]*(\.[0-9A-Za-z\u00c0-\u024f_/-]+)*"
 _PLACE = re.compile(_WORD + ("( " + _WORD + ")?") * 2)
 _PLACES = {place.lower(): place for place in ("dev", "stage", "production", THIS_MAC)}
 _RETRY = {"ledger_busy", "ledger_unavailable", "publisher_busy"}
@@ -133,14 +134,18 @@ def _custody(owner):
         os.close(fd)
 
 
+def _plain(text):
+    return " ".join(_HIDDEN.sub("", unicodedata.normalize("NFC", text)).split())
+
+
 def _line(value, most, least=1):
-    text = " ".join(_HIDDEN.sub("", guidance._text(value)).split())
+    text = _plain(guidance._text(value))
     d._require(least <= len(text) <= most, "goal_invalid")
     return text
 
 
 def _places(value):
-    places = [part.strip() for part in _line(value, 120).split(",")]
+    places = [part.strip().rstrip(". ") for part in _line(value, 120).split(",")]
     if not all(_PLACE.fullmatch(place) and place.lower() not in ("none", "no", "yes", "true", "false") for place in places):
         raise _hold("goal_invalid", "Name each place with one to three plain words and a comma between places, for example "
                                     "dev, stage. Use --no-release when the team may not release.")
@@ -173,6 +178,8 @@ def read(owner, root=None):
         for draft in filter(None, (goal, goal["suggested"] and goal["suggested"]["draft"])):
             if draft["release"] is True:
                 draft["release"] = THIS_MAC
+            # Texts from an earlier version, so a tap never approves more than the card shows.
+            draft.update({key: _plain(draft[key]) or draft[key] for key in ("name", "result", "release") if draft[key]})
     return goal
 
 
@@ -245,11 +252,19 @@ _RAN = """json_extract(a.value,'$.goal_run')=? AND (json_type(a.value,'$.parent_
 
 def _count(db, goal, *, apart=None):
     """Agent runs under this goal, in every epic and also without one. `apart` is the order that asks."""
-    if not goal["mark"] or "dispatch" not in _tables(db):
+    if not goal["mark"]:
         return 0
-    return db.execute(f"""SELECT count(*) FROM dispatch, json_each(body,'$.attempts') a WHERE dispatch.rowid>?
-        AND {_RAN} AND json_extract(a.value,'$.assignment_id') IS NOT ?""",
-                      (goal["mark"]["order"], goal["id"], apart)).fetchone()[0]
+    # A retry can be appended to an older order. Keep even unsent attempts in the
+    # history check so that a recreated empty table never restores spent capacity.
+    retained = runs = 0
+    if "dispatch" in _tables(db):
+        retained, runs = db.execute(f"""
+            SELECT count(*), count(*) FILTER (WHERE {_RAN} AND json_extract(a.value,'$.assignment_id') IS NOT ?)
+            FROM dispatch, json_each(body,'$.attempts') a WHERE json_extract(a.value,'$.goal_run')=?""",
+                                    (goal["id"], apart, goal["id"])).fetchone()
+    if retained < goal["runs"]:
+        raise _hold("ledger_unavailable", "Restore the order history before checking this limit.")
+    return runs
 
 
 def _mark(supervisor):
@@ -274,6 +289,50 @@ def _used(goal, count):
     return None
 
 
+def _limit_advice(goal):
+    if goal["suggested"]:
+        return "Start no new orders. A change is waiting on the card. Do not ask again."
+    flag = "--runs with the total runs needed, including those spent" if "runs" in goal["limit"] else (
+        "--until with the earliest realistic finish in UTC")
+    return ("Start no new orders. Check work already running and finish if the evidence is complete. "
+            f"If more work is essential, use {COMMAND}propose {flag} and --why explaining the blocked step. "
+            "Keep the existing limit until the operator approves. Do not repeat a declined request.")
+
+
+def _limit_message(used):
+    return used + " New orders are on hold. Edit the goal limit to allow more work."
+
+
+def _behind(record):
+    """The open goal that a delivery record belongs to, if there is one."""
+    owner = record["terms"]["owner"]
+    try:
+        goal = read(owner) if _LEAD.fullmatch(owner) else None
+    except FileNotFoundError:
+        return None
+    return goal if goal and goal["status"] in OPEN and _belongs(record, goal) else None
+
+
+def review_expiry(record, ceiling):
+    """A fresh review can fit a shorter goal. Its writer's original ceiling never moves."""
+    goal = _behind(record)
+    end = min(ceiling, ((goal or {}).get("limit") or {}).get("until", ceiling))
+    if end < ceiling and d._utc(end) <= d.now():
+        raise _hold("goal_limit", f"The goal date {end} has passed. " + _limit_advice(goal), human=True)
+    return end
+
+
+def _counts(mark, order, result):
+    """A check counts for the wanted result under which it was ordered and answered."""
+    return order > mark.get("asked", mark["order"]) and result > mark["result"]
+
+
+def outdated(record, order, result):
+    """The operator wants something else now, so the same revision may be checked once more."""
+    goal = _behind(record)
+    return bool(goal) and not _counts(goal["mark"], order, result)
+
+
 def gate(db, state, request):
     """The dispatcher asks before it reserves a new order. A goal can hold it, never grant it."""
     owner = (request or {}).get("parent")
@@ -294,11 +353,12 @@ def gate(db, state, request):
     attempt = state["attempts"][-1]
     used = _used(goal, _count(db, goal, apart=attempt.get("assignment_id")))
     if used:
-        raise _hold("goal_limit", used + " The operator can change it with the pen on the goal.", human=True)
+        raise _hold("goal_limit", used + " " + _limit_advice(goal), human=True)
     until = (goal["limit"] or {}).get("until")
     ends = attempt.get("placement_expiry")
     if until and ends and d._utc(ends) > d._utc(until):
-        raise _hold("goal_limit", f"Set expires_at to {until} or earlier, the end date of the goal.")
+        raise _hold("goal_limit", f"For a new order set expires_at to {until} or earlier. Preserve earlier order limits. "
+                    f"If the work cannot fit, use {COMMAND}propose --until with the required UTC time and --why.")
     # Saved with the reservation, so two orders at the same time cannot share the last run.
     attempt["goal_run"] = goal["id"]
 
@@ -321,7 +381,10 @@ def _records(goal):
 
 
 def _set_records(goal, status):
-    for identity, raw in _records(goal).items():
+    records = _records(goal)
+    for raw in records.values():  # Look at all of them before the first one changes.
+        d._require(status != "active" or raw["status"] not in ("revoked", "cancelled"), raw["status"])
+    for identity, raw in records.items():
         now, deadline = raw["status"], raw["terms"]["deadline"]
         if status == "active" and deadline and d._utc(deadline) <= d.now():
             continue  # A one-time audit that ran out stays closed. It never holds up the goal.
@@ -368,7 +431,8 @@ def _propose(root, owner, body, supervisor):
         _save(root, goal)
         return dict(status="waiting", card=True, action="The operator answers on the goal in this chat. "
                     "Continue planning. Kontor writes here after the tap.")
-    if epic and epic != goal["epic"]:
+    moved = bool(epic) and epic != goal["epic"]
+    if moved:
         if goal["status"] != "start" or _records(goal):
             raise _hold("epic_fixed", f"This goal works in {goal['epic']}." if goal["epic"]
                         else f"Name the epic of a started goal with `{COMMAND}plan`.")
@@ -381,7 +445,7 @@ def _propose(root, owner, body, supervisor):
                 _result_changed(goal, supervisor)
             goal.update(draft, version=goal["version"] + 1, now=why or goal["now"])
             _save(root, goal)
-        return dict(status="waiting", card=not same, action="The operator answers on the goal in this chat.")
+        return dict(status="waiting", card=moved or not same, action="The operator answers on the goal in this chat.")
     if same:
         if goal["suggested"]:
             goal.update(suggested=None, version=goal["version"] + 1)
@@ -423,7 +487,7 @@ def _finish(root, owner, body, supervisor):
     if goal["status"] == "paused":
         raise _hold("goal_paused", "Wait until the operator taps Resume.", human=True)
     if not body["check"]:
-        goal.update(status="needs", button="done", now=f"The lead says the goal is reached: {text} "
+        goal.update(status="needs", button="done", version=goal["version"] + 1, now=f"The lead says the goal is reached: {text} "
                     "Kontor has no independent check for it. Is it done?")
         _save(root, goal, goal["now"])
         return dict(status="needs", action="The operator confirms on the goal.")
@@ -482,11 +546,29 @@ def _prove(db, goal, identity, receipts):
             facts = lifecycle._receipt(path, attempt["assignment_id"], settled[1], attempt["agent_id"])
             need(facts.get("verdict") == "pass", f"The newest {role} check of {task} is not a PASS.")
             lifecycle.verify_reply(state, attempt, facts)
-            new = order > mark.get("asked", mark["order"]) and settled[0] > mark["result"]
+            new = _counts(mark, order, settled[0])
             fresh = fresh or new
             # Work that was checked before this goal keeps those checks.
-            need(new or order <= mark["order"], f"The wanted result changed after the {role} check of {task} was ordered.")
+            need(new or order <= mark["order"], f"The wanted result changed after the {role} check of {task} was ordered. "
+                 "Order a new one of the same revision with the review command.")
     need(fresh, "No check is newer than the wanted result.")
+    audits = {}
+    for key in goal["audits"]:  # The newest audit of a ticket replaces its earlier ones.
+        raw = _records(goal).get(key)
+        need(raw, "The approval of an ordered audit is missing.")
+        audits[raw["terms"]["task"]] = key, raw["terms"]["root_goal"]
+    for task, (key, order) in audits.items():
+        if "verification_delegations" in _tables(db) and db.execute(
+                "SELECT 1 FROM verification_delegations WHERE audit_goal=? AND accepted_receipt IS NOT NULL", (order,)).fetchone():
+            continue  # This audit answered by confirming the result of another check.
+        found = db.execute("""SELECT assignment_id, json_extract(body,'$.attempts[#-1].agent_id'), r.evidence_hash
+            FROM dispatch JOIN results r ON r.assignment_id=json_extract(body,'$.attempts[#-1].assignment_id')
+            LEFT JOIN reassessments a USING(assignment_id) WHERE json_extract(body,'$.delivery.id')=?
+              AND r.outcome='verified' AND a.assignment_id IS NULL ORDER BY dispatch.rowid DESC""", (key,)).fetchone()
+        need(found, f"The audit of {task} that you planned has no confirmed result.")
+        need(found[0] in given, f"Add --check with the receipt of the audit assignment {found[0]} for {task}.")
+        facts = lifecycle._receipt(given[found[0]], found[0], found[2], found[1])
+        need(facts.get("verdict") == "pass", f"The audit of {task} is not a PASS.")
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()
@@ -656,30 +738,43 @@ def act(owner, action, supervisor, *, version=None, draft=None):
                 _save(root, goal, "You set and started this goal.")
                 return _told(root, goal, "The operator set and started the goal of this chat: " + _describe(goal))
         d._require(goal, "goal_missing")
-        if action not in ("pause", "resume", "stop") and version != goal["version"]:
+        if action not in ("pause", "stop") and version != goal["version"]:
             raise _hold("goal_moved", "The goal changed meanwhile. Look at it again.", human=True)
         status = goal["status"]
         allowed = dict(save=("start", "stopped", "done", *OPEN), start=("start", "stopped"), decline=("start",),
                        accept=OPEN, keep=OPEN, pause=("working", "needs", "checking"), resume=("paused", "needs"),
                        stop=OPEN, done=OPEN)
         d._require(status in allowed.get(action, ()) and (action not in ("accept", "keep") or goal["suggested"]), "goal_moved")
+        if action == "done":
+            d._require(status == "needs" and goal["button"] == "done", "goal_moved")
+        if action == "resume":
+            d._require(status == "paused" or goal["button"] == "resume", "goal_moved")
+        if action in ("start", "resume", "save", "accept") and goal["mark"]:
+            with d._reader(_project(supervisor), False) as db:
+                goal["runs"] = _count(db, goal)
+        if action in ("start", "resume") and (used := _used(goal, goal["runs"])):
+            raise _hold("goal_limit", used + " Edit the limit on the goal before continuing.", human=True)
         if action in ("save", "accept"):
             asks = status == "needs" and goal["button"] is None  # The lead still waits for an answer in the chat.
-            chosen = draft if action == "save" else goal["suggested"]["draft"]
+            chosen = draft if action == "save" else _draft(goal["suggested"]["draft"])
             if goal["mark"] and chosen["result"] != goal["result"]:
                 _result_changed(goal, supervisor)
             goal.update(chosen, suggested=None, version=goal["version"] + 1)
             if status in ("start", "stopped"):
                 goal["status"] = "start"
                 return dict(status="saved", goal=_save(root, goal), notice=None)
-            if status != "paused":
+            if status == "done":
                 _set_records(goal, "active")
-                if not asks:
+            if status != "paused":
+                if not asks and (used := _used(goal, goal["runs"])):
+                    goal.update(status="needs", button="limit", now=_limit_message(used))
+                elif not asks:
                     goal.update(status="working", button=None, now="The lead continues with the changed goal.")
                 goal["reminded"] = 0
             _save(root, goal, "You changed the goal." if action == "save" else "You accepted the lead's change.")
             return _told(root, goal, "The operator changed the goal: " + _describe(goal)
-                         + (" It stays paused." if status == "paused" else " Finished work stays. Continue with the new goal."))
+                         + (" It stays paused." if status == "paused" else " " + goal["now"] if goal["status"] == "needs"
+                            else " Finished work stays. Continue with the new goal."))
         if action == "keep":
             goal.update(suggested=None, version=goal["version"] + 1)
             _save(root, goal, "You kept the current goal.")
@@ -695,8 +790,9 @@ def act(owner, action, supervisor, *, version=None, draft=None):
                          + f" This one approval covers all of its work. Name team work with `{COMMAND}plan`. "
                          f"Report with `{COMMAND}say`. Finish with `{COMMAND}finish`.")
         if action == "resume":
-            _set_records(goal, "active")
-            goal.update(status="working", reminded=0, button=None, now="The lead continues.")
+            if status == "paused":
+                _set_records(goal, "active")
+            goal.update(status="working", reminded=0, version=goal["version"] + 1, button=None, now="The lead continues.")
             _save(root, goal, "You resumed the goal.")
             return _told(root, goal, "The operator resumed the goal: " + _describe(goal) + " Continue with the next step.")
         if action == "decline":
@@ -705,7 +801,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
             return _told(root, goal, "The operator did not start the suggested goal. Do not begin its work.")
         if action == "pause":
             _set_records(goal, "paused")
-            goal.update(status="paused", now="Nothing new starts until you resume.", button=None)
+            goal.update(status="paused", version=goal["version"] + 1, now="Nothing new starts until you resume.", button=None)
             _save(root, goal, "You paused the goal.")
             return _told(root, goal, "The operator paused the goal. Start nothing new. Leave the work in a safe state and wait.")
         if action == "stop":
@@ -748,10 +844,19 @@ def remind(owner, supervisor, *, quiet=0, archived=False):
             _save(root, goal)
         used = _used(goal, runs)
         if used:
-            if goal["status"] != "needs" or not goal["now"].startswith(used):
-                goal.update(status="needs", button="limit", now=used + " Change it with the pen to continue.")
-                _save(root, goal, used)
-            return dict(status="needs", goal=goal, notice=None)
+            # The last allowed run may still be at work. The gate holds new orders meanwhile.
+            if goal["status"] != "needs" and quiet >= GAPS[0]:
+                known = any(row["text"] == used for row in goal["history"])
+                goal.update(status="needs", button="limit", now=_limit_message(used))
+                _save(root, goal, None if known else used)
+                if not known and not goal["suggested"]:
+                    return _told(root, goal, used + " " + _limit_advice(goal))
+            return dict(status=goal["status"], goal=goal, notice=None)
+        if goal["status"] == "needs" and goal["button"] == "limit":
+            # A reservation that was proven unsent may release a run. Only this specific hold is stale.
+            goal.update(status="working", button=None, reminded=0, now="The goal limit allows new orders again.")
+            _save(root, goal, goal["now"])
+            return _told(root, goal, goal["now"] + " Check the remaining work and continue under the current goal.")
         if goal["status"] == "needs" or quiet < GAPS[min(goal["reminded"], len(GAPS) - 1)]:
             return dict(status="quiet", goal=goal, notice=None)
         if goal["reminded"] >= len(GAPS):
@@ -778,11 +883,22 @@ def status(supervisor, epic=None, task=None):
                   goal=goal and {k: goal[k] for k in ("id", "version", "status", *DRAFT, "epic", "now", "runs", "suggested")},
                   **({} if running else {"recovery": RESTORE}))
     state = goal and goal["status"]
+    used = None
+    if state in OPEN:
+        with d._reader(_project(supervisor), False) as db:
+            answer["goal"]["runs"] = _count(db, goal)
+        used = _used(goal, answer["goal"]["runs"])
     answer["next"] = (
         f"Suggest a goal once the operator agrees on the result: {COMMAND}propose --help" if state in (None, "done", "stopped")
         else "Wait for the operator's tap. Do not start the goal's work." if state == "start"
         else "Paused. Start nothing new." if state == "paused"
+        else used + " " + _limit_advice(goal) if used
+        else goal["now"] if state == "needs" and goal["button"] != "limit"
         else f"The team may {may(goal)}. Limit: {limit_text(goal)}.")
+    if used and state == "needs" and goal["button"] != "limit":
+        answer["next"] += " " + goal["now"]
+    if state in OPEN and goal["suggested"] and not used:
+        answer["next"] += " A change is waiting on the card. Only the current goal applies. Do not ask again."
     if goal and goal["halted"] and state in ("start", "stopped"):
         answer["next"] = "The operator stopped the goal. Start nothing new. " + answer["next"]
     if epic and task:

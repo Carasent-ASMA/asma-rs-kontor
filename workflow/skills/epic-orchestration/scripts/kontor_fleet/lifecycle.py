@@ -360,7 +360,7 @@ def _confirmation(db, identity, record, verification):
     return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
 
 
-def anchor(db, identity, task, role, commit, path, *, reassessed=None):
+def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None):
     options = {} if reassessed is None else {"reassessed": reassessed}
     assignment, digest, agent, ceiling, slot = _writer(db, identity, task, **options)
     payload = _receipt(path, assignment, digest, agent)
@@ -376,7 +376,7 @@ def anchor(db, identity, task, role, commit, path, *, reassessed=None):
                   evidence=digest, ceiling=ceiling)
     if "revision" not in payload:
         review["verification"] = facts["verification"]
-    return _next(db, identity, review)
+    return _next(db, identity, review, keep=keep)
 
 
 def verify_reply(state, attempt, payload):
@@ -435,13 +435,37 @@ def _ended(state: dict, attempt: dict, goal: str) -> bool:
     )
 
 
-def _next(db, identity, review):
-    """Only proven non-delivery or a sealed inconclusive reply allows a successor."""
+def _later(db, identity, review, state, order):
+    """May the same revision be checked again after a final verdict? Only for a wanted result the operator changed or started since."""
+    from . import lead_goal
+
+    assignment = state["attempts"][-1]["assignment_id"]
+    if review.get("initial") or "review_end" in state:
+        return False
+    settled = db.execute("SELECT rowid FROM results WHERE assignment_id=? AND outcome='verified'", (assignment,)).fetchone()
+    if not settled:
+        return False
+    if db.execute("SELECT 1 FROM dispatch WHERE goal=?",
+                  (child_id(identity, dict(review, predecessor=assignment)),)).fetchone():
+        return True  # Admitted before. The chain stays the same when the goal ends or changes.
+    try:
+        record = d._raw(identity)
+    except d.Hold:
+        return False  # Without its record no order can start either.
+    return (lead_goal.outdated(record, order, settled[0])
+            and not db.execute("SELECT 1 FROM reassessments WHERE assignment_id=?", (assignment,)).fetchone())
+
+
+def _next(db, identity, review, *, keep=None):
+    """Only proven non-delivery, a sealed inconclusive reply or a new wanted result allows a successor.
+
+    `keep` names an order that exists. It stays valid when a later check of the same revision is allowed.
+    """
     from .dispatch import _settled_unsent
 
     while True:
         goal = child_id(identity, review)
-        row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        row = db.execute("SELECT body, rowid FROM dispatch WHERE goal=?", (goal,)).fetchone()
         if not row:
             return review
         state = json.loads(row[0])
@@ -455,7 +479,8 @@ def _next(db, identity, review):
                     or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
                         WHERE goal_id=? AND assignment_id=? AND outcome='inconclusive'""",
                         (goal, attempt["assignment_id"])).fetchone()):
-                return review
+                if goal == keep or not _later(db, identity, review, state, row[1]):
+                    return review
             prior = attempt
         d._require(state.get("delivery", {}).get("review") == review, "checkpoint_mismatch")
         review = dict(review, predecessor=prior["assignment_id"])
@@ -557,7 +582,7 @@ def fence(db, identity, task, goal, review):
                and (assignment, digest, ceiling) == (review["writer"], review["evidence"], review["ceiling"])
                and child_id(identity, review) == goal, "checkpoint_mismatch")
     base = {k: v for k, v in review.items() if k != "predecessor"}
-    d._require(_next(db, identity, base) == review, "checkpoint_mismatch")
+    d._require(_next(db, identity, base, keep=goal) == review, "checkpoint_mismatch")
 
 
 def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None):
@@ -599,6 +624,8 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             """, (pending_writer,)).fetchone()
         else:
             review = anchor(db, identity, task, role, commit, evidence)
+        answered = db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'",
+                              (review.get("predecessor"),)).fetchone()
         vendors = contributors(db, pin, identity, task)
         d._time(review["ceiling"])
         d._budget(db, identity, terms, debit=1)
@@ -616,16 +643,23 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             "Start only on accepted for this child, role, task and revision. "
             "Hold on missing or inconsistent proof. An authenticated assignment needs no "
             f"additional operator message.\n{instructions}")
-    if "predecessor" in review:
+    if answered:
+        body += (f"\nThe operator changed the wanted result after assignment {review['predecessor']} gave its verdict on this "
+                 "revision. That verdict does not count for the current wanted result. Read its findings and check "
+                 "each open one again.")
+    elif "predecessor" in review:
         body += (f"\nReconcile predecessor assignment {review['predecessor']} and its complete findings. "
                  "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
     body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
              "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
     job = dict(goal_id=goal, role=role, risk="consequential",
                operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
+    from . import lead_goal
+    expires = lead_goal.review_expiry(record, review["ceiling"])
+    d._time(expires)
     place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
                  cwd=str(root), commit=commit, delivery_id=identity,
-                 expires_at=review["ceiling"])
+                 expires_at=expires)
     if pending_writer:
         place["pending_writer"] = pending_writer
     else:

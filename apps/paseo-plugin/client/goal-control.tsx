@@ -26,7 +26,7 @@ export function GoalPanel({ agentId, colors, close }: { agentId: string; colors:
     finally { setBusy(false); }
   }
   return <View style={{ gap: 10 }}>
-    {goal ? <GoalView goal={goal} colors={colors} busy={busy} onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
+    {goal ? <GoalView key={goal.id + "/" + goal.version} goal={goal} colors={colors} busy={busy} onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
       : <><Copy colors={colors} muted small>This chat has no goal yet. Agree on one with the lead, or write a short name and one full sentence here.</Copy>
         <GoalForm colors={colors} starts busy={busy} onSave={(draft) => send("save", draft)} onCancel={() => close?.()} /></>}
     {message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message" style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null}

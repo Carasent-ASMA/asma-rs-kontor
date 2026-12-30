@@ -128,7 +128,13 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     const agent = await lead(goal.owner);
     if (!agent) return;
     if (agent.archivedAt) { await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner, "--archived"])); return; }
-    if (goal.status === "needs" || goal.status === "paused") return; // The next step is the person's.
+    if (goal.status === "paused" || (goal.status === "needs" && goal.button !== "limit")) return;
+    if (goal.button === "limit") {
+      // A reservation may be released without an edit. Fleet checks only this hold.
+      const answer = await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner]));
+      if (answer.notice) await tell(goal.owner, answer);
+      return;
+    }
     const workers = async () => (await paseo!.agents.list({ filter: { labels: { "paseo.parent-agent-id": goal.owner }, includeArchived: false }, page: { limit: 200 } }))
       .entries.some(({ agent: worker }) => worker.status === "running" || worker.status === "initializing");
     if (busy(agent) || await workers()) quietSince.set(goal.owner, now());

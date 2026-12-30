@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { placesFit, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
+import { placesFit, placesOf, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, IconButton, type Colors } from "./page-controls";
 
 /** Each status has its own shape as well as its colour. */
@@ -64,7 +64,7 @@ const EMPTY: GoalDraft = { name: "", result: "", merge: false, release: false, l
 export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, onSave, onCancel }: { goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
   const [name, setName] = useState(goal.name), [result, setResult] = useState(goal.result);
   const [merge, setMerge] = useState(goal.merge), [place, setPlace] = useState(goal.release || "");
-  const places = place.split(",").map((part) => part.trim()).filter(Boolean), release = places.join(", ") || false;
+  const places = placesOf(place), release = places.join(", ") || false;
   const [kind, setKind] = useState<"none" | "runs" | "until">(!goal.limit ? "none" : "runs" in goal.limit ? "runs" : "until");
   const [runs, setRuns] = useState(goal.limit && "runs" in goal.limit ? String(goal.limit.runs) : "20");
   const [until, setUntil] = useState(() => goal.limit && "until" in goal.limit ? local(new Date(goal.limit.until)) : tomorrow());
@@ -112,7 +112,7 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, o
 /** The whole goal: read it, edit it with the pen, and answer it. The host draws the popover, sheet or card around it. */
 export function GoalView({ goal, colors, busy = false, onSave, onAction }: { goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): unknown; onAction(action: GoalAction): unknown }) {
   const [editing, setEditing] = useState(false), [stopping, setStopping] = useState(false);
-  if (editing) return <GoalForm goal={goal} colors={colors} busy={busy} onCancel={() => setEditing(false)} onSave={(draft) => { setEditing(false); return onSave(draft); }} />;
+  if (editing) return <GoalForm goal={goal} colors={colors} busy={busy} onCancel={() => setEditing(false)} onSave={onSave} />;
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
     <Action key={action} small colors={colors} label={label} icon={icon} disabled={busy} {...(main ? { selected: true } : {})} onPress={() => { setStopping(false); return onAction(action); }} />;
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";

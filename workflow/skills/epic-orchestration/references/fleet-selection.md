@@ -138,19 +138,14 @@ lease, reconstruct a receipt or approve the same correction twice.
 #### Delegate from one approved goal
 
 New work uses [the goal of the lead chat](#work-under-the-goal-of-the-lead-chat).
-Kontor then writes this record itself after the operator's tap. No separate
-publisher, person or session exists. The fields below explain what Kontor
-writes and how records from before that goal behave.
+The operator decides on the card. The plugin records the decision and
+Fleet validates each assignment. Use the card for pause, resume and stop.
+Preserve cancellations and revocations. Reconcile already running work
+through its original supervisor. A new goal cannot revive a revoked order.
 
-Use the private delivery directory and file protections below. Start with `status` and `terms`. The initial status is `active`. Set
-`paused` to suspend new effects and restore `active` only on authorized
-resume. Respect stopped, cancelled, revoked and completed states. Do not
-delete a stop or change terms in place. A status change stops new effects.
-Reconcile any work already running through the original supervisor.
-Use the publisher operation `kontor_fleet.lifecycle.set_status(identity, status)`
-under its built-in publication lock. Supply `expected="paused"` for an
-already paused goal, including an explicitly authorized resume to `active`.
-Never edit the file concurrently with adoption or another status change.
+The following describes the stored record for maintainers. Leads and
+workers never write it. Kontor serializes status changes with
+`kontor_fleet.lifecycle.set_status` and verifies the prior status.
 
 In terms set `schema` to `kontor/goal@1`. Copy `project`, `project_id`,
 `epic`, `owner` and `grant` from the approved project and existing
@@ -210,9 +205,42 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | Step | Rule |
 | --- | --- |
 | `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
-| `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes. |
+| `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes, and a ticket belongs to one plan. |
 | `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
-| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. Without `--check` it asks the operator to confirm. |
+| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Every audit that you planned must have answered. Give its receipt too. Without `--check` it asks the operator to confirm. |
+
+**When a setting prevents completion**
+
+The lead checks `kontor-fleet goal status` at planning time and whenever
+the next required step changes. Recheck stale advice against current
+evidence. Retry transient failures and continue when the required checks
+pass. An unexplained warning alone adds no gate. Missing proof for a
+required check still holds the affected step. State what is missing,
+who can resolve it and what will allow work to continue.
+
+First try to finish within the goal. Use a shorter placement when it fits.
+A new independent check uses the earlier of the goal date and the original
+order expiry. The goal may be open-ended while an older order has its own
+expiry. Editing the goal cannot extend that order.
+
+When an owner decision is necessary, propose only the change that makes
+the agreed result possible. Give the reason and the smallest realistic
+change together on the card. For example, use one applicable command.
+
+```sh
+kontor-fleet goal propose --release "this Mac" --why "The agreed result includes installation on this Mac. Please allow release here."
+kontor-fleet goal propose --merge --why "The approved fix must reach the main branch. Please allow merge."
+kontor-fleet goal propose --runs 6 --why "Four runs are used. QA and audit each need one more."
+kontor-fleet goal propose --until "$FINISH_UTC" --why "The required checks need 30 minutes beyond the current end time."
+```
+
+Use an actual estimate for the total run count or UTC finish time.
+Review all pending changes together. The operator can also edit the goal,
+select No limit, or keep the current settings. Never ask twice for a
+declined change without new facts. Continue unaffected work. Where the
+requested outcome conflicts with a mandatory gate, explain the conflict
+and suggest an achievable result within the gate. Never treat a suggestion
+or a chat reply as approval.
 
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.
@@ -268,7 +296,8 @@ The goal can hold a new order but never grants one beyond the ordinary
 dispatch. Provider limits, independent checks, release gates and runtime
 permissions stay as they are. No limit applies unless the operator sets
 one. At a limit, a pause or a stop nothing new starts, also outside the
-plan. After a stop only a tap on Start lifts this. Running work keeps
+plan. The last allowed work continues, and Kontor asks for a higher limit
+only when the lead is quiet. After a stop only a tap on Start lifts this. Running work keeps
 its order. Kontor reminds a quiet lead and asks the operator after
 three reminders without progress.
 
@@ -328,7 +357,7 @@ supervisor for continuations, including lease renewal and provider changes.
 Do not replay the first assignment.
 
 Acceptance checks the current native session, exact parent message,
-original grant, live publisher status, reservation, role and order,
+original grant, current delivery status, reservation, role and order,
 deadline, lease and existing spend. It neither charges a second time nor
 settles a result. A zero remaining balance after the reserved effect
 permits no further effect. Keep external provider limits, revocation,
@@ -357,8 +386,8 @@ ID and the following fields in `lifecycle`.
 | `excluded_vendors` | Optional additional contributing vendors from work outside the recorded dispatch chain. Fleet also requires every recorded writer vendor. |
 | `reviewers` | Map each delegated role (`QA`, `AUD` or both) to its selected `binding` and `routes`. Each route names the exact `account`, `provider`, `model`, `mode` and `effort`. Use an empty list only under numeric limits allowing selected eligible routes. |
 
-A digest identifies evidence. It cannot authenticate an issuer. Keep
-publication isolated from workers. The publisher operation refuses Paseo
+A digest identifies evidence. It cannot establish approval. Keep
+record changes isolated from workers. The adoption operation refuses Paseo
 agent sessions. This check prevents accidental use from a lead session.
 It cannot isolate processes with arbitrary write access as the same OS
 user. Enforce the existing runtime restrictions on writes to delivery
@@ -421,7 +450,7 @@ operator's own process checks the reviewer, receipt and report, then calls
 same approved terms and absolute paths. The private report must give
 `assignment_id`, `evidence_hash` of the original receipt, `revision`, a
 different independent native `verifier` UUID, `outcome` of `verified` and
-a nonempty `checks` list. The publisher appends the verified facts and
+a nonempty `checks` list. Kontor appends the verified facts and
 report digest to the goal. The original result and all authority pins stay
 unchanged. This cannot replace a recorded revision or an adverse result.
 
@@ -513,12 +542,12 @@ Keep these records and their original allocations for work already
 admitted under this format. Never move a running placement to a new
 record to restore capacity.
 
-Before dispatch, the authorized issuer publishes a private JSON record
+For new work use the goal card and `goal plan`. For existing single orders,
+Kontor reads the approved private JSON record
 under `$XDG_STATE_HOME/kontor/delivery/<delivery_id>.json` (default state
 root `~/.local/state`). Use a private directory (0700) and a regular
 owner-only file (0600) outside the checkout. Use the same trusted state
-root as the watcher. Publish atomically. The issuer owns this record.
-Workers must have no write access. Fleet never creates this grant. The
+root as the watcher. Workers must have no write access. The
 original live parent and the independent watch grant remain required.
 
 The two record fields are `status` and `terms`. Start with `active`.
@@ -563,7 +592,7 @@ authorization. Keep a single decision brief per incident. Recheck terminal
 limits before acting on any delayed notice. A stopped grant, a changed
 parent or an ambiguous previous send requires reconciliation by the owner.
 
-For a historical native order with absent limits, the issuer may authorize
+For a historical native order with absent limits, the operator may approve
 a fresh objective against a separately verified checkpoint. Add
 `fresh_checkpoint` to terms with `assignment_id`, `evidence` (the original
 failure receipt digest), `baseline` and `revision` (the independently
@@ -598,7 +627,7 @@ Put three private, single-link regular files in one private directory.
 For a legacy parent conversation with nonstandard readiness or scope
 messages, the reviewer must also inspect the complete native history.
 Save its original parent message rows as the private JSON array
-`messages.json`. Add `context` to the review and issuer checkpoint, with
+`messages.json`. Add `context` to the review and approved checkpoint, with
 one chronological object per message containing `message_id` (the native
 UUID), `sha256` of the exact UTF-8 text and `kind`. The supported prefix
 is optional `readiness`, one `order`, then zero or more `clarification`
@@ -624,7 +653,7 @@ Keep genuine same-task writer failures and uncertain deliveries open.
 If no goal is present, `bounded_continuation_required` includes a proposed
 `checkpoint`. Locate the approved goal first. Under the older single-order
 contract use the following procedure.
-The issuer must independently authenticate the reviewer, report, known
+The original supervisor must independently verify the reviewer, report, known
 limits, previous spend and outstanding effects before pinning this exact
 object as `fresh_checkpoint`. It extends the four fields above with
 `current`, `reviewer` and `review_sha256` of the exact review.json bytes.
@@ -740,7 +769,7 @@ conditions and the original limits hold. A count alone requires no new
 human decision. Hold unchanged or inconclusive attempts for evidence.
 Without lifecycle delegation the original two-follow-up bound still
 applies. Respect the existing terminal hold after the fourth rejection
-until the publisher expressly delegates recovery for the affected scope.
+until the operator approves recovery for the affected scope through the governing workflow.
 Adoption covers every current and planned task in this goal. Before
 adoption, inventory every parked or running episode and unresolved
 effect. Require coverage of the entire goal, including episodes that
@@ -1075,7 +1104,7 @@ digest, original expiry and remaining budget independently before
 publishing. Publish outside Paseo agent sessions with
 `kontor_fleet.standalone.publish(pin, assignment, placement, decision, watch_grant=registration)`.
 The operation refuses when `PASEO_AGENT_ID` is set, under the same
-publisher owner lock pattern as goal publication. The private file is
+exclusive lock as goal updates. The private file is
 `$XDG_STATE_HOME/kontor/delivery/standalone-<identity>.json` (default
 state root `~/.local/state`), where `<identity>` is the canonical digest
 of `["kontor/standalone-recovery@1", project, failed_assignment_id]`.
@@ -1089,7 +1118,7 @@ Supply the following five decision fields.
 
 | Field | Value |
 | --- | --- |
-| `authorization` | Lowercase SHA-256 of the independently authenticated operator decision evidence. A digest identifies evidence. It does not authenticate an issuer. |
+| `authorization` | Lowercase SHA-256 of the independently authenticated operator decision evidence. A digest identifies evidence. It does not establish approval. |
 | `prior_authorizations` | Original recovery_authorization objects in round order starting with round two and ending with the rejected attempt. Each must match its recorded digest. |
 | `approach` | Nonempty diagnosis and repair approach. It must differ from every earlier recorded strategy or findings text for this episode, and must match the correction's `recovery_authorization.reason` after case and whitespace normalization. |
 | `verification_plan` | Nonempty description of how the repair will be tested and checked independently. |
@@ -1174,7 +1203,7 @@ A preflight or dispatch may hold for `standalone_disposition_required`,
 `standalone_pending_effects`, `standalone_paused`,
 `standalone_checkout_changed`, `standalone_ambiguous_state`,
 `standalone_not_parked` `standalone_required`, `standalone_mismatch`,
-`missing_history`, `hard_deadline`, `publisher_busy` or
+`missing_history`, `hard_deadline`, `publisher_busy` (Kontor is writing the record, retry) or
 `operator_required`. Reconcile the reason
 without editing the disposition or ledger. Ordinary pauses, review
 pauses, withdrawn or stopped watch grants, changed parent ownership,
@@ -1942,8 +1971,10 @@ QA worker as `executor`, and a distinct independent native verifier as
 `verifier` (not the QA worker, the original placement owner or the original
 failed worker). That verifier must inspect the native command, exit status,
 output and original findings, then submit the first verified QA result from
-their own authorized live Paseo session. For a historical failure without an enrolled goal, the trusted issuer
-must first verify the original mandate and remaining allocation independently.
+their own authorized live Paseo session. For a historical failure without an enrolled goal, use the original
+lead and the one-time audit form of `goal plan` under the approved card.
+Fleet must verify the original mandate and remaining allocation. If either
+is missing, identify that exact record and hold the affected audit.
 Where already authorized, the existing single-order format can pin one
 read-only AUD order in a separate linked workspace at the rejected revision.
 Use the original parent and project, the same epic and task, a verified AUD

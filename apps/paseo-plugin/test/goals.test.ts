@@ -140,6 +140,16 @@ describe("contributeGoals", () => {
     expect(readdirSync(f.root)).toContain("alive");
   });
 
+  it("rechecks a limit hold without answering a question or resuming a pause", async () => {
+    const f = setup();
+    await f.follow();
+    f.write({ status: "needs", button: "limit", limit: { runs: 1 }, runs: 1 });
+    await f.goals.look();
+    await f.goals.remind();
+    expect(f.args()).toEqual([["goal", "remind", "--lead", LEAD]]);
+    expect(f.sent).toHaveLength(0);
+  });
+
   it("reminds only a quiet lead, never while the team works or a question waits", async () => {
     const f = setup();
     f.write({ status: "working" });
