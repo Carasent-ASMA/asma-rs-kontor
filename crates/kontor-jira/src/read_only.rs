@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use crate::credentials::{JiraCredentialScope, parse_credentials, validate_alias};
+use crate::viewer::{JiraRelay, JiraRelayAnswer};
 
 /// The default per-response byte bound. It matches the governed connector's
 /// independent bound; a catalog page is far smaller.
@@ -386,6 +387,10 @@ pub struct JiraReadIssue {
     pub parent_key: Option<String>,
     /// The parent's immutable id, when Jira names one.
     pub parent_id: Option<String>,
+    /// Jira's immutable project id from `fields.project.id`. An answer without
+    /// a project keeps `None`, as every legacy read did; a viewer sweep refuses
+    /// it. The mutable project key is never used as an identity.
+    pub project_id: Option<String>,
     /// Every label, sorted for a stable answer.
     pub labels: Vec<String>,
     /// The status name.
@@ -447,16 +452,55 @@ enum CredentialSource {
     Direct(crate::credentials::JiraCredentials),
 }
 
+/// Where a reader's answers come from.
+enum ReadSource {
+    /// The configured origin with either the operator's realm keychain
+    /// document or a directly supplied credential.
+    Http {
+        endpoint: Url,
+        credentials: CredentialSource,
+    },
+    /// A narrow relay that owns its own site and credential. The reader never
+    /// holds either; it sends a fixed path and query and judges the answer.
+    Relay(Arc<dyn JiraRelay>),
+}
+
+/// One answer before its status is judged.
+enum Sent {
+    Http(reqwest::Response),
+    Relay(JiraRelayAnswer),
+}
+
+impl Sent {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Http(response) => response.status(),
+            Self::Relay(answer) => {
+                StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY)
+            }
+        }
+    }
+
+    fn retry_after(&self) -> Option<&str> {
+        match self {
+            Self::Http(response) => response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Self::Relay(answer) => answer.retry_after.as_deref(),
+        }
+    }
+}
+
 /// The direct Jira client for human CLI commands.
 ///
 /// Reads retry within the configured bound; writes are sent at most once and
 /// never retried. The credential is resolved for each request and never
 /// retained in a public field or a `Debug` rendering.
 pub struct JiraReadOnly {
-    endpoint: Url,
     project_key: String,
     scope_jql: String,
-    source: CredentialSource,
+    source: ReadSource,
     client: Client,
     limits: JiraReadLimits,
     retry: JiraRetryPolicy,
@@ -466,7 +510,7 @@ impl std::fmt::Debug for JiraReadOnly {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("JiraReadOnly")
-            .field("origin", &self.endpoint.origin().ascii_serialization())
+            .field("origin", &self.origin())
             .field("project_key", &self.project_key)
             .field("credential", &"<redacted>")
             .finish_non_exhaustive()
@@ -559,25 +603,34 @@ impl JiraReadOnly {
         )
     }
 
+    /// A reader whose every request crosses one relay. Only the viewer module
+    /// composes it; it has no configured scope of its own.
+    pub(crate) fn for_relay(
+        relay: Arc<dyn JiraRelay>,
+        limits: JiraReadLimits,
+        retry: JiraRetryPolicy,
+    ) -> Result<Self, JiraReadError> {
+        let limits = validated_limits(limits)?;
+        let retry = validated_retry(retry)?;
+        Self::build(
+            String::new(),
+            String::new(),
+            ReadSource::Relay(relay),
+            limits,
+            retry,
+        )
+    }
+
     fn compose(
         endpoint: String,
         project_key: String,
         scope_jql: String,
-        source: CredentialSource,
+        credentials: CredentialSource,
         limits: JiraReadLimits,
         retry: JiraRetryPolicy,
     ) -> Result<Self, JiraReadError> {
         let project_key = project_key.trim().to_owned();
-        if project_key.is_empty()
-            || project_key.len() > MAX_PROJECT_KEY
-            || !project_key.bytes().enumerate().all(|(index, byte)| {
-                if index == 0 {
-                    byte.is_ascii_uppercase()
-                } else {
-                    byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
-                }
-            })
-        {
+        if !valid_project_key(&project_key) {
             return Err(JiraReadError::new(
                 JiraReadFailure::Configuration,
                 JiraReadStats::default(),
@@ -598,6 +651,25 @@ impl JiraReadOnly {
         let limits = validated_limits(limits)?;
         let retry = validated_retry(retry)?;
         let endpoint = validated_endpoint(&endpoint)?;
+        Self::build(
+            project_key,
+            scope_jql,
+            ReadSource::Http {
+                endpoint,
+                credentials,
+            },
+            limits,
+            retry,
+        )
+    }
+
+    fn build(
+        project_key: String,
+        scope_jql: String,
+        source: ReadSource,
+        limits: JiraReadLimits,
+        retry: JiraRetryPolicy,
+    ) -> Result<Self, JiraReadError> {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect_timeout)
@@ -611,7 +683,6 @@ impl JiraReadOnly {
                 )
             })?;
         Ok(Self {
-            endpoint,
             project_key,
             scope_jql,
             source,
@@ -624,7 +695,10 @@ impl JiraReadOnly {
     /// The configured origin, without credentials.
     #[must_use]
     pub fn origin(&self) -> String {
-        self.endpoint.origin().ascii_serialization()
+        match &self.source {
+            ReadSource::Http { endpoint, .. } => endpoint.origin().ascii_serialization(),
+            ReadSource::Relay(_) => "relay".to_owned(),
+        }
     }
 
     /// The configured project key.
@@ -643,8 +717,15 @@ impl JiraReadOnly {
     #[must_use]
     pub fn credential_reference(&self) -> &str {
         match &self.source {
-            CredentialSource::Keychain { alias, .. } => alias,
-            CredentialSource::Direct(_) => "",
+            ReadSource::Http {
+                credentials: CredentialSource::Keychain { alias, .. },
+                ..
+            } => alias,
+            ReadSource::Http {
+                credentials: CredentialSource::Direct(_),
+                ..
+            } => "",
+            ReadSource::Relay(_) => "relay",
         }
     }
 
@@ -997,9 +1078,10 @@ impl JiraReadOnly {
         if !url.username().is_empty() || url.password().is_some() {
             return Err(refused("the attachment URL must not contain credentials"));
         }
-        if url.scheme() != self.endpoint.scheme()
-            || url.host_str() != self.endpoint.host_str()
-            || url.port_or_known_default() != self.endpoint.port_or_known_default()
+        let endpoint = self.endpoint()?;
+        if url.scheme() != endpoint.scheme()
+            || url.host_str() != endpoint.host_str()
+            || url.port_or_known_default() != endpoint.port_or_known_default()
         {
             return Err(refused(
                 "the attachment URL is not on the configured Jira site",
@@ -1256,7 +1338,9 @@ impl JiraReadOnly {
             if !read_answer {
                 return Ok((Value::Null, status_code));
             }
-            let value = self.read_body(response, &mut stats, false).await?;
+            let value = self
+                .read_body(Sent::Http(response), &mut stats, false)
+                .await?;
             return Ok((value, status_code));
         }
         if status.is_redirection() {
@@ -1268,7 +1352,7 @@ impl JiraReadOnly {
             ));
         }
         let server_reason = if status.is_client_error() {
-            match self.read_body(response, &mut stats, true).await {
+            match self.read_body(Sent::Http(response), &mut stats, true).await {
                 Ok(value) => jira_error_reason(&value),
                 Err(_) => None,
             }
@@ -1350,13 +1434,35 @@ impl JiraReadOnly {
 
     async fn credentials(&self) -> Result<crate::credentials::JiraCredentials, JiraReadError> {
         let (alias, scope, keychain) = match &self.source {
-            CredentialSource::Direct(credentials) => return Ok(credentials.clone()),
-            CredentialSource::Keychain {
-                alias,
-                scope,
-                keychain,
+            ReadSource::Http {
+                credentials: CredentialSource::Direct(credentials),
+                ..
+            } => return Ok(credentials.clone()),
+            ReadSource::Http {
+                credentials:
+                    CredentialSource::Keychain {
+                        alias,
+                        scope,
+                        keychain,
+                    },
+                ..
             } => (alias, scope, keychain),
+            ReadSource::Relay(_) => {
+                return Err(JiraReadError::new(
+                    JiraReadFailure::Configuration,
+                    JiraReadStats::default(),
+                    "a relay reader has no direct credential",
+                ));
+            }
         };
+        Self::keychain_credentials(alias, scope, keychain).await
+    }
+
+    async fn keychain_credentials(
+        alias: &str,
+        scope: &JiraCredentialScope,
+        keychain: &Arc<dyn KeychainBackend>,
+    ) -> Result<crate::credentials::JiraCredentials, JiraReadError> {
         let keychain = Arc::clone(keychain);
         let target = scope.target(alias);
         let secret = tokio::time::timeout(
@@ -1394,15 +1500,30 @@ impl JiraReadOnly {
         })
     }
 
+    fn endpoint(&self) -> Result<&Url, JiraReadError> {
+        match &self.source {
+            ReadSource::Http { endpoint, .. } => Ok(endpoint),
+            ReadSource::Relay(_) => Err(JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                "a relay reader has no direct origin",
+            )),
+        }
+    }
+
     fn url(&self, path: &str) -> Result<Url, JiraReadError> {
-        let url = self.endpoint.join(path).map_err(|_| {
+        Self::url_at(self.endpoint()?, path)
+    }
+
+    fn url_at(endpoint: &Url, path: &str) -> Result<Url, JiraReadError> {
+        let url = endpoint.join(path).map_err(|_| {
             JiraReadError::new(
                 JiraReadFailure::Configuration,
                 JiraReadStats::default(),
                 "a Jira read path could not be formed",
             )
         })?;
-        if url.origin() != self.endpoint.origin() {
+        if url.origin() != endpoint.origin() {
             return Err(JiraReadError::new(
                 JiraReadFailure::Configuration,
                 JiraReadStats::default(),
@@ -1412,7 +1533,7 @@ impl JiraReadOnly {
         Ok(url)
     }
 
-    async fn get_json(
+    pub(crate) async fn get_json(
         &self,
         path: &str,
         query: &[(String, String)],
@@ -1426,6 +1547,7 @@ impl JiraReadOnly {
             match result {
                 Ok(response) => {
                     let status = response.status();
+                    let retry_after = response.retry_after().and_then(parse_retry_after);
                     stats.last_status = Some(status.as_u16());
                     if status.is_redirection() {
                         return Err(JiraReadError::with_status(
@@ -1460,11 +1582,6 @@ impl JiraReadOnly {
                         ));
                     }
                     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                        let retry_after = response
-                            .headers()
-                            .get(RETRY_AFTER)
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(parse_retry_after);
                         stats.retry_after_seconds = retry_after;
                         if status == StatusCode::TOO_MANY_REQUESTS {
                             stats.rate_limited = stats.rate_limited.saturating_add(1);
@@ -1559,7 +1676,21 @@ impl JiraReadOnly {
         &self,
         path: &str,
         query: &[(String, String)],
-    ) -> Result<reqwest::Response, JiraReadError> {
+    ) -> Result<Sent, JiraReadError> {
+        if let ReadSource::Relay(relay) = &self.source {
+            return relay
+                .get(path, query)
+                .await
+                .map(Sent::Relay)
+                .map_err(|failure| {
+                    let failure = if failure == JiraReadFailure::Timeout {
+                        failure
+                    } else {
+                        JiraReadFailure::Transport
+                    };
+                    JiraReadError::new(failure, JiraReadStats::default(), "the Jira relay failed")
+                });
+        }
         let credentials = self.credentials().await?;
         let mut url = self.url(path)?;
         if !query.is_empty() {
@@ -1573,7 +1704,7 @@ impl JiraReadOnly {
                 Some(credentials.api_token.expose_secret()),
             )
             .header(ACCEPT, "application/json");
-        request.send().await.map_err(|error| {
+        request.send().await.map(Sent::Http).map_err(|error| {
             let failure = if error.is_timeout() {
                 JiraReadFailure::Timeout
             } else {
@@ -1593,11 +1724,17 @@ impl JiraReadOnly {
 
     async fn read_body(
         &self,
-        response: reqwest::Response,
+        response: Sent,
         stats: &mut JiraReadStats,
         allow_empty: bool,
     ) -> Result<Value, JiraReadError> {
         let status = response.status().as_u16();
+        let response = match response {
+            Sent::Http(response) => response,
+            Sent::Relay(answer) => {
+                return self.relay_body(status, answer.body, stats, allow_empty);
+            }
+        };
         if response
             .content_length()
             .is_some_and(|length| length > self.limits.max_response_bytes as u64)
@@ -1630,25 +1767,26 @@ impl JiraReadOnly {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.is_empty() {
-            if allow_empty {
-                return Ok(Value::Null);
-            }
+        parse_body(status, &bytes, stats, allow_empty)
+    }
+
+    /// The same byte bound and JSON rule as a direct response.
+    fn relay_body(
+        &self,
+        status: u16,
+        bytes: Vec<u8>,
+        stats: &JiraReadStats,
+        allow_empty: bool,
+    ) -> Result<Value, JiraReadError> {
+        if bytes.len() > self.limits.max_response_bytes {
             return Err(JiraReadError::with_status(
-                JiraReadFailure::Malformed,
+                JiraReadFailure::Oversized,
                 status,
                 stats.clone(),
-                "Jira returned a malformed JSON response",
+                "Jira returned an oversized response",
             ));
         }
-        serde_json::from_slice(&bytes).map_err(|_| {
-            JiraReadError::with_status(
-                JiraReadFailure::Malformed,
-                status,
-                stats.clone(),
-                "Jira returned a malformed JSON response",
-            )
-        })
+        parse_body(status, &bytes, stats, allow_empty)
     }
 
     fn exponential_delay(&self, attempt: u32) -> Duration {
@@ -1661,7 +1799,34 @@ impl JiraReadOnly {
     }
 }
 
-const READ_FIELDS: &str = "summary,status,issuetype,parent,labels,updated";
+const READ_FIELDS: &str = "summary,status,issuetype,parent,labels,updated,project";
+
+fn parse_body(
+    status: u16,
+    bytes: &[u8],
+    stats: &JiraReadStats,
+    allow_empty: bool,
+) -> Result<Value, JiraReadError> {
+    if bytes.is_empty() {
+        if allow_empty {
+            return Ok(Value::Null);
+        }
+        return Err(JiraReadError::with_status(
+            JiraReadFailure::Malformed,
+            status,
+            stats.clone(),
+            "Jira returned a malformed JSON response",
+        ));
+    }
+    serde_json::from_slice(bytes).map_err(|_| {
+        JiraReadError::with_status(
+            JiraReadFailure::Malformed,
+            status,
+            stats.clone(),
+            "Jira returned a malformed JSON response",
+        )
+    })
+}
 
 fn jira_error_reason(value: &Value) -> Option<String> {
     let mut parts = Vec::new();
@@ -1824,11 +1989,7 @@ fn parse_issue(value: &Value) -> Result<JiraReadIssue, JiraReadError> {
         JiraReadError::new(JiraReadFailure::Malformed, JiraReadStats::default(), detail)
     };
     let id = text_at(value, &["id"]).ok_or_else(|| malformed("the issue id is missing"))?;
-    if id.is_empty()
-        || id.len() > MAX_ISSUE_ID
-        || !id.bytes().all(|byte| byte.is_ascii_digit())
-        || id.starts_with('0')
-    {
+    if !valid_jira_id(id) {
         return Err(malformed("the issue id is not an immutable Jira id"));
     }
     let key = text_at(value, &["key"]).ok_or_else(|| malformed("the issue key is missing"))?;
@@ -1856,14 +2017,17 @@ fn parse_issue(value: &Value) -> Result<JiraReadIssue, JiraReadError> {
         return Err(malformed("the parent key is not a Jira issue key"));
     }
     let parent_id = optional_text_at(fields, &["parent", "id"]);
-    if parent_id.is_some_and(|id| {
-        id.is_empty()
-            || id.len() > MAX_ISSUE_ID
-            || !id.bytes().all(|byte| byte.is_ascii_digit())
-            || id.starts_with('0')
-    }) {
+    if parent_id.is_some_and(|id| !valid_jira_id(id)) {
         return Err(malformed("the parent id is not an immutable Jira id"));
     }
+    let project_id = match fields.get("project") {
+        None | Some(Value::Null) => None,
+        Some(project) => Some(
+            text_at(project, &["id"])
+                .filter(|id| valid_jira_id(id))
+                .ok_or_else(|| malformed("the project id is not an immutable Jira id"))?,
+        ),
+    };
     let raw_labels = fields
         .get("labels")
         .and_then(Value::as_array)
@@ -1907,6 +2071,7 @@ fn parse_issue(value: &Value) -> Result<JiraReadIssue, JiraReadError> {
         level,
         parent_key: parent_key.map(ToOwned::to_owned),
         parent_id: parent_id.map(ToOwned::to_owned),
+        project_id: project_id.map(ToOwned::to_owned),
         labels: labels.into_iter().collect(),
         status: status.to_owned(),
         status_category: status_category.to_owned(),
@@ -1939,6 +2104,27 @@ fn normalize_jira_instant(raw: &str) -> Option<String> {
     }
     let instant: kontor_core::id::Timestamp = text.parse().ok()?;
     Some(instant.to_string())
+}
+
+/// An uppercase Jira project key, bounded.
+pub(crate) fn valid_project_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_PROJECT_KEY
+        && key.bytes().enumerate().all(|(index, byte)| {
+            if index == 0 {
+                byte.is_ascii_uppercase()
+            } else {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+            }
+        })
+}
+
+/// Jira's immutable numeric REST id: digits, no leading zero, bounded.
+pub(crate) fn valid_jira_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ISSUE_ID
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && !id.starts_with('0')
 }
 
 fn valid_issue_key(key: &str) -> bool {
@@ -1980,9 +2166,18 @@ fn parse_retry_after(value: &str) -> Option<u64> {
 }
 
 fn backoff_until(delay: Duration) -> String {
-    let now = kontor_core::id::Timestamp::now();
-    let seconds = i64::try_from(delay.as_secs()).unwrap_or(i64::MAX);
-    (now + kontor_core::id::SignedDuration::from_secs(seconds)).to_string()
+    use kontor_core::id::{SignedDuration, Timestamp};
+    // A server delay past the representable range is a deadline that never
+    // comes: the latest timestamp, never an arithmetic panic.
+    i64::try_from(delay.as_secs())
+        .ok()
+        .and_then(|seconds| {
+            Timestamp::now()
+                .checked_add(SignedDuration::from_secs(seconds))
+                .ok()
+        })
+        .unwrap_or(Timestamp::MAX)
+        .to_string()
 }
 
 #[cfg(test)]
@@ -2023,6 +2218,15 @@ mod tests {
         let later = std::time::SystemTime::now() + Duration::from_secs(10);
         let date = httpdate::fmt_http_date(later);
         assert!(parse_retry_after(&date).is_some_and(|seconds| seconds <= 10));
+    }
+
+    #[test]
+    fn an_unrepresentable_server_delay_is_the_latest_deadline() {
+        let latest = kontor_core::id::Timestamp::MAX.to_string();
+        let seconds = parse_retry_after("18446744073709551615").expect("u64 seconds parse");
+        assert_eq!(backoff_until(Duration::from_secs(seconds)), latest);
+        assert_eq!(backoff_until(Duration::MAX), latest);
+        assert!(backoff_until(Duration::from_secs(120)) < latest);
     }
 
     #[test]

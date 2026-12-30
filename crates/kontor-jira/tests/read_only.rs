@@ -132,6 +132,57 @@ async fn pagination_walks_every_enhanced_search_page() {
 }
 
 #[tokio::test]
+async fn the_legacy_reader_asks_for_the_project_and_keeps_it_optional() {
+    let server = MockServer::start().await;
+    let mut with_project = issue("101", "ASMA-101", 1, &[]);
+    with_project["fields"]["project"] = json!({"id": "10001", "key": "ASMA"});
+    let mut bad_project = issue("103", "ASMA-103", 1, &[]);
+    bad_project["fields"]["project"] = json!({"id": "ASMA", "key": "ASMA"});
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/search/jql"))
+        .and(query_param("jql", "project = ASMA AND issuetype = Epic"))
+        .and(query_param(
+            "fields",
+            "summary,status,issuetype,parent,labels,updated,project",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issues": [with_project, issue("102", "ASMA-102", 1, &[])],
+            "isLast": true
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/search/jql"))
+        .and(query_param("jql", "project = ASMA AND key = ASMA-103"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issues": [bad_project],
+            "isLast": true
+        })))
+        .mount(&server)
+        .await;
+    let (limits, retry) = fast();
+    let (reader, _root) = compose_reader(
+        &server,
+        limits,
+        retry,
+        Arc::new(FixtureKeychain {
+            secret: Ok(credential()),
+        }),
+    );
+    let search = reader
+        .search_all("project = ASMA AND issuetype = Epic")
+        .await
+        .expect("the search completes");
+    assert_eq!(search.issues[0].project_id.as_deref(), Some("10001"));
+    assert_eq!(search.issues[1].project_id, None);
+    let error = reader
+        .search_all("project = ASMA AND key = ASMA-103")
+        .await
+        .expect_err("a project id that is not an immutable id is malformed");
+    assert_eq!(error.failure, JiraReadFailure::Malformed);
+}
+
+#[tokio::test]
 async fn a_non_final_page_without_a_continuation_token_is_malformed() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

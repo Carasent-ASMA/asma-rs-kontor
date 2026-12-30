@@ -39,35 +39,42 @@ export const responsibilitySchema = z.object({
     key: workstreamKey, responsible: z.array(accountId).max(64), participants: z.array(accountId).max(256),
   }).strict()).max(256),
 }).strict().superRefine((value, context) => {
-  if (Date.parse(value.expiresAt) <= Date.parse(value.generatedAt)) context.addIssue({ code: "custom", message: "Expiry must follow the observation" });
+  // Messages name a position, never a value: a diagnostic must not quote a workstream key or an account.
+  if (Date.parse(value.expiresAt) <= Date.parse(value.generatedAt)) context.addIssue({ code: "custom", path: ["expiresAt"], message: "Expiry must follow the observation" });
   const people = new Set<string>();
-  for (const person of value.people) {
-    if (people.has(person.accountId)) context.addIssue({ code: "custom", message: "Duplicate person" });
+  value.people.forEach((person, index) => {
+    if (people.has(person.accountId)) context.addIssue({ code: "custom", path: ["people", index], message: "Duplicate person" });
     people.add(person.accountId);
-  }
+  });
   const issues = new Set<string>();
-  for (const issue of value.issues) {
-    if (issues.has(issue.key)) context.addIssue({ code: "custom", message: `Duplicate issue ${issue.key}` });
+  value.issues.forEach((issue, index) => {
+    if (issues.has(issue.key)) context.addIssue({ code: "custom", path: ["issues", index], message: "Duplicate issue" });
     issues.add(issue.key);
-    if (issue.assignee && !people.has(issue.assignee)) context.addIssue({ code: "custom", message: `Assignee of ${issue.key} is not in people` });
-  }
-  if (value.provenance.workstreams === null && value.workstreams.length) context.addIssue({ code: "custom", message: "Workstream facts need a declaration" });
+    if (issue.assignee && !people.has(issue.assignee)) context.addIssue({ code: "custom", path: ["issues", index, "assignee"], message: "Assignee is not in people" });
+  });
+  if (value.provenance.workstreams === null && value.workstreams.length) context.addIssue({ code: "custom", path: ["workstreams"], message: "Workstream facts need a declaration" });
   // A declaration names only decided workstreams; an empty one or an empty roster would read as "nobody", not unknown.
-  if (value.provenance.workstreams !== null && !value.workstreams.length) context.addIssue({ code: "custom", message: "A declaration declares at least one workstream" });
+  if (value.provenance.workstreams !== null && !value.workstreams.length) context.addIssue({ code: "custom", path: ["workstreams"], message: "A declaration declares at least one workstream" });
   const streams = new Set<string>();
-  for (const stream of value.workstreams) {
+  value.workstreams.forEach((stream, index) => {
     const key = stream.key.toLocaleLowerCase();
-    if (streams.has(key)) context.addIssue({ code: "custom", message: `Duplicate workstream ${stream.key}` });
+    if (streams.has(key)) context.addIssue({ code: "custom", path: ["workstreams", index, "key"], message: "Duplicate workstream" });
     streams.add(key);
-    if (!stream.responsible.length && !stream.participants.length) context.addIssue({ code: "custom", message: `Workstream ${stream.key} declares nobody` });
-    if ([...stream.responsible, ...stream.participants].some((id) => !people.has(id))) context.addIssue({ code: "custom", message: `Workstream ${stream.key} names someone not in people` });
-  }
+    if (!stream.responsible.length && !stream.participants.length) context.addIssue({ code: "custom", path: ["workstreams", index], message: "Workstream declares nobody" });
+    if ([...stream.responsible, ...stream.participants].some((id) => !people.has(id))) context.addIssue({ code: "custom", path: ["workstreams", index], message: "Workstream names someone not in people" });
+  });
 });
 export type Responsibility = z.infer<typeof responsibilitySchema>;
 
+/**
+ * The read as a client receives it. Workstream responsibility stays on the host: the declaration's keys, file and
+ * digest and the epics' workstreams may name a workstream the viewer's own Jira refuses, so the answer carries none
+ * and every workstream relation is unknown on a client. People and epic and task assignees are kept.
+ */
 export const responsibilityReadSchema = z.object({
   status: z.enum(["ready", "invalid", "unavailable"]),
-  projection: responsibilitySchema.nullable(),
+  projection: responsibilitySchema.refine((projection) => projection.provenance.workstreams === null && !projection.workstreams.length
+    && projection.issues.every((issue) => !issue.workstreams?.length), "Workstream responsibility stays on the host").nullable(),
   revision: z.string().nullable(),
   readAt: z.string(),
   diagnostics: z.array(z.string()),

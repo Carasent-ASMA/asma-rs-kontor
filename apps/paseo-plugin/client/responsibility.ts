@@ -93,7 +93,8 @@ export function sessionResponsibility(entry: DirectoryEntry, index: Responsibili
   } else {
     for (const stream of streams) {
       const declared = index.workstreams?.get(stream.toLocaleLowerCase());
-      if (!declared) unknown.add(index.workstreams ? `workstream ${stream} not declared` : "workstream responsibility not declared");
+      // A host's answer never carries workstream responsibility (shared/responsibility.ts), so here this is unknown.
+      if (!declared) unknown.add(index.workstreams ? `workstream ${stream} not declared` : "workstream responsibility not shared with this client");
       else if (declared.responsible.has(accountId)) reasons.add("workstream-responsible");
       else if (declared.participants.has(accountId)) reasons.add("workstream-participant");
     }

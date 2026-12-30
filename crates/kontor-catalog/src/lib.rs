@@ -34,6 +34,7 @@ pub mod jira_contract;
 pub mod jira_store;
 pub mod native;
 pub mod store;
+pub mod viewer_workstreams;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

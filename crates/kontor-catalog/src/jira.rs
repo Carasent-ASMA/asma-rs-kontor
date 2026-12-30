@@ -1420,6 +1420,7 @@ mod tests {
             level: 0,
             parent_key: None,
             parent_id: None,
+            project_id: None,
             labels: Vec::new(),
             status: "New".to_owned(),
             status_category: "new".to_owned(),
