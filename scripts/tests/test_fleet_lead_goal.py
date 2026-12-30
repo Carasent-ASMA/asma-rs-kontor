@@ -627,6 +627,16 @@ class LeadGoal(unittest.TestCase):
         aud = self.checked("AUD")
         self.assertIn("changed after the QA check of SYN-2", self.finish(qa, aud)["action"])
 
+    def test_a_goal_from_an_earlier_version_refuses_an_old_check_too(self):
+        self.built()
+        qa = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        path = lead_goal.folder() / (self.lead + ".json")
+        goal = json.loads(path.read_text())
+        del goal["mark"]["asked"]
+        path.write_text(json.dumps(goal))
+        self.assertIn("changed after the QA check of SYN-2", self.finish(qa)["action"])
+
     def test_a_check_that_runs_during_a_change_proves_nothing(self):
         self.built()
         qa = self.checked("QA", during=lambda: self.tap("save", draft=dict(DRAFT, result="It also works on the phone.")))
@@ -669,8 +679,26 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.change(release="this Mac")["status"], "working")
         self.assertEqual(self.change(release="production")["status"], "change_waiting")
         self.assertEqual(self.goal()["release"], "this Mac")
-        for wrong in ("", 1, None, "x" * 121):
-            self.assertEqual(self.change(release=wrong)["reason"], "goal_invalid")
+        self.tap("keep")
+        suggested = dict({key: self.goal()[key] for key in DRAFT}, merge=True, release=True)
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), suggested=dict(draft=suggested, why=""))))
+        self.tap("accept")
+        self.assertEqual((self.goal()["merge"], self.goal()["release"]), (True, "this Mac"))
+
+    def test_the_operator_sees_every_place_that_a_tap_approves(self):
+        self.begin()
+        hidden = "".join(chr(0xE0000 + ord(letter)) for letter in ", production")
+        for wrong in ("", 1, None, "x" * 121, "\u200b", "\u3164", "dev,", "none", "False", "dev \u00b7 At most 5 agent runs", "dev\u2024 stage",
+                      "dev. Limit: at most 5 agent runs. Ask before production", "dev. No limit", "dev (production)", "\u0501ev"):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self.change(release=wrong)["reason"], "goal_invalid")
+        for given, shown in (("dev" + hidden, "dev"), ("Production,this  mac, production", "production, this Mac"),
+                             ("App Store, app.example.no, test/kunde-1, milj\u00f8 2", "App Store, app.example.no, test/kunde-1, milj\u00f8 2")):
+            self.tap("save", draft=dict(DRAFT, release=False))
+            self.change(release=given)
+            self.assertEqual(self.goal()["suggested"]["draft"]["release"], shown)
+        self.change(result="It works\u202e and is \u200bchecked." + hidden)
+        self.assertEqual(self.goal()["suggested"]["draft"]["result"], "It works and is checked.")
 
     def test_a_new_goal_starts_without_the_old_rights(self):
         self.begin(merge=True, release=True, limit=dict(runs=9))

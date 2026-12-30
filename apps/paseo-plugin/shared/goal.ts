@@ -2,6 +2,11 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /** The one visible goal of a lead chat. `lead_goal.py` in the kontor-fleet program owns the file and every rule. */
+const WORD = "[0-9A-Za-z\\u00c0-\\u024f_/-]+(\\.[0-9A-Za-z\\u00c0-\\u024f_/-]+)*";
+const PLACE = new RegExp(`^${WORD}( ${WORD})?( ${WORD})?$`);
+/** Same rule as `_places` in kontor_fleet/lead_goal.py, which decides. The form only warns before the text is lost. */
+export const placesFit = (places: readonly string[]) => places.join(", ").length <= 120 && places.every((place) => PLACE.test(place));
+
 export const goalDraft = z.object({
   name: z.string().min(1).max(48),
   result: z.string().min(1).max(600),

@@ -46,6 +46,13 @@ RESTORE = ("Kontor may have just restarted. Repeat the same command in two minut
            "or run on this Mac: paseo plugin reload kontor.")
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Characters that a screen does not show. The operator must see everything that a tap approves.
+_HIDDEN = re.compile(r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164"
+                     r"\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+# One place has at most three plain words, so it cannot read like a sentence of Kontor. The app has the same rule in shared/goal.ts.
+_WORD = r"[0-9A-Za-z\u00c0-\u024f_/-]+(\.[0-9A-Za-z\u00c0-\u024f_/-]+)*"
+_PLACE = re.compile(_WORD + ("( " + _WORD + ")?") * 2)
+_PLACES = {place.lower(): place for place in ("dev", "stage", "production", THIS_MAC)}
 _RETRY = {"ledger_busy", "ledger_unavailable", "publisher_busy"}
 
 
@@ -127,9 +134,17 @@ def _custody(owner):
 
 
 def _line(value, most, least=1):
-    text = " ".join(guidance._text(value).split())
+    text = " ".join(_HIDDEN.sub("", guidance._text(value)).split())
     d._require(least <= len(text) <= most, "goal_invalid")
     return text
+
+
+def _places(value):
+    places = [part.strip() for part in _line(value, 120).split(",")]
+    if not all(_PLACE.fullmatch(place) and place.lower() not in ("none", "no", "yes", "true", "false") for place in places):
+        raise _hold("goal_invalid", "Name each place with one to three plain words and a comma between places, for example "
+                                    "dev, stage. Use --no-release when the team may not release.")
+    return ", ".join(dict.fromkeys(_PLACES.get(place.lower(), place) for place in places))
 
 
 def _draft(value):
@@ -147,7 +162,7 @@ def _draft(value):
     d._require(type(value["merge"]) is bool, "goal_invalid")
     place = THIS_MAC if value["release"] is True else value["release"]
     return dict(value, name=_line(value["name"], 48, 3), result=_line(value["result"], 600, 10),
-                release=place is not False and _line(place, 120))
+                release=place is not False and _places(place))
 
 
 def read(owner, root=None):
