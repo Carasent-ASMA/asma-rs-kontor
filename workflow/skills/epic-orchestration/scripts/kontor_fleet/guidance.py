@@ -988,14 +988,14 @@ def record(config_dir: Path, result: Path) -> dict:
     # Inspect the actual independent session outside the write transaction.
     # Only a new positive confirmation requires live identity. A later caller
     # can still obtain a readback of an identical settled result.
-    live_verifier = None
+    live_verifier = delegated = None
     if (outcome == "verified" and "confirmation_review" in payload
             and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
-        from . import supervision
+        from . import delegation
 
         try:
-            live_verifier = _sha(supervision.parent_identity(fields["verifier"]))
-        except (OSError, ValueError, RuntimeError):
+            live_verifier, delegated = delegation.verifier_session(config_dir, fields["verifier"], identity)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError, IndexError):
             pass
     with _history(project) as db:
         if "original_evidence_hash" in fields:
@@ -1131,6 +1131,8 @@ def record(config_dir: Path, result: Path) -> dict:
                         )
                     if not live_verifier:
                         raise GuidanceError("The independent verifier must record this result in their live session.")
+                    if delegated:
+                        delegation.recheck_result(db, project, delegated, verifier, identity, seal, digest)
                     confirmation.retain_verifier(db, live_verifier, identity, verifier, digest, payload)
                 if "review_supersession" in state:
                     if (

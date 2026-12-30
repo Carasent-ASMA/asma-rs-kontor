@@ -451,7 +451,7 @@ class FailureConfirmationTests(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {"PASEO_AGENT_ID": verifier}),
-            patch.object(d.supervision, "parent_identity", return_value="d" * 64),
+            patch("kontor_fleet.delegation.verifier_session", return_value=("d" * 64, None)),
         ):
             recorded, digest = self.host.record(
                 qa["goal"],
