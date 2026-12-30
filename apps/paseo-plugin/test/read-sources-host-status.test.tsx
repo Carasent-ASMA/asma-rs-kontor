@@ -179,14 +179,14 @@ describe("project source scope across the actual page router", () => {
     model.entries = [sessionEntry("labelled", { projectKey: "project", labels: { epic: "ASMA-1" } }), sessionEntry("unlabelled", { projectKey: "project", title: "ASMA-2" })];
     model.data = { sources: [plan.source, ownDelivery.source, other.source], reads: { canonical: plan, delivery: ownDelivery, other }, diagnostics: [], teamsSnapshots: {}, teamsErrors: {}, teamsBindingDiagnostics: [] };
     const props: PluginScreenProps = { host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
-    for (const tab of ["Overview", "Plan", "Board", "Graph", "Delivery"] as const) {
+    for (const tab of ["Overview", "Portfolio", "Plan", "Board", "Graph", "Delivery"] as const) {
       navigate("source-host", { tab, projectId: "project", epicKey: null, sourceId: tab === "Plan" || tab === "Board" || tab === "Graph" ? "canonical" : null, originAgentId: null });
       const outer = KontorScreen(props);
       const tree = (outer.type as (props: PluginScreenProps) => ReactNode)(props);
       const page = elements(tree).find((node) => node.type === ReadOnlyPage || node.type === GraphPage)!;
       expect(page.props.sources).toEqual([plan.source, ownDelivery.source]);
       expect(page.props.reads).toEqual({ canonical: plan, delivery: ownDelivery });
-      if (tab === "Overview") {
+      if (tab === "Portfolio") {
         const visible = text(ReadOnlyPage(page.props as Parameters<typeof ReadOnlyPage>[0]));
         expect(visible).toContain("Canonical plan");
         expect(visible).not.toContain("ASMA-2");

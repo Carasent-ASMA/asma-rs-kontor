@@ -199,7 +199,7 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
       icon: "ListFilter", expanded: more, caption: "Filter", onPress: onMore }}
     trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
       : remote ? { label: "Open Kontor", help: "Open the full Kontor screen." }
-      : { label: "Open Kontor Overview", help: "Open Overview for all projects on this host." }),
+      : { label: "Open Mission Control", help: "Open Mission Control for all projects on this host." }),
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
 

@@ -71,7 +71,7 @@ vi.mock("../client/keyboard-shortcuts", async (original) => ({
 }));
 
 import { KontorScreen } from "../client/kontor-screen";
-import { DESTINATIONS, hostNavigation, navigate, NO_SCOPE, readRouteView, sessionScopeKey, type KontorRoute } from "../client/navigation-state";
+import { DESTINATIONS, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, sessionScopeKey, type KontorRoute } from "../client/navigation-state";
 import { patchSessionView, readSessionView } from "../client/session-view-store";
 import type { SwitchView } from "../client/session-state-shortcuts";
 import { filterDirectoryEntries } from "../client/session-view";
@@ -145,6 +145,11 @@ function mount(compact: boolean, initial?: Partial<KontorRoute>, at: { hostId?: 
       this.flush();
     },
     action(label: string) { const action = elements(tree).find((element) => element.props.label === label); if (!action) throw new Error(`Missing action ${label}`); return action; },
+    visitTab(tab: string) {
+      const label = tab === "Overview" ? "Mission Control" : tab;
+      if (elements(tree).some(node => node.props.tab === true && node.props.label === label)) this.click(label);
+      else { this.click("More"); this.choose(label); }
+    },
     click(label: string) { const action = this.action(label); const press = action.props.onPress; expect(typeof press).toBe("function"); if (typeof press === "function") press(); render(); },
     elements() { return elements(tree); },
     picker() { return elements(tree).find((node) => typeof node.type === "function" && node.type.name === "ContextPicker"); },
@@ -282,7 +287,7 @@ describe("Kontor shell native actions", () => {
     expect(sessions.props.retirement).toMatchObject({ projections: expect.any(Map), receipts: { state: "idle" } });
     expect((sessions.props.retirement as { projections: Map<string, unknown> }).projections.size).toBe(1);
     expect(model.sourceCalls).toBe(sources + 1);
-    screen.click("Overview");
+    screen.click("Mission Control");
     expect(model.directoryInputs.at(-1)).toMatchObject({ hostId: screen.props.host.id, includeArchived: false });
   });
   it("draws a normal Overview entry as Overview instead of a remembered Sessions route", () => {
@@ -377,11 +382,11 @@ describe("Kontor shell native actions", () => {
     (sessions.props.onEpicTab as (tab: string, epicKey: string, sourceId: string | null) => void)("Graph", "ASMA-1", null); screen.render();
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Graph", epicKey: "ASMA-1", sourceId: "explicit", originAgentId: null });
     expect(screen.picker()!.props).toMatchObject({ label: "Chosen source", epicKey: "ASMA-1" });
-    screen.click("Plan"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", epicKey: "ASMA-1", sourceId: "explicit" });
+    screen.visitTab("Plan"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", epicKey: "ASMA-1", sourceId: "explicit" });
     screen.click("Back"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Graph", epicKey: "ASMA-1", sourceId: "explicit" });
     screen.click("Back"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Sessions", epicKey: null, sourceId: null });
     // Back also restores the earlier work context, so Plan opens unscoped again.
-    screen.click("Plan"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", epicKey: null, sourceId: null });
+    screen.visitTab("Plan"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", epicKey: null, sourceId: null });
   });
   it("keeps multiple linked sources as accessible choices and reserves the context row before desktop tabs", () => {
     model.sources = ["one", "two"].map((id) => ({ id, title: id, kind: "plan", path: `/plans/${id}.md`, projectId: null, epic: "ASMA-1", workstream: null, revisionKind: "working copy" }));
@@ -455,7 +460,7 @@ describe("Kontor shell native actions", () => {
     const screen = mount(true, { tab: "Plan", originAgentId: "native" });
     const page = screen.elements().find((node) => typeof node.props.onSource === "function")!;
     (page.props.onSource as (id: string) => void)("linked-a"); screen.render();
-    if (tab === "Graph") { screen.click("More"); screen.choose("Graph"); } else screen.click(tab);
+    screen.visitTab(tab);
     screen.openPicker("linked-a"); screen.choose("Plan: linked-b");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab, sourceId: "linked-b", originAgentId: "native" });
     expect(screen.action("Return to conversation").props.disabled).toBe(false);
@@ -464,7 +469,7 @@ describe("Kontor shell native actions", () => {
     screen.openPicker("linked-b");
     const choices = () => screen.choices();
     expect(choices()).toEqual(["Plan: linked-a", "Plan: linked-b"]);
-    screen.closeMenu(); screen.click("Plan");
+    screen.closeMenu(); screen.visitTab("Plan");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", sourceId: "linked-b", originAgentId: "native" });
     const selectedPlan = screen.elements().find((node) => typeof node.props.onSource === "function")!;
     expect((selectedPlan.props.sources as ReadSourceSummary[]).map((source) => source.id)).toEqual(["linked-b"]);
@@ -490,7 +495,7 @@ describe("Kontor shell native actions", () => {
     model.sources = [plan.source, jira.source, unrelated.source, otherProject.source];
     model.reads = Object.fromEntries([plan, jira, unrelated, otherProject].map((read) => [read.source.id, read]));
     const screen = mount(true, { tab: "Plan", originAgentId: "native", sourceId: plan.source.id, sourceRevision: plan.revision, projectId: plan.source.projectId, epicKey: plan.source.epic });
-    if (tab === "Graph") { screen.click("More"); screen.choose("Graph"); } else screen.click(tab);
+    screen.visitTab(tab);
     const component = screen.elements().find((node) => node.type === GraphPage)!;
     const forwarded = component.props.reads as Record<string, SourceRead>;
     expect((component.props.sources as ReadSourceSummary[]).map((source) => source.id)).toEqual(["linked-plan", "jira-history"]);
@@ -502,7 +507,7 @@ describe("Kontor shell native actions", () => {
     expect(progress.known).toBe(19); expect(progress.unknown).toBe(0);
     expect(progress.states[0]?.evidence?.observations).toMatchObject([{ issue: { key: actualGraph.nodes[0]!.jira, status: "Closed", cat: "done" }, sourceId: "jira-history", sourceTitle: "Historical Jira", observedAt: "2026-10-18T17:00+00:00" }]);
     expect(hostNavigation(screen.props.host.id).route.originAgentId).toBe("native");
-    screen.click("Plan");
+    screen.visitTab("Plan");
     const planPage = screen.elements().find((node) => typeof node.props.onSource === "function")!;
     expect(planPage.props.reads).toEqual(forwarded);
     screen.click("Back");
@@ -522,13 +527,13 @@ describe("Kontor shell native actions", () => {
     const linkedRoute = { ...hostNavigation(screen.props.host.id).route };
     (page().props.onPlanView as (view: PlanView) => void)({ mode: "source", target: null, revealed: false });
     (page().props.onScroll as (offset: number) => void)(120);
-    screen.click("Overview");
+    screen.click("Mission Control");
     expect(hostNavigation(screen.props.host.id).route).toEqual({ ...linkedRoute, tab: "Overview" });
     (page().props.onScroll as (offset: number) => void)(800);
     screen.openPicker("linked-plan"); expect(screen.choices()).toEqual(["Plan: linked-plan", "Plan: linked-next", "Plan: unrelated"]);
     screen.choose(`Plan: ${targetId}`);
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", sourceId: targetId, originAgentId: null });
-    screen.click("Plan");
+    screen.visitTab("Plan");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", sourceId: targetId, originAgentId: null });
     expect((page().props.sources as ReadSourceSummary[]).map((source) => source.id)).toEqual(configured.map((read) => read.source.id));
     expect(page().props.reads).toEqual(model.reads);
@@ -554,9 +559,9 @@ describe("Kontor shell native actions", () => {
     model.values = { ...DEFAULT_ORGANIZATION_SETTINGS, planAssociations: { native: ["linked-plan", "linked-next"] } };
     const screen = mount(true, { tab: "Plan", sourceId: "linked-plan", epicKey: "ASMA-1", originAgentId: "native" });
     const linkedRoute = { ...hostNavigation(screen.props.host.id).route };
-    screen.click("Overview"); screen.openPicker("linked-plan"); screen.choose("All projects");
+    screen.click("Mission Control"); screen.openPicker("linked-plan"); screen.choose("All projects");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", sourceId: null, epicKey: null, originAgentId: null });
-    screen.click("Plan"); screen.click("Sessions");
+    screen.visitTab("Plan"); screen.click("Sessions");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Sessions", sourceId: null, epicKey: null, projectId: null, originAgentId: null });
     expect(screen.picker()!.props.label).toBe("All projects");
     screen.click("Back"); screen.click("Back"); screen.click("Back");
@@ -571,7 +576,7 @@ describe("Kontor shell native actions", () => {
     const chosen = { ...hostNavigation(screen.props.host.id).route };
     expect(pickerField(screen.picker()!).props.accessibilityLabel).toBe("Plan: Chosen plan. Epic sessions · ASMA-8539 · Project: Long native project name");
     for (const tab of ["Overview", "Plan", "Board", "Graph", "Delivery", "Sessions"] as const) {
-      if (compact && (tab === "Graph" || tab === "Delivery")) { screen.click("More"); screen.choose(tab); } else screen.click(tab);
+      screen.visitTab(tab);
       expect(hostNavigation(screen.props.host.id).route).toEqual({ ...chosen, tab });
       expect(screen.picker()!.props).toMatchObject({ label: "Chosen plan", epicKey: "ASMA-8539", projectLabel: "Project: Long native project name" });
     }
@@ -589,14 +594,14 @@ describe("Kontor shell native actions", () => {
     screen.props.layout = { compact: false, platform: "web" }; screen.render();
     expect(model.shortcut).toMatchObject({ shortcut: "cmd-backquote", web: true });
     expect(model.shortcut!.canGoBack()).toBe(false);
-    screen.click("Board");
+    screen.visitTab("Board");
     expect(hostNavigation(screen.props.host.id).route.tab).toBe("Board");
     expect(model.shortcut!.canGoBack()).toBe(true);
     model.shortcut!.back(); screen.flush();
     expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
     expect(model.shortcut!.canGoBack()).toBe(false);
     // It closes an open menu like the Back button does.
-    screen.click("Board"); screen.click("More");
+    screen.visitTab("Board"); screen.click("More");
     expect(screen.menu()).toBeDefined();
     model.shortcut!.back(); screen.flush();
     expect(screen.menu()).toBeUndefined();
@@ -637,7 +642,7 @@ describe("Kontor shell native actions", () => {
     const page = () => screen.elements().find((element) => typeof element.props.onPlanView === "function")!;
     (page().props.onPlanView as (view: PlanView) => void)({ mode: "source", target: null, revealed: false });
     (page().props.onScroll as (offset: number) => void)(120);
-    screen.click("Overview"); screen.click("Back");
+    screen.click("Mission Control"); screen.click("Back");
     expect(page().props.planView).toEqual({ mode: "source", target: null, revealed: false });
     expect(page().props.initialOffset).toBe(120);
     (page().props.onSource as (id: string) => void)("plan-b"); screen.render();
@@ -714,7 +719,7 @@ describe("Kontor shell native actions", () => {
     model.entries = [sessionEntry("one", { projectKey: "p-one", labels: { epic: "ASMA-1" } }), sessionEntry("two", { projectKey: "p-two", labels: { epic: "ASMA-2" } })];
     model.sources = [{ id: "source-one", title: "First plan", kind: "plan", path: "/configured/one.md", projectId: "p-one", epic: "ASMA-1", workstream: null, revisionKind: "working copy" }, { id: "source-two", title: "Second plan", kind: "plan", path: "/configured/two.md", projectId: "p-two", epic: "ASMA-2", workstream: null, revisionKind: "working copy" }];
     model.sources.push({ id: "decisions-one", title: "Recorded decisions", kind: "decisions", path: "/configured/decisions.json", projectId: "p-one", epic: "ASMA-1", workstream: null, revisionKind: "working copy" });
-    const screen = mount(true); screen.click("Overview"); screen.openPicker("All projects"); screen.choose("Plan: First plan");
+    const screen = mount(true); screen.click("Mission Control"); screen.openPicker("All projects"); screen.choose("Plan: First plan");
     const page = () => screen.elements().find((element) => typeof element.props.onPlanView === "function")!;
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", sourceId: "source-one", projectId: "p-one", epicKey: "ASMA-1" });
     expect((page().props.entries as DirectoryEntry[]).map((entry) => entry.id)).toEqual(["one"]);
@@ -724,16 +729,30 @@ describe("Kontor shell native actions", () => {
     screen.openPicker("First plan"); screen.choose("All projects");
     expect((page().props.entries as DirectoryEntry[]).map((entry) => entry.id)).toEqual(["one", "two"]);
   });
-  it("reaches every destination on compact layouts through four tabs and an anchored More menu", () => {
+  it("opens the existing role report for the chosen epic and restores Portfolio on Back", () => {
+    const screen = mount(true, { tab: "Portfolio", epicKey: "ASMA-42" });
+    const page = screen.elements().find(node => node.type === ReadOnlyPage)!;
+    (page.props.onTab as (tab: string) => void)("Tokenomics");
+    screen.flush();
+    const host = screen.props.host.id;
+    const current = hostNavigation(host).route;
+    expect(current.tab).toBe("Tokenomics");
+    expect(readPageView(host, current, null)).toMatchObject({ page: "ledger", usage: {
+      period: "30", by: "role", measure: "tok", path: [{ by: "epic", value: "ASMA-42" }],
+    } });
+    screen.click("Back");
+    expect(hostNavigation(host).route).toMatchObject({ tab: "Portfolio", epicKey: "ASMA-42" });
+  });
+  it("reaches every destination on compact layouts through three tabs and an anchored More menu", () => {
     const screen = mount(true);
     const tabs = screen.elements().filter((element) => element.props.tab === true);
-    expect(tabs.map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board"]);
-    expect(tabs.map((element) => element.props.icon)).toEqual(["LayoutDashboard", "List", "BookOpen", "Columns3"]);
+    expect(tabs.map((element) => element.props.label)).toEqual(["Mission Control", "Portfolio", "Sessions"]);
+    expect(tabs.map((element) => element.props.icon)).toEqual(["Compass", "LayoutDashboard", "List"]);
     expect(tabs.every((element) => element.props.stacked === true)).toBe(true);
     expect(screen.action("More").props).toMatchObject({ stacked: true, expanded: false, selected: false, accessibilityLabel: "More Kontor views" });
     expect(screen.action("More").props.tab).toBeUndefined();
     for (const tab of DESTINATIONS) {
-      if (["Overview", "Sessions", "Plan", "Board"].includes(tab)) { screen.click(tab); expect(screen.action("More").props.selected).toBe(false); }
+      if (["Overview", "Portfolio", "Sessions"].includes(tab)) { screen.click(tab === "Overview" ? "Mission Control" : tab); expect(screen.action("More").props.selected).toBe(false); }
       else {
         screen.click("More");
         expect(screen.action("More").props.expanded).toBe(true);
@@ -741,7 +760,7 @@ describe("Kontor shell native actions", () => {
         expect(screen.menu()!.props.dialog).toBeUndefined();
         expect(screen.menuItems().every((item) => item.props.tall === true)).toBe(true);
         const views = moreViews(screen.menu()), current = hostNavigation(screen.props.host.id).route.tab;
-        expect(views).toEqual(["Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"]);
+        expect(views).toEqual(["Plan", "Board", "Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"]);
         // The page that is open stays marked inside the scrolling list.
         expect(screen.menuItems().filter((item) => item.props.selected === true).map((item) => item.props.label)).toEqual(views.includes(current) ? [current] : []);
         screen.choose(tab);
@@ -751,15 +770,15 @@ describe("Kontor shell native actions", () => {
       expect(hostNavigation(screen.props.host.id).route.tab).toBe(tab);
     }
   });
-  it("keeps Graph and Delivery directly accessible on desktop with the remaining pages in an end-aligned More dropdown", () => {
+  it("keeps Mission Control, Portfolio and Graph directly accessible on desktop with the remaining pages in an end-aligned More dropdown", () => {
     const screen = mount(false);
-    expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery"]);
+    expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Mission Control", "Portfolio", "Sessions", "Plan", "Board", "Graph"]);
     expect(screen.action("More").props).toMatchObject({ trailing: { type: DisclosureChevron, props: { open: false } }, expanded: false });
     screen.click("Graph"); expect(hostNavigation(screen.props.host.id).route.tab).toBe("Graph");
     screen.click("More");
     expect(screen.action("More").props).toMatchObject({ trailing: { type: DisclosureChevron, props: { open: true } }, expanded: true });
     expect(screen.menu()!.props.placement).toEqual({ align: "end", width: 190 });
-    expect(moreViews(screen.menu())).toEqual(["Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"]);
+    expect(moreViews(screen.menu())).toEqual(["Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"]);
     screen.choose("Inbox"); expect(screen.action("More").props.selected).toBe(true);
     screen.click("More"); expect(screen.menuItems().find((item) => item.props.label === "Inbox")?.props.selected).toBe(true);
     screen.closeMenu();
@@ -802,13 +821,13 @@ describe("Kontor shell native actions", () => {
   it("scopes Overview by a confirmed epic without a plan, returns with Back, and clears to All projects", () => {
     const screen = mount(true);
     expect(screen.picker()!.props.label).toBe("All projects");
-    screen.click("Overview"); screen.openPicker("All projects"); screen.choose("ASMA-1");
+    screen.click("Mission Control"); screen.openPicker("All projects"); screen.choose("ASMA-1");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", projectId: null, epicKey: "ASMA-1" });
     expect(screen.picker()!.props).toMatchObject({ label: "No plan linked", epicKey: "ASMA-1" });
     screen.click("Back"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", epicKey: null });
     screen.openPicker(); screen.choose("ASMA-1"); screen.click("Sessions");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Sessions", epicKey: "ASMA-1" });
-    screen.click("Overview"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", epicKey: "ASMA-1" });
+    screen.click("Mission Control"); expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", epicKey: "ASMA-1" });
     screen.openPicker("No plan linked"); screen.choose("All projects");
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ projectId: null, epicKey: null, sourceId: null, tab: "Overview" });
   });
@@ -817,7 +836,7 @@ describe("Kontor shell native actions", () => {
     model.entries = [sessionEntry("task", { labels: { "asma.task": "ASMA-8541" } })];
     model.sources = [source];
     model.reads = { [source.id]: { source, status: "ready", revision: capturedHistory.provenance.sha256, readAt: "2026-10-21T09:00:00Z", modifiedAt: null, content: null, graph: null, records: null, diagnostics: [], jiraHistory: capturedHistory } };
-    const screen = mount(false); screen.click("Overview");
+    const screen = mount(false); screen.click("Mission Control");
     const overview = screen.elements().find((node) => node.type === ReadOnlyPage)!;
     expect((overview.props.entries as DirectoryEntry[]).map(confirmedEpic)).toEqual(["ASMA-8539"]);
     screen.openPicker("All projects"); screen.choose("ASMA-8539");
@@ -841,9 +860,9 @@ describe("Kontor shell native actions", () => {
     expect(screen.menuItems().find(node => node.props.label === "ASMA-8539")!.props.detail).toBe("1 session");
     expect(screen.menuItems().some(node => node.props.label === "ASMA-1")).toBe(false);
     screen.closeMenu(); model.sources = [history, plan]; screen.render(); screen.openPicker();
-    screen.choose("Plan: Captured epic plan"); screen.click("Overview");
+    screen.choose("Plan: Captured epic plan"); screen.click("Mission Control");
     expect((screen.elements().find(node => node.type === ReadOnlyPage)!.props.entries as DirectoryEntry[]).map(entry => entry.id)).toEqual(["captured"]);
-    screen.click("Board");
+    screen.visitTab("Board");
     const board = screen.elements().find(node => node.type === GraphPage)!;
     const sessions = board.props.sessions as { state: { entries: DirectoryEntry[] } };
     expect(sessions.state.entries.map(confirmedEpic)).toEqual(["ASMA-8539", null, null]);
@@ -852,7 +871,7 @@ describe("Kontor shell native actions", () => {
   it("groups and searches picker choices, reports no match, and starts each opening unfiltered", () => {
     model.entries = [sessionEntry("one", { projectKey: "p-one", projectName: "Kontor", labels: { epic: "ASMA-1" } }), sessionEntry("two", { projectKey: "p-two", projectName: "Billing", labels: { epic: "ASMA-2" } })];
     model.sources = [{ id: "source-one", title: "First plan", kind: "plan", path: "/configured/one.md", projectId: "p-one", epic: "ASMA-1", workstream: null, revisionKind: "working copy" }];
-    const screen = mount(false); screen.click("Overview"); screen.openPicker("All projects");
+    const screen = mount(false); screen.click("Mission Control"); screen.openPicker("All projects");
     const groups = () => screen.elements().filter((node) => String(node.key).startsWith("group:")).map((node) => node.props.children);
     const labels = () => screen.menuItems().map((node) => node.props.label);
     expect(screen.menu()!.props.placement).toEqual({ align: "start", width: 380, maxHeight: 460 });
@@ -917,8 +936,7 @@ it("finds a graphless plan by its explicit workstream and shows exact Plan conte
   const page = screen.elements().find((node) => node.type === ReadOnlyPage)!;
   expect(page.props.entries).toEqual([]);
   for (const tab of ["Sessions", "Overview", "Board", "Graph", "Delivery", "Plan"]) {
-    if (tab === "Graph" || tab === "Delivery") { screen.click("More"); screen.choose(tab); }
-    else screen.click(tab);
+    screen.visitTab(tab);
     expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab, sourceId: source.id, sourceRevision: read.revision, epicKey: "ASMA-7575" });
     expect(screen.picker()?.props).toMatchObject({ label: source.title, epicKey: "ASMA-7575" });
   }
@@ -1273,7 +1291,9 @@ describe("composer popover hand-off", () => {
 it("supplies capacity reads and session navigation only for the live host directory", () => {
   const screen = mount(true, { tab: "Overview" });
   const capacity = () => (screen.elements().find(node => node.type === ReadOnlyPage)!.props.capacity as ReactElement<Record<string, unknown>>).props;
-  expect(capacity()).toMatchObject({ hostId: screen.props.host.id, initialOpen: true, directory: [], onOpen: undefined });
+  expect(capacity()).toMatchObject({ hostId: screen.props.host.id, initialOpen: false, directory: [], onOpen: undefined });
+  screen.visitTab("Portfolio");
+  expect(capacity().initialOpen).toBe(true);
   model.directory = { ...emptyDirectoryState(false), live: true, entries: model.entries };
   screen.render();
   expect(capacity().directory).toMatchObject([{ id: "native" }]);

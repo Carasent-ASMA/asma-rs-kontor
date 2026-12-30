@@ -1,24 +1,27 @@
+import type { MissionView } from "./mission-control";
 import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
+import { MissionControl } from "./mission-control";
 import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
 import { SourceDetails } from "./source-details";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
-import { readableInk } from "./session-status-ink";
+import { readableInk, primaryInk } from "./session-status-ink";
 import { kontordSentence } from "./kontord-copy";
 
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
 type Props = {
-  capacity?: ReactNode;
-  desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery") => void;
+  portfolio?: boolean; capacity?: ReactNode;
+  desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery" | "Portfolio" | "Tokenomics") => void;
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
   reads: Readonly<Record<string, SourceRead>>; query: string; setQuery: (query: string) => void;
   sourceError?: string | null; catalog?: WorkCatalogRead | null; kontord?: string;
   onSource: (id: string) => void; onEpicTab: (tab: EpicTab, epicKey: string | null, sourceId: string | null) => void;
+  initialMissionView?: MissionView; onMissionView?: (next: MissionView) => void;
   initialProjectLimit?: number; onProjectLimit?: (limit: number) => void;
   onProjectSessions?: (projectId: string) => void;
 };
@@ -127,7 +130,10 @@ export function OverviewPage(props: Props) {
   const waiting = props.entries.filter(entry => entry.needsInput && !entry.archivedAt);
   const first = waiting.find(entry => entry.pendingPermissionCount > 0) ?? waiting[0];
   const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
-  const portfolioOpen = props.scoped || FILTERS.some(key => props.query === key);
+  const portfolioOpen = !!props.portfolio;
+  const section = props.query === "capacity" || props.query === "effort" ? props.query : "delivery";
+  const question = reads.flatMap(read => read.status === "ready" && read.source.kind === "decisions"
+    ? read.records?.decisions.filter(d => d.state === "open") ?? [] : [])[0];
   const [extraRows, setExtraRows] = useState(0);
   const limit = 8 + extraRows;
   const loose = props.entries.filter((entry) => confirmedEpic(entry) === null).length;
@@ -141,38 +147,52 @@ export function OverviewPage(props: Props) {
   const meta = [signalLine(total, props.directory, scopeSessionsUnknown), !props.scoped ? labelsComplete ? loose ? `${loose} epic unknown` : null : "epic attribution unknown" : null, inventoryCue(props.directory)].filter(Boolean).join(" · ");
   const jiraLabel = observed.length ? `Jira captured ${observed.map(shortDates).join(" / ")}` : "Jira not connected";
   const catalogCue = catalogDisclosureCue(props.catalog, props.directory);
-  return <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ width: "100%", maxWidth: 1100, alignSelf: "center", gap: 14 }}>
+  return <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ width: "100%", maxWidth: 1360, alignSelf: "center", gap: 14 }}>
     {/* One title and one meta line; scope, exact counts and the read time stay in Sources and coverage. */}
     <View style={{ gap: props.compact ? 3 : 4 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 20 : 23, fontWeight: "600" }}>{props.contextLabel ?? "All projects"}</Text>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 24 : 30, fontWeight: "600" }}>{portfolioOpen ? "Portfolio" : "Mission Control"}</Text>
+      <Copy colors={colors} small muted>{props.contextLabel ?? "All projects"}</Copy>
       <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     </View>
-    {props.capacity}
-    {!props.scoped ? <>
+    {portfolioOpen ? <View accessibilityLabel="Portfolio views" style={{ flexDirection: "row", gap: 4, backgroundColor: colors.surface1, padding: 4, borderRadius: 12 }}>
+      {([["delivery", "Delivery"], ["capacity", "Capacity & cost"], ["effort", "Effort & effectiveness"]] as const).map(([key, title]) =>
+        <Pressable key={key} accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ selected: section === key }}
+          aria-pressed={section === key} onPress={() => { if (key !== section) props.setQuery(key === "delivery" ? "all" : key); }}
+          style={{ minHeight: CONTROL_HEIGHT + 4, flex: key === "effort" ? 1.4 : 1, justifyContent: "center", paddingVertical: 4,
+            borderRadius: 9, backgroundColor: section === key ? colors.surface2 : colors.surface1 }}>
+          <Text style={{ textAlign: "center", fontSize: 13, fontWeight: "600", color: section === key && colors.accent ? primaryInk(colors) : colors.foregroundMuted }}>{title}</Text>
+        </Pressable>)}
+    </View> : <>
+      {question ? <View style={{ gap: 7, borderWidth: 1, borderColor: readableInk("#c48325", colors), borderRadius: 12, padding: 12 }}>
+        <Copy colors={colors} small muted>Open decision · {decisions.open}{decisions.complete ? "" : "+"} recorded</Copy>
+        <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 17 }}>{question.title}</Text>
+        <Action label="Review decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
+      </View> : null}
       {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session waiting for input: ${first.title}`}
         onPress={() => props.onOpen(first)} style={{ gap: 3, minHeight: 48, justifyContent: "center", paddingLeft: 12,
-          borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
+          paddingVertical: 10, backgroundColor: colors.surface1, borderRadius: 10, borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
         <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
           {first.pendingPermissionCount ? "Permission requested" : "Input requested"} · {first.title} ›
         </Text>
         {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more waiting in Inbox</Copy> : null}
       </Pressable> : null}
+      <MissionControl initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Action small label={`Inbox · ${inboxKnown ? inbox : inbox ? inbox + "+" : "Unknown"}`} accessibilityLabel="Open inbox" colors={colors} onPress={() => props.onTab("Inbox")} />
         <Action small label={`Decisions · ${decisions.open === null ? "Not captured" : decisions.open + (decisions.complete ? "" : "+")}`} accessibilityLabel="Open decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
         <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
       </View>
+    </>}
+    {!portfolioOpen ? <ProjectSessions {...props} /> : null}
+    {!portfolioOpen && !props.scoped ? props.desk : null}
+    {!portfolioOpen ? <Action label="Open Portfolio" accessibilityLabel="Epic portfolio" colors={colors} onPress={() => props.onTab("Portfolio")} /> : null}
+    {!portfolioOpen || section === "capacity" ? props.capacity : null}
+    {portfolioOpen && section === "effort" ? <>
+      <Copy colors={colors}>{props.epicScoped ? "Epic usage" : "All host usage"} · last 30 days. Compare tokens and recorded time by role in Tokenomics.</Copy>
+      <Action label="Open Tokenomics" colors={colors} onPress={() => props.onTab("Tokenomics")} />
     </> : null}
-    <ProjectSessions {...props} />
-    {!props.scoped ? props.desk : null}
-    {!props.scoped ?
-      <Pressable accessibilityRole="button" accessibilityLabel="Epic portfolio" accessibilityState={{ expanded: !!portfolioOpen }}
-        aria-expanded={!!portfolioOpen} onPress={() => props.setQuery(portfolioOpen ? "" : "all")}
-        style={{ borderTopWidth: 1, borderColor: colors.border, paddingVertical: 12, minHeight: 50, gap: 4 }}>
-        <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{portfolioOpen ? "▾" : "▸"} Epic portfolio</Text>
-        <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
-      </Pressable> : null}
-    {portfolioOpen ? <>
+    {portfolioOpen && section === "delivery" ? <>
+    <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
     <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
       {tiles.map(([key, label, value, help, qualifier]) => <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: filter === key }} aria-pressed={filter === key} accessibilityLabel={`${label}: ${value}. ${help}`} onPress={() => props.setQuery(key === "all" && props.scoped ? "" : key)}
         style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 10, borderRadius: 8, backgroundColor: filter === key ? colors.surface2 : colors.surface1 }}>
