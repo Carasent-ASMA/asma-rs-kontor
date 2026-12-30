@@ -736,6 +736,42 @@ class StandaloneRecoveryTests(unittest.TestCase):
             self.h.deliver(self.template["job4"], self.template["place4"])
         self.assertFalse(d._has_reservation(self.h.project, self.template["goals"][-1]))
 
+    def test_decision_expires_during_final_subscription(self):
+        case = self.template
+        self._publish(decision=self._decision(expires_after=300))
+        original = datetime.now(timezone.utc)
+        subscribed = False
+
+        def orders():
+            return [
+                m
+                for m in self.h.world.agents[case["worker"]]["messages"]
+                if m["kind"] == "order"
+            ]
+
+        before = len(orders())
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return original + fixture.timedelta(seconds=350 if subscribed else 0)
+
+        def advance(*args, **kwargs):
+            nonlocal subscribed
+            subscribed = True
+            return True
+
+        with (
+            patch.object(standalone, "datetime", Clock),
+            patch.object(d.follow, "subscribe", advance),
+        ):
+            with self.assertRaises(ValueError):
+                self.h.deliver(case["job4"], case["place4"])
+        self.h.world.process_requests()
+        self.assertTrue(subscribed)
+        self.assertEqual(len(orders()), before)
+        self.assertNotEqual(self.h.state(case["goals"][-1]).get("phase"), "accepted")
+
     def test_same_goal_and_one_use(self):
         case = self.template
         self._publish()

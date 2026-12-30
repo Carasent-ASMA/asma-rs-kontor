@@ -1310,8 +1310,24 @@ def verify(
     return dict(
         identity=identity(project, record["failed_assignment_id"]),
         sha256=digest,
+        expires_at=record["expires_at"],
         strategy_sha256=record["strategy_sha256"],
     )
+
+
+def send_window(state: dict, placement_expiry: str) -> str:
+    """Repeat the decision deadline check after slow placement and host reads."""
+    decision = (state.get("correction_proof") or {}).get("standalone_disposition")
+    if decision is None:
+        return placement_expiry
+    until = min(placement_expiry, decision["expires_at"])
+    reason = "standalone_disposition_expired"
+    _require(
+        datetime.now(timezone.utc) < _deadline(until, reason),
+        reason,
+        "The authorized standalone send window has ended.",
+    )
+    return until
 
 
 def preflight(
@@ -1794,6 +1810,7 @@ def fence(db, goal: str, state: dict, *, project: str, watch: dict | None) -> No
         _require(
             expected == digest
             and key == disposition["identity"]
+            and record["expires_at"] == disposition["expires_at"]
             and record["goal_id"] == goal,
             "standalone_disposition_mismatch",
         )

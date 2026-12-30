@@ -6983,7 +6983,7 @@ def _dispatch(
             )
         require(_policy(path, binding, role) == settings, "Permission settings changed.")
         _deadline(place)
-        attempt["send_expiry"] = place["expires_at"]
+        attempt["send_expiry"] = standalone.send_window(state, place["expires_at"])
         attempt["ready_id"] = rows[0]["messageId"]
         readiness = dict(ready_id=attempt["ready_id"], history=guidance._hash(rows))
         attempt.pop("unissued", None)
@@ -7151,6 +7151,7 @@ def _dispatch(
                 _SLOW_CHECKS_EXPIRED,
             )
             delivery.check(state, release=True)
+            standalone.send_window(state, attempt["send_expiry"])
             issued = True
 
         def checked_release():
