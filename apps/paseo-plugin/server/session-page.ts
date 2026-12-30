@@ -11,7 +11,7 @@ const READ_MS = 25_000;
 /** Everything `toDirectoryEntry` reads. A field a row starts to read must be added here; the test compares both. */
 const AGENT_FIELDS = [
   "id", "title", "status", "provider", "model", "requiresAttention", "attentionReason", "attentionTimestamp", "archivedAt",
-  "createdAt", "updatedAt", "lastUserMessageAt", "activeTurn", "backgroundWork", "cwd", "workspaceId", "currentModeId",
+  "createdAt", "updatedAt", "lastUserMessageAt", "activeTurn", "backgroundWork", "waitingOn", "cwd", "workspaceId", "currentModeId",
   "runtimeInfo", "lastUsage", "thinkingOptionId", "effectiveThinkingOptionId", "parentAgentId", "labels", "lastError",
   "providerUnavailable",
 ];

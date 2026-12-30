@@ -26,9 +26,9 @@ function walk(node: ReactNode | WalkedElement): WalkedElement[] {
 }
 
 describe("mobile quick filter discovery", () => {
-  it("keeps the nine shortcuts in the agreed order with their original icons", () => {
-    expect(QUICK_STATUS_FILTERS).toEqual(["recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "favorites"]);
-    expect(QUICK_STATUS_FILTERS.map((choice) => QUICK_FILTER_ICONS[choice])).toEqual(["Clock", "Activity", "Play", "MessageCircleQuestion", "CircleAlert", "LayoutGrid", "Pause", "Bell", "Star"]);
+  it("keeps the ten shortcuts in the agreed order, Waiting directly after Running", () => {
+    expect(QUICK_STATUS_FILTERS).toEqual(["recent", "activity", "running", "waiting", "needs_input", "error", "all", "idle", "attention", "favorites"]);
+    expect(QUICK_STATUS_FILTERS.map((choice) => QUICK_FILTER_ICONS[choice])).toEqual(["Clock", "Activity", "Play", "CircleDashed", "MessageCircleQuestion", "CircleAlert", "LayoutGrid", "Pause", "Bell", "Star"]);
   });
 
   const counts = Object.fromEntries([...QUICK_STATUS_FILTERS, ...MORE_STATUS_FILTERS].map((status) => [status, { text: "2/9", label: "2 of 9 sessions", numerator: "2", denominator: "9" }])) as Record<StatusFilter, SessionStateCount>;
@@ -42,7 +42,7 @@ describe("mobile quick filter discovery", () => {
   const shortcuts = (tree: ReturnType<typeof draw>) => tree.filter((node) => String(node.props.testID).startsWith("sessions-quick-")).map((node) => String(node.props.testID).slice("sessions-quick-".length));
   const trigger = (tree: ReturnType<typeof draw>) => tree.find((node) => node.props.testID === "sessions-mobile-filters-trigger")!.props;
 
-  it.each([[0, 4], [296, 4], [366, 6], [600, 9]] as const)("fits whole tiles in a %ipx row with More and Filters pinned after them, never scrolling", (width, shown) => {
+  it.each([[0, 4], [296, 4], [366, 6], [600, 10]] as const)("fits whole tiles in a %ipx row with More and Filters pinned after them, never scrolling", (width, shown) => {
     const tree = draw("recent", width), row = tree.find((node) => node.props.testID === "sessions-mobile-quick-row" && node.props.onLayout)!;
     expect(shortcuts(tree)).toEqual(QUICK_STATUS_FILTERS.slice(0, shown));
     expect((row.props.children as { props: Record<string, unknown> }[]).slice(1).map((node) => node.props.testID)).toEqual(["sessions-mobile-quick-chooser-trigger", "sessions-mobile-filters-trigger"]);
@@ -54,7 +54,7 @@ describe("mobile quick filter discovery", () => {
   it("keeps a shortcut chosen past the tiles in the last tile, once, as the row narrows and widens", () => {
     expect(shortcuts(draw("attention", 296))).toEqual(["recent", "activity", "running", "attention"]);
     expect(shortcuts(draw("attention", 600))).toEqual(QUICK_STATUS_FILTERS);
-    expect(shortcuts(draw("attention", 322))).toEqual(["recent", "activity", "running", "needs_input", "attention"]);
+    expect(shortcuts(draw("attention", 322))).toEqual(["recent", "activity", "running", "waiting", "attention"]);
     expect(draw("attention", 296).find((node) => node.props.testID === "sessions-quick-attention")!.props).toMatchObject({ selected: true, icon: "Bell", count: counts.attention });
   });
 
@@ -64,7 +64,7 @@ describe("mobile quick filter discovery", () => {
     expect(shortcuts(tree)).toEqual(shown);
     expect(tree.filter((node) => "target" in node.props).map((node) => node.props.target)).toEqual(Array(shown.length + 2).fill(target));
     expect((shown.length + 2) * (target + 4) - 4).toBeLessThanOrEqual(width);
-    expect(tree.find((node) => node.props.testID === "sessions-mobile-quick-chooser-trigger")!.props.label).toBe("All 9 quick filters and icon meanings, current: Attention");
+    expect(tree.find((node) => node.props.testID === "sessions-mobile-quick-chooser-trigger")!.props.label).toBe("All 10 quick filters and icon meanings, current: Attention");
   });
 
   it("never draws a state tile that would overlap More, at any row width with room for More and the trailing action", () => {
@@ -74,9 +74,9 @@ describe("mobile quick filter discovery", () => {
     }
   });
 
-  it("shows a state chosen in Filters on the Filters trigger, never as a tenth shortcut", () => {
+  it("shows a state chosen in Filters on the Filters trigger, never as an eleventh shortcut", () => {
     const closed = draw("closed", 296);
-    expect(shortcuts(closed)).toEqual(["recent", "activity", "running", "needs_input"]);
+    expect(shortcuts(closed)).toEqual(["recent", "activity", "running", "waiting"]);
     expect(trigger(closed)).toMatchObject({ label: "Filters and view, state: Closed, 2 of 9 sessions, 1 active filters or view choices", icon: QUICK_FILTER_ICONS.closed, count: counts.closed, caption: undefined });
     expect(trigger(closed)).not.toHaveProperty("selected");
     expect(trigger(draw("running", 296))).toMatchObject({ label: "Filters and view, 1 active filters or view choices", icon: "SlidersHorizontal", caption: "Filters", count: undefined });
@@ -88,14 +88,14 @@ describe("mobile quick filter discovery", () => {
     const ref = { current: null };
     const tree = MobileQuickChooser({ root: ref, rootSize: { width: 320, height: 320 }, anchor: ref, colors: { foreground: "#111111", foregroundMuted: "#555555", surface0: "#ffffff", surface1: "#f8f8f8", surface2: "#eeeeee", accent: "#0060c0", statusDanger: "#b00020", statusWarning: "#805000", statusSuccess: "#006b3c" } as PluginTheme["colors"], status: "needs_input", counts, onStatus, onClose });
     const choices = walk(tree).filter((node) => String(node.props.testID).startsWith("sessions-choose-"));
-    expect(choices).toHaveLength(9);
-    expect(choices.map((node) => node.props["aria-pressed"])).toEqual([false, false, false, true, false, false, false, false, false]);
+    expect(choices).toHaveLength(10);
+    expect(choices.map((node) => node.props["aria-pressed"])).toEqual([false, false, false, false, true, false, false, false, false, false]);
     expect(onStatus).not.toHaveBeenCalled();
     tree.props.onClose();
     expect(onStatus).not.toHaveBeenCalled();
-    (choices[3]!.props.onPress as () => void)();
+    (choices[4]!.props.onPress as () => void)();
     expect(onStatus).toHaveBeenCalledExactlyOnceWith("needs_input");
-    expect(choices[3]!.props.accessibilityLabel).toContain("Questions, 3 sessions");
+    expect(choices[4]!.props.accessibilityLabel).toContain("Questions, 4 sessions");
     // D3: the Running chooser item paints the static rainbow of the same shape — no motion carrier anywhere,
     // so a mutant that swaps in ComposerPulse cannot survive here.
     const runningChoice = choices[QUICK_STATUS_FILTERS.indexOf("running")]!;

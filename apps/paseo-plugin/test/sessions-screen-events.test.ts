@@ -658,6 +658,8 @@ describe("SessionsScreen toolbar events", () => {
     if (compact) closeMobileFilters();
     expect(sessionRowIds().sort()).toEqual(history.map((entry) => entry.id).sort());
     expect(resultCues(history[0]!)).toContain("Earlier error · now closed");
+    // Waiting is the state the row names, not a cue over another one: it must not read as "Now idle".
+    expect(resultCues(sessionEntry("waits", { waitingOn: 1, requiresAttention: true, attentionReason: "finished" }))).toEqual([]);
     // The row as the list draws it: history is spoken as routine, never attention, and takes no exception note.
     const row = drawSession("history-0");
     expect(testIDs(row)).not.toContain("session-row-note");

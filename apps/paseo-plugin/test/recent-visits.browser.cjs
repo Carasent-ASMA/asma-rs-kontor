@@ -80,7 +80,7 @@ async function check(browser, width, height, theme, seeded) {
       await page.screenshot({ path: path.join(output, `${name}.png`), fullPage: false });
       await page.getByTestId('sessions-empty-current').click();
       // Current sits under More: the advanced states on a wide screen; on a phone the Filters trigger shows it once chosen,
-      // and the state toolbar gains no tile: its tiles stay the nine states' leading whole ones.
+      // and the state toolbar gains no tile: its tiles stay the ten states' leading whole ones.
       if (!compact && !(await page.getByTestId('sessions-filter-current').isVisible())) await page.getByTestId('sessions-advanced-toggle').click();
       if (!compact) assert.equal(await page.getByTestId('sessions-filter-current').getAttribute('aria-pressed'), 'true');
       else {
@@ -90,7 +90,7 @@ async function check(browser, width, height, theme, seeded) {
         assert.equal(await page.getByTestId('sessions-quick-current').count(), 0);
         const tiles = await page.locator('[data-testid^="sessions-quick-"]').evaluateAll(nodes => nodes.map(node => node.dataset.testid.slice(15)));
         assert.ok(tiles.length > 0);
-        assert.deepEqual(tiles, ['recent', 'activity', 'running', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites'].slice(0, tiles.length));
+        assert.deepEqual(tiles, ['recent', 'activity', 'running', 'waiting', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites'].slice(0, tiles.length));
       }
       assert.equal(await page.getByTestId('sessions-layout').getAttribute('aria-disabled'), null);
     }

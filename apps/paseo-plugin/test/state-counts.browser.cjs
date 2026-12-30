@@ -28,7 +28,7 @@ async function check(browser, width, height, theme, source = 'live', fontScale =
     await page.getByTestId('sessions-tree-view').waitFor();
     const compact = width < 600;
     // Sessions lands on Last visited; Current sits under More, on the Filters page or in the advanced states. Once chosen
-    // on a phone the Filters trigger shows it and its count; the nine-state strip gains no button.
+    // on a phone the Filters trigger shows it and its count; the ten-state strip gains no button.
     if (compact) await page.getByTestId('sessions-mobile-filters-trigger').click();
     else if (!(await page.getByTestId('sessions-filter-current').isVisible())) await page.getByTestId('sessions-advanced-toggle').click();
     await page.getByTestId('sessions-filter-current').click();
@@ -71,8 +71,8 @@ async function check(browser, width, height, theme, source = 'live', fontScale =
     if (compact) {
       const target = fontScale === 1 ? 44 : 72;
       const row = await page.getByTestId('sessions-mobile-quick-row').evaluate(node => { const rect = node.getBoundingClientRect(); return { x: rect.x, right: rect.right, width: rect.width, scrolls: node.scrollWidth > node.clientWidth }; });
-      const slots = Math.max(0, Math.min(9, Math.floor((row.width + 4) / (target + 4)) - 2));
-      assert.deepEqual(bounds.map(box => box.id.slice('sessions-quick-'.length)), ['recent', 'activity', 'running', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites'].slice(0, slots));
+      const slots = Math.max(0, Math.min(10, Math.floor((row.width + 4) / (target + 4)) - 2));
+      assert.deepEqual(bounds.map(box => box.id.slice('sessions-quick-'.length)), ['recent', 'activity', 'running', 'waiting', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites'].slice(0, slots));
       const pinned = await Promise.all(['sessions-mobile-quick-chooser-trigger', 'sessions-mobile-filters-trigger'].map(id => page.getByTestId(id).boundingBox()));
       assert.equal(new Set([...bounds, ...pinned].map(box => box.y)).size, 1, 'one row with More and Filters');
       assert.ok(row.x >= 0 && row.right <= width && !row.scrolls && pinned[1].x + pinned[1].width <= row.right + 0.5, 'the row stays whole on screen');
@@ -99,10 +99,10 @@ async function check(browser, width, height, theme, source = 'live', fontScale =
       await treeView(page, false);
       assert.match(await selected().getAttribute('aria-label'), /120 of 240 sessions/);
       if (compact) {
-        // More explains the nine-state strip alone, Last visited first; the advanced states stay on the Filters page.
+        // More explains the ten-state strip alone, Last visited first; the advanced states stay on the Filters page.
         await page.getByTestId('sessions-mobile-quick-chooser-trigger').click();
         const choices = await page.locator('[data-testid^="sessions-choose-"]').evaluateAll(nodes => nodes.map(node => node.dataset.testid.slice('sessions-choose-'.length)));
-        assert.deepEqual(choices, ['recent', 'activity', 'running', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites']);
+        assert.deepEqual(choices, ['recent', 'activity', 'running', 'waiting', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites']);
         await page.keyboard.press('Escape');
         await page.getByTestId('sessions-mobile-quick-chooser').waitFor({ state: 'detached' });
         await page.getByTestId('sessions-mobile-filters-trigger').click();

@@ -109,6 +109,14 @@ describe("read-only navigation and data truth", () => {
     expect(keys(portfolioRows(entries, [], true), "completed")).toEqual([]);
     expect(inboxEntries(entries).map((entry) => entry.id)).toEqual(["one"]);
   });
+  it("counts a chat that waits as waiting, neither idle nor running, and keeps its epic in progress", () => {
+    const labels = { epic: "ASMA-1" };
+    const waits = sessionEntry("waits", { waitingOn: 1, labels }), quiet = sessionEntry("quiet", { labels });
+    const entries = [waits, quiet, sessionEntry("runs", { status: "running", waitingOn: 1, labels }), sessionEntry("asks", { waitingOn: 1, needsInput: true, labels })];
+    expect(nativeSummary(entries)).toMatchObject({ total: 4, running: 1, waiting: 1, idle: 1 });
+    expect(portfolioFilter(portfolioRows([waits], [], true)[0]!, "active")).toBe(true);
+    expect(portfolioFilter(portfolioRows([quiet], [], true)[0]!, "active")).toBe(false);
+  });
   it("searches available labels/names, never an unprovided transcript", () => {
     const entries = [sessionEntry("one", { title: "SWE • package", labels: { ticket: "ASMA-12" } })];
     expect(searchRecords(entries, [], "ASMA-12").sessions).toHaveLength(1);

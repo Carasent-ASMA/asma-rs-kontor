@@ -14,7 +14,7 @@ export type Scenario = {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
-  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured" | "separate-work";
+  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "waiting" | "captured" | "separate-work";
   readonly sources: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
@@ -58,6 +58,15 @@ const EXPANDED: Partial<OrganizationSettings> = {
 };
 
 export const SCENARIOS: readonly Scenario[] = [
+  {
+    id: "waiting-state", title: "Waiting state: chats that wait for tasks or other chats",
+    summary: "Fictional chats compare Running, Waiting, needs input, error, idle heartbeat and finished unread in a plain list. One chat changes from Running to Waiting at 6 seconds and to finished unread at 12 seconds.",
+    inventory: "waiting", sources: true, start: { tab: "Sessions", grouping: "flat" },
+    script: [
+      { afterMs: 6000, agentId: "agt_wait_script", patch: { status: "idle", requiresAttention: false, attentionReason: null, waitingOn: 1, backgroundWork: { count: 1 } }, note: "Turn over; waiting for 1 background task" },
+      { afterMs: 12000, agentId: "agt_wait_script", patch: { status: "idle", requiresAttention: true, attentionReason: "finished", waitingOn: 0, backgroundWork: { count: 0 } }, note: "Background task finished; turn finished unread" },
+    ],
+  },
   { id: "tokenomics-local", title: "Native Tokenomics: local report", summary: "Report data comes from the explicitly configured read-only host adapter; the surrounding Paseo host is simulated. No collection, installation or activation.", inventory: "base", sources: false, tokenomicsSource: "local", start: { tab: "Tokenomics" } },
   { id: "tokenomics", title: "Native Tokenomics", summary: "All 19 Tokenomics, Code Review and Delivery pages use the real native plugin client with synthetic report fixtures. Timed Overview hosts open on Hours and Role with live role timing from ledger active seconds and bounded PR-only task timelines; no synthetic stage spans or releases are attached. No collector or private live data is read.", inventory: "base", sources: false, start: { tab: "Tokenomics" } },
   { id: "tokenomics-stages", title: "Tokenomics: role time by row", summary: "Synthetic Overview scenario opens on Hours and Role with one slim segmented role-time bar under the selected scope and every Workstream, Epic and Task row. Each line expands its named role durations and share; this scenario alone attaches the rich synthetic stage fixture with QA rounds, waits, verified releases and missing records behind a quiet ticket-timeline disclosure. No live source is read.", inventory: "base", sources: false, start: { tab: "Tokenomics", tokenomicsUsage: { measure: "act", split: "role" } } },

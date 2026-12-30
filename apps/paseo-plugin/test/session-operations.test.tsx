@@ -169,6 +169,9 @@ describe("useSessionOperations gating", () => {
     expect(action(ops, sessionEntry("busy", { activeTurn: true }), "takeover").unavailable).toBe("Finish the running turn, then switch models.");
     expect(action(ops, sessionEntry("waiting", { pendingPermissionCount: 1 }), "takeover").unavailable).toBe("Resolve the pending permission request, then switch models.");
     expect(action(ops, sessionEntry("background", { backgroundWork: { count: 2, runningCount: 1 } }), "takeover").unavailable).toBe("Finish the session's background work, then switch models.");
+    // The block follows the background tasks, never the Waiting count: a zero there does not lift it, and awaited chats alone do not add it.
+    expect(action(ops, sessionEntry("uncounted", { waitingOn: 0, backgroundWork: { count: 1 } }), "takeover").unavailable).toBe("Finish the session's background work, then switch models.");
+    expect(action(ops, sessionEntry("chats", { waitingOn: 2 }), "takeover").unavailable).toBeNull();
     expect(action(ops, A, "takeover")).toMatchObject({ label: "Take over", unavailable: null });
     expect(action(ops, A, "takeover").detail).toBeUndefined();
     expect(action(ops, A, "takeover").option).toBeUndefined();

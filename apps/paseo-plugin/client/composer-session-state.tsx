@@ -28,6 +28,7 @@ const icons: Record<OrganizationState, ReturnType<typeof iconsFor>> = {
   needs_input: iconsFor("needs_input"),
   failed: iconsFor("failed"),
   running: iconsFor("running"),
+  waiting: iconsFor("waiting"),
   attention: iconsFor("attention"),
   idle: iconsFor("idle"),
   initializing: iconsFor("initializing"),

@@ -120,6 +120,15 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The Kontor Paseo plugin shows a chat whose turn is over while background tasks
+  or other chats remain unfinished as **Waiting**, following Paseo's
+  `waitingOn` count with the running background tasks as the older-host
+  fallback. Running now means only a native turn in progress. Waiting has its
+  own state shortcut after Running, blue dashed circle, row note naming what it
+  waits for, and an unavailable counter instead of zero on shared-catalog or
+  silent reads; idle heartbeats say "none running". The Overview counts waiting
+  chats beside running ones and no longer calls them idle. Model switching and
+  takeover stay blocked while background work runs (ASMA-9812).
 - `kontor NAME ...` starts the program `kontor-NAME` found on `PATH` when
   `kontor` has no command or group called `NAME`, with the arguments after
   `NAME` unchanged, no shell, and standard input, output, error, environment

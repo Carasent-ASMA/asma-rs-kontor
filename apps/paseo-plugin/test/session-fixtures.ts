@@ -14,6 +14,7 @@ type SessionEntryOverrides = {
   activeTurn?: boolean;
   activeTurnStartedAt?: string | null;
   backgroundWork?: BackgroundWork;
+  waitingOn?: number;
   archivedAt?: string | null;
   workspaceName?: string | null;
   projectName?: string | null;
@@ -66,6 +67,7 @@ export function sessionEntry(
     ...(overrides.backgroundWork === undefined
       ? {}
       : { backgroundWork: overrides.backgroundWork }),
+    ...(overrides.waitingOn === undefined ? {} : { waitingOn: overrides.waitingOn }),
     searchText: [
       merged.title,
       merged.workspaceName,

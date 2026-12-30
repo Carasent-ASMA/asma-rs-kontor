@@ -92,10 +92,10 @@ async function wheel(page, delta) {
   await page.mouse.move(0, 0);
   await settle(page);
 }
-const QUICK_STATES = ['recent', 'activity', 'running', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites'];
+const QUICK_STATES = ['recent', 'activity', 'running', 'waiting', 'needs_input', 'error', 'all', 'idle', 'attention', 'favorites'];
 async function chooseState(page, compact, status) {
   const quick = page.getByTestId(compact ? `sessions-quick-${status}` : `sessions-filter-${status}`);
-  // A narrow state toolbar keeps some of the nine quick states behind More; Current and the other states are chosen
+  // A narrow state toolbar keeps some of the ten quick states behind More; Current and the other states are chosen
   // on the Filters page.
   if (await quick.count()) await quick.click();
   else if (compact && QUICK_STATES.includes(status)) { await page.getByTestId('sessions-mobile-quick-chooser-trigger').click(); await page.getByTestId(`sessions-choose-${status}`).click(); }

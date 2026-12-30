@@ -240,6 +240,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
+| `waiting-state` | Waiting state: fictional Running, Waiting, idle heartbeat and finished chats in a plain list, with one scripted transition |
 | `fleet` | Fleet: fictional roles, full names, replace a model and grouped review (simulated) |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data; timed Overview opens on Hours and Role with live-type role timing and bounded PR-only task timelines |
 | `tokenomics-stages` | Synthetic Overview: interactive role time by row on Hours and Role, coverage, and rich synthetic ticket timelines with QA rounds, waits, verified releases and missing-release example |
