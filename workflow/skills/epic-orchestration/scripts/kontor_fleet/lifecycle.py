@@ -60,6 +60,7 @@ def adopt(identity, lifecycle):
     Validate before atomic replacement. An existing adoption is idempotent.
     The operator retains the prior record and authorization evidence privately.
     """
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     record = d._read(identity, envelope=True)
     from . import supervision
 
@@ -69,6 +70,7 @@ def adopt(identity, lifecycle):
 
 
 def _publish(identity, lifecycle, record):
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     terms = record["terms"]
     validate(terms, lifecycle)
     d._time(terms["deadline"] or d._NO_DEADLINE)
@@ -210,6 +212,10 @@ def verify_reply(state, attempt, payload):
     seal = proof.pop("return_readback_sha256", None)
     active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
     answer = guidance._text(payload.get("answer"))
+    last = answer.strip().splitlines()[-1]
+    # Preserve the complete original answer. An unstructured reply is
+    # never a passing gate or a statement that the reviewer chose HOLD.
+    verdict = last.lower() if last in ("PASS", "REJECT", "HOLD") else "unreadable"
     terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
     if (seal != guidance._hash(proof) or len(terminals) != 1
             or proof.get("scope") != state["scope"] or proof.get("goal_id") != state["delivery"]["goal"]
@@ -217,13 +223,13 @@ def verify_reply(state, attempt, payload):
             or proof.get("reviewer", {}).get("native_id") != attempt["agent_id"]
             or proof.get("input_id") != active["accepted_id"] or proof.get("input_sha256") != active["prompt_hash"]
             or proof.get("result_sha256") != hashlib.sha256(answer.encode()).hexdigest()
-            or answer.strip().splitlines()[-1] != payload["verdict"].upper()):
+            or verdict != payload["verdict"]):
         raise guidance.GuidanceError("Require the exact terminal answer and matching independent verdict.")
     guidance._sha(proof[terminals.pop()])
 
 
 def _next(db, identity, review):
-    """Only proven non-delivery or a confirmed refusal can allocate a successor."""
+    """Only proven non-delivery or a sealed inconclusive reply allows a successor."""
     from .dispatch import _settled_unsent
 
     while True:
@@ -234,8 +240,7 @@ def _next(db, identity, review):
         state = json.loads(row[0])
         prior = _settled_unsent(db, goal, state)
         if not prior:
-            # An independently confirmed refusal to decide is not an adverse
-            # verdict. Only a sealed HOLD result can license a replacement.
+            # A valid rejection cannot be classified as inconclusive.
             attempt = state["attempts"][-1]
             if (not state.get("reply_proof")
                     or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)

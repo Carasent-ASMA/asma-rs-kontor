@@ -577,11 +577,11 @@ def _verify_supervised_result(db, fields, payload):
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.
         if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
-                or payload.get("verdict") not in ("pass", "reject", "hold")
-                or (fields["outcome"] == "inconclusive") != (payload["verdict"] == "hold")
+                or payload.get("verdict") not in ("pass", "reject", "hold", "unreadable")
+                or (fields["outcome"] == "inconclusive") != (payload["verdict"] in ("hold", "unreadable"))
                 or (fields["outcome"] != "verified" and payload["verdict"] == "pass")
                 or fields["executor"] in (review["builder"], owner) or not attempt.get("accepted_id")):
-            raise GuidanceError("Require the independent review role, revision and pass, reject or hold verdict.")
+            raise GuidanceError("Require the independent review role, revision and matching terminal verdict.")
         from . import lifecycle
 
         if "original_evidence_hash" not in fields:

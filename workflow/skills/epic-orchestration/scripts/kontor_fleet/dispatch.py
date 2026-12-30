@@ -2309,6 +2309,13 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         expected_failures = {}
         custodian = worker
         lineage = _lineage(validated["history"])
+        decision = validated["intent"].get("recovery_authorization")
+        if decision:
+            strategy = guidance._hash(" ".join(decision["reason"].casefold().split()))
+            for _, goal, _ in lineage:
+                earlier = orders.get(goal, {}).get("correction_proof") or {}
+                require(earlier.get("strategy_sha256") != strategy,
+                        "Diagnose the new evidence and change the recovery strategy.")
         for index in reversed(range(len(lineage))):
             entry = lineage[index]
             expected_failures.setdefault(custodian, []).insert(0, entry)
