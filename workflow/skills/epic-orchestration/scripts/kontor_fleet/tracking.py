@@ -21,6 +21,10 @@ class SelectionError(ValueError):
     """The declared source or its installation could not be verified."""
 
 
+class SelectionPublished(SelectionError):
+    """The new selector was published, but flushing its folder failed."""
+
+
 class FetchError(SelectionError):
     """An upstream refresh could not be confirmed."""
 
@@ -53,13 +57,18 @@ def write_selection(target: Path, path: Path) -> None:
             os.fsync(output.fileno())
         os.replace(temporary, target)
         if os.name == "posix":
-            directory = os.open(
-                target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            )
             try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+                directory = os.open(
+                    target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                )
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError as exc:
+                raise SelectionPublished(
+                    "The new configuration is active. Repeat the binding command to finish the selector update."
+                ) from exc
 
 
 _MAX_AGE = 300
@@ -286,9 +295,7 @@ class Tracker:
         profile["revision"] = tip
         if fetch:
             _save(root / "follow.json", dict(profile))
-        selection = self.selector
-        if not selection.exists() or selection.read_text().strip() != str(dest):
-            write_selection(self.selector, dest)
+        write_selection(self.selector, dest)
         return dest
 
     def _check_target(self, target: Path, root: Path, repo: Path, project: str) -> None:

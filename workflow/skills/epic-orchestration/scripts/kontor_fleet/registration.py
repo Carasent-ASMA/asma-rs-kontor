@@ -206,12 +206,12 @@ def read(path: Path, *, repair_legacy_note: bool = False) -> dict:
         return repaired
     try:
         return validate(value)
-    except SelectionError:
+    except SelectionError as exc:
         if repair_legacy_note:
             repaired = _repair_local_note(value)
             if repaired is not None:
                 return repaired
-        raise
+        raise SelectionError(f"Project record is invalid: {path}. {exc}") from None
 
 
 def write(path: Path, value: dict) -> None:

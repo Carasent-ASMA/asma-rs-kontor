@@ -98,6 +98,13 @@ def _same_folder(left: Path, right: Path) -> bool:
         return False
 
 
+def _committed_record(path: Path, expected: dict) -> bool:
+    try:
+        return registration.read(path) == expected
+    except (OSError, ValueError):
+        return False
+
+
 _RETIRED = (
     "Unidentified selector state. Keep consumers stopped. If this identity was "
     "retired, verify its original backup and restore only its source.json to "
@@ -183,6 +190,8 @@ def _state_root() -> Path:
         root = Path(xdg)
         if not root.is_absolute():
             raise SelectionError("XDG_STATE_HOME must be an absolute path.")
+        if not root.exists():
+            raise SelectionError(f"Project state root is missing: {root}")
         return root
     home = os.environ.get("HOME")
     if not home or not Path(home).is_absolute():
@@ -449,7 +458,11 @@ class Project:
         self.state = root / "kontor/projects" / self.identity
         if self.state.resolve() != self.state:
             raise SelectionError("Linked project state.")
-        if self.state.is_relative_to(self.config) or self.config.is_relative_to(self.state):
+        physical_state = physical_folder(root) / "kontor/projects" / self.identity
+        if (
+            physical_state.is_relative_to(self.config)
+            or self.config.is_relative_to(physical_state)
+        ):
             raise SelectionError("Keep project state outside the configuration.")
         self.record = self.state / "source.json"
         self.selector = self.state / "selected"
@@ -462,7 +475,7 @@ class Project:
             root = _state_root().resolve(strict=True)
         except FileNotFoundError:
             return None
-        projects = root / "kontor/projects"
+        projects = physical_folder(root) / "kontor/projects"
         if not folder.is_relative_to(projects):
             return None
         relative = folder.relative_to(projects)
@@ -478,7 +491,7 @@ class Project:
             owner = cls(Path(guidance._text(value.get("config_dir"))), create_state=False)
         except (OSError, ValueError):
             raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
-        if owner.state != state:
+        if not _same_folder(owner.state, state):
             raise SelectionError("This folder belongs to another project.")
         try:
             owner._profile()
@@ -488,7 +501,7 @@ class Project:
             retained = owner.retained(folder.name)
         except (OSError, guidance.GuidanceError):
             raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
-        if retained != folder:
+        if not _same_folder(retained, folder):
             raise SelectionError("This folder is not a retained snapshot.")
         return owner
 
@@ -610,19 +623,32 @@ class Project:
                     raise SelectionError("A tracked source change requires a separate verified enrollment.")
                 elif registration.is_legacy(existing) or existing != registration.read(self.record):
                     previous_bytes = self.record.read_bytes()
-                    registration.write(self.record, registration.with_version(existing))
+                    upgraded = registration.with_version(existing)
+                    try:
+                        registration.write(self.record, upgraded)
+                    except (OSError, SelectionError) as exc:
+                        if _committed_record(self.record, upgraded):
+                            raise SelectionError(_ACTIVE_BIND) from exc
+                        raise
             else:
                 if os.path.lexists(self.selector) or os.path.lexists(
                     self.state / "releases/follow.json"
                 ):
                     raise SelectionError(_RETIRED)
-                registration.write(self.record, source)
+                try:
+                    registration.write(self.record, source)
+                except (OSError, SelectionError) as exc:
+                    if _committed_record(self.record, source):
+                        raise SelectionError(_ACTIVE_BIND) from exc
+                    raise
             try:
                 if repo:
                     tracker = self.tracker()
                     if not tracker.selector.exists():
                         return tracker.follow(repo, self.config)
                 return self.current(force=True)
+            except tracking.SelectionPublished as exc:
+                raise SelectionError(_ACTIVE_BIND) from exc
             except (OSError, ValueError):
                 try:
                     if previous_bytes is not None and os.path.lexists(self.record):
@@ -711,8 +737,9 @@ class Project:
 
     def _finish_publication(self, source: dict, pin: Path) -> None:
         """Idempotently complete an interrupted publish under the selector lock."""
-        if not os.path.lexists(self.selector) or _regular(self.selector) != f"{pin}\n".encode():
-            tracking.write_selection(self.selector, pin)
+        if os.path.lexists(self.selector):
+            _regular(self.selector)
+        tracking.write_selection(self.selector, pin)
         registration.write(self.record, registration.binding(source))
 
     def current(
@@ -737,14 +764,20 @@ class Project:
         with lock:
             if self._profile() != source:
                 raise SelectionError("Binding changed during selection.")
+            committed = None
             if "pending_snapshot" in source:
                 committed = self._retained(source["pending_snapshot"], source)
-                self._finish_publication(source, committed)
+                try:
+                    self._finish_publication(source, committed)
+                except (OSError, ValueError) as exc:
+                    raise SelectionError(_ACTIVE_BIND) from exc
                 source = registration.binding(source)
             pin = self._local_pin(source)
             if before_select is not None:
                 before_select(pin)
-            if not os.path.lexists(self.selector) or _regular(self.selector) != f"{pin}\n".encode():
+            if committed is None or pin != committed:
+                if os.path.lexists(self.selector):
+                    _regular(self.selector)
                 tracking.write_selection(self.selector, pin)
             return pin
 
@@ -866,12 +899,14 @@ class Project:
         ):
             raise SelectionError("Invalid shared fleet source.")
         selected = self.selected()
-        if pin != selected and (not retained or self.retained(pin.name) != pin):
+        if not _same_folder(pin, selected) and (
+            not retained or not _same_folder(self.retained(pin.name), pin)
+        ):
             raise SelectionError("Expected the selected local snapshot.")
         if (
             _digest(_read_local(self.config, shared)) != selected.name
             or self._profile() != profile
-            or self.selected() != selected
+            or not _same_folder(self.selected(), selected)
         ):
             raise SelectionError("Local configuration is not the selected snapshot.")
         legacy_folder = self._legacy_watch_folder(profile)

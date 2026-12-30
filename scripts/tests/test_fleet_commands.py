@@ -1370,3 +1370,167 @@ def test_registered_alias_selects_its_own_owner_not_another_project(
     assert shown["config_dir"] == str(other_pin)
     assert tree(machine.state) == first_before
     assert machine.selected() == pin and other.selected() == other_pin
+
+
+def _state_alias_world(tmp_path, monkeypatch, variant):
+    from test_fleet_registration import _state_alias
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    config = configure(root / "Work/config", "ONE").resolve()
+    write_host(config)
+    write_watcher(config, label="example.watcher")
+    machine = Project(config)
+    pin = machine.bind()
+    return root, normal, alias, config, machine, pin
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+def test_target_recognises_retained_snapshot_typed_in_physical_alias(
+    tmp_path, monkeypatch, capsys, variant
+):
+    from kontor_fleet.__main__ import _target
+    from test_fleet_registration import _state_alias
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    config = configure(root / "Work/config", "ONE").resolve()
+    write_host(config)
+    machine = Project(config)
+    pin = machine.bind()
+    typed = alias / pin.relative_to(normal)
+    if typed == pin or not typed.exists() or not typed.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    record_before = machine.record.read_bytes()
+    selector_before = machine.selector.read_bytes()
+    owner, own, folder = _target(typed)
+    assert owner is not None and not own
+    assert folder == pin and folder.samefile(pin)
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(typed), "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["source"] == "override" and shown["config_dir"] == str(pin)
+    assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+    assert machine.record.read_bytes() == record_before
+    assert machine.selector.read_bytes() == selector_before
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+@pytest.mark.parametrize("snapshot_spelling", ["alias", "canonical"])
+def test_state_root_alias_recognises_snapshot_owner_and_routes_recover_and_dispatch(
+    tmp_path, monkeypatch, capsys, variant, snapshot_spelling
+):
+    from kontor_fleet.__main__ import _target
+
+    root, normal, alias_root, config, machine, pin = _state_alias_world(
+        tmp_path, monkeypatch, variant
+    )
+    record_before = machine.record.read_bytes()
+    selector_before = machine.selector.read_bytes()
+    state_before = tree(machine.state)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias_root))
+    typed = alias_root / pin.relative_to(normal) if snapshot_spelling == "alias" else pin
+    if snapshot_spelling == "alias":
+        assert typed != pin and typed.samefile(pin)
+    owner, own, folder = _target(typed)
+    assert owner is not None and not own
+    assert folder == pin and folder.samefile(pin)
+    assert owner.state == alias_root / "kontor/projects" / machine.identity
+    assert owner.selector == alias_root / "kontor/projects" / machine.identity / "selected"
+    assert owner.record.samefile(machine.record)
+    assert owner.selector.samefile(machine.selector)
+    assert owner.config == config
+
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(typed), "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["source"] == "override"
+    assert shown["config_dir"] == str(pin) and shown["project"] == machine.identity
+    assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+    assert tree(machine.state) == state_before
+
+    recovered = []
+
+    def recover(self, selected, digest):
+        recovered.append(
+            (
+                self.tracker.config,
+                self.tracker.selector,
+                self.standing.label,
+                self.schema,
+                selected,
+                digest,
+            )
+        )
+        return [{"status": "ok"}]
+
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    digest = "a" * 64
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(typed), "recover", "--digest", digest
+    )
+    assert code == 0, err
+    assert json.loads(out) == [{"status": "ok"}]
+    trained_config, trained_selector, label, schema, selected, got = recovered[-1]
+    assert trained_config == config and trained_selector.samefile(machine.selector)
+    assert label == "example.watcher" and got == digest
+    assert selected == pin and selected.samefile(pin)
+    assert tree(machine.state) == state_before
+
+    assignment, placement = inputs(root)
+    delivered = []
+
+    def observe(
+        selected_path, host, binding, assignment_path, placement_path,
+        unavailable, excluded, check, **kwargs
+    ):
+        delivered.append((selected_path, host, binding, kwargs))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(dispatch, "dispatch", observe)
+    code, out, err = invoke(
+        monkeypatch,
+        capsys,
+        "--config-dir",
+        str(typed),
+        "dispatch",
+        "--binding-key",
+        BINDING,
+        "--assignment",
+        str(assignment),
+        "--placement",
+        str(placement),
+        "--no-supervise",
+    )
+    assert code == 0, err
+    selected_path, host, binding, kwargs = delivered[-1]
+    assert selected_path == pin and selected_path.samefile(pin)
+    assert host == config / "host.yml"
+    assert binding == BINDING and not kwargs["supervise"]
+    answer = json.loads(out)
+    assert answer["snapshot"] == pin.name and answer["config_dir"] == str(pin)
+    assert tree(machine.state) == state_before
+    assert machine.record.read_bytes() == record_before
+    assert machine.selector.read_bytes() == selector_before
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+def test_selection_changed_compares_snapshot_paths_physically(
+    tmp_path, monkeypatch, variant
+):
+    from kontor_fleet.__main__ import _selection_changed
+
+    root, normal, alias_root, _, machine, pin = _state_alias_world(
+        tmp_path, monkeypatch, variant
+    )
+    typed = alias_root / pin.relative_to(normal)
+    if not typed.exists() or not typed.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    assert _selection_changed(machine, typed) is False
+    assert _selection_changed(machine, pin) is False

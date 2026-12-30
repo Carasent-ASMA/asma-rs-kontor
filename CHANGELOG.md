@@ -29,20 +29,36 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or interrupted publication, but a job-bound grant or any grant across changed
   workflow pack files still needs fresh authorization. Before the first
   upgraded bind, reconcile pending supervised work with the matching old worker
-  and save the record and selector for rollback; the contract documents
-  old-reader limits and new-job qualification. `kontor config resolve` exposes
-  the verified selection as read-only versioned JSON for non-Rust consumers.
+  and save the record, selector, runtime, installed job definition and existing
+  amendment for rollback; the contract documents old-reader limits, matching
+  origins, fresh standing directories and new-job qualification. An explicit
+  `XDG_STATE_HOME` must already name an existing directory: a missing explicit
+  state root is refused by path without creating it and without treating an
+  explicitly named project folder as a one-off fallback, while an unset
+  `XDG_STATE_HOME` keeps the default home state-root behavior. Snapshot
+  ownership, state exclusion during bind/rebind, CLI and watcher snapshot
+  comparisons and the `apply` own-copy and older-job guards compare physical
+  folders across equivalent case, Unicode and supported macOS data-volume
+  spellings while preserving stored selector, pinned-history and grant spelling
+  and rejecting links and true separate copies (ASMA-9860). `kontor config
+  resolve` exposes the verified selection as read-only versioned JSON for
+  non-Rust consumers.
 
 ### Fixed
 
 - Fleet registration diagnostics name the unreadable record path without
-  suggesting `--config-dir` when `bind` must read every record, report an
-  already-active new binding when the post-replace directory flush fails, and
-  flush selector contents and directory. Python and Rust readers agree on
-  rejecting NUL and lone surrogates and on `./~` expansion, and an explicit
-  local bind can drop an invalid migration note while still validating every
-  other field. The alias-watcher legacy-spelling test now exercises a real
-  composed/decomposed pair (ASMA-9860).
+  suggesting `--config-dir` when `bind` must read every record, name the record
+  path for invalid record content while direct mapping validation stays
+  pathless, report an already-active new binding when the post-replace
+  directory flush fails, report a published selector whose directory flush
+  failed as active, and rewrite and flush the selector on a repeated command
+  even when its text already matches. A tracked bind whose record replacement
+  or selector publication already committed reports active without rolling
+  back durable state. Python and Rust readers agree on rejecting NUL and lone
+  surrogates and on `./~` expansion, and an explicit local bind can drop an
+  invalid migration note while still validating every other field. The
+  alias-watcher legacy-spelling test now exercises a real composed/decomposed
+  pair (ASMA-9860).
 
 ## [0.4.1] - 2026-12-27
 

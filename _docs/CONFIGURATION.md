@@ -62,7 +62,12 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   computer under `<state>/kontor/projects/<project-identity>/source.json`
   (state root `XDG_STATE_HOME` or `$HOME/.local/state`). Both environment
   roots must be absolute; a missing, empty or relative `HOME` is refused.
-  Explicit paths resolve a relative value once against the invocation folder
+  An explicit `XDG_STATE_HOME` must already name an existing directory. A
+  missing explicit state root is refused by path without creating it, and an
+  explicitly named folder is not treated as a one-off fallback. With
+  `XDG_STATE_HOME` unset, `bind` may create the default home state directory;
+  read-only selection never creates it. Explicit paths resolve a relative
+  value once against the invocation folder
   and expand only a leading `~` or `~/...` component against an absolute
   `HOME`; leading `.` components normalize first, so `./~name` is refused and
   `./~/...` expands, and other leading `~name` spellings are refused. Schema
@@ -84,7 +89,9 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   A relative-path, malformed (including NUL or lone Unicode surrogate),
   unsupported-version, unreadable, symlinked, foreign-owned or
   group/other-writable record refuses the selection by name, even when another
-  good record exists. A folder whose path changed, is a link,
+  good record exists; an invalid record read names the record path and the
+  validation reason, while validating a mapping directly keeps only the field
+  reason. A folder whose path changed, is a link,
   or whose entry `project.key`/`resource_roots` identity differs from the
   record cannot select that project. A changed identity or conflicting
   ownership keeps the affected folder unavailable. An unrelated project
@@ -98,12 +105,19 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   prompts once for the folder in a terminal when none is selected or
   registered. Local rebind validates first, then publishes the new folder and
   selected snapshot together. Repeating the bind completes an interrupted
-  selector update. Rebinding moves an existing project. It never transfers
+  selector update. After the selector replaces the old pointer, a failed
+  directory flush reports that the new configuration is active; repeating the
+  command writes and flushes the selector again instead of skipping the
+  matching pointer. Rebinding moves an existing project. It never transfers
   ownership of a folder to a different project. After a change to the key
   or resource roots, keep separate projects in separate workspaces.
   A second folder inside a conflicted workspace does not remove the conflict.
   Case, Unicode and volume aliases of the same directory have one owner. The
-  direct workflow CLI treats a verified case, Unicode or supported macOS
+  stored state-root spelling continues to name selectors, pins and grants;
+  snapshot ownership, state exclusion and CLI/watcher path comparisons compare
+  physical folders across equivalent case, Unicode and supported macOS
+  data-volume spellings while still rejecting links and true separate copies.
+  The direct workflow CLI treats a verified case, Unicode or supported macOS
   data-volume spelling of a registered folder as that project's own folder and
   uses its machine selection without following a final link.
 
@@ -3598,7 +3612,11 @@ objects without switching a checkout. Unpublished edits stay local.
 Without `--config-dir` or `KONTOR_CONFIG_DIR`, `bind` uses the verified
 registration or asks once for the folder in a terminal. A repeated identical
 bind is safe and upgrades a legacy unversioned record; a changed binding
-requires `--rebind` and leaves the previous record in place if it fails.
+requires `--rebind` and leaves the previous record in place if it fails. If a
+tracked bind has already replaced its record and only its directory flush
+failed, or if selector publication already advanced, it reports the new
+configuration active instead of rolling back the publication; repeating the
+bind completes it.
 A local watcher grant binds the stable local fields (folder, project identity,
 source and optional shared fleet), not schema version, publication state or
 unrelated metadata. The record's folder stays canonical. For a released
@@ -3622,15 +3640,21 @@ note does not return.
 
 Before running the first `bind` with a changed workflow pack, finish or
 reconcile pending supervised work with the matching old worker, stop that
-worker and save the matching `source.json`, `selected` selector and installed
-runtime for rollback. Then bind with the new pack. An old reader can still
-inspect an upgraded canonical record, but a grant origin that hashed the whole
-old record, an alias-spelled worker whose recorded folder changed, and every
-job-bound grant whose pack code digest changed no longer match. Qualify the
-newly installed job and runtime and obtain separate operator authorization
-before resuming supervision; grants tied to the changed code do not survive.
-To roll back, stop consumers and restore the saved record, selector and
-runtime without overwriting unrelated state.
+worker and save the matching `source.json`, `selected` selector, installed
+runtime, installed job definition and existing `DIRECT-SUPERVISION.json`
+amendment for rollback. Confirm any surviving local grant's origin matches the
+saved record and stable local binding, including its verified retained legacy
+spelling, before relying on it; otherwise plan a fresh authorization. Then bind
+with the new pack. An old reader can still inspect an upgraded canonical record,
+but a grant origin that hashed the whole old record, an alias-spelled worker
+whose recorded folder changed, and every job-bound grant whose pack code digest
+changed no longer match. Use a fresh standing directory for a new job-bound
+amendment: an existing standing directory keeps its one installed amendment and
+a new amendment never overwrites it. Qualify the newly installed job and
+runtime and obtain separate operator authorization before resuming supervision;
+grants tied to the changed code do not survive. To roll back, stop consumers
+and restore the saved record, selector, runtime, job definition and existing
+amendment in its standing directory without overwriting unrelated state.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
@@ -4045,9 +4069,12 @@ interpreter and package files. The digest covers every `kontor_fleet/*.py`
 module, so a workflow pack upgrade changes the job identity. Compatible
 configuration updates still use the project selector. If the runtime or job
 changes, retain or restore the original installation to reconcile pending
-work, and follow the pre-bind reconciliation, saved state, new-job
-qualification and fresh authorization order under Independent project roots.
-A fresh amendment only covers future assignments. Previous amendments and
+work, and follow the pre-bind reconciliation, saved state (including the job
+definition and existing amendment), new-job qualification and fresh
+authorization order under Independent project roots. A fresh amendment needs a
+fresh standing directory and an origin matching the current record; the old
+standing directory keeps its existing amendment for rollback. A fresh
+amendment only covers future assignments. Previous amendments and
 project-specific adapters keep their own contracts. Never convert an existing
 grant.
 

@@ -24,7 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import direct, guidance, replica, tracking, watcher
-from .project import Project, _digest, _read_local, _regular, _yaml
+from .project import (
+    Project,
+    _digest,
+    _read_local,
+    _regular,
+    _same_folder,
+    _yaml,
+    physical_folder,
+)
 
 _FLEET = Path("orchestration/fleet.yml")
 _ENTRY = Path("orchestration/orchestration.yml")
@@ -90,7 +98,7 @@ class Service:
             target,
             daemon[0].with_name("kontor"),
             Path(option("--state-root")).resolve(strict=True),
-            Path(option("--config-dir")).resolve(strict=True),
+            physical_folder(Path(option("--config-dir"))),
             f"http://127.0.0.1:{int(option('--port'))}",
         )
 
@@ -649,7 +657,10 @@ def prepare(config: Path) -> Plan:
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = Service.read(guidance._text(labels.get("daemon")))
-    _require(service.folder != project.config, "The service must keep its own copy of the fleet.")
+    _require(
+        not _same_folder(service.folder, project.config),
+        "The service must keep its own copy of the fleet.",
+    )
     copies = _load(service.folder)
     removed = [str(name) for name in _DESK if name in copies and name not in files]
     _require(
@@ -715,8 +726,14 @@ def prepare(config: Path) -> Plan:
         raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
     if moved:
         # Work from an earlier version reads the service's file by its path.
-        blocked = [job["goal_id"] for job in _open_jobs(project.identity)
-                   if Path(job["host"]).resolve() in (service.folder / _HOST, project.config / _HOST)]
+        blocked = [
+            job["goal_id"]
+            for job in _open_jobs(project.identity)
+            if any(
+                _same_folder(Path(job["host"]), candidate)
+                for candidate in (service.folder / _HOST, project.config / _HOST)
+            )
+        ]
         _require(not blocked, "Wait for these older jobs, they still read the accounts file: "
                  + ", ".join(sorted(blocked)))
     before, after = _chains(_yaml(running)), _chains(_yaml(files[_FLEET]))

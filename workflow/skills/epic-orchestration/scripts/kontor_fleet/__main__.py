@@ -34,6 +34,7 @@ from .project import (  # noqa: E402
     _identity,
     _read_local,
     _regular,
+    _same_folder,
     _yaml,
     enrolled,
     physical_folder,
@@ -293,7 +294,7 @@ def _selection_changed(project: Project, pin: Path) -> bool:
             shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
             if _digest(_read_local(project.config, shared)) != pin.name:
                 return True
-        return project.selected() != pin
+        return not _same_folder(project.selected(), pin)
     except (OSError, ValueError):
         return True
 

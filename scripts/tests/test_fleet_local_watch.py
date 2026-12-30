@@ -241,6 +241,78 @@ def test_local_grant_survives_legacy_upgrade_repeat_bind_and_interrupted_publish
     assert job.registration(pin, BINDING) is None
 
 
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+@pytest.mark.parametrize("bind_alias", [False, True])
+def test_local_watch_snapshot_paths_and_state_root_aliases_use_physical_identity(
+    tmp_path, monkeypatch, variant, bind_alias
+):
+    from test_fleet_registration import _state_alias
+    from kontor_fleet.project import Project
+
+    root = tmp_path.resolve()
+    normal, alias_root = _state_alias(root, variant)
+    bind_root = alias_root if bind_alias else normal
+    other_root = normal if bind_alias else alias_root
+    monkeypatch.setenv("XDG_STATE_HOME", str(bind_root))
+    config = configure(root / "Work/config", "LOCAL")
+    (config / "orchestration/tooling.yml").write_text(
+        "direct_delivery:\n"
+        f"  roles: {{{BINDING}: DEV}}\n"
+        "  modes: {codex: auto-review, claude: auto}\n"
+        f"  watch_bindings: [{BINDING}]\n"
+    )
+    project = Project(config)
+    pin = project.bind()
+    other_pin = other_root / pin.relative_to(bind_root)
+    if not other_pin.exists() or not other_pin.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    assert other_pin != pin
+    origin = project.local_watch_origin(pin, retained=False)
+    proof = root / "proof"
+    proof.mkdir(mode=0o700)
+    digest, owner = "a" * 64, "b" * 64
+    grant = {
+        "schema": watcher._SCHEMA,
+        "status": "active",
+        "standing_sha256": digest,
+        "owner": owner,
+        "bindings": [BINDING],
+        "generation": "c" * 32,
+        "selector": str(project.selector),
+        "origin": origin,
+        "project": project.identity,
+        "native_project": None,
+        "local_snapshot": pin.name,
+    }
+    amendment = proof / "DIRECT-SUPERVISION.json"
+    amendment.write_text(json.dumps(grant, indent=2, sort_keys=True) + "\n")
+    amendment.chmod(0o600)
+    token = hashlib.sha256(amendment.read_bytes()).hexdigest()
+    job = watcher.Watcher(
+        project,
+        lambda: watcher.Standing(proof, digest, owner),
+        schema=watcher._SCHEMA,
+    )
+    record_before = project.record.read_bytes()
+    selector_before = project.selector.read_bytes()
+    amendment_before = amendment.read_bytes()
+    assert job.registration(pin, BINDING) == token
+    assert job.registration(other_pin, BINDING) == token
+    assert job.registration(other_pin, BINDING, retained=True) == token
+    swept = []
+    monkeypatch.setattr(
+        watcher.supervision,
+        "sweep",
+        lambda *args, **kwargs: swept.append(args) or [],
+    )
+    assert job.recover(other_pin, token) == []
+    assert swept and swept[-1][0].samefile(pin) and swept[-1][0] != pin
+    assert job.recover(pin, token) == []
+    assert project.record.read_bytes() == record_before
+    assert project.selector.read_bytes() == selector_before
+    assert amendment.read_bytes() == amendment_before
+
+
 def test_local_grant_origin_ignores_publication_metadata_and_aliases(
     installed, tmp_path
 ):

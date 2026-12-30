@@ -540,6 +540,251 @@ def test_older_jobs_keep_the_accounts_file_they_read(kontor, monkeypatch):
     assert change(kontor)[0]["status"] == "applied"
 
 
+class _StopBeforeServiceAccess(Exception):
+    pass
+
+
+def _fake_service_report(folder, state, label=LABEL):
+    target = f"gui/{os.getuid()}/{label}"
+    args = [
+        "/bin/guard", "/usr/bin/kontor-daemon",
+        "--state-root", str(state), "--port", "7717",
+        "--config-dir", str(folder),
+    ]
+    lines = "".join(f"\t\t{arg}\n" for arg in args)
+    return f"{target} = {{\n\targuments = {{\n{lines}\t}}\n\tpid = 7\n}}\n"
+
+
+def _configured_bare_project(root, key="ONE"):
+    config = configure(root / "config", key)
+    (config / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    return config
+
+
+@pytest.mark.parametrize(
+    "variant", ["leaf", "composed", "decomposed", "volume"]
+)
+@pytest.mark.parametrize(
+    "position", ["service-alias", "project-alias", "both-alias", "both-canonical"]
+)
+def test_apply_own_copy_guard_compares_physical_folders(
+    tmp_path, monkeypatch, variant, position
+):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    normal, alias = _legacy_alias(root / "project-root", variant)
+    (normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    project = Project(normal)
+    project.bind()
+    if position == "service-alias":
+        project_path, service_path = normal, alias
+    elif position == "project-alias":
+        project_path, service_path = alias, normal
+    elif position == "both-alias":
+        project_path, service_path = alias, alias
+    else:
+        project_path, service_path = normal, normal
+    config_before = {
+        str(p.relative_to(normal)): p.read_bytes()
+        for p in normal.rglob("*") if p.is_file()
+    }
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: _fake_service_report(service_path, state),
+    )
+    monkeypatch.setattr(
+        apply.Service, "realm",
+        lambda self: (_ for _ in ()).throw(AssertionError("service touched")),
+    )
+    original_load = apply._load
+    calls = []
+
+    def detect(folder, *args, **kwargs):
+        calls.append(folder)
+        if len(calls) > 1:
+            raise _StopBeforeServiceAccess
+        return original_load(folder, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_load", detect)
+    with pytest.raises(apply.ApplyError, match="own copy"):
+        apply.prepare(project_path)
+    assert calls == [normal]
+    assert (normal / "host.yml").read_bytes() == config_before["host.yml"]
+
+
+@pytest.mark.parametrize("variant", ["leaf", "composed", "decomposed", "volume"])
+def test_apply_own_copy_guard_keeps_separate_alias_copy_working(
+    tmp_path, monkeypatch, variant
+):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    normal, alias = _legacy_alias(root / "project-root", variant)
+    (normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    Project(normal).bind()
+    service_normal, service_alias = _legacy_alias(root / "service-root", variant)
+    (service_normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": "other.daemon"}},
+    }))
+    service_before = {
+        str(p.relative_to(service_normal)): p.read_bytes()
+        for p in service_normal.rglob("*") if p.is_file()
+    }
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: _fake_service_report(service_alias, state),
+    )
+    monkeypatch.setattr(
+        apply.Service, "realm",
+        lambda self: (_ for _ in ()).throw(AssertionError("service touched")),
+    )
+    original_load = apply._load
+    calls = []
+
+    def detect(folder, *args, **kwargs):
+        calls.append(folder)
+        if len(calls) > 1:
+            raise _StopBeforeServiceAccess
+        return original_load(folder, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_load", detect)
+    with pytest.raises(_StopBeforeServiceAccess):
+        apply.prepare(alias)
+    assert calls == [normal, service_normal]
+    assert (service_normal / "host.yml").read_bytes() == service_before["host.yml"]
+
+
+@pytest.mark.parametrize("variant", ["leaf", "composed", "volume"])
+def test_apply_own_copy_guard_compares_service_folder_physically(
+    tmp_path, monkeypatch, variant
+):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    normal, alias = _legacy_alias(root / "project-root", variant)
+    (normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    Project(normal).bind()
+    service = apply.Service(
+        "gui/example", Path("/bin/guard"), state, alias, "http://127.0.0.1:7717"
+    )
+    monkeypatch.setattr(apply.Service, "read", classmethod(lambda cls, label: service))
+    original_load = apply._load
+    calls = []
+
+    def detect(folder, *args, **kwargs):
+        calls.append(folder)
+        if len(calls) > 1:
+            raise _StopBeforeServiceAccess
+        return original_load(folder, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_load", detect)
+    with pytest.raises(apply.ApplyError, match="own copy"):
+        apply.prepare(normal)
+    assert calls == [normal]
+
+
+def test_apply_service_folder_link_is_refused_before_service_effects(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = _configured_bare_project(root / "project-root")
+    Project(config).bind()
+    service = _configured_bare_project(root / "service-root")
+    link = root / "service-link"
+    link.symlink_to(service, target_is_directory=True)
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: _fake_service_report(link, state),
+    )
+    monkeypatch.setattr(
+        apply.Service, "realm",
+        lambda self: (_ for _ in ()).throw(AssertionError("service touched")),
+    )
+    original_load = apply._load
+    calls = []
+
+    def detect(folder, *args, **kwargs):
+        calls.append(folder)
+        return original_load(folder, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_load", detect)
+    with pytest.raises(ValueError, match="without links"):
+        apply.prepare(config)
+    assert calls == [config]
+
+
+def _host_alias(path: Path, variant: str, root: Path) -> Path:
+    import os
+    import unicodedata
+
+    if variant == "case":
+        parent = path.parent.with_name(path.parent.name.upper())
+        alias = parent / path.name
+    elif variant == "volume":
+        alias = Path("/System/Volumes/Data") / path.relative_to("/")
+    else:
+        folder = root / unicodedata.normalize("NFD", "café")
+        folder.mkdir(exist_ok=True)
+        linked = folder / path.name
+        if not linked.exists():
+            os.link(path, linked)
+        typed = root / unicodedata.normalize("NFC", "café")
+        alias = typed / path.name
+    if alias == path or not alias.exists() or not alias.samefile(path):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    return alias
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "unicode"])
+@pytest.mark.parametrize("position", ["service", "project"])
+def test_older_host_job_aliases_are_refused_before_service_effects(
+    kontor, monkeypatch, tmp_path, variant, position
+):
+    kontor.account()
+    host_path = (kontor.folder if position == "service" else kontor.config) / "host.yml"
+    alias_host = _host_alias(host_path, variant, tmp_path.resolve())
+    jobs = [dict(goal_id="old-job", host=str(alias_host))]
+    monkeypatch.setattr(apply, "_open_jobs", lambda project: jobs)
+    monkeypatch.setattr(
+        apply, "_copy",
+        lambda *args: (_ for _ in ()).throw(AssertionError("copied files")),
+    )
+    monkeypatch.setattr(
+        apply, "_activate",
+        lambda *args: (_ for _ in ()).throw(AssertionError("activated fleet")),
+    )
+    config_host = (kontor.config / "host.yml").read_bytes()
+    service_host = (kontor.folder / "host.yml").read_bytes()
+    selected = kontor.project.selected()
+    with pytest.raises(apply.ApplyError, match="old-job$"):
+        change(kontor)
+    assert kontor.events == []
+    assert (kontor.config / "host.yml").read_bytes() == config_host
+    assert (kontor.folder / "host.yml").read_bytes() == service_host
+    assert kontor.project.selected() == selected
+
+
 def test_standalone_command_reports_a_plain_reason(kontor, monkeypatch, capsys):
     kontor.edit()
     argv = ["kontor_fleet", "--config-dir", str(kontor.config), "apply"]

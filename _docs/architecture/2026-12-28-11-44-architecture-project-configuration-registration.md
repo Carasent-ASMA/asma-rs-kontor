@@ -45,6 +45,12 @@ an ancestor directory. The named configuration folder itself must be real. A
 typed case, Unicode or supported macOS data-volume spelling of a registered
 folder is verified against its on-disk spelling and counts as the project's own
 folder in the workflow program; a final directory link is never followed.
+The stored state-root spelling still names selectors, pinned history and
+existing grants. Snapshot ownership, state exclusion during bind and rebind,
+and CLI and watcher snapshot comparisons compare physical folders across
+equivalent state-root and snapshot spellings, so a physical snapshot remains
+recognised as its owner's without rewriting stored paths or accepting links or
+true separate copies.
 
 ### Registration record
 
@@ -56,8 +62,12 @@ Each project has one private record at:
 
 `<state-root>` is `XDG_STATE_HOME` or `$HOME/.local/state`, matching the
 existing project state root. Both must be absolute; a missing, empty or
-relative `HOME` is refused. The directory name under `projects/` must equal the
-record's `project` identity. A record copied under another directory is held
+relative `HOME` is refused. An explicit `XDG_STATE_HOME` must already name an
+existing directory: a missing explicit root is refused by path, never created,
+and does not turn an explicitly chosen folder into a one-off fallback. With
+`XDG_STATE_HOME` unset, bind may create the default home state location while
+read-only selection never creates it. The directory name under `projects/` must
+equal the record's `project` identity. A record copied under another directory is held
 unavailable by both readers without blocking an unrelated project. Schema
 version 1 carries:
 
@@ -84,7 +94,9 @@ roots changes the project identity and is refused for an existing registration.
 Symlinked records or folders and paths that resolve somewhere else are refused.
 Both readers reject a NUL or non-canonical spelling in `config_dir` or
 `legacy_watch_config_dir` and any lone Unicode surrogate, failing selection
-closed on malformed input. An explicit local bind may drop an invalid local
+closed on malformed input. A Python record read reports the invalid record
+path together with the validation reason, while validating a mapping directly
+keeps only the field reason. An explicit local bind may drop an invalid local
 `legacy_watch_config_dir` while requiring every other field to validate,
 allowing a malformed migration note to be repaired.
 
@@ -111,9 +123,14 @@ interruption before replacement leaves the old selection intact; a directory
 flush failure after replacement reports that the new binding is already active.
 After replacement, readers use `pending_snapshot` until the writer updates the
 selector and removes that field. A repeat bind or sync completes an interrupted
-update under the selection lock. Record and selector writes are atomic and
-flushed, including their parent directory where supported. Inspection never
-repairs state.
+update under the selection lock. A tracked bind whose record replacement is
+durable or whose selector publication already advanced reports the new
+configuration active without rolling back that publication; repeating the bind
+completes it. A directory flush failure after a selector replacement reports
+that the new configuration is active; repeating bind, sync or a tracked refresh
+rewrites and flushes the selector instead of skipping it because its text
+already matches. Record and selector writes are atomic and flushed, including
+their parent directory where supported. Inspection never repairs state.
 
 A local watcher grant's `origin` hashes only the stable binding fields:
 `config_dir`, `project`, `source` and optional `shared_fleet`. It ignores
@@ -142,6 +159,16 @@ spelling, and a legacy record carrying an unrelated field its old origin hashed
 is not covered either; both need one-time re-authorization. Repeating `bind`
 after a retained spelling fails verification drops the note and lets a new
 grant use the canonical origin.
+
+Before the first bind with changed workflow pack files, reconcile pending
+supervised work with the old worker, stop it, and save the matching record,
+selector, runtime, installed job definition and existing amendment for
+rollback. A new job-bound amendment requires a fresh standing directory and an
+origin matching the current record; an existing standing directory keeps its
+one amendment. Qualify the new job and runtime and obtain separate operator
+authorization before resuming supervision. Rollback restores the saved record,
+selector, runtime, job definition and existing amendment in its standing
+directory without overwriting unrelated state.
 
 `watcher.py` keeps scheduled job identity strict: the installed command must
 use the exact canonical on-disk `--config-dir` spelling, and its digest covers
@@ -287,27 +314,41 @@ directories:
   normal, case, composed/decomposed Unicode and macOS volume spellings, repeated
   bind, interrupted publication, retained pins, alias redirect/rebind refusal
   and unreleased schema refusal, flushed record and selector writes, directory
-  flush diagnostics before and after commit, invalid legacy note syntax and
-  tracked notes, NUL `config_dir`, lone surrogate refusal and bind repair,
-  atomic failed rebind, folder move rebind, malformed/foreign/linked/misplaced
-  records and folders, missing-folder naming, workspace choice, `HOME` and
-  `~`/`./~` refusal parity, read-only `show` overrides with explicit `--sync`,
-  interrupted publication with retained snapshots and a second project,
-  relative Python bind, registered `show`/`plan`, and interactive/non-interactive
-  bind.
+  flush diagnostics before and after commit, selector publication diagnostics
+  and repeat reflush, tracked record and selector publication failures,
+  physical state-root exclusion across case, Unicode and macOS volume
+  spellings, missing explicit state-root naming and no-creation refusal,
+  invalid legacy note syntax and tracked notes, validation errors naming the
+  record path while direct validation stays pathless, NUL `config_dir`, lone
+  surrogate refusal in validate/write and bind repair, atomic failed rebind,
+  folder move rebind, malformed/foreign/linked/misplaced records and folders,
+  missing-folder naming, workspace choice, `HOME` and `~`/`./~` refusal parity,
+  read-only `show` overrides with explicit `--sync`, interrupted publication
+  with retained snapshots and a second project, relative Python bind,
+  registered `show`/`plan`, and interactive/non-interactive bind.
 - `scripts/tests/test_fleet_commands.py` covers direct CLI alias routing for
   `show`, `show --sync`, retained pins, `dispatch`, `dispatch --observe`,
   `tick`, `recover` and `authorize-recovery` through both `--config-dir` and
   `KONTOR_CONFIG_DIR` across case, Unicode and macOS volume spellings, plus
-  linked, missing, malformed, copy-override, other-project and second-owner
-  controls.
+  physical state-root snapshot ownership and recover/dispatch routing,
+  `_target` alias snapshot recognition, `_selection_changed` physical
+  comparison, linked, missing, malformed, copy-override, other-project and
+  second-owner controls.
+- `scripts/tests/test_fleet_apply.py` covers the service own-copy guard across
+  service/project alias positions and true separate copies, service-folder link
+  refusal, and older `host.yml` job alias refusal for service and project
+  hosts, all before service effects.
+- `scripts/tests/test_fleet_tracking.py` covers tracked selector directory
+  flush diagnostics and repeat reflush plus physical `_git_origin` snapshot
+  comparisons.
 - `scripts/tests/test_fleet_watcher.py` covers strict installed tick argv for a
   canonical folder, refusal of an alias-spelled job, job bytes and pack module
   code digests in the scheduled job identity.
 - `scripts/tests/test_fleet_local_watch.py` covers local grant survival across
   a legacy upgrade, repeated bind and interrupted publication, released legacy
-  alias grant survival and revocation, alias/metadata stability, and
-  shared-fleet or source revocation.
+  alias grant survival and revocation, alias/metadata stability, physical
+  state-root and snapshot alias registration/recover, and shared-fleet or
+  source revocation.
 - Existing Python workflow suites (`test_fleet_project.py`,
   `test_fleet_apply.py`, `test_fleet_commands.py`,
   `test_fleet_project_checkpoint.py`, `test_plan_commands.py`) cover unchanged

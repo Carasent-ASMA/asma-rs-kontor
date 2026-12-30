@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,34 @@ def binding_record(project: Project) -> dict:
         "project": project.identity,
         "source": "local",
     }
+
+
+def _state_alias(root, variant):
+    """Create a state folder and return its canonical path and a physical alias."""
+    if variant in {"composed", "decomposed"}:
+        import unicodedata
+
+        stored = unicodedata.normalize(
+            "NFD" if variant == "composed" else "NFC", "State-é"
+        )
+        normal = root / stored
+        normal.mkdir()
+        typed = unicodedata.normalize(
+            "NFC" if variant == "composed" else "NFD", "State-é"
+        )
+        alias = root / typed
+    else:
+        normal = root / "State"
+        normal.mkdir()
+        if variant == "case":
+            alias = root / "STATE"
+        elif variant == "volume":
+            alias = Path("/System/Volumes/Data") / normal.relative_to("/")
+        else:
+            alias = normal
+    if alias != normal and (not alias.exists() or not alias.samefile(normal)):
+        pytest.skip(f"filesystem does not expose the {variant} state alias")
+    return normal, alias
 
 
 def test_bind_writes_versioned_record_and_upgrades_legacy_on_same_binding(tmp_path, monkeypatch):
@@ -1502,6 +1531,546 @@ def test_show_override_on_second_project_is_read_only_until_sync(tmp_path, monke
     assert b.selected().name == refreshed["snapshot"]
     assert sorted(p.name for p in b.history.iterdir()) == sorted(history_before + [refreshed["snapshot"]])
     assert defaults.read_text() == '{"schema_version": 1}\n'
+
+
+def test_registration_validation_errors_name_bad_record_and_validate_stays_pathless(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    project.bind()
+    other = Project(configure(root / "two/configs", "TWO").resolve())
+    other.bind()
+    other_before = other.record.read_bytes()
+    cases = (
+        ("legacy_watch_config_dir", "relative/path", "Invalid legacy watcher configuration folder."),
+        ("config_dir", str(project.config) + "\x00", "Project registration requires a canonical folder."),
+        ("schema_version", 99, "Unsupported project registration schema_version."),
+    )
+    for field, value, message in cases:
+        bad = dict(binding_record(project), **{field: value})
+        with pytest.raises(SelectionError) as direct:
+            registration.validate(bad)
+        assert str(direct.value) == message
+        assert str(project.record) not in str(direct.value)
+        write_record(project, bad)
+        with pytest.raises(SelectionError) as read:
+            registration.read(project.record)
+        text = str(read.value)
+        assert text.startswith(f"Project record is invalid: {project.record}. ")
+        assert message in text and text.endswith(".") and str(project.record) in text
+        if field == "config_dir":
+            assert "\x00" not in text
+        with pytest.raises(SelectionError) as blocked:
+            other.bind()
+        assert str(project.record) in str(blocked.value) and message in str(blocked.value)
+        assert other.record.read_bytes() == other_before
+        write_record(project, binding_record(project))
+
+
+def test_local_bind_repairs_invalid_legacy_note_with_named_validation_record(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    pin = project.bind()
+    write_record(
+        project,
+        dict(binding_record(project), legacy_watch_config_dir="relative/path"),
+    )
+    with pytest.raises(SelectionError) as raised:
+        enrolled()
+    assert str(project.record) in str(raised.value)
+    assert "Invalid legacy watcher configuration folder." in str(raised.value)
+    assert project.bind() == pin
+    repaired = json.loads(project.record.read_text())
+    assert "legacy_watch_config_dir" not in repaired
+    assert registration.read(project.record)["config_dir"] == str(project.config)
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+@pytest.mark.parametrize("field", ["config_dir", "legacy_watch_config_dir"])
+def test_registration_validate_and_write_reject_lone_surrogates(
+    tmp_path, monkeypatch, surrogate, field
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    project.bind()
+    original = project.record.read_bytes()
+    bad = dict(binding_record(project))
+    bad[field] = str(project.config) + surrogate
+    with pytest.raises(SelectionError, match="invalid Unicode"):
+        registration.validate(bad)
+    with pytest.raises(SelectionError, match="invalid Unicode"):
+        registration.write(project.record, bad)
+    assert project.record.read_bytes() == original
+
+
+def test_missing_explicit_state_root_is_named_and_never_created(
+    tmp_path, monkeypatch, capsys
+):
+    from kontor_fleet.__main__ import _target
+    from kontor_fleet.project import _state_root
+
+    root = tmp_path.resolve()
+    config = configure(root / "one/configs", "ONE").resolve()
+    missing = root / "missing-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(missing))
+    monkeypatch.delenv("KONTOR_CONFIG_DIR", raising=False)
+    monkeypatch.chdir(root)
+    for action in (
+        lambda: Project(config),
+        lambda: Project(config, create_state=False),
+        lambda: enrolled(),
+        lambda: _target(config),
+        lambda: _state_root(),
+    ):
+        with pytest.raises(SelectionError) as raised:
+            action()
+        message = str(raised.value)
+        assert "Project state root is missing:" in message
+        assert str(missing) in message
+        assert not missing.exists()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["kontor_fleet", "--config-dir", str(config), "bind"],
+    )
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"status": "held", "operation": "bind"}
+    assert "Project state root is missing:" in captured.err
+    assert str(missing) in captured.err and "Traceback" not in captured.err
+    assert not missing.exists()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["kontor_fleet", "--config-dir", str(config), "show"],
+    )
+    assert main() == 1
+    captured = capsys.readouterr()
+    held = json.loads(captured.out)
+    assert held["status"] == "held" and held["operation"] == "show"
+    assert "Project state root is missing:" in captured.err
+    assert str(missing) in captured.err and "Traceback" not in captured.err
+    assert not missing.exists()
+
+
+def test_default_state_root_is_created_on_bind_when_xdg_is_unset(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    home = root / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    config = configure(root / "config", "ONE").resolve()
+    project = Project(config)
+    pin = project.bind()
+    assert project.state == home / ".local/state/kontor/projects" / project.identity
+    assert project.record.is_file() and pin.is_dir()
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+def test_state_exclusion_uses_physical_state_root_for_bind_and_rebind(
+    tmp_path, monkeypatch, capsys, variant
+):
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    config = configure(root / "Work/config", "ONE")
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    project = Project(config)
+    pin = project.bind()
+    record = project.record.read_bytes()
+    selector = project.selector.read_bytes()
+    history = sorted(p.name for p in project.history.iterdir())
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias))
+    with pytest.raises(SelectionError, match="Keep project state outside the configuration"):
+        Project(pin, create_state=False)
+    with pytest.raises(SelectionError, match="Keep project state outside the configuration"):
+        Project(pin).bind(rebind=True)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["kontor_fleet", "--config-dir", str(pin), "bind", "--rebind"],
+    )
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["status"] == "held"
+    assert "Keep project state outside the configuration" in captured.err
+    assert project.record.read_bytes() == record
+    assert project.selector.read_bytes() == selector
+    assert sorted(p.name for p in project.history.iterdir()) == history
+
+
+@pytest.mark.parametrize("variant", ["leaf", "volume", "composed", "decomposed"])
+def test_state_inside_configuration_refused_across_state_spelling(
+    tmp_path, monkeypatch, variant
+):
+    root = tmp_path.resolve()
+    normal, alias = _legacy_alias(root, variant)
+    state = normal / "State"
+    state.mkdir()
+    typed = alias / "State"
+    if not typed.exists() or not typed.samefile(state):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    monkeypatch.setenv("XDG_STATE_HOME", str(typed))
+    with pytest.raises(SelectionError, match="Keep project state outside the configuration"):
+        Project(normal)
+    assert not (state / "kontor").exists()
+
+
+@pytest.mark.parametrize("operation", ["repeat", "sync"])
+def test_selector_directory_flush_failure_on_repeat_and_sync_is_active_and_retries(
+    tmp_path, monkeypatch, capsys, operation
+):
+    from kontor_fleet import tracking
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    old = project.bind()
+    (project.config / "marker.yml").write_text("marker: second\n")
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_directory_flush(fd):
+        nonlocal fired
+        if (
+            not fired
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and project.selector.exists()
+            and project.selector.read_text().strip() != str(old)
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    argv = (
+        ["kontor_fleet", "--config-dir", str(project.config), "bind"]
+        if operation == "repeat"
+        else ["kontor_fleet", "--config-dir", str(project.config), "show", "--sync"]
+    )
+    monkeypatch.setattr(sys, "argv", argv)
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_directory_flush)
+        assert main() == 1
+    assert fired
+    captured = capsys.readouterr()
+    assert "is active" in captured.err
+    assert json.loads(captured.out)["status"] == "held"
+    current = project.selected()
+    assert current != old and project.selector.read_text().strip() == str(current)
+
+    calls = []
+
+    def spy_fsync(fd):
+        calls.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(sys, "argv", argv)
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", spy_fsync)
+        assert main() == 0
+    capsys.readouterr()
+    assert True in calls and (False in calls if os.name == "posix" else True)
+    assert project.selected() == current
+    assert project.selector.read_text().strip() == str(current)
+
+
+def test_write_selection_directory_flush_failure_raises_selection_published(
+    tmp_path, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    selector = tmp_path / "state/selected"
+    pin = tmp_path / "history" / ("a" * 64)
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_directory_flush(fd):
+        nonlocal fired
+        if not fired and stat.S_ISDIR(os.fstat(fd).st_mode):
+            fired = True
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_directory_flush)
+        with pytest.raises(tracking.SelectionPublished, match="is active") as raised:
+            tracking.write_selection(selector, pin)
+    assert fired
+    assert "is active" in str(raised.value)
+    assert selector.read_text() == f"{pin}\n"
+
+
+@pytest.mark.parametrize("step", ["fileflush", "rename"])
+def test_selector_failure_before_replace_keeps_old_selection(
+    tmp_path, monkeypatch, step
+):
+    from kontor_fleet import tracking
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    old = project.bind()
+    (project.config / "marker.yml").write_text("marker: second\n")
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fail_file_flush(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "injected selector file flush")
+        return real_fsync(fd)
+
+    def fail_rename(source, target):
+        if Path(target).name == "selected":
+            raise OSError(errno.EIO, "injected selector rename")
+        return real_replace(source, target)
+
+    with monkeypatch.context() as local:
+        if step == "fileflush":
+            local.setattr(tracking.os, "fsync", fail_file_flush)
+        else:
+            local.setattr(tracking.os, "replace", fail_rename)
+        with pytest.raises(OSError) as raised:
+            project.current()
+    assert "injected selector" in str(raised.value)
+    assert not isinstance(raised.value, tracking.SelectionPublished)
+    assert project.selector.read_text().strip() == str(old)
+    latest = project.current()
+    assert latest != old
+    assert project.selector.read_text().strip() == str(latest)
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_tracked_bind_record_flush_failure_after_replace_reports_active(
+    tmp_path, monkeypatch, upgrade
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    upstream = root / "upstream"
+    upstream.mkdir()
+    configure(upstream / "config", "ONE")
+    _git(upstream, "init", "-q", "-b", "master")
+    _git(upstream, "add", "config")
+    _git(upstream, "commit", "-qm", "first")
+    repo = root / "checkout"
+    _git(root, "clone", "-q", str(upstream), str(repo))
+    project = Project(repo / "config")
+    if upgrade:
+        project.bind(repo=repo)
+        legacy = json.loads(project.record.read_text())
+        legacy.pop("schema_version")
+        write_record(project, legacy)
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_record_directory_flush(fd):
+        nonlocal fired
+        if (
+            not fired
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and project.record.exists()
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected record directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(registration.os, "fsync", fail_record_directory_flush)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind(repo=repo)
+    assert fired
+    record = json.loads(project.record.read_text())
+    assert record["schema_version"] == 1 and record["source"] == "tracked"
+    pin = project.bind(repo=repo)
+    assert project.selected() == pin
+
+
+def test_pending_publication_selector_flush_is_active_and_retries_once(
+    tmp_path, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    original_write = tracking.write_selection
+
+    def fail_initial(*args):
+        raise OSError(errno.EIO, "injected mirror failure")
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", fail_initial)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    committed = project.selected()
+    assert not project.selector.exists()
+
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_directory_flush(fd):
+        nonlocal fired
+        if (
+            not fired
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and project.selector.exists()
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected pending selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_directory_flush)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.current(force=True)
+    assert fired
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert project.selected() == committed
+    assert project.selector.read_text().strip() == str(committed)
+
+    writes, calls = [], []
+
+    def spy_write(target, path):
+        writes.append(path)
+        return original_write(target, path)
+
+    def spy_fsync(fd):
+        calls.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", spy_write)
+        local.setattr(tracking.os, "fsync", spy_fsync)
+        assert project.current(force=True) == committed
+    assert writes == [committed]
+    assert True in calls and (False in calls if os.name == "posix" else True)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert project.selector.read_text().strip() == str(committed)
+
+
+def test_pending_publication_record_flush_failure_is_reported_active(
+    tmp_path, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "one/configs", "ONE").resolve())
+    with monkeypatch.context() as local:
+        local.setattr(
+            tracking,
+            "write_selection",
+            lambda *args: (_ for _ in ()).throw(OSError("injected mirror failure")),
+        )
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    committed = project.selected()
+    real_fsync = os.fsync
+
+    def fail_record_directory_flush(fd):
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and project.selector.exists()
+            and "pending_snapshot" not in project.record.read_text()
+        ):
+            raise OSError(errno.EIO, "injected pending record directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(registration.os, "fsync", fail_record_directory_flush)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.current(force=True)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert project.selected() == committed
+    assert project.selector.read_text().strip() == str(committed)
+
+
+def test_tracked_bind_selector_publication_failure_is_active_without_rollback(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    upstream = root / "upstream"
+    upstream.mkdir()
+    config = configure(upstream / "config", "ONE")
+    _git(upstream, "init", "-q", "-b", "master")
+    _git(upstream, "add", "config")
+    _git(upstream, "commit", "-qm", "first")
+    repo = root / "checkout"
+    _git(root, "clone", "-q", str(upstream), str(repo))
+    project = Project(repo / "config")
+    first = project.bind(repo=repo)
+    legacy = json.loads(project.record.read_text())
+    legacy.pop("schema_version")
+    write_record(project, legacy)
+    (config / "orchestration/fleet.yml").write_text(
+        (config / "orchestration/fleet.yml").read_text() + "\n# second\n"
+    )
+    _git(upstream, "commit", "-qam", "second")
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_selector_directory_flush(fd):
+        nonlocal fired
+        if (
+            not fired
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and project.selector.exists()
+            and project.selector.read_text().strip() != str(first)
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    from kontor_fleet import tracking
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_selector_directory_flush)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind(repo=repo)
+    assert fired
+    record = json.loads(project.record.read_text())
+    assert record["schema_version"] == 1
+    latest = project.selected()
+    assert latest != first
+    assert project.selector.read_text().strip() == str(latest)
+    assert project.bind(repo=repo) == latest
+
+
+def _git(path, *args):
+    return subprocess.check_output(
+        [
+            "git", "-C", str(path), "-c", "user.name=Test",
+            "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+            *args,
+        ],
+        text=True,
+    ).strip()
 
 
 def test_interrupted_publication_keeps_retained_snapshots_and_second_project(
