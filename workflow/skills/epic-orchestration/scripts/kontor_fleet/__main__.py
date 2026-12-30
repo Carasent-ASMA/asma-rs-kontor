@@ -23,6 +23,7 @@ if __name__ == "__main__" and not __package__:
 
 from . import direct, dispatch, edit, guidance, watcher  # noqa: E402
 from .apply import _reason, command, watcher_setting  # noqa: E402
+from .tracking import SelectionError  # noqa: E402
 from .project import (  # noqa: E402
     OtherConfiguration,
     Project,
@@ -776,8 +777,8 @@ def main() -> int:
         if args.action in ("apply", "edit", "goal"):
             held["reason"] = reason
         if args.action == "goal":
-            # A person can read this after a tap. A step of the lead fails here only for its own input.
-            held["action"] = ("Check the command and its file: " if args.step in ("propose", "say", "plan", "finish")
+            # A person can read this after a tap.
+            held["action"] = ("Check the order file: " if args.step == "plan" and not isinstance(error, SelectionError)
                               else "Kontor Fleet is not ready for goals on this computer: ") + reason
             held.update(getattr(error, "fact", {}))
         print(reason, file=sys.stderr)

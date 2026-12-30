@@ -627,11 +627,28 @@ class LeadGoal(unittest.TestCase):
         aud = self.checked("AUD")
         self.assertIn("changed after the QA check of SYN-2", self.finish(qa, aud)["action"])
 
+    def test_a_second_goal_keeps_the_checks_of_finished_work(self):
+        self.built()
+        qa = self.checked("QA")
+        self.assertEqual(self.finish(qa)["status"], "done")
+        self.begin(name="Second goal", result="The audit is done as well.")
+        self.plan()
+        self.assertIn("No check is newer", self.finish(qa)["action"])
+        self.assertEqual(self.finish(qa, self.checked("AUD"))["status"], "done")
+
+    def test_half_an_emoji_never_blocks_a_tap(self):
+        self.begin()
+        self.tap("save", draft=dict(DRAFT, name="Dashboard " + chr(0xD83D)))
+        self.assertEqual(self.goal()["name"], "Dashboard ?")
+
     def test_an_open_order_from_before_the_goal_is_not_done(self):
         self.case.start()
         self.begin()
         self.assertEqual(self.plan(dict(self.order, tasks=self.second_task()))["started_before"], ["SYN-2"])
         self.assertIn("no result yet: SYN-2", self.finish("any")["action"])
+        with guidance._history(self.h.project) as db:  # Withdrawn before it reached a worker.
+            db.execute("UPDATE dispatch SET body=json_remove(body,'$.attempts[#-1].parent_input')")
+        self.assertIn("takes the receipt file", self.finish("any")["action"])
 
     def test_a_tap_without_a_ready_project_says_why(self):
         from kontor_fleet import __main__ as program
@@ -645,10 +662,11 @@ class LeadGoal(unittest.TestCase):
                 self.assertEqual(self.outside(program.main), 1)
             self.assertIn("not ready for goals on this computer: ", json.loads(out.getvalue())["action"])
         out = io.StringIO()
-        with patch("sys.argv", ["kontor-fleet", "goal", "plan", "--order", "/no/such/file.json"]), \
+        with patch.multiple(program, **setting), \
+                patch("sys.argv", ["kontor-fleet", "goal", "plan", "--order", "/no/such/file.json"]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(program.main(), 1)
-        self.assertIn("Check the command and its file: ", json.loads(out.getvalue())["action"])
+        self.assertIn("Check the order file: ", json.loads(out.getvalue())["action"])
 
     def test_reminders_follow_fixed_rules(self):
         self.assertIsNone(self.remind(9999)["notice"])
