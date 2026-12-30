@@ -315,3 +315,45 @@ describe("compact Overview source evidence", () => {
     expect(onEpicTab).toHaveBeenCalledWith("Board", "ASMA-8190", null);
   });
 });
+
+describe("Mission Control evidence", () => {
+  const records: SourceRead = { ...read, source: { ...read.source, kind: "decisions", id: "choices" },
+    jiraHistory: null, records: { teams: [], delivery: [], decisions: [
+      { id: "d1", title: "Choose a release", state: "open", owner: "Operator", detail: "Review both routes", url: "https://example.org/request" },
+    ] } };
+  it("distinguishes the role and task from the model, even on a plain title", () => {
+    const tree = overview({}, { entries: [sessionEntry("plain", { title: "Plain", labels: { "kontor.role": "QA", "asma.task": "ASMA-9001" } })] });
+    expect(text(tree)).toContain("ASMA-9001 · QA");
+    expect(text(overview({}))).toContain("Role unknown");
+    expect(text(tree)).not.toMatch(/\b0 recorded/);
+  });
+  it("keeps missing deadlines and Keeper evidence explicit, links to the exact decision", () => {
+    const onExternalLink = vi.fn();
+    const tree = overview({ choices: records }, { onExternalLink });
+    const body = text(tree);
+    for (const s of ["Operator", "Review both routes", "Deadline unknown", "Keeper · Unknown"]) expect(body).toContain(s);
+    const action = elements(tree).find(x => x.props.accessibilityLabel === "Open decision source: Choose a release")!;
+    (action.props.onPress as () => void)();
+    expect(onExternalLink).toHaveBeenCalledWith("https://example.org/request");
+  });
+  it("restores the work list filter when coming back from capacity", () => {
+    const setQuery = vi.fn();
+    const tree = overview({}, { tab: "Portfolio", query: "capacity/review", setQuery });
+    const tab = elements(tree).find(x => x.props.accessibilityLabel === "Delivery")!;
+    (tab.props.onPress as () => void)();
+    expect(setQuery).toHaveBeenCalledWith("review");
+  });
+});
+it("shows only source-matched deadlines and actual Keeper measurements", () => {
+  const choices: SourceRead = { ...read, source: { ...read.source, id: "choices", kind: "decisions" },
+    jiraHistory: null, records: { teams: [], delivery: [], decisions: [
+      { id: "a", title: "Undated", state: "open" }, { id: "b", title: "Time sensitive", state: "open" },
+    ] } };
+  const page = overview({ choices }, { missionEvidence: {
+    deadlines: new Map([["choices", new Map([["b", "2026-12-30T10:00:00+01:00"]])]]),
+    keeper: { pending: 4, refused: 1, asOf: "2026-12-30T08:31:00Z" },
+  } });
+  expect(text(page)).toContain("Time sensitive");
+  expect(text(page)).toContain("Due " + new Date("2026-12-30T09:00Z").toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) + " local");
+  expect(text(page)).toContain("Keeper · 4 pending · 1 refused");
+});

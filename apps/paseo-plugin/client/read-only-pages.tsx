@@ -1,4 +1,4 @@
-import type { MissionView } from "./mission-control";
+import type { MissionEvidence, MissionView } from "./mission-control";
 import { useMemo, useRef, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
@@ -31,7 +31,7 @@ type PageProps = {
   /** What kontor.status observed on this host; unknown when absent. */
   kontord?: string;
   onSource: (id: string) => void; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: Destination) => void;
-  initialMissionView?: MissionView; onMissionView?: (next: MissionView) => void;
+  missionEvidence?: MissionEvidence; initialMissionView?: MissionView; onMissionView?: (next: MissionView) => void;
   initialProjectLimit?: number; onProjectLimit?: (limit: number) => void;
   onProjectSessions?: (projectId: string) => void;
   onEpicTab: (tab: "Plan" | "Board" | "Graph" | "Sessions", epicKey: string | null, sourceId: string | null) => void;

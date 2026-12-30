@@ -13,10 +13,16 @@ export function band(entry: DirectoryEntry): Band {
   return "Quiet";
 }
 
+export function eventTime(stamp: string | null | undefined) {
+  if (!stamp || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) return null;
+  const at = Date.parse(stamp);
+  return Number.isFinite(at) ? at : null;
+}
+
 function rank(a: DirectoryEntry, b: DirectoryEntry) {
   return bands.indexOf(band(a)) - bands.indexOf(band(b))
     || Number(b.pendingPermissionCount > 0) - Number(a.pendingPermissionCount > 0)
-    || (Date.parse(b.attentionTimestamp ?? b.updatedAt) || 0) - (Date.parse(a.attentionTimestamp ?? a.updatedAt) || 0)
+    || (eventTime(b.attentionTimestamp) ?? 0) - (eventTime(a.attentionTimestamp) ?? 0)
     || a.id.localeCompare(b.id);
 }
 
@@ -59,9 +65,8 @@ export function timeline(entries: readonly DirectoryEntry[], end: number, start 
   for (const entry of new Map(entries.map(e => [e.id, e])).values()) {
     if (isArchivedSession(entry)) continue;
     const add = (stamp: string | null | undefined, label: string) => {
-      if (!stamp || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) return;
-      const at = Date.parse(stamp);
-      if (at > start && at <= end) signals.push({ at, label, entry });
+      const at = eventTime(stamp);
+      if (at !== null && at > start && at <= end) signals.push({ at, label, entry });
     };
     add(entry.createdAt, "Chat opened");
     add(entry.lastUserMessageAt, "Latest prompt");

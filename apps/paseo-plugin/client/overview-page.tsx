@@ -1,4 +1,6 @@
-import type { MissionView } from "./mission-control";
+import { safeHttpsUrl } from "./plan-links";
+import { eventTime } from "./mission-data";
+import type { MissionEvidence, MissionView } from "./mission-control";
 import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
@@ -15,6 +17,7 @@ import { kontordSentence } from "./kontord-copy";
 
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
 type Props = {
+  missionEvidence?: MissionEvidence; onExternalLink?: (target: string) => void;
   portfolio?: boolean; capacity?: ReactNode;
   desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery" | "Portfolio" | "Tokenomics") => void;
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
@@ -105,7 +108,9 @@ export function OverviewPage(props: Props) {
   const [width, setWidth] = useState(0);
   const reads = Object.values(props.reads);
   const rows = portfolioRows(props.entries, reads, !props.scoped);
-  const filter = FILTERS.find((key) => key === props.query) ?? "all";
+  const [mode, saved] = props.query.split("/");
+  const section = mode === "capacity" || mode === "effort" ? mode : "delivery";
+  const filter = FILTERS.find(key => key === (section === "delivery" ? mode : saved)) ?? "all";
   const shown = rows.filter((row) => portfolioFilter(row, filter));
   const matching = (key: PortfolioFilter) => rows.filter((row) => portfolioFilter(row, key)).length;
   const undecided = rows.filter((row) => row.decisions === null).length;
@@ -127,13 +132,43 @@ export function OverviewPage(props: Props) {
   const total = nativeSummary(props.entries);
   const decisions = recordedDecisions(reads);
   const inbox = inboxEntries(props.entries).length;
-  const waiting = props.entries.filter(entry => entry.needsInput && !entry.archivedAt);
+  const waiting = props.entries.filter(entry => (entry.needsInput || entry.pendingPermissionCount > 0) && !entry.archivedAt);
   const first = waiting.find(entry => entry.pendingPermissionCount > 0) ?? waiting[0];
   const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
   const portfolioOpen = !!props.portfolio;
-  const section = props.query === "capacity" || props.query === "effort" ? props.query : "delivery";
-  const question = reads.flatMap(read => read.status === "ready" && read.source.kind === "decisions"
-    ? read.records?.decisions.filter(d => d.state === "open") ?? [] : [])[0];
+  const open = reads.flatMap(read => read.status === "ready" && read.source.kind === "decisions"
+    ? read.records?.decisions.filter(d => d.state === "open").map(d => ({
+      ...d, deadline: eventTime(props.missionEvidence?.deadlines?.get(read.source.id)?.get(d.id)),
+    })) ?? [] : []);
+  const question = open.sort((a, b) => (a.deadline ?? Infinity) - (b.deadline ?? Infinity))[0];
+  const link = question?.url ? safeHttpsUrl(question.url) : null;
+  const keeper = props.missionEvidence?.keeper;
+  const priority = question || first ? <View style={{ gap: 9, borderWidth: 1, borderColor: readableInk("#c48325", colors),
+    backgroundColor: colors.surface1, borderRadius: 16, padding: 14 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 4 }}>
+      <Text style={{ color: readableInk("#e2ad50", colors), fontSize: 13, fontWeight: "700" }}>
+        {question ? question.owner || "Owner unknown" : first?.pendingPermissionCount ? "Permission requested" : "Input requested"}
+      </Text>
+      <Copy small muted colors={colors}>{question?.deadline == null ? "Deadline unknown" : "Due " + new Date(question.deadline).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) + " local"}</Copy>
+    </View>
+    <Text style={{ color: colors.foreground, fontWeight: "700", fontSize: 18 }}>{question?.title ?? first?.title}</Text>
+    {question?.detail ? <Copy colors={colors} small>{question.detail}</Copy> : null}
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+      <Pressable accessibilityRole="button"
+        accessibilityLabel={question ? link && props.onExternalLink ? "Open decision source: " + question.title : "Review decisions" : "Open session waiting for input: " + first?.title}
+        onPress={() => {
+          if (question) {
+            if (link && props.onExternalLink) props.onExternalLink(link);
+            else props.onTab("Decisions");
+          } else if (first) props.onOpen(first);
+        }}
+        style={{ minHeight: CONTROL_HEIGHT + 4, borderRadius: 10, backgroundColor: "#5ce4ad", justifyContent: "center", paddingHorizontal: 16 }}>
+        <Text style={{ fontSize: 14, color: "#101615", fontWeight: "700" }}>{question ? "Review decision" : "Review input"}  →</Text>
+      </Pressable>
+      {question && open.length > 1 ? <Action small label={String(open.length - 1) + " more"} colors={colors} onPress={() => props.onTab("Decisions")} /> : null}
+      {waiting.length > (question ? 0 : 1) ? <Copy colors={colors} small muted>{waiting.length - (question ? 0 : 1)} more waiting in Inbox</Copy> : null}
+    </View>
+  </View> : null;
   const [extraRows, setExtraRows] = useState(0);
   const limit = 8 + extraRows;
   const loose = props.entries.filter((entry) => confirmedEpic(entry) === null).length;
@@ -150,39 +185,30 @@ export function OverviewPage(props: Props) {
   return <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ width: "100%", maxWidth: 1360, alignSelf: "center", gap: 14 }}>
     {/* One title and one meta line; scope, exact counts and the read time stay in Sources and coverage. */}
     <View style={{ gap: props.compact ? 3 : 4 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 24 : 30, fontWeight: "600" }}>{portfolioOpen ? "Portfolio" : "Mission Control"}</Text>
-      <Copy colors={colors} small muted>{props.contextLabel ?? "All projects"}</Copy>
-      <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 25 : 30, fontWeight: "700" }}>{portfolioOpen ? "Portfolio" : "Mission Control"}</Text>
     </View>
     {portfolioOpen ? <View accessibilityLabel="Portfolio views" style={{ flexDirection: "row", gap: 4, backgroundColor: colors.surface1, padding: 4, borderRadius: 12 }}>
       {([["delivery", "Delivery"], ["capacity", "Capacity & cost"], ["effort", "Effort & effectiveness"]] as const).map(([key, title]) =>
         <Pressable key={key} accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ selected: section === key }}
-          aria-pressed={section === key} onPress={() => { if (key !== section) props.setQuery(key === "delivery" ? "all" : key); }}
+          aria-pressed={section === key} onPress={() => { if (key !== section) props.setQuery(key === "delivery" ? filter : filter === "all" ? key : key + "/" + filter); }}
           style={{ minHeight: CONTROL_HEIGHT + 4, flex: key === "effort" ? 1.4 : 1, justifyContent: "center", paddingVertical: 4,
             borderRadius: 9, backgroundColor: section === key ? colors.surface2 : colors.surface1 }}>
           <Text style={{ textAlign: "center", fontSize: 13, fontWeight: "600", color: section === key && colors.accent ? primaryInk(colors) : colors.foregroundMuted }}>{title}</Text>
         </Pressable>)}
     </View> : <>
-      {question ? <View style={{ gap: 7, borderWidth: 1, borderColor: readableInk("#c48325", colors), borderRadius: 12, padding: 12 }}>
-        <Copy colors={colors} small muted>Open decision · {decisions.open}{decisions.complete ? "" : "+"} recorded</Copy>
-        <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 17 }}>{question.title}</Text>
-        <Action label="Review decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
-      </View> : null}
-      {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session waiting for input: ${first.title}`}
-        onPress={() => props.onOpen(first)} style={{ gap: 3, minHeight: 48, justifyContent: "center", paddingLeft: 12,
-          paddingVertical: 10, backgroundColor: colors.surface1, borderRadius: 10, borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
-        <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
-          {first.pendingPermissionCount ? "Permission requested" : "Input requested"} · {first.title} ›
-        </Text>
-        {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more waiting in Inbox</Copy> : null}
-      </Pressable> : null}
-      <MissionControl initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
+      <MissionControl narrow={width > 0 && width < 310} priority={priority} evidence={props.missionEvidence} initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Action small label={`Inbox · ${inboxKnown ? inbox : inbox ? inbox + "+" : "Unknown"}`} accessibilityLabel="Open inbox" colors={colors} onPress={() => props.onTab("Inbox")} />
         <Action small label={`Decisions · ${decisions.open === null ? "Not captured" : decisions.open + (decisions.complete ? "" : "+")}`} accessibilityLabel="Open decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
         <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
       </View>
     </>}
+    {!portfolioOpen ? <View style={{ gap: 4, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, backgroundColor: colors.surface1 }}>
+      <Copy colors={colors}>{keeper ? "Keeper · " + keeper.pending + " pending · " + keeper.refused + " refused" : "Keeper · Unknown"}</Copy>
+      <Copy small muted colors={colors}>{keeper ? "As of " + keeper.asOf : "No Keeper reading for this scope"}</Copy>
+    </View> : null}
+      <Copy colors={colors} small muted>{props.contextLabel ?? "All projects"}</Copy>
+      <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     {!portfolioOpen ? <ProjectSessions {...props} /> : null}
     {!portfolioOpen && !props.scoped ? props.desk : null}
     {!portfolioOpen ? <Action label="Open Portfolio" accessibilityLabel="Epic portfolio" colors={colors} onPress={() => props.onTab("Portfolio")} /> : null}

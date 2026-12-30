@@ -46,3 +46,9 @@ describe("Mission Control and Portfolio", () => {
     expect(timeline([item],end,end-3600000)).toHaveLength(1);
   });
 });
+
+it("does not rank a date-only stamp as a timed intervention", () => {
+  const a = { ...sessionEntry("a"), attentionTimestamp: "2026-12-28T00:03:00Z" };
+  const b = { ...sessionEntry("b"), attentionTimestamp: "2026-12-30" };
+  expect(threads([b, a]).map(t => t.root.id)).toEqual(["a", "b"]);
+});
