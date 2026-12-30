@@ -212,7 +212,7 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes. |
 | `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
-| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. For work of this goal each one must come after the last change of the wanted result. Without `--check` it asks the operator to confirm. |
+| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. Without `--check` it asks the operator to confirm. |
 
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.

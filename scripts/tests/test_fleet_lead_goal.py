@@ -68,10 +68,10 @@ class LeadGoal(unittest.TestCase):
         self.case.start()
         self.suite.settle(self.case.root, 0)
 
-    def checked(self, role, verdict="pass"):
+    def checked(self, role, verdict="pass", **options):
         """One real review. Returns its receipt."""
         goal = self.suite.propose(role)["assignment"]["goal_id"]
-        self.reviewed = self.suite.verify(role, verdict)
+        self.reviewed = self.suite.verify(role, verdict, **options)
         return self.h.root / (goal + ".evidence.json")
 
     def saved(self, key):
@@ -626,6 +626,51 @@ class LeadGoal(unittest.TestCase):
         self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
         aud = self.checked("AUD")
         self.assertIn("changed after the QA check of SYN-2", self.finish(qa, aud)["action"])
+
+    def test_a_check_that_runs_during_a_change_proves_nothing(self):
+        self.built()
+        qa = self.checked("QA", during=lambda: self.tap("save", draft=dict(DRAFT, result="It also works on the phone.")))
+        self.assertIn("changed after the QA check of SYN-2", self.finish(qa)["action"])
+
+    def test_a_new_result_from_the_lead_after_a_stop_needs_a_new_check(self):
+        self.built()
+        qa = self.checked("QA")
+        self.tap("stop")
+        self.tap("save", draft=dict(DRAFT, limit=dict(runs=50)))
+        self.change(result="It also works on the phone.")
+        self.tap("start")
+        self.assertIn("changed after the QA check of SYN-2", self.finish(qa)["action"])
+
+    def test_a_builder_of_an_earlier_goal_needs_a_new_check_too(self):
+        self.begin()
+        self.plan()
+        self.case.start()
+        self.tap("done")
+        self.begin(name="Second goal")
+        self.plan()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        self.assertIn("changed after the QA check of SYN-2", self.finish(qa, self.checked("AUD"))["action"])
+
+    def test_a_paused_goal_never_ends_by_itself(self):
+        self.built()
+        qa = self.checked("QA")
+        self.tap("pause")
+        self.assertEqual(self.finish(qa)["reason"], "goal_paused")
+        self.tap("resume")
+        self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_a_new_goal_starts_without_the_old_rights(self):
+        self.begin(merge=True, release=True, limit=dict(runs=9))
+        self.tap("done")
+        self.change(name="Second goal", result="The next step works.")
+        self.assertEqual([self.goal()[key] for key in ("status", "merge", "release", "limit")], ["start", False, False, None])
+
+    def test_an_audit_never_covers_planned_work(self):
+        self.begin()
+        self.plan()
+        self.assertEqual(self.audit("SYN-2")["reason"], "overlapping_goals")
 
     def test_a_second_goal_keeps_the_checks_of_finished_work(self):
         self.built()
