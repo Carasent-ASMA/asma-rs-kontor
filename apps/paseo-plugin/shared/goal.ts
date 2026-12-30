@@ -1,0 +1,37 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/** The one visible goal of a lead chat. `lead_goal.py` in the kontor-fleet program owns the file and every rule. */
+export const goalDraft = z.object({
+  name: z.string().min(1).max(48),
+  result: z.string().min(1).max(600),
+  merge: z.boolean(),
+  release: z.boolean(),
+  /** Null means no limit, the default. `until` is UTC, for example 2026-12-31T17:00:00Z. */
+  limit: z.union([z.object({ runs: z.number().int().positive() }).strict(), z.object({ until: z.string() }).strict()]).nullable(),
+}).strict();
+export type GoalDraft = z.infer<typeof goalDraft>;
+
+export const goalSchema = goalDraft.extend({
+  owner: z.string(), id: z.string(), version: z.number().int(),
+  status: z.enum(["start", "working", "needs", "checking", "paused", "done", "stopped"]),
+  /** One sentence: what happens now, or the question for the person. */
+  now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
+  /** A change the lead suggests. Work continues under the current goal until the person answers. */
+  suggested: z.object({ draft: goalDraft, why: z.string() }).nullable(),
+  button: z.enum(["resume", "done", "limit"]).nullable(),
+  history: z.array(z.object({ at: z.string(), text: z.string() })),
+}).strip();
+export type Goal = z.infer<typeof goalSchema>;
+
+export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done"]);
+export type GoalAction = z.infer<typeof goalAction>;
+
+export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });
+export const goalTap = defineRpc({ name: "goals.tap",
+  input: z.object({ agentId: z.uuid(), action: goalAction, version: z.number().int().optional(), draft: goalDraft.optional() }).strict(),
+  /** The goal after the tap, and a sentence only when something needs the person's attention. */
+  output: z.object({ goal: goalSchema.nullable(), message: z.string().nullable() }) });
+
+export const goalCardKind = "kontor-goal";
+export const goalCard = z.object({ goalId: z.string(), version: z.number().int(), name: z.string() }).strict();

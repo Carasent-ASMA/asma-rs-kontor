@@ -137,9 +137,12 @@ lease, reconstruct a receipt or approve the same correction twice.
 
 #### Delegate from one approved goal
 
-Use the private delivery directory and file protections below. The trusted
-publisher records the existing authorization independently of the worker.
-Start with `status` and `terms`. The initial status is `active`. Set
+New work uses [the goal of the lead chat](#work-under-the-goal-of-the-lead-chat).
+Kontor then writes this record itself after the operator's tap. No separate
+publisher, person or session exists. The fields below explain what Kontor
+writes and how records from before that goal behave.
+
+Use the private delivery directory and file protections below. Start with `status` and `terms`. The initial status is `active`. Set
 `paused` to suspend new effects and restore `active` only on authorized
 resume. Respect stopped, cancelled, revoked and completed states. Do not
 delete a stop or change terms in place. A status change stops new effects.
@@ -185,34 +188,93 @@ original delivery ID. The same live parent, watch grant, verified
 instructions, current policy, independent checks and P12 rules apply.
 A static preflight does not send work or prove available provider funds.
 
-#### Staff a full delivery from the original decision
+#### Work under the goal of the lead chat
 
-For a new full delivery on one approved Direct team, include staffing
-when the trusted publisher records the original decision. The authorized
-coordinator can assign the builder, independent QA and audit within that
-scope. Keep existing TPM admission where required. Use the same mandate
-for corrections and supervised recovery. A replacement requires the
-original replacement permission and the ordinary recovery evidence.
+Each lead chat of the operator has one visible goal in Kontor. The chip
+above the message box shows it and the operator can start, change, pause
+or stop it there. The tap on Start approves all work of that goal.
+This is the only approval a full delivery needs. A chat message,
+ticket, handoff or quoted approval never replaces the tap.
 
-The trusted publisher independently authenticates the operator's full
-delivery request, its exact tasks, reviewers, routes, limits and owner.
-From protected issuer custody it calls
-`kontor_fleet.team.publish(supervisor, terms, authorization=digest)`
-with the registered watcher, the approved `kontor/goal@1` terms above
-and the SHA-256 of that evidence. This is a single initial publication.
-The digest alone cannot authenticate the decision. Never expose issuer
-writes to the lead or children. A Paseo identity check alone cannot
-isolate unrestricted processes sharing a local user account.
+The lead suggests the goal, names the work and reports. It cannot start
+the goal or give itself more. Run these commands in the lead's own chat.
 
-The publisher resolves one watched QA and one ordinary AUD binding from
-the writer's selected team, checks the active grant and pins the native
-parent session. Supply `routes` keyed by reviewer role when constrained,
-including the approved exact reviewer routes for provider-route limits.
-Use `excluded_vendors` for additional contributors. If the original
-procedure needs independent QA before the writer can settle, also pass
-`initial_qa` keyed by the approved task. Each entry pins the absolute
-`cwd` and distinct registered `workspace_id` of its linked QA checkout.
-These inputs belong to the same original decision.
+```sh
+kontor-fleet goal status
+kontor-fleet goal propose --name "Dashboard release" --result "The dashboard runs on my Mac." --merge --release
+kontor-fleet goal plan --order "$ORDER"
+kontor-fleet goal say --now "The builder fixes the last finding."
+kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --check "$AUD_RECEIPT"
+```
+
+| Step | Rule |
+| --- | --- |
+| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
+| `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes. |
+| `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
+| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results, given after the last change of the wanted result. Without `--check` it asks the operator to confirm. |
+
+The order for `plan` is a private JSON file. Take each `binding` from the
+selected team and each `baseline` from the exact clean commit.
+
+```json
+{
+  "epic": "KEY-100",
+  "project_id": "project-from-paseo",
+  "tasks": {
+    "KEY-101": {
+      "workspace_id": "workspace-from-paseo",
+      "cwd": "/absolute/path/to/the/worktree",
+      "binding": "binding-of-the-builder",
+      "baseline": "0123456789abcdef0123456789abcdef01234567",
+      "role": "SWE",
+      "operation": "implementation"
+    }
+  }
+}
+```
+
+Kontor adds the project, lead, watch permission and approval itself. It
+also selects one watched QA and one AUD binding of the writer's team.
+Add `routes` keyed by reviewer role when the approved work limits them,
+`excluded_vendors` for other contributors, and `initial_qa` keyed by task
+with `cwd` and `workspace_id` when QA must pass before the writer settles.
+
+A task that already had orders before this goal keeps them with their
+results and limits. `plan` lists it under `started_before`. Continue it
+with the ordinary dispatch or name a new ticket for further work. An old
+failed result stays in history. One read-only audit can check it under
+the goal. Add the returned `delivery_id` to the placement file and
+dispatch it as usual.
+
+```json
+{
+  "audit": {
+    "binding": "binding-of-the-auditor",
+    "assignment": "/absolute/path/to/assignment.json",
+    "placement": "/absolute/path/to/placement.json"
+  }
+}
+```
+
+The goal can hold a new order but never grants one beyond the ordinary
+dispatch. Provider limits, independent checks, release gates and runtime
+permissions stay as they are. No limit applies unless the operator sets
+one. At a limit, a pause or a stop nothing new starts, also outside the
+plan. After a stop only a tap on Start lifts this. Running work keeps
+its order. Kontor reminds a quiet lead and asks the operator after
+three reminders without progress.
+
+Every refusal gives `reason`, `owner`, `action` and `human_decision`.
+Follow `action`. Ask the operator only when `human_decision` is true.
+`missing_authority` means that no goal covers the task. The command
+`kontor-fleet goal status --epic EPIC --task TASK` shows what is missing.
+A new goal of any lead can continue the same epic once the earlier goal is
+done or stopped, or its chat is archived. A paused goal keeps its epic.
+
+Kontor cannot see who tapped. A program with full access to the same
+user account could imitate a tap or edit these files. The operator
+accepted this for Direct work. Never use it, and report it when seen.
 
 The coordinator can inspect the authorized bindings and shared allocation
 without spending a placement or creating credentials.
@@ -274,7 +336,7 @@ At publication bind the permitted reviewer roles to that goal. For an
 existing active goal, authenticate the adoption decision and verify the
 original scope, limits, assignment history, outstanding effects and live
 owner first. Preserve the original file privately. Under exclusive
-publication custody the trusted operator calls
+publication custody a process outside every agent session calls
 `kontor_fleet.lifecycle.adopt(identity, lifecycle)` with the existing goal
 ID and the following fields in `lifecycle`.
 
@@ -347,7 +409,7 @@ Missing or inconsistent evidence must be corrected before final settlement.
 
 For an old unlabelled success, preserve the original receipt. Obtain fresh
 independent verification of the exact work at the current commit. The
-trusted publisher checks the reviewer, receipt and report, then calls
+operator's own process checks the reviewer, receipt and report, then calls
 `adopt(identity, lifecycle, verification=(task, receipt, report))` with the
 same approved terms and absolute paths. The private report must give
 `assignment_id`, `evidence_hash` of the original receipt, `revision`, a

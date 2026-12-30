@@ -10,7 +10,7 @@ export type HostEvent = {
     | "settings.save"
     | "keyboard.save"
     | "host-monitor.save"
-    | "topic-offer.save"
+    | "topic-offer.save" | "goal"
     | "limit-switch.save"
     | "navigation.openAgent"
     | "navigation.openWorkspace"

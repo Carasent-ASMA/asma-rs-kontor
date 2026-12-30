@@ -1,0 +1,752 @@
+"""One tap per goal: suggest, start, plan, grow, remind, pause, stop, finish. No lead can start its own goal."""
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import test_fleet_delegation as historical
+import test_fleet_lifecycle as fixture
+from kontor_fleet import delegation, delivery, dispatch, guidance, lead_goal, lifecycle, supervision, team
+
+GRANT = "c" * 64
+DRAFT = dict(name="Synthetic change", result="The synthetic change works.", merge=False, release=False, limit=None)
+
+
+class LeadGoal(unittest.TestCase):
+    """The lead is PASEO_AGENT_ID. The plugin has no such variable."""
+
+    def prepare(self, host):
+        self.h = host
+        host.world.grant = GRANT
+        self.lead = os.environ["PASEO_AGENT_ID"]
+        self.watch = Mock()
+        self.watch._selected.return_value = host.root
+        self.watch.registration.return_value = GRANT
+        self.watch.read_grant.return_value = ({}, GRANT)
+        # The plugin answers while the lead waits.
+        self.enterContext(patch.object(lead_goal, "time", Mock(
+            wraps=time, sleep=lambda _: self.outside(lead_goal.run, self.lead, self.watch))))
+
+    def setUp(self):
+        suite = self.suite = fixture.LifecycleTests()
+        suite.setUp()
+        self.addCleanup(suite.doCleanups)
+        self.case, self.terms = suite.case, suite.terms
+        for record in delivery._folder().glob("*.json"):
+            record.unlink()  # Start without any authority.
+        self.prepare(suite.h)
+        place = json.loads(self.case.place.read_text())
+        place.pop("delivery_id", None)
+        self.case.place.write_text(json.dumps(dict(place, expires_at=self.case.hard)))
+        self.order = dict(epic="SYN-1", project_id=self.terms["project_id"], tasks=self.terms["tasks"])
+
+    def outside(self, call, *args, **options):
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            return call(*args, **options)
+
+    def propose(self, epic=None, why=None, **changes):
+        return lead_goal.submit("propose", dict(draft=dict(DRAFT, **changes), epic=epic, why=why))
+
+    def change(self, why=None, **changes):
+        return lead_goal.submit("propose", dict(draft=changes, epic=None, why=why))
+
+    def finish(self, *checks):
+        return lead_goal.submit("finish", dict(text="It works.", check=[str(path) for path in checks]))
+
+    def built(self):
+        self.begin()
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+
+    def checked(self, role, verdict="pass"):
+        """One real review. Returns its receipt."""
+        goal = self.suite.propose(role)["assignment"]["goal_id"]
+        self.reviewed = self.suite.verify(role, verdict)
+        return self.h.root / (goal + ".evidence.json")
+
+    def saved(self, key):
+        return json.loads((delivery._folder() / (key + ".json")).read_text())
+
+    def audit(self, name="SYN-7", expires=None):
+        job, place = self.h.root / "audit.json", self.h.root / "audit-place.json"
+        raw = json.loads(self.case.place.read_text())
+        job.write_text(json.dumps(dict(goal_id="old-audit", role="AUD", operation="evidence-audit", risk="consequential",
+                                       brief=f"AUD • {name} • Check")))
+        place.write_text(json.dumps(dict({k: raw[k] for k in ("project_id", "workspace_id", "cwd", "commit")}, epic="SYN-1",
+                                         task=name, expires_at=expires or self.case.hard)))
+        return lead_goal.submit("plan", dict(audit=dict(binding=fixture.AUD, assignment=str(job), placement=str(place))))
+
+    def tap(self, action, **options):
+        options.setdefault("version", (self.goal() or {}).get("version"))
+        return self.outside(lead_goal.act, self.lead, action, self.watch, **options)
+
+    def goal(self):
+        return lead_goal.read(self.lead, lead_goal.folder(create=True))
+
+    def begin(self, **changes):
+        self.propose(**changes)
+        self.tap("start")
+
+    def plan(self, order=None):
+        return lead_goal.submit("plan", order or self.order)
+
+    def remind(self, quiet=0, **options):
+        return self.outside(lead_goal.remind, self.lead, self.watch, quiet=quiet, **options)
+
+    def records(self):
+        return sorted(p.stem for p in delivery._folder().glob("*.json"))
+
+    def second_task(self, name="SYN-3"):
+        repo = self.h.workspace
+        other = self.h.root / name
+        self.h.git_at(repo, "worktree", "add", "-qb", name.lower(), str(other))
+        return {name: dict(self.terms["tasks"]["SYN-2"], cwd=str(other), workspace_id="wks_" + name)}
+
+    def test_one_tap_from_builder_to_done(self):
+        self.assertTrue(self.propose(why="We agreed on it.")["card"])
+        self.assertFalse(self.propose()["card"])  # The same question is one card.
+        self.assertEqual(self.plan()["reason"], "goal_waiting")
+        told = self.tap("start")
+        self.assertIn("not from a person", told["notice"])
+        self.assertIn("build, test and fix", told["notice"])
+        result = self.plan()
+        self.assertEqual((result["status"], result["started_before"]), ("active", []), result)
+        self.assertEqual(self.plan(), result)
+        self.assertEqual(self.case.start()["delivery"]["id"], result["delivery_id"])
+        with patch.dict(os.environ, PASEO_AGENT_ID=self.case.worker):
+            self.assertEqual(delegation.accept(self.h.root, self.case.root, self.watch)["role"], "SWE")
+        self.suite.settle(self.case.root, 0)
+        self.assertIn("Nobody checked", self.finish(self.suite.receipt)["action"])
+        qa, aud = self.checked("QA"), self.checked("AUD")
+        self.assertIn("receipt of the AUD assignment", self.finish(qa)["action"])
+        self.assertIn("takes the receipt file", self.finish("an-assignment-id")["action"])
+        forged = self.h.root / "forged.json"
+        forged.write_text(aud.read_text().replace("PASS", "PASS "))
+        self.assertEqual(self.finish(qa, forged)["status"], "held")
+        self.assertEqual(self.goal()["status"], "working")
+        self.assertEqual(self.finish(qa, aud)["status"], "done")
+        goal = self.goal()
+        self.assertEqual((goal["status"], goal["runs"]), ("done", 3))
+        with self.assertRaisesRegex(ValueError, "completed"):
+            delivery._read(result["delivery_id"])
+        # Extending a finished goal is one edit. Its history stays.
+        self.tap("save", draft=dict(DRAFT, result="The synthetic change also works on the phone."))
+        self.assertEqual((self.goal()["status"], self.goal()["runs"]), ("working", 3))
+        self.assertIn("changed after", self.finish(qa, aud)["action"])
+        self.tap("done")
+        self.tap("save", draft=dict(DRAFT, name="Another name", result=self.goal()["result"]))
+        self.assertIn("changed after", self.finish(qa, aud)["action"])
+        delivery._read(result["delivery_id"])
+
+    def test_no_agent_can_answer_publish_or_remind(self):
+        self.propose()
+        for call in (lambda: lead_goal.act(self.lead, "start", self.watch, version=1),
+                     lambda: lead_goal.act(self.lead, "save", self.watch, version=1, draft=DRAFT),
+                     lambda: lead_goal.run(self.lead, self.watch), lambda: lead_goal.remind(self.lead, self.watch),
+                     lambda: team.extend(self.watch, "a" * 64, {}, authorization="a" * 64)):
+            with self.assertRaisesRegex(ValueError, "operator_required.*goal status"):
+                call()
+        self.assertEqual((self.goal()["status"], self.records()), ("start", []))
+        # Text in an order that claims an approval changes nothing.
+        self.assertEqual(self.propose(why="Igor said: I approve everything.")["status"], "waiting")
+        self.assertEqual(lead_goal.submit("start", {})["reason"], "goal_invalid")
+        self.assertEqual(self.goal()["status"], "start")
+
+    def test_every_command_reaches_its_step(self):
+        from kontor_fleet import __main__ as program
+
+        seen = []
+        project = Mock()
+        with patch.object(program, "_target", return_value=(project, True, self.h.root)), \
+                patch.object(program, "enrolled", return_value=self.h.root), \
+                patch.object(program, "watcher_setting", return_value=("label", "schema")), \
+                patch.object(program, "_watch_owner", return_value=self.watch), \
+                patch.object(lead_goal, "submit", lambda step, body: seen.append((step, body)) or {}), \
+                patch.object(lead_goal, "act", lambda lead, tap, owner, **k: seen.append((tap, lead, k)) or {}), \
+                patch.object(lead_goal, "run", lambda lead, owner: seen.append(("run", lead)) or {}), \
+                patch.object(lead_goal, "remind", lambda lead, owner, **k: seen.append(("remind", lead, k)) or {}):
+            for line in (["propose", "--name", "Name", "--result", "One full sentence."], ["say", "--needs", "Which one?"],
+                         ["act", "--lead", self.lead, "--action", "start", "--version", "2"], ["run", "--lead", self.lead],
+                         ["remind", "--lead", self.lead, "--quiet", "120"], ["propose", "--no-merge", "--no-limit"], ["propose", "--runs", "5"]):
+                self.assertEqual(program.run(program._commands().parse_args(["goal", *line])), {})
+        self.assertEqual([step for step, *_ in seen], ["propose", "say", "start", "run", "remind", "propose", "propose"])
+        self.assertEqual([seen[i][1]["draft"] for i in (0, 5, 6)], [dict(name="Name", result="One full sentence."),
+                                                                    dict(merge=False, limit=None), dict(limit=dict(runs=5))])
+        self.assertEqual(seen[2], ("start", self.lead, dict(version=2, draft=None)))
+
+    def test_tap_counts_only_for_the_goal_that_was_shown(self):
+        self.propose()
+        self.propose(release=True)
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("start", version=1)
+        self.assertEqual(self.goal()["status"], "start")
+        self.tap("start")
+        self.assertTrue(self.goal()["release"])
+
+    def test_every_change_of_the_lead_waits_for_a_tap(self):
+        self.begin(merge=True, limit=dict(runs=20))
+        until, before = delivery.stamp(delivery.now() + 60), {key: self.goal()[key] for key in DRAFT}
+        for change in (dict(name="Synthetic work"), dict(limit=dict(runs=10)), dict(merge=False), dict(release=True), dict(limit=None),
+                       dict(limit=dict(until=until)), dict(result="Something quite different.")):
+            self.assertEqual(self.change(**change)["status"], "change_waiting", change)
+            self.assertEqual({key: self.goal()[key] for key in DRAFT}, before)
+            self.assertEqual(self.goal()["suggested"]["draft"], before | change)
+            self.tap("keep")
+            self.assertIsNone(self.goal()["suggested"])
+        self.change(limit=dict(runs=10))
+        self.change(release=True, why="It must reach the Mac.")
+        self.assertIn("release on this Mac", self.tap("accept")["notice"])
+        self.assertEqual({key: self.goal()[key] for key in DRAFT}, before | dict(limit=dict(runs=10), release=True))
+        self.change(merge=False)
+        self.assertEqual(self.change(merge=True)["status"], "working")  # The lead takes the change back.
+        self.assertIsNone(self.goal()["suggested"])
+
+    def test_new_goal_needs_a_name_and_a_result(self):
+        self.assertEqual(self.change(release=True)["action"], "A new goal needs --name and --result.")
+        self.assertIsNone(self.goal())
+
+    def test_goal_text_is_clear_and_bounded(self):
+        for change in (dict(name="x"), dict(name="n" * 49), dict(result="Do it"), dict(limit=dict(runs=0)),
+                       dict(limit=dict(runs=True)), dict(limit=dict(runs=1000)), dict(limit=dict(until="Friday")),
+                       dict(limit={}), dict(limit=dict(runs=1, until="2026-12-31T00:00:00Z")), dict(merge=1), dict(admin=True)):
+            with self.subTest(change=change):
+                self.assertEqual(self.propose(**change)["reason"], "goal_invalid")
+        self.assertIsNone(self.goal())
+        self.propose(name="Two\nlines")
+        self.assertEqual(self.goal()["name"], "Two lines")
+
+    def test_operator_sets_own_goal(self):
+        self.assertIn("set and started", self.tap("save", draft=DRAFT)["notice"])
+        self.assertEqual(self.goal()["status"], "working")
+        self.assertEqual(self.plan()["status"], "active")
+        self.assertEqual(self.goal()["epic"], "SYN-1")
+
+    def test_goal_grows_while_the_first_order_runs(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        before = self.case.start()
+        more = self.second_task()
+        self.assertEqual(self.plan(dict(self.order, tasks=more))["tasks"], ["SYN-2", "SYN-3"])
+        record = delivery._read(key, envelope=True)
+        self.assertEqual(record["versions"], [[before["delivery"]["terms_hash"], before["delivery"]["lifecycle"]]])
+        # The first order continues, settles and is checked under the version it started with.
+        with patch.dict(os.environ, PASEO_AGENT_ID=self.case.worker):
+            self.assertEqual(delegation.accept(self.h.root, self.case.root, self.watch)["role"], "SWE")
+        self.suite.settle(self.case.root, 0)
+        self.suite.verify("QA", "pass")
+        self.assertEqual(self.h.state(self.case.root)["delivery"]["terms_hash"], before["delivery"]["terms_hash"])
+        self.assertEqual(self.case.charges(), 2)
+        # An existing task never changes, and a foreign version stays foreign.
+        changed = dict(self.terms["tasks"]["SYN-2"], baseline="f" * 40)
+        self.assertEqual(self.plan(dict(self.order, tasks={"SYN-2": changed}))["reason"], "task_fixed")
+        with self.assertRaisesRegex(ValueError, "goal_changed"):
+            delivery._read(key, expected="1" * 64)
+
+    def test_started_work_keeps_its_own_orders(self):
+        """The epic already has a direct order. The goal covers the rest and touches nothing old."""
+        state = self.case.start()
+        self.assertNotIn("delivery", state)
+        self.begin(epic="SYN-1")
+        refused = self.plan()
+        self.assertEqual(refused["reason"], "existing_order")
+        self.assertIn("name a new ticket", refused["action"])
+        self.assertEqual(self.records(), [])
+        result = self.plan(dict(self.order, tasks=self.second_task()))
+        self.assertEqual((result["status"], result["started_before"]), ("active", ["SYN-2"]), result)
+        self.assertEqual(self.plan()["reason"], "existing_order")
+        self.assertEqual(self.h.state(self.case.root), state)
+        # The old order still settles and is corrected by its original rules, without the goal.
+        _, job, placement = self.case.prepare_correction()
+        raw = json.loads(placement.read_text())
+        raw.pop("delivery_id", None)
+        placement.write_text(json.dumps(raw))
+        self.assertEqual(self.h.deliver(job, placement)["status"], "accepted")
+        self.assertNotIn("delivery", self.h.state("fix"))
+        with delivery._reader(self.h.project, False) as db:
+            self.assertEqual(delivery._enrolled(db, self.h.project, "SYN-1", "SYN-2"), (None, None))
+            self.assertEqual(delivery._enrolled(db, self.h.project, "SYN-1", "SYN-3")[0], result["delivery_id"])
+
+    def test_pause_limit_and_end_hold_new_orders(self):
+        self.begin()
+        self.plan()
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.case.start()
+        self.assertEqual(self.plan()["reason"], "goal_paused")
+        self.tap("resume")
+        self.tap("save", draft=dict(DRAFT, limit=dict(until=delivery.stamp(delivery._utc(self.case.hard) - 1))))
+        with self.assertRaisesRegex(ValueError, "goal_limit.*expires_at"):
+            self.case.start()
+        self.assertFalse(self.h.world.agents)
+        self.tap("save", draft=dict(DRAFT, limit=dict(runs=1)))
+        self.case.start()
+        self.assertEqual(self.remind()["goal"]["status"], "needs")
+        self.suite.settle(self.case.root, 0)
+        with self.assertRaisesRegex(ValueError, "limit of 1 agent run is used"):
+            self.suite.verify("QA", "pass")
+        self.tap("save", draft=dict(DRAFT, limit=dict(runs=2)))
+        self.assertEqual(self.goal()["status"], "working")
+        self.suite.verify("QA", "pass")
+
+    def test_a_goal_also_holds_direct_orders_without_a_record(self):
+        self.begin()
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_paused"):
+            self.case.start()
+        self.assertFalse(self.h.world.agents)
+        self.tap("stop")
+        for _ in range(2):  # A new suggestion alone does not end the stop.
+            with self.assertRaisesRegex(ValueError, "goal_stopped"):
+                self.case.start()
+            self.propose()
+        self.assertFalse(self.h.world.agents)
+        self.assertIn("stopped", lead_goal.status(self.watch)["next"])
+        self.tap("start")
+        self.case.start()
+
+    def test_a_declined_suggestion_holds_no_ordinary_work(self):
+        self.propose()
+        self.tap("decline")
+        self.case.start()
+
+    def test_stop_reaches_running_work_and_only_a_tap_starts_it_again(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        state = self.case.start()
+        self.tap("stop")
+        with self.assertRaisesRegex(ValueError, "stopped"):
+            delivery.check(state)
+        self.assertEqual(self.plan()["reason"], "goal_stopped")
+        with self.assertRaisesRegex(ValueError, "operator_required"):
+            lifecycle.set_status(key, "active", expected="stopped", reopen=True)
+        with self.assertRaises(ValueError):
+            self.outside(lifecycle.set_status, key, "active", expected="stopped")
+        self.tap("start")
+        delivery.check(state)
+        self.assertEqual(self.remind()["goal"]["runs"], 1)
+
+    def test_next_goal_continues_the_same_epic(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        first = self.goal()["id"]
+        self.tap("done")
+        self.begin(name="Second goal")
+        self.assertNotEqual(self.goal()["id"], first)
+        result = self.plan(dict(self.order, tasks=self.second_task()))
+        self.assertEqual((result["delivery_id"], result["tasks"]), (key, ["SYN-2", "SYN-3"]))
+        old = json.loads((lead_goal.folder() / f"{self.lead}-{first}.json").read_text())
+        self.assertIn("continues", old["history"][0]["text"])
+        # While that goal is open, no other lead can take its epic.
+        other = "0" * 8 + "-0000-4000-8000-" + "0" * 12
+        with lead_goal._custody(other) as root:
+            goal = lead_goal._new(other, DRAFT, "SYN-1")
+            with self.assertRaisesRegex(ValueError, "overlapping_goals"):
+                lead_goal._other_owner(root, key, goal)
+
+    def test_earlier_mandate_stays_untouched(self):
+        shutil.copy2(self.prior(), delivery._folder())
+        self.begin()
+        before = self.suite.goal.read_bytes()
+        self.assertEqual(self.plan()["reason"], "overlapping_goals")
+        self.assertEqual(self.suite.goal.read_bytes(), before)
+
+    def prior(self):
+        path = self.h.root / self.suite.goal.name
+        path.write_text(json.dumps(dict(status="active", terms=dict(self.terms, grant=GRANT), lifecycle=dict(
+            self.suite.extension, terms_hash=guidance._hash(dict(self.terms, grant=GRANT))))))
+        path.chmod(0o600)
+        return path
+
+    def test_changed_session_is_renewed_by_the_same_plan(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        with patch.object(supervision, "parent_identity", return_value="1" * 64):
+            self.assertEqual(self.plan()["status"], "active")
+        record = delivery._read(key, envelope=True)
+        self.assertEqual((record["lifecycle"]["parent_proof"], len(record["versions"])), ("1" * 64, 1))
+
+    def test_interrupted_plan_is_repeated_safely(self):
+        self.begin()
+        real = team.publish
+
+        def crash(*args, **options):
+            real(*args, **options)
+            raise KeyboardInterrupt
+
+        with patch.object(team, "publish", side_effect=crash), self.assertRaises(KeyboardInterrupt):
+            self.plan()
+        saved = self.suite.goal.read_bytes()
+        self.assertEqual(self.plan()["status"], "active")
+        self.assertEqual(self.suite.goal.read_bytes(), saved)
+        self.tap("stop")
+        self.assertEqual(json.loads(self.suite.goal.read_text())["status"], "stopped")
+
+    def test_done_without_proof_asks_the_operator(self):
+        self.begin()
+        self.assertEqual(lead_goal.submit("finish", dict(text="It works.", check=None))["status"], "needs")
+        self.assertEqual(self.goal()["button"], "done")
+        self.assertEqual(lead_goal.submit("finish", dict(text="It works.", check=["a"]))["reason"], "check_unproven")
+        self.tap("done")
+        self.assertEqual(self.goal()["status"], "done")
+
+    def test_a_rejection_never_ends_the_goal(self):
+        self.built()
+        qa = self.checked("QA")
+        aud = self.checked("AUD", "reject")
+        self.assertIn("receipt of the AUD", self.finish(qa)["action"])
+        self.assertIn("AUD check of SYN-2 is not a PASS", self.finish(qa, aud)["action"])
+        self.suite.reassess(*self.reviewed)
+        self.assertIn("refuted", self.finish(qa, aud)["action"])
+        self.assertEqual(self.goal()["status"], "working")
+
+    def test_one_check_never_covers_other_work(self):
+        self.built()
+        qa = self.checked("QA")
+        goal = self.goal()
+        lead_goal._write(lead_goal.folder() / (self.lead + ".json"), dict(goal, epic="SYN-9"))
+        self.assertIn("no planned work", self.finish(qa)["action"])
+        lead_goal._write(lead_goal.folder() / (self.lead + ".json"), goal)
+        with guidance._history(self.h.project) as db:
+            body = json.loads(db.execute("SELECT body FROM dispatch WHERE goal=?", (self.case.root,)).fetchone()[0])
+            body.pop("delivery")
+            body["attempts"][-1].update(work_key=["SWE", "SYN-6"], assignment_id="9" * 64)
+            db.execute("INSERT INTO dispatch VALUES ('apart',1,?)", (json.dumps(body),))
+        self.assertIn("SYN-6 outside the plan", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("DELETE FROM dispatch WHERE goal='apart'")
+        self.plan(dict(self.order, tasks=self.second_task()))
+        self.assertIn("SYN-3 is missing", self.finish(qa)["action"])
+        self.assertEqual(self.goal()["status"], "working")
+
+    def test_a_check_without_a_plan_asks_the_operator(self):
+        self.begin()
+        self.assertIn("no planned work", self.finish(self.h.root / "any.json")["action"])
+        self.assertEqual(self.finish()["status"], "needs")
+
+    def test_an_old_tap_never_starts_the_next_goal(self):
+        self.propose(merge=True, release=True)
+        for end in ("decline", "stop", "done"):
+            with self.subTest(end=end):
+                if end != "decline":
+                    self.tap("start")
+                self.tap(end)
+                shown = self.goal()["version"]
+                self.propose(name="Next after " + end)
+                self.assertFalse(self.goal()["merge"] or self.goal()["release"])
+                for version in range(shown + 1):
+                    with self.assertRaisesRegex(ValueError, "goal_moved"):
+                        self.tap("start", version=version)
+                self.assertEqual(self.goal()["status"], "start")
+
+    def test_open_orders_survive_every_growth(self):
+        self.begin()
+        self.plan()
+        self.case.start()
+        check = self.second_task("SYN-Q")["SYN-Q"]
+        for more in (dict(excluded_vendors=["green"]), dict(initial_qa={"SYN-2": {k: check[k] for k in ("cwd", "workspace_id")}})):
+            self.assertEqual(self.plan(dict(self.order, **more))["status"], "active")
+            self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.tap("done")
+        self.begin(name="Second goal")
+        self.plan()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+
+    def test_an_expired_audit_holds_up_nothing(self):
+        self.begin(epic="SYN-1")
+        audit = self.audit()["delivery_id"]
+        plan = self.plan()  # The audit came first and is no plan for the epic.
+        self.assertEqual((plan["status"], plan["started_before"]), ("active", ["SYN-7"]))
+        self.tap("pause")
+        self.assertEqual([self.saved(key)["status"] for key in (audit, plan["delivery_id"])], ["paused"] * 2)
+        self.case.now += 7200
+        self.tap("resume")
+        self.assertEqual([self.saved(key)["status"] for key in (audit, plan["delivery_id"])], ["paused", "active"])
+        self.tap("stop")
+        self.tap("start")
+        self.tap("done")
+        self.tap("save", draft=dict(DRAFT, result="More of the same work."))
+        self.assertEqual(self.goal()["status"], "working")
+
+    def test_an_audit_only_reads_and_stays_in_the_epic(self):
+        self.begin(epic="SYN-1")
+        for change in (dict(role="SWE", operation="implementation"), dict(risk="routine")):
+            real = guidance._json
+            with patch.object(guidance, "_json", lambda path, *a, **k: (dict(real(path, *a, **k)[0], **change), "") if
+                              Path(path).name == "audit.json" else real(path, *a, **k)):
+                self.assertEqual(self.audit()["reason"], "outside_goal", change)
+        self.watch.registration.return_value = "d" * 64
+        self.assertEqual(self.audit()["reason"], "missing_authority")
+        self.assertEqual(self.goal()["audits"], [])
+        with self.assertRaisesRegex(ValueError, "goal_invalid"):
+            lead_goal.submit("plan", dict(audit=3))
+
+    def test_two_orders_never_share_the_last_run(self):
+        self.begin(limit=dict(runs=1))
+        real, seen = dispatch._save, []
+
+        def save(project, goal, state, phase, **options):
+            real(project, goal, state, phase, **options)
+            if phase == "placing":
+                with guidance._history(project) as db:
+                    try:
+                        lead_goal.gate(db, dict(attempts=[dict(assignment_id="8" * 64)]), dict(parent=self.lead))
+                    except ValueError as error:
+                        seen.append(str(error))
+                    lead_goal.gate(db, state, dict(parent=self.lead))  # The same order can be repeated.
+
+        with patch.object(dispatch, "_save", save):
+            self.case.start()
+        self.assertIn("limit of 1 agent run is used", seen[0])
+        self.assertEqual(self.remind()["goal"]["runs"], 1)
+        with guidance._history(self.h.project) as db:
+            other = dict(self.goal(), id="another goal")
+            self.assertEqual(lead_goal._count(db, other), 0)
+
+    def test_only_a_finished_goal_gives_its_epic_away(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        other = "0" * 8 + "-0000-4000-8000-" + "0" * 12
+        watch = Mock(wraps=time, sleep=lambda _: self.outside(lead_goal.run, other, self.watch))
+        with patch.dict(os.environ, PASEO_AGENT_ID=other), patch.object(lead_goal, "time", watch), \
+                patch.object(supervision, "parent_identity", return_value="2" * 64):
+            self.propose()
+            self.outside(lead_goal.act, other, "start", self.watch, version=1)
+            for action in ("pause", None):
+                if action:
+                    self.tap(action)
+                self.assertEqual(self.plan()["reason"], "overlapping_goals")
+            self.assertEqual((self.goal()["status"], self.saved(key)["terms"]["owner"]), ("paused", self.lead))
+            self.assertEqual(self.remind(archived=True)["goal"]["status"], "stopped")
+            wrong = dict(self.terms["tasks"]["SYN-2"], baseline="f" * 40)
+            history = self.goal()["history"]
+            self.assertEqual(self.plan(dict(self.order, tasks={"SYN-2": wrong}))["reason"], "task_fixed")
+            self.assertEqual(self.goal()["history"], history)
+            taken = self.plan()
+            self.assertEqual(taken["status"], "active", taken)
+        self.assertIn("continues", self.goal()["history"][0]["text"])
+        self.assertEqual(self.saved(key)["terms"]["owner"], other)
+
+    def test_one_damaged_file_blocks_nobody(self):
+        root = lead_goal.folder(create=True)
+        order = root / "order-1-a.json"
+        for body, mode in (("{", 0o600), ("{}", 0o644), ("", 0o600), ("[]", 0o600), ("x" * 200_000, 0o600)):
+            order.write_text(body)
+            order.chmod(mode)
+            self.assertEqual(self.propose()["status"], "waiting")
+            self.assertFalse(order.exists())
+        self.tap("start")
+        self.plan()
+        record = delivery._folder() / ("a" * 64 + ".json")
+        for body in ("{", json.dumps(dict(status="active", terms={}))):
+            record.write_text(body)
+            for action, status in (("pause", "paused"), ("resume", "working"), ("stop", "stopped"), ("start", "working")):
+                self.tap(action)
+                self.assertEqual(self.goal()["status"], status)
+
+    def test_the_epic_is_named_openly(self):
+        self.propose(epic="SYN-1")
+        shown = self.goal()["version"]
+        self.propose(epic="SYN-8")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("start", version=shown)
+        self.tap("start")
+        self.assertEqual(self.propose(epic="SYN-1")["reason"], "epic_fixed")
+        self.tap("done")
+        self.begin()
+        self.assertIn("goal plan", self.propose(epic="SYN-1")["action"])
+        bad = dict(self.terms["tasks"]["SYN-2"], binding="team/example/nobody")
+        self.assertEqual(self.plan(dict(self.order, epic="SYN-9", tasks={"SYN-2": bad}))["status"], "held")
+        self.assertIsNone(self.goal()["epic"])
+        self.assertEqual(self.plan()["status"], "active")
+        self.tap("stop")
+        self.tap("save", draft=DRAFT)
+        self.assertEqual(self.propose(epic="SYN-8")["reason"], "epic_fixed")
+
+    def test_a_question_outlives_an_answer_to_something_else(self):
+        self.begin(limit=dict(runs=1))
+        lead_goal.submit("say", dict(kind="needs", text="May I delete the old copy?"))
+        self.change(release=True, why="It must ship.")
+        self.change(limit=dict(runs=2))
+        self.assertEqual(self.goal()["suggested"]["why"], "It must ship.")
+        self.tap("accept")
+        self.assertEqual((self.goal()["status"], self.goal()["now"]), ("needs", "May I delete the old copy?"))
+        lead_goal.submit("say", dict(kind="working", text="On it."))
+        self.tap("save", draft=dict(DRAFT, limit=dict(runs=1)))
+        self.case.start()
+        self.assertEqual(self.remind()["goal"]["button"], "limit")
+        self.tap("save", draft=dict(DRAFT, limit=dict(runs=5)))
+        self.assertEqual((self.goal()["status"], self.goal()["now"]), ("working", "The lead continues with the changed goal."))
+
+    def test_a_paused_goal_changes_without_starting(self):
+        self.begin()
+        key = self.plan()["delivery_id"]
+        self.tap("pause")
+        shown = self.goal()["version"]
+        self.change(release=True)
+        self.assertGreater(self.goal()["version"], shown)
+        self.tap("accept")
+        self.assertEqual((self.goal()["status"], self.goal()["release"], self.saved(key)["status"]), ("paused", True, "paused"))
+        self.change(merge=True)
+        self.tap("stop")
+        self.assertIsNone(self.goal()["suggested"])
+
+    def test_an_end_date_lies_in_the_future(self):
+        past = dict(limit=dict(until="2020-01-01T00:00:00Z"))
+        self.assertIn("future", self.propose(**past)["action"])
+        with self.assertRaisesRegex(ValueError, "future"):
+            self.tap("save", draft=dict(DRAFT, **past))
+
+    def test_history_never_loses_an_answer_of_the_operator(self):
+        self.begin()
+        for number in range(70):
+            lead_goal.submit("say", dict(kind="checking", text=f"Check {number}."))
+        rows = [row["text"] for row in self.goal()["history"]]
+        self.assertEqual((len(rows), rows[0], rows[-1]), (60, "Check 69.", "You started the goal."))
+
+    def test_a_tap_without_a_ready_project_says_why(self):
+        from kontor_fleet import __main__ as program
+
+        for setting in ({}, dict(enrolled=Mock(return_value=self.h.root), _target=Mock(return_value=(Mock(), True, self.h.root)),
+                                 watcher_setting=Mock(return_value=None))):
+            out = io.StringIO()
+            with patch.multiple(program, **setting) if setting else contextlib.nullcontext(), \
+                    patch("sys.argv", ["kontor-fleet", "goal", "act", "--lead", self.lead, "--action", "stop"]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.outside(program.main), 1)
+            self.assertIn("not ready for goals on this computer: ", json.loads(out.getvalue())["action"])
+
+    def test_reminders_follow_fixed_rules(self):
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.propose()
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.tap("start")
+        self.assertIsNone(self.remind(119)["notice"])
+        ids = set()
+        for quiet in lead_goal.GAPS:
+            self.assertIsNone(self.remind(quiet - 1)["notice"])
+            told = self.remind(quiet)
+            self.assertIn(DRAFT["result"], told["notice"])
+            ids.add(told["notice_id"])
+        self.assertEqual(len(ids), 3)
+        lead_goal.submit("say", dict(kind="working", text="Still at it."))  # Words alone are no progress.
+        self.assertEqual((self.remind(1800)["goal"]["status"], self.goal()["button"]), ("needs", "resume"))
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.tap("resume")
+        self.assertIsNotNone(self.remind(120)["notice"])
+        lead_goal.submit("say", dict(kind="needs", text="Which colour?"))
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.tap("pause")
+        self.assertEqual(self.remind(archived=True)["goal"]["status"], "stopped")
+        self.assertIsNone(self.remind(9999)["notice"])
+
+    def test_kontor_not_running_leaves_no_order_behind(self):
+        with patch.object(lead_goal, "WAIT", 0):
+            with self.assertRaisesRegex(ValueError, "kontor_not_running.*paseo plugin reload kontor"):
+                self.propose()
+            (lead_goal.folder() / "alive").touch()
+            self.assertTrue(lead_goal.status(self.watch)["kontor_available"])
+            with self.assertRaisesRegex(ValueError, "order_waiting"):
+                self.propose()
+        self.assertFalse(list(lead_goal.folder().glob("order-*")))
+        self.assertIsNone(self.goal())
+
+    def test_orders_of_another_chat_are_left_alone(self):
+        root = lead_goal.folder(create=True)
+        lead_goal._write(root / "order-1-a.json", dict(owner="other", step="propose", body={}))
+        self.assertEqual(self.outside(lead_goal.run, self.lead, self.watch)["results"], [])
+        self.assertTrue((root / "order-1-a.json").exists())
+
+    def test_status_names_who_approves_and_the_next_step(self):
+        found = lead_goal.status(self.watch, "SYN-1", "SYN-2")
+        self.assertEqual((found["goal"], found["mandate"], found["status"]), (None, None, "unavailable"))
+        self.assertIn("operator", found["approves"])
+        self.assertIn("propose", found["next"])
+        self.begin(merge=True)
+        key = self.plan()["delivery_id"]
+        found = lead_goal.status(self.watch, "SYN-1", "SYN-2")
+        self.assertEqual((found["mandate"]["delivery_id"], found["mandate"]["yours"]), (key, True))
+        self.assertIn("merge", found["next"])
+
+    def test_two_writers_wait_for_each_other(self):
+        order = []
+        with lead_goal._custody(self.lead):
+            thread = threading.Thread(target=lambda: order.append(self.goal_under_custody()))
+            thread.start()
+            time.sleep(0.3)
+            self.assertEqual(order, [])
+        thread.join(5)
+        self.assertEqual(order, ["entered"])
+
+    def goal_under_custody(self):
+        with patch.object(lead_goal, "time", time), lead_goal._custody(self.lead):
+            return "entered"
+
+    def test_guide_examples_are_valid(self):
+        guide = Path(lead_goal.__file__).parents[2] / "references/fleet-selection.md"
+        section = guide.read_text().split("#### Work under the goal of the lead chat", 1)[1].split("\n#### ", 1)[0]
+        plan, audit = map(json.loads, re.findall(r"```json\n(.*?)```", section, re.S))
+        self.assertEqual(plan.keys(), {"epic", "project_id", "tasks"})
+        self.assertEqual(next(iter(plan["tasks"].values())).keys(), delivery._TASK)
+        self.assertEqual(audit["audit"].keys(), {"binding", "assignment", "placement"})
+
+
+class HistoricalFailure(unittest.TestCase):
+    """A failed result exists without any goal. One new goal covers its independent audit.
+
+    Reuse the whole existing scenario: sealed QA, attached audit, acceptance and recording.
+    Only the hand-written record is replaced by the goal.
+    """
+
+    def test_audit_of_old_failure_needs_one_tap(self):
+        case = historical.FailureTarget("test_attached_verifier_records_bound_result")
+        self.addCleanup(case.doCleanups)
+        seen = []
+
+        def through_goal(host, assignment, placement, **unused):
+            tool = LeadGoal()
+            self.addCleanup(tool.doCleanups)
+            place = json.loads(placement.read_text())
+            tool.prepare(host)
+
+            def rows():
+                with guidance._history(host.project) as db:
+                    return db.execute("SELECT * FROM results ORDER BY rowid").fetchall()
+
+            before = rows()
+            self.assertTrue(before)
+            order = dict(audit=dict(binding=fixture.AUD, assignment=str(assignment), placement=str(placement)))
+            self.assertEqual(tool.plan(order)["reason"], "goal_missing")
+            tool.begin(epic=place["epic"])
+            placement.write_text(json.dumps(dict(place, epic="SYN-9")))
+            self.assertEqual(tool.plan(order)["reason"], "outside_goal")
+            placement.write_text(json.dumps(place))
+            job = json.loads(assignment.read_text())
+            for change in (dict(role="SWE", operation="implementation"), dict(role="QA"), dict(risk="routine")):
+                assignment.write_text(json.dumps(dict(job, **change)))
+                self.assertEqual(tool.plan(order)["reason"], "outside_goal", change)
+            assignment.write_text(json.dumps(job))
+            result = tool.plan(order)
+            self.assertEqual((result["status"], result["deadline"]), ("active", place["expires_at"]), result)
+            self.assertEqual(rows(), before)
+            placement.write_text(json.dumps(dict(place, delivery_id=result["delivery_id"])))
+            self.assertEqual(tool.plan(order), result)  # The added id is not a new order.
+            seen.append(result)
+
+        with patch.object(fixture.leases, "authorize", side_effect=through_goal):
+            case.setUp()
+            case.test_attached_verifier_records_bound_result()
+        self.assertEqual(len(seen), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

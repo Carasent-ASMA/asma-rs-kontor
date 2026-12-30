@@ -7,6 +7,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Each lead chat has one visible goal in a chip above the message box, the same on phone and desktop. One tap on Start approves all of its work. The operator can change, pause or stop it there. The lead can suggest any change, such as a limit or the right to release, and each one waits for a tap. An open goal reminds a quiet lead. Kontor saves the approval of a full Fleet delivery from this goal. The separate "trusted publisher" is gone, and a lead cannot start its own goal or give itself more rights.
+
 ### Fixed
 
 - Fleet can independently confirm an owner-recorded writer failure using its original findings and a fresh supervised review. Contradictory reviews and older orders without enough proof remain held. Confirmation preserves the original rejection and limits.
