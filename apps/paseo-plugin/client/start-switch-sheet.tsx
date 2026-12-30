@@ -50,8 +50,9 @@ import { useSessionOperations } from "./session-operations";
 import { SelectionBar, SelectionHeader } from "./session-selection";
 import { useUsageTotals } from "./use-navigator";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
-import { sessionRowDetails } from "./session-compact-content";
+import { SessionNativeDetails } from "./session-compact-content";
 import { SessionDetailSection } from "./session-detail-section";
+import { SubagentScope } from "./session-subagents";
 import { SessionMetadataGuide, SessionUsageLines } from "./session-usage-view";
 
 /** The Kontor screen param that opens this sheet, from the Command Center item. */
@@ -732,6 +733,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       selection.remove(archived); bulkReview.close(); setRunFamily(false);
     }} /> : null}
   </>;
+  // The rows, the source picker and Details name each session's working subagents.
+  const counted = (content: ReactNode) => <SubagentScope hostId={hostId} entries={directory.entries} live={directory.live}>{content}</SubagentScope>;
   // The outer provider is the conservative fallback for every descendant the per-row gate does not wrap
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
@@ -740,7 +743,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       {installation === "" && hostStatus === "online" ? <Action small colors={colors} label="Retry Kontor connection" onPress={() => setCheck(n => n + 1)} /> : null}
       {tools}
     </View>, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>
-      <View testID="kontor-remote-sessions" style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}>{sessions}</View>{details}
+      {counted(<><View testID="kontor-remote-sessions" style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}>{sessions}</View>{details}</>)}
     </SessionPulseContext.Provider> };
   }
   if (pendingHost || (folder && !project)) {
@@ -764,7 +767,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 5, paddingBottom: 20 }}>{content}</ScrollView>,
       footer: null, overlay: null, dismiss: () => setPanel(null) };
   }
-  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{body}{layers}</SessionPulseContext.Provider>, footer, overlay: mode === "switch" ? overlay : null, dismiss };
+  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{counted(<>{body}{layers}</>)}</SessionPulseContext.Provider>, footer, overlay: mode === "switch" ? overlay : null, dismiss };
 }
 
 /** Board C1's Details for a switcher row: its full values, read-only. Kontor's own Details adds placement, plan and retirement. */
@@ -777,7 +780,7 @@ function SwitchDetails({ capacity, entry, colors, clock, opened, totals, stale, 
     {capacity}
     <SessionUsageLines entry={entry} colors={colors} stale={stale} />
     <SessionDetailSection title="Session totals" values={[totalsDetail(totals)]} colors={colors} />
-    <SessionDetailSection title="Native status and availability" values={sessionRowDetails(entry)} colors={colors} />
+    <SessionNativeDetails entry={entry} colors={colors} />
     <SessionMetadataGuide entry={entry} colors={colors} />
   </OperationSheet>;
 }

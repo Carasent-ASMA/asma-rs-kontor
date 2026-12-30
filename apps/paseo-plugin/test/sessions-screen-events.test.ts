@@ -226,7 +226,8 @@ vi.mock("react", async (importOriginal) => {
     useContext: (ctx: { _currentValue?: unknown }) => {
       const fallback = (ctx as { _currentValue?: unknown })._currentValue;
       if (fallback !== null && typeof fallback === "object" && "live" in (fallback as object)) return pulseContext.current ?? fallback;
-      return controlHelp.current ?? fallback;
+      // The subagent counts are a plain Map, not the help.
+      return fallback instanceof Map ? fallback : controlHelp.current ?? fallback;
     },
     memo: (component: unknown) => component,
     useCallback: harness.useCallback,

@@ -46,7 +46,7 @@ const PASEO_HEADER_ROWS = [{ icon: "Plus", label: "New workspace", keys: "⌘N" 
 
 // Seed the plugin's own in-memory route and Sessions view, as a user would have left them.
 const start = scenario.start;
-if (start?.tab && start.tab !== "Sessions") {
+if (start?.tab) {
   const read = [PLAN_99101, PLAN_99102].find((value) => value.source.id === start.sourceId);
   const route = navigate(HOST_ID, { tab: start.tab, sourceId: read?.source.id ?? null, sourceRevision: read?.revision ?? null, epicKey: read?.graph?.epic.jira ?? null, projectId: read?.source.projectId ?? null });
   hostNavigation(HOST_ID).back = [];
@@ -67,7 +67,7 @@ export function HostShell() {
     const sessions = KONTOR_SIDEBAR ? fixtureSessions().filter((value) => !value.agent.archivedAt) : [];
     const first = sessions.find((value) => value.agent.status === "running") ?? sessions[0];
     const start: HostRoute = scenario.start?.agentId ? { kind: "agent", agentId: scenario.start.agentId }
-      : first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab && scenario.start.tab !== "Sessions" ? { tab: scenario.start.tab } : {} };
+      : first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab ? { tab: scenario.start.tab } : {} };
     return [start];
   });
   const [logOpen, setLogOpen] = useState(false);

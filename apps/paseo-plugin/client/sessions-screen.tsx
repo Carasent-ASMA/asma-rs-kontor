@@ -112,7 +112,7 @@ import { allGroupKeys, buildOrganizationTree, declaredScope, defaultGroupExpande
 import { rowKey, sessionSeparated, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
 import { OrganizationRowView, stateColor as sessionStateColor } from "./organization-row";
 import { SessionPulseContext, SessionStatusIcon } from "./session-state-marker";
-import { CompactRetirementNotice, compactRetirementNotice, sessionRowDetails } from "./session-compact-content";
+import { CompactRetirementNotice, compactRetirementNotice, SessionNativeDetails } from "./session-compact-content";
 import { DenseSessionRow, rowSeparator, type DenseRowMode } from "./dense-session-row";
 import { sessionWork, totalsDetail } from "./session-row-format";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
@@ -3167,7 +3167,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           <SessionTimeLines entry={detailsEntry} freshness={{ live: timesLive, readAt: state.lastUpdatedAt }} colors={colors} />
         </SessionDetailSection>
         <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete ? planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]) : null, detailsLabelsComplete ? derivedSource(detailsEntry) : null, detailsLabelsComplete)} colors={colors} />
-        <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry)} colors={colors} />
+        <SessionNativeDetails entry={detailsEntry} colors={colors} />
         {detailsWork.task || detailsWork.pr ? <SessionDetailSection title="Task and pull request" colors={colors} values={[
           ...(detailsWork.task ? [{ label: "Task", value: detailsWork.task }] : []), ...(detailsWork.pr ? [{ label: "Pull request", value: detailsWork.pr }] : [])]} /> : null}
         {retirement?.projections.get(detailsEntry.id) ? <SessionRetirementDetails projection={retirement.projections.get(detailsEntry.id)!} colors={colors} /> : null}

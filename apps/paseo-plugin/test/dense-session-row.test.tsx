@@ -12,9 +12,13 @@ vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform:
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", copyText: async () => {},
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }) }));
 
+const subagents = vi.hoisted(() => ({ working: undefined as number | undefined }));
+vi.mock("../client/session-subagents", () => ({ useWorkingSubagents: () => subagents.working }));
+
 import { DenseSessionRow, type DenseRowMode } from "../client/dense-session-row";
 import type { SessionTotals } from "../client/session-row-format";
 import { TEXT_PRIMARY } from "../client/session-status-ink";
+import { WorkSpinner } from "../client/work-spinner";
 import { sessionEntry } from "./session-fixtures";
 
 type Element = ReactElement<Record<string, unknown>>;
@@ -41,7 +45,7 @@ function row(mode?: DenseRowMode, totals?: SessionTotals | null, note?: string, 
 }
 const tap = (node: Element) => (node.props.onPress as () => void)();
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); subagents.working = undefined; });
 
 describe("DenseSessionRow", () => {
   it("marks the open session with a 2px bar over its square edge, moving nothing and leaving no outline after a click", () => {
@@ -113,6 +117,21 @@ describe("DenseSessionRow", () => {
     // A reported zero and a host that reports no field both show nothing.
     expect(byTestId(row(undefined, undefined, undefined, { backgroundWork: { count: 0 } }).tree, "session-row-note")).toBeUndefined();
     expect(byTestId(row().tree, "session-row-note")).toBeUndefined();
+  });
+
+  it("starts the note with the working subagents, speaks that they work, and turns a spinner only while something runs", () => {
+    const look = (working: number | undefined, backgroundWork?: { count: number; runningCount?: number }, note?: string) => {
+      subagents.working = working;
+      const { tree, body } = row(undefined, undefined, note, { backgroundWork });
+      const line = byTestId(tree, "session-row-note");
+      return { note: line && text(line), spoken: body.props.accessibilityLabel, spinners: tree.filter((node) => node.type === WorkSpinner).length };
+    };
+    expect(look(2, { count: 1 }, "Earlier error")).toEqual({ note: "2 subagents · 1 background task · Earlier error", spoken: expect.stringContaining("2 subagents working · 1 background task · Earlier error"), spinners: 1 });
+    expect(look(1)).toEqual({ note: "1 subagent", spoken: expect.stringContaining("1 subagent working"), spinners: 1 });
+    expect(look(undefined, { count: 1 })).toMatchObject({ note: "1 background task", spinners: 1 });
+    expect(look(0, { count: 1, runningCount: 0 }, "Earlier error")).toMatchObject({ note: "1 background task · waiting · Earlier error", spinners: 0 });
+    expect(look(0, undefined, "Earlier error")).toMatchObject({ note: "Earlier error", spinners: 0 });
+    for (const nothing of [0, undefined]) expect(look(nothing)).toMatchObject({ note: undefined, spinners: 0 });
   });
 
   it("toggles a selectable row once on Space, ignoring a held key and other keys", () => {

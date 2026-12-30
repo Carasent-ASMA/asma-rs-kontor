@@ -1098,6 +1098,19 @@ reconcile any late workspace with the operator before trying another start.
   strictly as Paseo validates it: a malformed one, or one the host stops
   reporting, shows as not reported and is never carried forward. The manifest
   requires Paseo `>=0.19.1`.
+- **Working subagents.** The same line starts with how many subagents work now,
+  such as `2 subagents · 1 background task`, with a turning spinner while a
+  background task runs or a subagent works. Finished subagents are not
+  mentioned, so only the spoken label and Details add the word working. Paseo's
+  session record has no subagents, so that server's own Kontor asks its Paseo
+  for them (`sessions.subagents`, counts only) and adds the child sessions that
+  run now. It asks about running and idle sessions
+  only: for a closed one Paseo would first load the whole history. It asks at
+  once for a changed set of sessions and otherwise about every 5 seconds, while
+  a live list is open in a foreground app. A session it gets no answer for
+  shows no count, and Details says **Not reported**. The count changes no
+  state, filter, order or action. Reduce Motion, or a list that is not live,
+  stops or hides the spinner.
 - **Reconnect reconciliation.** A dropped host marks the visible rows stale and
   stops claiming to be live. A new subscription snapshot triggers a fresh page
   walk before the directory is current again. Failed refreshes keep the last

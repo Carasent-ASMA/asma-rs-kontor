@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { SessionPage, SessionPageInput } from "../shared/session-page";
+import type { SessionSubagents, SessionSubagentsInput } from "../shared/session-subagents";
 
 /**
  * One value for every Kontor installation in this Paseo app. Paseo evaluates each server's client bundle separately,
@@ -34,6 +35,8 @@ export type Installation = {
   readonly open: () => void;
   /** One light page of its server's sessions (see `readSessionPage`); absent in a build from before that call. */
   readonly readPage?: (input: SessionPageInput) => Promise<SessionPage>;
+  /** How many subagents its server's sessions have working (see `readSessionSubagents`); absent in a build from before that call. */
+  readonly readSubagents?: (input: SessionSubagentsInput) => Promise<SessionSubagents>;
 };
 
 /**

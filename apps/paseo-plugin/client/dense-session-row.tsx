@@ -10,8 +10,10 @@ import { SessionStateMarker } from "./session-state-marker";
 import { nativeFocus, textPrimary } from "./session-status-ink";
 import { exactTime, parseTime, type Clock } from "./session-time";
 import { rowModel } from "./session-usage";
-import { backgroundWorkLabel } from "./session-view";
+import { useWorkingSubagents } from "./session-subagents";
+import { rowWork } from "./session-work";
 import { VendorMark, vendorName } from "./vendor-mark";
+import { WorkSpinner } from "./work-spinner";
 
 /**
  * The row's type scale: the title leads in the foreground ink, and every other line is Kontor's smallest text, 12/16.
@@ -85,7 +87,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   highlighted?: boolean;
   /** Whole-session totals from a supported source; null or absent is unknown, never zero. */
   totals?: SessionTotals | null;
-  /** A fourth, muted line for what this surface must still say, such as history or availability; also spoken. */
+  /** Added to the fourth, muted line, after the session's working subagents and background tasks: what this surface must still say, such as history or availability; also spoken. */
   note?: string | null;
   /** Spoken after the row's own label, such as the exact native ID and status. */
   spokenDetail?: string | null;
@@ -105,7 +107,9 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const recordedChild = recordedChildUsageCompact(totals);
   const times = rowTimes(entry, opened, clock);
   const catalogCopy = entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null;
-  const visibleNote = [backgroundWorkLabel(entry), note, catalogCopy].filter(Boolean).join(" · ") || null;
+  const work = rowWork(entry, useWorkingSubagents(entry.id));
+  const noteLine = (words: string | null) => [words, note, catalogCopy].filter(Boolean).join(" · ") || null;
+  const visibleNote = noteLine(work.label);
   // The time keeps its own room at the end of the origin line, so a long origin shortens before it.
   const originAge = origin.length && /^(asked|upd) /.test(origin.at(-1)!) ? origin.at(-1)! : null;
   const originLead = [...(finished ? [stateLabel] : []), ...(originAge ? origin.slice(0, -1) : origin)].join(" · ");
@@ -114,7 +118,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const choice = mode.kind === "open" ? null : mode.selected;
   const unavailable = mode.kind === "open" ? null : mode.unavailable ?? null;
   const spoken = [`${entry.title}. ${stateLabel}. ${origin.join(", ")}. ${vendorName(model.vendor)} ${model.full}${model.effort ? `, effort ${model.effort}` : ""}. ${tokens.spoken}. ${times}.`,
-    visibleNote, spokenDetail, unavailable].filter(Boolean).join(" ");
+    noteLine(work.spoken), spokenDetail, unavailable].filter(Boolean).join(" ");
   const { row, hovered } = useRowHover();
   const press = ({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({
     flex: 1, minWidth: 0, minHeight: TARGET, flexDirection: "row" as const, alignItems: "center" as const, paddingVertical: 3, paddingRight: 4, borderRadius: 0,
@@ -157,7 +161,10 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
           <View style={{ flex: 1 }} />
           <Text testID="session-row-tokens" numberOfLines={1} style={{ ...SMALL, flexShrink: 0, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{recordedChild ?? `${tokens.input}   ${tokens.output}`}</Text>
         </View>
-        {visibleNote ? <Text testID="session-row-note" numberOfLines={1} style={{ ...SMALL, color: colors.foregroundMuted }}>{visibleNote}</Text> : null}
+        {visibleNote ? <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {work.running ? <WorkSpinner colors={colors} /> : null}
+          <Text testID="session-row-note" numberOfLines={1} style={{ ...SMALL, minWidth: 0, flexShrink: 1, color: colors.foregroundMuted }}>{visibleNote}</Text>
+        </View> : null}
       </View>
       {/* Inside the body, so tapping the visible box or radio is the same single toggle or choice as the row. */}
       {mode.kind === "open" ? null : <View testID="session-row-choice" importantForAccessibility="no" accessibilityElementsHidden style={{ width: 36, marginLeft: 8, alignSelf: "stretch", alignItems: "center", justifyContent: "center", opacity: unavailable ? 0.4 : 1 }}>

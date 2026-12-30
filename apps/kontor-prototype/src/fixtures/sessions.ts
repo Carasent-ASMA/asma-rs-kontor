@@ -29,6 +29,7 @@ export type FixtureAgent = NativeTelemetry & {
   provider: string;
   model: string | null;
   parentAgentId?: string | null;
+  backgroundWork?: { count: number; runningCount?: number };
   labels: Record<string, string>;
   /** The listed settings, such as Speed and Plan, with the values this seat holds; a creation readback reads these. */
   features?: import("../../../paseo-plugin/shared/session-create").CreateFeature[];

@@ -56,6 +56,8 @@ export function readableInk(ink: string, colors: Colors, min = 3): string {
 /** Paseo's green primary, which fills. As text it is too dark on dark surfaces, so green text has these two colors instead. */
 const PASEO_GREEN = "#20744a";
 export const TEXT_PRIMARY = { dark: "#37C87F", light: "#00803F" } as const;
+/** The long arc of the work spinner, beside `TEXT_PRIMARY`. A mark only: it is too faint for text. */
+export const SPINNER_RING = { dark: "#1C7548", light: "#51FF93" } as const;
 
 /**
  * The one color of primary (green) text and of the icon, check mark or border that belongs to it: `TEXT_PRIMARY` in the green theme.

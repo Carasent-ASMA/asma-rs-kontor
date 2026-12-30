@@ -19,6 +19,7 @@ import { contributePinnedPermissionDisposition } from "./server/pinned-permissio
 import { resolvePaseoHomeAuthority } from "./server/scoped-permission-goals";
 import { contributeSessionCreate } from "./server/session-create";
 import { contributeSessionPage } from "./server/session-page";
+import { contributeSessionSubagents } from "./server/session-subagents";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
 import { contributeLimitSwitch } from "./server/limit-switch";
@@ -59,6 +60,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const settings = server.registerSettings(organizationSettings);
   server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
   contributeSessionPage(server);
+  contributeSessionSubagents(server);
   server.handle(readProjectFolder, async (input, { paseo }) => {
     if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
     if (input.action !== "verify") return inspectFolder(input.hostId, input.path, input.action);
