@@ -24,7 +24,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import confirmation, continuation, delivery, direct, follow, guidance, legacy, notice, reply, standalone, supervision, verified_qa
+from . import confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, standalone, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -3139,6 +3139,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         if state.get("confirmation_findings") and phase in ("placing","sending"):
             confirmation.check_reviews(db, state["confirmation_failure"], goal)
         if phase == "placing" and pins:
+            lead_goal.gate(db, state, enrollment or watch)
             delivery.fence(db, project, state)
             _writer_admission(db, goal, state)
         for persist in pins:

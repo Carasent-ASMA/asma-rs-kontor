@@ -1,4 +1,4 @@
-"""Publish a full delivery once under issuer custody. Leads can only inspect it."""
+"""Save and extend the delivery record of an approved goal. Leads can only inspect it."""
 
 from __future__ import annotations
 
@@ -84,12 +84,12 @@ def publish(
     routes=None,
     excluded_vendors=(),
     initial_qa=None,
+    takeover=False,
 ):
-    """Trusted publisher API for a new, authenticated full-delivery mandate only.
+    """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
-    As with lifecycle.adopt, the publisher verifies the human decision and
-    its scope independently. The digest identifies that evidence. A worker
-    cannot invoke publication from Paseo or through a Fleet command.
+    The digest names that approval. With `takeover`, tasks of the epic that already have
+    orders stay outside this record and keep their original results, limits and stops.
     """
     d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     authorization = guidance._sha(authorization)
@@ -135,12 +135,16 @@ def publish(
         with guidance._history(project, wait=False) as db:
             # A private narrow migration can precede first dispatch. Do not
             # shadow one merely because it covers a different task in this epic.
+            audited = set()
             for file in d._folder().glob("?" * 64 + ".json"):
                 prior = guidance._json(file, private=True)[0]
                 other = prior["terms"]
                 if other["project"] != project:
                     continue
                 tasks = set(other["tasks"]) if "tasks" in other else {other["task"]}
+                if takeover and other.get("role") == "AUD" and other["epic"] == epic:
+                    audited |= tasks  # A one-time audit reads older work. It is no plan for this epic.
+                    continue
                 tasks.update(prior.get("lifecycle", {}).get("planned", {}))
                 d._require(
                     other["epic"] != epic and terms["tasks"].keys().isdisjoint(tasks),
@@ -150,24 +154,73 @@ def publish(
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
                 )
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='dispatch'"
-            ).fetchone():
-                d._require(
-                    not db.execute(
-                        """
-                    SELECT 1 FROM dispatch, json_each(body,'$.attempts') a
-                     WHERE json_extract(a.value,'$.writer_epic')=?
-                        OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?))
-                """,
-                        (epic, json.dumps(terms["tasks"])),
-                    ).fetchone(),
-                    "existing_order",
-                )
+            before = _ordered(db, epic, terms["tasks"]) | audited
+            d._require(not before if takeover is False else before.isdisjoint(terms["tasks"]), "existing_order")
+            if before:
+                extension["before"] = sorted(before)
+                lifecycle.validate(terms, extension)
             d._budget(db, identity, terms, debit=1)
             d._time(terms["deadline"] or d._NO_DEADLINE)
             _new_record(identity, record)
         d._require(d._read(identity, envelope=True) == record, "goal_changed")
+    return identity
+
+
+def _ordered(db, epic, tasks):
+    """Tasks that already have an order in this epic, or under one of these names anywhere."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
+        return set()
+    return {name for (name,) in db.execute(
+        """SELECT DISTINCT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
+            WHERE json_extract(a.value,'$.writer_epic')=?
+               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?))""",
+        (epic, json.dumps(tasks))) if name}
+
+
+def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None):
+    """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
+
+    An existing task never changes. Runs, results and stops stay with this record, and every
+    earlier order stays bound to the version it was reserved under.
+    """
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
+    record = d._read(identity, envelope=True, publisher_status=d._raw(identity)["status"])
+    old, pinned = record["terms"], record["lifecycle"]
+    tasks = json.loads(json.dumps({**terms["tasks"], **old["tasks"]}))
+    d._require(all(tasks[name] == task for name, task in terms["tasks"].items()), "task_fixed")
+    d._require(tasks.keys().isdisjoint(pinned.get("before", [])), "existing_order")
+    d._require(all(old[key] == terms[key] for key in ("schema", "project", "project_id", "epic", "limits",
+                                                      "deadline", "lease_seconds", "replacement")), "goal_changed")
+    if record["status"] != "active" or old["owner"] != terms["owner"]:
+        # Only a new approved goal reaches this. The earlier one is finished, stopped or paused.
+        d._require(pinned["authorization"] != authorization, record["status"])
+    grown = dict(old, tasks=tasks, owner=terms["owner"], grant=terms["grant"])
+    pin = supervisor._selected()
+    bindings = _bindings(pin, grown, supervisor)
+    d._require(bindings == {role: spec["binding"] for role, spec in pinned["reviewers"].items()}, "ambiguous_team")
+    routes = {role: spec["routes"] for role, spec in pinned["reviewers"].items()} | (routes or {})
+    extension = dict(pinned, terms_hash=guidance._hash(grown), authorization=guidance._sha(authorization),
+                     parent_proof=supervision.parent_identity(grown["owner"]),
+                     reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
+    checks = {**(initial_qa or {}), **pinned.get("initial_qa", {})}
+    if checks:
+        extension["initial_qa"] = checks
+    vendors = sorted({*excluded_vendors, *pinned.get("excluded_vendors", [])})
+    if vendors:
+        extension["excluded_vendors"] = vendors
+    lifecycle.validate(grown, extension)
+    if (grown, extension, "active") == (old, pinned, record["status"]):
+        return identity
+    versions = [*record.get("versions", []), [guidance._hash(old), guidance._hash(pinned)]]
+    updated = dict(record, status="active", terms=grown, lifecycle=extension, versions=versions)
+    with supervision.owner(grown["project"], "publish-" + identity) as held:
+        d._require(held, "publisher_busy")
+        with guidance._history(grown["project"], wait=False) as db:
+            added = tasks.keys() - old["tasks"].keys()
+            d._require(not _ordered(db, None, dict.fromkeys(added)), "existing_order")
+            for name in added:
+                d._require(d._enrolled(db, grown["project"], grown["epic"], name)[0] == identity, "overlapping_goals")
+            lifecycle._replace(identity, record, updated)
     return identity
 
 
@@ -260,8 +313,8 @@ def pending(db, identity, task, assignment, revision):
     d._require(
         token.get("id") == identity
         and token.get("task") == task
-        and token.get("lifecycle") == guidance._hash(ext)
-        and token.get("terms_hash") == ext["terms_hash"]
+        and [token.get("terms_hash"), token.get("lifecycle")]
+        in [[ext["terms_hash"], guidance._hash(ext)], *record.get("versions", [])]
         and not token.get("review")
         and state.get("phase") == "accepted"
         and attempt["assignment_id"] == assignment

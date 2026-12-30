@@ -18,7 +18,7 @@ OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
 def validate(terms, extension):
     d._require("tasks" in terms and isinstance(extension, dict)
-               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before"} == {"schema", "terms_hash", "authorization", "reviewers"}
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
@@ -28,6 +28,12 @@ def validate(terms, extension):
         team.validate_checkouts(terms, extension["initial_qa"])
     if "parent_proof" in extension:
         guidance._sha(extension["parent_proof"])
+    if "before" in extension:
+        # Work that started before this goal keeps its original orders, results and limits.
+        d._require(isinstance(extension["before"], list) and extension["before"]
+                   and set(extension["before"]).isdisjoint(terms["tasks"]))
+        for name in extension["before"]:
+            guidance._text(name)
 
     d._require(isinstance(extension.get("count_holds", {}), dict))
     for assignment, evidence in extension.get("count_holds", {}).items():
@@ -93,7 +99,7 @@ def count_holds(identity):
 
 
 def adopt(identity, lifecycle, *, verification=None):
-    """Trusted publisher only, under exclusive custody of the private goal.
+    """Never an agent session. Kontor calls it for a started goal, under exclusive custody of the private goal.
 
     Validate before atomic replacement. An existing adoption is idempotent.
     The operator retains the prior record and authorization evidence privately.
@@ -146,13 +152,13 @@ def _publish(identity, lifecycle, record, verification=None):
     return digest
 
 
-def set_status(identity, status, *, expected="active"):
-    """Publisher only. Require an explicit paused predecessor to resume."""
+def set_status(identity, status, *, expected="active", reopen=False):
+    """Never an agent session. Resume a paused goal. Only a new human start reopens an ended one."""
     from . import supervision
 
     d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
-    d._require(expected in ("active", "paused") and status != expected and
-               status in ("active", "paused", "stopped", "revoked", "cancelled", "completed"))
+    d._require((expected in ("active", "paused") or reopen and expected in ("stopped", "completed") and status == "active")
+               and status != expected and status in ("active", "paused", "stopped", "revoked", "cancelled", "completed"))
     record = d._read(identity, envelope=True, publisher_status=expected)
     with supervision.owner(record["terms"]["project"], "publish-" + identity) as held:
         d._require(held, "publisher_busy")
@@ -225,9 +231,11 @@ def planned_task(record, place):
 
 
 def extension(identity, *, expected=None):
-    value = d._read(identity, envelope=True).get("lifecycle")
+    record = d._read(identity, envelope=True)
+    value = record.get("lifecycle")
     if expected is not None:
-        d._require(value and guidance._hash(value) == expected, "goal_changed")
+        d._require(value and (guidance._hash(value) == expected
+                              or expected in [old for _, old in record.get("versions", [])]), "goal_changed")
     return value
 
 

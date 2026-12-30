@@ -1,0 +1,178 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync, statSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
+import { rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
+import { readConfig } from "./config";
+import { fleetCommand, runEditCommand, type RunEdit } from "./fleet";
+import { parentBinding } from "./labels";
+
+const LOOK_MS = 2_000;
+const ALIVE_MS = 5_000;
+const REMIND_MS = 60_000;
+const LEAD_FILE = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
+const ORDER_FILE = /^order-[0-9]+-[0-9a-f]+\.json$/;
+const MISSING = "Kontor could not save this. Check that the kontor-fleet program is up to date, then try again.";
+
+type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
+type Answer = { status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
+  results?: { step?: string; status?: string; card?: boolean }[] };
+export type GoalDeps = { root?: string; runEdit?: RunEdit; now?: () => number; timers?: boolean };
+
+export const goalFolder = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "kontor/delivery/goals");
+const busy = (agent: Agent) => agent.status === "running" || agent.status === "initializing" || !!agent.activeTurn
+  || (agent.pendingPermissions?.length ?? 0) > 0 || (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) > 0;
+
+/**
+ * The part of the goal that runs outside every agent session. It passes on the operator's taps, carries out the
+ * orders lead chats leave behind and reminds a quiet lead by fixed rules. The kontor-fleet program decides everything;
+ * this module only checks who asks and never writes a goal itself.
+ */
+export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}): { stop(): void; look(): Promise<void>; remind(): Promise<void> } {
+  const root = deps.root ?? goalFolder(), runEdit = deps.runEdit ?? runEditCommand, now = deps.now ?? Date.now;
+  const command = fleetCommand(readConfig());
+  const listeners = new Set<(goals: Goal[]) => void>();
+  const chains = new Map<string, Promise<unknown>>(), quietSince = new Map<string, number>();
+  let paseo: PaseoApi | null = null, goals: Goal[] = [], seen = "", beat = 0, looking = false, reminding = false, stopped = false;
+
+  /** One program at a time per chat, so two quick taps cannot overtake each other. */
+  function inTurn<T>(lead: string, task: () => Promise<T>): Promise<T> {
+    const next = (chains.get(lead) ?? Promise.resolve()).catch(() => {}).then(task);
+    chains.set(lead, next);
+    void next.catch(() => {}).finally(() => { if (chains.get(lead) === next) chains.delete(lead); });
+    return next;
+  }
+  async function program(args: string[], stdin = ""): Promise<Answer> {
+    const { stdout } = await runEdit(command, ["goal", ...args], stdin);
+    try { return JSON.parse(stdout.trim()) as Answer; } catch { return { status: "held", action: MISSING }; }
+  }
+  /** Only a person's own lead chat has a goal: never a worker, a background job or an archived chat. */
+  async function lead(id: string): Promise<Agent | null> {
+    const agent = (await paseo?.agents.ref(id).refresh())?.agent;
+    const binding = agent && parentBinding(agent);
+    return agent?.id === id && agent.labels?.role === "LSA" && binding && binding.status === "ok" && !binding.parent ? agent : null;
+  }
+
+  /** Reads the files again when one changed and tells every open app. */
+  function readGoals(names: readonly string[]) {
+    const files = names.filter((name) => LEAD_FILE.test(name));
+    const mark = files.map((name) => { const info = statSync(join(root, name), { throwIfNoEntry: false }); return `${name} ${info?.mtimeMs} ${info?.size}`; }).join("\n");
+    if (mark === seen) return;
+    seen = mark;
+    goals = files.flatMap((name) => {
+      try {
+        const goal = goalSchema.parse(JSON.parse(readFileSync(join(root, name), "utf8")));
+        return [{ ...goal, history: goal.history.slice(0, 20) }];
+      } catch { console.warn("Kontor could not read the goal of one chat."); return []; }
+    });
+    for (const push of listeners) push(goals);
+  }
+  function names(): string[] { try { return readdirSync(root); } catch { return []; } }
+
+  async function tell(id: string, answer: Answer) {
+    if (!answer.notice || !answer.notice_id) return true;
+    // Queued, so it never cuts off work. The message ID keeps a repeated notice from arriving twice.
+    try { await paseo!.agents.ref(id).send(answer.notice, { activeTurnBehavior: "queue", messageId: answer.notice_id }); return true; }
+    catch { return false; }
+  }
+
+  async function answerOrders(id: string, files: readonly string[]) {
+    if (!paseo) return;
+    let agent: Agent | null;
+    try { agent = await lead(id); } catch { return; } // The order waits. Its lead reports when nobody answers.
+    if (!agent || agent.archivedAt) {
+      for (const file of files) {
+        const result = join(root, file.replace(/\.json$/, ".result.json")), temp = join(root, `.${randomUUID()}`);
+        await writeFile(temp, JSON.stringify({ status: "held", reason: "not_a_lead", action: "Only the operator's own lead chat has a goal. Report to your lead." }), { mode: 0o600 });
+        await rename(temp, result);
+        await rm(join(root, file), { force: true });
+      }
+      return;
+    }
+    const answer = await inTurn(id, () => program(["run", "--lead", id]));
+    readGoals(names());
+    const goal = goals.find(({ owner }) => owner === id);
+    if (goal && answer.results?.some(({ card }) => card))
+      await paseo.agents.ref(id).timeline.append({ type: "plugin", id: `goal-${goal.id}-${goal.version}`, kind: goalCardKind, version: 1,
+        data: { goalId: goal.id, version: goal.version, name: goal.name } }).catch(() => console.warn("Kontor could not show a goal card. The chip shows the goal."));
+  }
+
+  async function look() {
+    if (looking || stopped) return;
+    looking = true;
+    try {
+      // Leads wait for an answer only while this file is fresh. Without a host nobody could answer.
+      if (paseo && now() - beat >= ALIVE_MS) {
+        beat = now();
+        mkdirSync(root, { recursive: true, mode: 0o700 });
+        const alive = join(root, "alive");
+        try { utimesSync(alive, beat / 1000, beat / 1000); } catch { writeFileSync(alive, "", { mode: 0o600 }); }
+      }
+      const found = names(), orders = new Map<string, string[]>();
+      readGoals(found);
+      for (const file of found.filter((name) => ORDER_FILE.test(name))) {
+        try {
+          const owner: unknown = JSON.parse(readFileSync(join(root, file), "utf8")).owner;
+          if (typeof owner === "string" && LEAD_FILE.test(`${owner}.json`)) orders.set(owner, [...orders.get(owner) ?? [], file]);
+        } catch { /* The lead gave up meanwhile. */ }
+      }
+      await Promise.all([...orders].map(([owner, files]) => answerOrders(owner, files)));
+    } catch { console.warn("Kontor could not look after the goals."); }
+    finally { looking = false; }
+  }
+
+  async function remindOne(goal: Goal) {
+    const agent = await lead(goal.owner);
+    if (!agent) return;
+    if (agent.archivedAt) { await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner, "--archived"])); return; }
+    if (goal.status === "needs" || goal.status === "paused") return; // The next step is the person's.
+    const workers = async () => (await paseo!.agents.list({ filter: { labels: { "paseo.parent-agent-id": goal.owner }, includeArchived: false }, page: { limit: 200 } }))
+      .entries.some(({ agent: worker }) => worker.status === "running" || worker.status === "initializing");
+    if (busy(agent) || await workers()) quietSince.set(goal.owner, now());
+    const since = quietSince.get(goal.owner) ?? now();
+    quietSince.set(goal.owner, since);
+    const answer = await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner, "--quiet", String(Math.floor((now() - since) / 1000))]));
+    if (answer.notice) { quietSince.set(goal.owner, now()); await tell(goal.owner, answer); }
+  }
+  async function remind() {
+    if (!paseo || reminding || stopped) return;
+    reminding = true;
+    try {
+      for (const goal of goals) if (["working", "checking", "needs", "paused"].includes(goal.status))
+        await remindOne(goal).catch(() => console.warn("Kontor could not check one goal. It tries again in a minute."));
+      readGoals(names());
+    } finally { reminding = false; }
+  }
+
+  server.handle(goalsFeed, (_, { push, signal, paseo: api }) => {
+    paseo = api;
+    const send = (next: Goal[]) => void push({ goals: next }).catch(() => {});
+    listeners.add(send);
+    signal.addEventListener("abort", () => listeners.delete(send));
+    send(goals);
+  });
+  server.handle(goalTap, async ({ agentId, action, version, draft }, { paseo: api }) => {
+    paseo = api;
+    const agent = await lead(agentId);
+    if (!agent || agent.archivedAt) return { goal: null, message: "Only an open lead chat has a goal." };
+    const answer = await inTurn(agentId, () => program(["act", "--lead", agentId, "--action", action,
+      ...(version === undefined ? [] : ["--version", String(version)]), ...(draft ? ["--draft", "-"] : [])], draft ? JSON.stringify(draft) : ""));
+    readGoals(names());
+    const goal = goals.find(({ owner }) => owner === agentId) ?? null;
+    if (answer.status !== "saved") return { goal, message: answer.action || answer.reason || MISSING };
+    quietSince.set(agentId, now());
+    return { goal, message: await tell(agentId, answer) ? null : "Saved. The lead could not be told; it sees the goal with its next step." };
+  });
+  // A lead only leaves orders during its own turn, so Kontor always has a host by then.
+  const stopBefore = server.addHook("agent.turn.before", async (_, { paseo: api }) => { paseo = api; });
+  const stopHook = server.addHook("agent.turn.after", async ({ agent }, { paseo: api }) => {
+    paseo = api;
+    if (quietSince.has(agent.id)) quietSince.set(agent.id, now());
+  });
+  const timers = deps.timers === false ? [] : [setInterval(() => void look(), LOOK_MS), setInterval(() => void remind(), REMIND_MS)];
+  if (timers.length) void look();
+  return { look, remind, stop() { stopped = true; timers.forEach(clearInterval); listeners.clear(); stopBefore(); stopHook(); } };
+}
