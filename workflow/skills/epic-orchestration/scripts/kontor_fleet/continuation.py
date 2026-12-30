@@ -1445,7 +1445,13 @@ try {
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
     // A live foreground reply can contain a previously failed shell check.
     // Verify the exact CLI tool sequence and never pair overlapping attempts.
-    const {rechecked,reviewEnd}=operation;
+    const {rechecked,reviewEnd,reproduction}=operation;
+    if (reproduction) {
+      const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
+      if (!calls.length || calls.some(c=>c.status!=="completed" || c.error!=null) ||
+          pluginHash(calls)!==reproduction) throw Error();
+      evidence.reproduction=reproduction;
+    }
     const intermediate=operation.intermediate ?? reviewEnd;
     if (reviewEnd) {
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||

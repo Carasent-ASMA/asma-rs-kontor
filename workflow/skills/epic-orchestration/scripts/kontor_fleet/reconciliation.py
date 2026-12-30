@@ -8,7 +8,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import direct, guidance, verified_qa
+from . import confirmation, direct, guidance, verified_qa
 
 
 def _git(path, *args):
@@ -284,7 +284,7 @@ def inspect(db, place, *, fresh_checkpoint=None):
         if (receipt.get("assignment_id") != identity
                 or receipt.get("outcome") != "failed" or receipt.get("executor") != intent["agent_id"]
                 or not _CORRECTION_UUID.fullmatch(receipt.get("verifier", ""))
-                or receipt["verifier"] in (receipt["executor"], intent.get("prior_owner"))
+                or receipt["verifier"] == receipt["executor"]
                 or review.get("module_placement") != intent.get("module_placement")
                 or ("checkpoint_path" not in intent and
                     (review.get("revision") != place["commit"] or place["commit"] != intent["rejected_commit"]))):
@@ -292,8 +292,69 @@ def inspect(db, place, *, fresh_checkpoint=None):
     except (KeyError, TypeError, ValueError):
         return gap("rejection_revision_unproven", "independent_rejected_revision",
                    "attach_verified_checkpoint_review_and_bounded_mandate", terminal=True)
-
     prior = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone() if "dispatch" in tables else None
+    recorded = {}
+    if prior is not None:
+        try:
+            parsed = json.loads(prior[0], object_pairs_hook=direct._unique)
+            if isinstance(parsed, dict):
+                recorded = parsed
+        except (TypeError, ValueError, direct.DirectRouteError):
+            recorded = {}
+    owners = confirmation.owner_identities(db, goal, recorded)
+    if len(owners) > 1:
+        return gap("unconfirmed_predecessor", "same_original_owner", "reconcile_original_owner")
+    owner = next(iter(owners), None)
+    if owner is None:
+        owner = intent.get("prior_owner")
+    lead_recorded = receipt["verifier"] == owner
+
+    def confirmed():
+        if not lead_recorded:
+            return None
+        expected = dict(
+            assignment_id=identity,
+            goal_id=goal,
+            evidence=evidence,
+            executor=receipt["executor"],
+            verifier=receipt["verifier"],
+            owner=owner,
+            project_id=place["project_id"],
+            workspace_id=place["workspace_id"],
+            task=place["task"],
+            cwd=place["cwd"],
+            prompt_hash=prompt,
+            rejected_commit=intent["rejected_commit"],
+            original_commit=intent["original_commit"],
+        )
+        try:
+            confirmation.verify_expected(db, expected)
+        except confirmation.ExpiredConfirmation:
+            return gap("hard_deadline_expired", "explicit_new_authority", "retain_stop_and_resolve_goal", terminal=True)
+        except confirmation.MissingConfirmation:
+            attempts = recorded.get("attempts") or [{}]
+            if (not attempts[-1].get("placement_commit")
+                    or not attempts[-1].get("work_key")):
+                return gap("historical_order_unproven", "original_baseline_and_work_key",
+                           "retain_incomplete_original_order", terminal=True)
+            try:
+                confirmation.check_reviews(db, identity)
+            except confirmation.ConfirmationError:
+                return gap("review_reconciliation_required", "independent_reconciliation",
+                           "reconcile_previous_failure_review", terminal=True)
+            return gap("rejection_revision_unproven", "independent_rejected_revision",
+                       "confirm_original_failure_with_independent_qa_review", terminal=True)
+        except (KeyError, TypeError, ValueError):
+            return gap("confirmation_unproven", "verified_confirmation_for_original_failure",
+                       "verify_fresh_sealed_qa_confirmation_reply", terminal=True)
+        return None
+
+    denied = confirmed()
+    if denied:
+        return denied
+    if (owners or lead_recorded) and intent.get("prior_owner") != owner:
+        return gap("rejection_mismatch", "original_owner_preserved",
+                   "preserve_original_owner_and_receipt", terminal=True)
     if "checkpoint_path" in intent:
         if prior:
             return gap("existing_dispatch", "original_dispatch_limits", "use_original_dispatch_history")

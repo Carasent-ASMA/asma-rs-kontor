@@ -370,6 +370,31 @@ def proof(
         last_id = _id(rows[-1].get("messageId"))
     if not inputs:
         raise ValueError("No accepted review input.")
+    reproduction = None
+    if state.get("confirmation_findings") and last_hash == state["confirmation_review"]:
+        # Commit the observed command and diagnostic to the reply. Only an
+        # independent verifier can judge their technical sufficiency.
+        start = next((i for i, row in enumerate(rows)
+                      if row.get("messageId") == attempt["accepted_id"]), None)
+        checks = []
+        for row in rows[start + 1:] if start is not None else ():
+            detail = row.get("detail") or {}
+            if (row.get("type") != "tool_call" or row.get("status") != "completed"
+                    or row.get("error") is not None or detail.get("type") != "shell"
+                    or detail.get("exitCode") != 0 or detail.get("cwd") != place["cwd"]
+                    or not detail.get("command") or not isinstance(detail.get("output"), str)):
+                continue
+            output = detail["output"]
+            if (re.search(r"(?m)^exit=[1-9][0-9]{0,2}$", output)
+                    and re.sub(r"(?m)^exit=[0-9]+$", "", output).strip()
+                    and "CONFIRM-FAILURE-V1 " not in output):
+                checks.append([row.get("callId"), detail["cwd"], detail["command"], output])
+        if not checks:
+            raise ValueError("Require captured evidence of the independent reproduction.")
+        calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
+        if len({_id(row["callId"]) for row in calls}) != len(calls):
+            raise ValueError("Repeated reproduction tool identity.")
+        reproduction = continuation.pool_hash(calls)
     admission = None
     if previous:
         transport = active.get("resume") or active.get("switch")
@@ -427,7 +452,8 @@ def proof(
             or state.get("watch_rechecks") is not True or not recovery.get("watch")
             or recovery["watch"] != state.get("watch_intent") or "initiator" in state
             or state.get("review_required") or state.get("review_binding")
-            or state.get("separation_review") or "checkpoint_proof" in state
+            or state.get("separation_review") or state.get("confirmation_review")
+            or "checkpoint_proof" in state
             or not attempt.get("parent_input") or attempt["provider"] != "claude"
             or "reuse" in attempt or "correction" in attempt
             or trace != _intermediate_tools(rows)
@@ -494,7 +520,11 @@ def proof(
         ):
             raise ValueError("Only the registered original commit can survive closure.")
         operation["closed"] = True
+    if reproduction:
+        operation["reproduction"] = reproduction
     data = continuation._native(attempt, operation)
+    if reproduction and data.get("reproduction") != reproduction:
+        raise ValueError("Native reproduction evidence changed.")
     message = _id(data["message"])
     turn = _id(data["turn"])
     if (
@@ -571,6 +601,8 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if reproduction:
+        source["reproduction_sha256"] = reproduction
     if "intermediate" in operation:
         source["intermediate_tools_sha256"] = operation["intermediate"]
     if (issuing or replay) and "rechecked" in operation:

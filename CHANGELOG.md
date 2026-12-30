@@ -9,6 +9,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fleet can independently confirm an owner-recorded writer failure using its original findings and a fresh supervised review. Contradictory reviews and older orders without enough proof remain held. Confirmation preserves the original rejection and limits.
+
 - A standalone correction reserved before readiness can survive a workflow-only update with the same operator decision, original IDs and current authority. Readiness checks retain a matching live route through the final release.
 
 - The original lead can preserve a finished adverse peer report when completion evidence is missing. The intervention settles the reservation without approving work or allowing a repeat review on the rejected revision.
