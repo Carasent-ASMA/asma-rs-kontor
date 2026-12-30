@@ -313,6 +313,10 @@ class LeadGoal(unittest.TestCase):
         with patch.object(delivery, "now", return_value=end), self.assertRaisesRegex(ValueError, "future"):
             self.tap("accept")
         self.assertFalse(self.goal()["release"])
+        with patch.object(delivery, "now", return_value=end):
+            self.assertEqual(self.change(limit=None)["status"], "change_waiting")
+        self.assertFalse(self.goal()["release"])
+        self.assertIsNone(self.goal()["suggested"]["draft"]["limit"])
 
     def test_revocation_survives_a_new_goal_for_the_same_epic(self):
         self.begin()

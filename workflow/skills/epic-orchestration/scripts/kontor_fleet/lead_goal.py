@@ -393,7 +393,7 @@ def _propose(root, owner, body, supervisor):
     if fresh and not {"name", "result"} <= given.keys():
         raise _hold("goal_invalid", "A new goal needs --name and --result.")
     # What the lead leaves out stays as it is, so a small change never drops a right or a limit by accident.
-    known = dict(merge=False, release=False, limit=None) if fresh else _draft(goal["suggested"]["draft"]) if goal["suggested"] else goal
+    known = dict(merge=False, release=False, limit=None) if fresh else goal["suggested"]["draft"] if goal["suggested"] else goal
     draft = _draft({key: given.get(key, known.get(key)) for key in DRAFT})
     if fresh:
         if goal:
