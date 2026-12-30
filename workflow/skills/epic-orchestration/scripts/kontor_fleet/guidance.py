@@ -987,6 +987,10 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
+                if outcome == "verified" and state.get("delivery"):
+                    from . import lifecycle
+
+                    lifecycle.writer_result(state, payload)
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]
                     proof = state.get("reply_proof") or {}

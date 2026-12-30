@@ -18,11 +18,15 @@ OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
 def validate(terms, extension):
     d._require("tasks" in terms and isinstance(extension, dict)
-               and extension.keys() - {"excluded_vendors", "planned", "repository"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds"} == {"schema", "terms_hash", "authorization", "reviewers"}
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
 
+    d._require(isinstance(extension.get("count_holds", {}), dict))
+    for assignment, evidence in extension.get("count_holds", {}).items():
+        guidance._sha(assignment)
+        guidance._sha(evidence)
     if "excluded_vendors" in extension:
         d._require(isinstance(extension["excluded_vendors"], list))
         direct._names(extension["excluded_vendors"])
@@ -54,7 +58,35 @@ def validate(terms, extension):
                     guidance._text(value)
 
 
-def adopt(identity, lifecycle):
+def _count_holds(db, identity):
+    """The fourth failure could be recorded after placement, including by reassessment."""
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
+        return {}
+    from .dispatch import _effective_result
+
+    holds = {}
+    for assignment, *receipt in db.execute("""
+        SELECT p.assignment_id, r.outcome, r.evidence_hash, a.original_evidence_hash, a.evidence_hash
+        FROM dispatch d JOIN pins p ON p.goal_id=d.goal JOIN results r USING(assignment_id)
+        LEFT JOIN reassessments a USING(assignment_id)
+        WHERE json_extract(d.body,'$.delivery.id')=?
+          AND json_extract(d.body,'$.correction_proof.round')>=3
+          AND json_extract(d.body,'$.phase')='accepted'
+          AND p.assignment_id=json_extract(d.body,'$.attempts[#-1].assignment_id')
+    """, (identity,)):
+        outcome, digest = _effective_result(*receipt)
+        if outcome == "failed":
+            holds[assignment] = digest
+    return holds
+
+
+def count_holds(identity):
+    """List prior count-based holds for the operator without granting recovery."""
+    with d._snapshot(d._read(identity)["project"]) as db:
+        return _count_holds(db, identity)
+
+
+def adopt(identity, lifecycle, *, verification=None):
     """Trusted publisher only, under exclusive custody of the private goal.
 
     Validate before atomic replacement. An existing adoption is idempotent.
@@ -66,10 +98,10 @@ def adopt(identity, lifecycle):
 
     with supervision.owner(record["terms"]["project"], "publish-" + identity) as held:
         d._require(held, "publisher_busy")
-        return _publish(identity, lifecycle, record)
+        return _publish(identity, lifecycle, record, verification)
 
 
-def _publish(identity, lifecycle, record):
+def _publish(identity, lifecycle, record, verification=None):
     d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     terms = record["terms"]
     validate(terms, lifecycle)
@@ -89,10 +121,23 @@ def _publish(identity, lifecycle, record):
                 d._require(other in (None, identity), "overlapping_goals")
         if "lifecycle" in record:
             d._require(record["lifecycle"] == lifecycle, "goal_changed")
-            return digest
-        d._budget(db, identity, terms, debit=1)
+            if verification is None:
+                return digest
+        else:
+            d._require(_count_holds(db, identity) == lifecycle.get("count_holds", {}), "unreviewed_count_holds")
+            d._budget(db, identity, terms, debit=1)
+        updated = dict(record, lifecycle=lifecycle)
+        if verification is not None:
+            # An independently checked fact can be added without changing
+            # permission, the original receipt or any existing dispatch pin.
+            assignment, fact = _confirmation(db, identity, updated, verification)
+            known = record.get("verified_revisions", {})
+            if assignment in known:
+                d._require(known[assignment] == fact, "checkpoint_mismatch")
+                return digest
+            updated["verified_revisions"] = {**known, assignment: fact}
         dest = d._folder() / (identity + ".json")
-        raw = json.dumps(dict(record, lifecycle=lifecycle), sort_keys=True).encode()
+        raw = json.dumps(updated, sort_keys=True).encode()
         d._require(len(raw) <= 128 * 1024)
         with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
             tmp = Path(out.name)
@@ -107,7 +152,7 @@ def _publish(identity, lifecycle, record):
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            d._require(d._read(identity, envelope=True) == dict(record, lifecycle=lifecycle), "goal_changed")
+            d._require(d._read(identity, envelope=True) == updated, "goal_changed")
         finally:
             tmp.unlink(missing_ok=True)
     return digest
@@ -195,15 +240,71 @@ def _writer(db, identity, task):
     raise d.Hold("missing_history", "Recover the original writer and its independent settlement.")
 
 
-def anchor(db, identity, task, role, commit, path):
-    assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
+def _receipt(path, assignment, digest, agent):
     receipt, actual = guidance._json(Path(path), guidance._MAX_EVIDENCE_BYTES)
     d._require(actual == digest and receipt["assignment_id"] == assignment
                and receipt["outcome"] == "verified" and receipt["executor"] == agent
-               and receipt["verifier"] != agent and receipt["evidence"]["revision"] == commit,
-               "checkpoint_mismatch")
-    return _next(db, identity, dict(role=role, revision=commit, writer=assignment, builder=agent, slot=slot,
-                                    evidence=digest, ceiling=ceiling))
+               and receipt["verifier"] != agent, "checkpoint_mismatch")
+    return receipt["evidence"]
+
+
+def _workspace(record, task):
+    source = record["terms"]["tasks"].get(task)
+    if source:
+        return Path(source["cwd"])
+    return Path(record["lifecycle"]["planned"][task])
+
+
+def writer_result(state, payload):
+    """Check a new writer success before it becomes an immutable final result."""
+    from . import legacy
+
+    token = state.get("delivery") or {}
+    if token.get("terms_hash") and not token.get("review") and (token.get("lifecycle") or legacy.delegated(state)):
+        record = d._read(token["id"], expected=token["terms_hash"], envelope=True)
+        try:
+            verified_qa.checkout(_workspace(record, token["task"]), payload.get("revision"))
+        except (OSError, ValueError, KeyError) as error:
+            raise guidance.GuidanceError("Verify the exact clean writer revision before settlement.") from error
+
+
+def _confirmation(db, identity, record, verification):
+    """Publisher pins independent re-verification only for an unlabelled prior receipt."""
+    task, receipt, report = verification
+    d._require(Path(receipt).is_absolute(), "absolute_writer_receipt_required")
+    assignment, digest, agent, _, _ = _writer(db, identity, task)
+    original = _receipt(receipt, assignment, digest, agent)
+    d._require("revision" not in original and Path(report).is_absolute(), "checkpoint_mismatch")
+    facts, proof = guidance._json(Path(report), guidance._MAX_EVIDENCE_BYTES, private=True)
+    from .dispatch import _CORRECTION_UUID
+
+    verifier = guidance._text(facts.get("verifier"))
+    d._require(_CORRECTION_UUID.fullmatch(verifier), "checkpoint_mismatch")
+    d._require(facts.get("assignment_id") == assignment and facts.get("evidence_hash") == digest
+               and facts.get("outcome") == "verified" and verifier not in (agent, record["terms"]["owner"])
+               and isinstance(facts.get("checks"), list) and facts["checks"], "checkpoint_mismatch")
+    for check in facts["checks"]:
+        guidance._text(check)
+    verified_qa.checkout(_workspace(record, task), facts.get("revision"))
+    return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
+
+
+def anchor(db, identity, task, role, commit, path):
+    assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
+    payload = _receipt(path, assignment, digest, agent)
+    if "revision" in payload:
+        d._require(payload["revision"] == commit, "checkpoint_mismatch")
+    else:
+        confirmations = d._read(identity, envelope=True).get("verified_revisions", {})
+        facts = confirmations.get(assignment, {})
+        d._require(facts.get("evidence") == digest and facts.get("revision") == commit
+                   and guidance._sha(facts["verification"]) and facts["verifier"] != agent,
+                   "independent_revision_required")
+    review = dict(role=role, revision=commit, writer=assignment, builder=agent, slot=slot,
+                  evidence=digest, ceiling=ceiling)
+    if "revision" not in payload:
+        review["verification"] = facts["verification"]
+    return _next(db, identity, review)
 
 
 def verify_reply(state, attempt, payload):
@@ -293,11 +394,17 @@ def contributors(db, pin, identity, task):
     d._require(db is not None, "missing_history")
     policies = {}
     models = set()
-    vendors = set(extension(identity).get("excluded_vendors", []))
+    record = d._read(identity, envelope=True)
+    vendors = set(record["lifecycle"].get("excluded_vendors", []))
     for (body,) in db.execute("""
-        SELECT body FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
-        AND json_extract(body,'$.delivery.task')=? AND json_type(body,'$.delivery.review') IS NULL
-    """, (identity, task)):
+        SELECT body FROM dispatch WHERE
+        (json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
+          AND json_type(body,'$.delivery.review') IS NULL)
+        OR (json_extract(body,'$.attempts[#-1].writer_epic')=?
+          AND json_extract(body,'$.attempts[#-1].work_key[1]')=?
+          AND json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
+          AND json_extract(body,'$.phase')='accepted')
+    """, (identity, task, record["terms"]["epic"], task)):
         state = json.loads(body)
         for attempt in state["attempts"]:
             policy = (attempt.get("writer_policy")
@@ -305,8 +412,11 @@ def contributors(db, pin, identity, task):
                       or state.get("correction_proof", {}).get("policy_hash"))
             source = None
             if not policy:
-                source = d._read(identity)["tasks"][task]
-                d._require(attempt.get("guidance_scope") and db.execute(
+                source = record["terms"]["tasks"].get(task)
+                if not source and task in record["lifecycle"].get("planned", {}):
+                    source, = record["terms"]["tasks"].values()
+                d._require(source and attempt.get("work_key") == [source["role"], task]
+                           and attempt.get("guidance_scope") and db.execute(
                     "SELECT 1 FROM pins WHERE assignment_id=? AND scope=?",
                     (attempt["assignment_id"], attempt["guidance_scope"])).fetchone(), "missing_history")
             policy = _writer_policy(pin, attempt, policy, source, policies)
@@ -369,6 +479,9 @@ def cycle(pin, epic, task, role, brief, bundle, evidence):
     line = verified_qa.directive(bundle, digest, role=role)
     body = guidance._read_bytes(brief, 96 * 1024).decode().rstrip()
     d._require(body.startswith(f"{role} • {task} • "))
+    if "predecessor" in review:
+        body += (f"\nReconcile predecessor assignment {review['predecessor']} and its complete findings. "
+                 "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
     body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
              "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
     job = dict(goal_id=child_id(identity, review), role=role, risk="consequential",
@@ -378,4 +491,5 @@ def cycle(pin, epic, task, role, brief, bundle, evidence):
                  expires_at=review["ceiling"])
     place.update({role.lower()+"_bundle": str(bundle), role.lower()+"_digest": digest})
     return dict(binding=spec["binding"], assignment=job, placement=place, excluded_vendors=sorted(vendors),
+                **({"predecessor": review["predecessor"]} if "predecessor" in review else {}),
                 proposal_only=True, native_actuation_authorized=False)

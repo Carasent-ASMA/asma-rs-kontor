@@ -198,6 +198,7 @@ ID and the following fields in `lifecycle`.
 | `terms_hash` | Canonical digest of the existing `terms` using `kontor_fleet.guidance._hash` |
 | `authorization` | SHA-256 of the independently authenticated adoption evidence |
 | `planned` and `repository` | Optional for a pinned single SWE task. Map each additional approved task ID to its exact future absolute checkout path. Pin the original absolute Git common directory as `repository`. Verify the repository and task list independently before publishing. |
+| `count_holds` | At initial adoption, use `kontor_fleet.lifecycle.count_holds(identity)` to inventory old fourth-or-later failures. Verify the operator decision covers those episodes before including the returned assignment and evidence digests. A missing or stale inventory blocks adoption. Omit only when empty. |
 | `excluded_vendors` | Optional additional contributing vendors from work outside the recorded dispatch chain. Fleet also requires every recorded writer vendor. |
 | `reviewers` | Map each delegated role (`QA`, `AUD` or both) to its selected `binding` and `routes`. Each route names the exact `account`, `provider`, `model`, `mode` and `effort`. Use an empty list only under numeric limits allowing selected eligible routes. |
 
@@ -226,10 +227,26 @@ needed to settle that writer, use the independent project procedure
 outside that review order. While the writer holds the checkout, verify a frozen commit in a
 separate clean linked checkout using the project's authorized independent
 procedure. Confirm the same tree, eligible verifier, instructions and
-evidence access. Keep the original reservation until the outcome is
+evidence access. Keep tokenless reviews on hold when the owning goal is stopped, missing
+or ambiguous, including during migration. Keep the original reservation until the outcome is
 independently recorded. Never free it by reporting success first. If the
 project has no eligible path to the frozen inputs, repair that capability
 in isolation under the existing grant or hold the check.
+
+Before settling an adopted writer as verified, record the exact lowercase
+commit in `evidence.revision`. The checkout must be clean at that commit.
+Missing or inconsistent evidence must be corrected before final settlement.
+
+For an old unlabelled success, preserve the original receipt. Obtain fresh
+independent verification of the exact work at the current commit. The
+trusted publisher checks the reviewer, receipt and report, then calls
+`adopt(identity, lifecycle, verification=(task, receipt, report))` with the
+same approved terms and absolute paths. The private report must give
+`assignment_id`, `evidence_hash` of the original receipt, `revision`, a
+different independent native `verifier` UUID, `outcome` of `verified` and
+a nonempty `checks` list. The publisher appends the verified facts and
+report digest to the goal. The original result and all authority pins stay
+unchanged. This cannot replace a recorded revision or an adverse result.
 
 After writer settlement, use the absolute path of the verified writer receipt. Check its
 `evidence.revision` against the current commit. Generate the verified
@@ -1387,7 +1404,7 @@ Example `/tmp/verify-receipt.json`:
   "outcome": "verified",
   "executor": "worker-a",
   "verifier": "reviewer-b",
-  "evidence": {"checks": ["tests pass"], "artifacts": ["test-output.txt"]}
+  "evidence": {"revision": "0123456789abcdef0123456789abcdef01234567", "checks": ["tests pass"], "artifacts": ["test-output.txt"]}
 }
 ```
 
