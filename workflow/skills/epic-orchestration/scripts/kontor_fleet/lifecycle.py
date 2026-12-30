@@ -18,10 +18,16 @@ OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
 def validate(terms, extension):
     d._require("tasks" in terms and isinstance(extension, dict)
-               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa"} == {"schema", "terms_hash", "authorization", "reviewers"}
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
+    if "initial_qa" in extension:
+        from . import team
+        d._require("parent_proof" in extension and "QA" in extension["reviewers"])
+        team.validate_checkouts(terms, extension["initial_qa"])
+    if "parent_proof" in extension:
+        guidance._sha(extension["parent_proof"])
 
     d._require(isinstance(extension.get("count_holds", {}), dict))
     for assignment, evidence in extension.get("count_holds", {}).items():
@@ -258,6 +264,13 @@ def _writer(db, identity, task, *, reassessed=None):
         """, (goal, assignment, reassessed, reassessed)).fetchone()
         d._require(state["phase"] == "accepted" and receipt and attempt.get("accepted_id")
                    and attempt["work_key"] in (["SWE", task], ["DEV", task]), "writer_unsettled")
+        if not reassessed:
+            d._require(not db.execute("""
+                SELECT 1 FROM dispatch d JOIN pins p ON d.goal=p.goal_id
+                JOIN reassessments r USING(assignment_id)
+                WHERE json_extract(d.body,'$.delivery.review.initial')=1
+                  AND json_extract(d.body,'$.delivery.review.writer')=?
+            """, (assignment,)).fetchone(), "writer_unsettled")
         return assignment, receipt[0], attempt["agent_id"], state["delivery"]["ceiling"], state["slot"]
     raise d.Hold("missing_history", "Recover the original writer and its independent settlement.")
 
@@ -525,6 +538,12 @@ def child_id(identity, review):
 
 
 def fence(db, identity, task, goal, review):
+    if review.get("initial"):
+        from . import team
+        d._require(child_id(identity, review) == goal and
+                   team.pending(db, identity, task, review["writer"], review["revision"]) == review,
+                   "checkpoint_mismatch")
+        return
     assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
     d._require(agent == review["builder"] and slot == review["slot"]
                and (assignment, digest, ceiling) == (review["writer"], review["evidence"], review["ceiling"])
@@ -533,9 +552,13 @@ def fence(db, identity, task, goal, review):
     d._require(_next(db, identity, base) == review, "checkpoint_mismatch")
 
 
-def cycle(pin, epic, task, role, brief, bundle, evidence):
+def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None):
     """Read-only preparation. The normal dispatcher repeats admission at use."""
-    d._require(Path(evidence).is_absolute(), "absolute_writer_receipt_required")
+    if pending_writer is None:
+        d._require(Path(evidence).is_absolute(), "absolute_writer_receipt_required")
+    else:
+        d._require(role == "QA" and evidence is None)
+        guidance._sha(pending_writer)
     project = guidance._config(pin)[0]
     with d._snapshot(project) as db:
         identity, expected = d._enrolled(db, project, epic, task)
@@ -555,12 +578,24 @@ def cycle(pin, epic, task, role, brief, bundle, evidence):
                 FROM dispatch JOIN pins ON goal_id=goal WHERE assignment_id=?
             """, (writer,)).fetchone()
             source = dict(cwd=cwd, workspace_id=guidance._text(workspace))
+        if pending_writer:
+            source = record["lifecycle"].get("initial_qa", {}).get(task)
+            d._require(source, "review_not_delegated")
         root = Path(source["cwd"])
         commit = reconciliation._git(root, "rev-parse", "HEAD").decode().strip()
-        review = anchor(db, identity, task, role, commit, evidence)
+        if pending_writer:
+            from . import team
+            review = team.pending(db, identity, task, pending_writer, commit)
+            (body,) = db.execute("""
+                SELECT body FROM dispatch JOIN pins ON goal=goal_id WHERE assignment_id=?
+            """, (pending_writer,)).fetchone()
+        else:
+            review = anchor(db, identity, task, role, commit, evidence)
         vendors = contributors(db, pin, identity, task)
         d._time(review["ceiling"])
         d._budget(db, identity, terms, debit=1)
+    if pending_writer:
+        team.idle(json.loads(body), terms)
     verified_qa.checkout(root, commit)
     digest = verified_qa.pin(bundle, root, commit, role=role)
     line = verified_qa.directive(bundle, digest, role=role)
@@ -581,8 +616,12 @@ def cycle(pin, epic, task, role, brief, bundle, evidence):
     job = dict(goal_id=goal, role=role, risk="consequential",
                operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
     place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
-                 cwd=str(root), commit=commit, writer_receipt=str(evidence), delivery_id=identity,
+                 cwd=str(root), commit=commit, delivery_id=identity,
                  expires_at=review["ceiling"])
+    if pending_writer:
+        place["pending_writer"] = pending_writer
+    else:
+        place["writer_receipt"] = str(evidence)
     place.update({role.lower()+"_bundle": str(bundle), role.lower()+"_digest": digest})
     return dict(binding=spec["binding"], assignment=job, placement=place, excluded_vendors=sorted(vendors),
                 **({"predecessor": review["predecessor"]} if "predecessor" in review else {}),
