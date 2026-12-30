@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -135,6 +135,30 @@ def _listed(*args: str) -> list[dict]:
     if args not in shared:
         shared[args] = _rows(*args)
     return shared[args]
+
+
+# Seat lists are reused only inside one explicit lexical read scope, never
+# across effects, waits, changed context or failures.
+_read_listing = ContextVar("read_listing", default=None)
+
+
+def _background(*args: str) -> list[dict]:
+    shared = _read_listing.get()
+    if shared is None:
+        return _rows(*args)
+    if args not in shared:
+        shared[args] = _rows(*args)
+    return shared[args]
+
+
+@contextmanager
+def _seat_scope():
+    """Reuse equal seat listings only inside one explicit read check."""
+    token = _read_listing.set({})
+    try:
+        yield
+    finally:
+        _read_listing.reset(token)
 
 
 def _fresh_listing() -> None:
@@ -1336,7 +1360,7 @@ def _original_worker_seat(
     native: bool,
 ) -> tuple[dict, dict, dict[str, str], str, str]:
     """Verify the exact original worker and return its live native evidence."""
-    rows = _rows("ls", "-a", "-g", "--background")
+    rows = _background("ls", "-a", "-g", "--background")
     matches = [row for row in rows if row.get("id") == validated["agent_id"]]
     if len(matches) != 1:
         raise DispatchError("Original engineer is missing or ambiguous.")
@@ -2184,7 +2208,7 @@ def _slot_orders(db, slot, current, role, task):
 def _matching_workers(place, role):
     """Include closed and archived direct workers even without a dispatch row."""
     workers = set()
-    for seat in _rows("ls", "-a", "-g", "--background"):
+    for seat in _background("ls", "-a", "-g", "--background"):
         labels = direct._mapping(seat.get("labels"))
         if labels.get("role") not in _writer_roles(role):
             continue
@@ -2668,36 +2692,38 @@ def _explicit_predecessor(
                     and validated["original_expires_at"] <= (terms["deadline"] or delivery._NO_DEADLINE),
                     "Missing independent authorization for the historical checkpoint.")
             validated["fresh_checkpoint"] = terms["fresh_checkpoint"]
-        proof, seat = _native_predecessor(
+        with _seat_scope():
+            proof, seat = _native_predecessor(
+                project,
+                place,
+                validated,
+                fields=fields,
+                owner=owner,
+                pin=pin,
+                watch=watch,
+                retry=retry,
+                reserved_ids=reserved_ids,
+            )
+            if "checkpoint_path" in validated["intent"]:
+                proof["checkpoint"] = validated["fresh_checkpoint"]
+            proof["dispatch_hints"] = _reconcile_orders(
+                project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof)
+        return proof, seat
+    with _seat_scope():
+        admission = {}
+        hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set(),
+                                  capture=admission)
+        proof, seat = _dispatch_predecessor(
             project,
             place,
             validated,
             fields=fields,
             owner=owner,
             pin=pin,
-            watch=watch,
+            row=row,
             retry=retry,
-            reserved_ids=reserved_ids,
+            watch=watch,
         )
-        if "checkpoint_path" in validated["intent"]:
-            proof["checkpoint"] = validated["fresh_checkpoint"]
-        proof["dispatch_hints"] = _reconcile_orders(
-            project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof)
-        return proof, seat
-    admission = {}
-    hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set(),
-                              capture=admission)
-    proof, seat = _dispatch_predecessor(
-        project,
-        place,
-        validated,
-        fields=fields,
-        owner=owner,
-        pin=pin,
-        row=row,
-        retry=retry,
-        watch=watch,
-    )
     orders = _ledger_read(project, lambda db: _slot_orders(
         db, validated["slot"], fields["goal_id"], validated["role"], place["task"]))
     chain, retired = _switch_chain(orders, proof, validated["intent"], settings, binding)
@@ -3444,7 +3470,8 @@ def _parent_input(row, owner):
 
 
 def _inspect(
-    place: dict, attempt: dict, labels: dict, title: str, owner: str | None
+    place: dict, attempt: dict, labels: dict, title: str, owner: str | None,
+    *, listed: bool = True,
 ) -> tuple[dict, list[dict]]:
     """Check full native identity, session labels and the timeline independently."""
     _workspace(place)
@@ -3454,41 +3481,69 @@ def _inspect(
         labels = reuse["labels"]
     elif correction:
         labels = correction["labels"]
+    info = None
     if correction and correction.get("explicit"):
         expected_id = attempt.get("agent_id", correction.get("agent_id"))
         require(
             isinstance(expected_id, str) and bool(expected_id),
             "Missing correction worker identity.",
         )
-        listed = [
-            s
-            for s in _rows("ls", "-a", "-g", "--background")
-            if s.get("id") == expected_id
-        ]
-        require(
-            len(listed) == 1 and listed[0].get("workspaceId") == place["workspace_id"],
-            "Missing or ambiguous placement. Reconcile the existing intent.",
-        )
-        seat = listed[0]
-        native_labels = direct._mapping(seat.get("labels"))
-        require(
-            native_labels == labels,
-            "Native placement labels changed.",
-        )
-        if correction.get("native"):
+        if not listed:
+            # Wait polling may observe an exact running event through a
+            # targeted lookup. Anything else reconciles from a fresh list.
+            try:
+                candidate_id = direct._name(expected_id)
+                if (
+                    re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", candidate_id)
+                    and candidate_id == expected_id
+                    and attempt.get("agent_id", candidate_id) == candidate_id
+                ):
+                    candidate = direct._mapping(_paseo("inspect", candidate_id))
+                    if (
+                        candidate.get("Status") == "running"
+                        and candidate.get("Id") == candidate_id
+                        and _sha(guidance._text(candidate.get("Name"))) == (
+                            reuse["title"] if reuse else correction["title"]
+                        )
+                        and candidate.get("Cwd") == _session_cwd(place)
+                        and candidate.get("Archived") is False
+                        and candidate.get("ParentAgentId") == owner
+                    ):
+                        info = candidate
+                        identity = candidate_id
+                        seat = {}
+            except (OSError, ValueError):
+                pass
+        if info is None:
+            listed_rows = [
+                s
+                for s in _rows("ls", "-a", "-g", "--background")
+                if s.get("id") == expected_id
+            ]
             require(
-                not any(key.casefold() in {"operation", "attempt"} for key in native_labels),
-                "Native original engineer labels changed.",
+                len(listed_rows) == 1 and listed_rows[0].get("workspaceId") == place["workspace_id"],
+                "Missing or ambiguous placement. Reconcile the existing intent.",
             )
-        identity = direct._name(seat.get("id"))
-        require(
-            re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity),
-            "Expected full native ID.",
-        )
-        require(
-            identity == expected_id and attempt.get("agent_id", identity) == identity,
-            "Native placement mismatch.",
-        )
+            seat = listed_rows[0]
+            native_labels = direct._mapping(seat.get("labels"))
+            require(
+                native_labels == labels,
+                "Native placement labels changed.",
+            )
+            if correction.get("native"):
+                require(
+                    not any(key.casefold() in {"operation", "attempt"} for key in native_labels),
+                    "Native original engineer labels changed.",
+                )
+            identity = direct._name(seat.get("id"))
+            require(
+                re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity),
+                "Expected full native ID.",
+            )
+            require(
+                identity == expected_id and attempt.get("agent_id", identity) == identity,
+                "Native placement mismatch.",
+            )
     else:
         seats = [
             s
@@ -3511,7 +3566,8 @@ def _inspect(
             and attempt.get("agent_id", identity) == identity,
             "Native placement mismatch.",
         )
-    info = direct._mapping(_paseo("inspect", identity))
+    if info is None:
+        info = direct._mapping(_paseo("inspect", identity))
     require(
         info.get("Id") == identity
         and (_sha(guidance._text(info.get("Name"))) == reuse["title"]
@@ -3601,6 +3657,15 @@ def _inspect(
             "Previously ready seat changed.",
         )
     return info, rows
+
+
+def _poll_inspect(
+    place: dict, attempt: dict, labels: dict, title: str, owner: str | None
+) -> tuple[dict, list[dict]]:
+    """Wait reads use a targeted running lookup for explicit corrections."""
+    if not (attempt.get("correction") or {}).get("explicit"):
+        return _inspect(place, attempt, labels, title, owner)
+    return _inspect(place, attempt, labels, title, owner, listed=False)
 
 
 def _probe(info: dict, rows: list[dict], check: str, provider: str | None = None) -> str:
@@ -4135,7 +4200,12 @@ def _supervise(
         # can inherit its live completion, even if a later read looks normal.
         nonlocal stopped
         authorize(observing=True)
-        current, events = _inspect(place, attempt, labels, title, owner)
+        explicit = bool((attempt.get("correction") or {}).get("explicit"))
+        current, events = (
+            _poll_inspect(place, attempt, labels, title, owner)
+            if explicit
+            else _inspect(place, attempt, labels, title, owner)
+        )
         status = _turn_status(
             state,
             current,
@@ -4145,6 +4215,18 @@ def _supervise(
             issuing=single,
             check_title=brief_title if "correction" in attempt else None,
         )
+        if explicit and current.get("Status") == "running" and status != "running":
+            # A targeted running lookup cannot authorize a stop or reply.
+            current, events = _inspect(place, attempt, labels, title, owner)
+            status = _turn_status(
+                state,
+                current,
+                events,
+                place,
+                title,
+                issuing=single,
+                check_title=brief_title if "correction" in attempt else None,
+            )
         authorize(observing=True)
         if status in ("running", "idle"):
             return status
@@ -4407,7 +4489,15 @@ def _supervise(
                 pending_until = time.monotonic() + _SWITCH_READBACK_SECONDS
             if time.monotonic() < pending_until:
                 time.sleep(0.5)
-                info, rows = _inspect(place, attempt, labels, title, owner)
+                explicit = bool((attempt.get("correction") or {}).get("explicit"))
+                if explicit and time.monotonic() < pending_until:
+                    previous = guidance._hash(rows)
+                    info, rows = _poll_inspect(place, attempt, labels, title, owner)
+                    if info.get("Status") == "running" and guidance._hash(rows) != previous:
+                        # A timeline change needs the full fresh label check.
+                        info, rows = _inspect(place, attempt, labels, title, owner)
+                else:
+                    info, rows = _inspect(place, attempt, labels, title, owner)
                 continue
         if (
             status not in ("interrupted", "checkpoint")
@@ -6424,7 +6514,7 @@ def _dispatch(
             ):
                 if initiator is not None:
                     authorize()
-                info, rows = _inspect(place, attempt, labels, title, owner)
+                info, rows = _poll_inspect(place, attempt, labels, title, owner)
             status = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                       else _probe(info, rows, check, attempt.get("provider")))
             if observe:
@@ -6735,7 +6825,7 @@ def _dispatch(
         while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
             if initiator is not None:
                 authorize()
-            info, rows = _inspect(place, attempt, labels, title, owner)
+            info, rows = _poll_inspect(place, attempt, labels, title, owner)
         outcome = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                    else _probe(info, rows, check, attempt.get("provider")))
         attempt["agent_id"] = info["Id"]
@@ -7084,6 +7174,7 @@ def _dispatch(
             and receipt.get("status") == "uncertain"
             and receipt.get("phase") == "sending"
         ):
+            explicit = bool((attempt.get("correction") or {}).get("explicit"))
             deadline = time.monotonic() + _SEND_READBACK_SECONDS
             for _ in range(int(_SEND_READBACK_SECONDS / _SEND_READBACK_INTERVAL)):
                 left = deadline - time.monotonic()
@@ -7091,13 +7182,28 @@ def _dispatch(
                     break
                 time.sleep(min(_SEND_READBACK_INTERVAL, left))
                 try:
-                    info, rows = _inspect(place, attempt, labels, title, owner)
+                    info, rows = (
+                        _poll_inspect(place, attempt, labels, title, owner)
+                        if explicit
+                        else _inspect(place, attempt, labels, title, owner)
+                    )
                     seen = _observe(
                         deepcopy(state), info, rows, check, place, title, lambda: None
                     )
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     continue
                 if seen.get("status") != "uncertain":
+                    if explicit and info.get("Status") == "running":
+                        # A targeted running read never clears the final gate.
+                        try:
+                            info, rows = _inspect(place, attempt, labels, title, owner)
+                            seen = _observe(
+                                deepcopy(state), info, rows, check, place, title, lambda: None
+                            )
+                        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                            continue
+                    if seen.get("status") == "uncertain":
+                        continue
                     receipt = _supervise(
                         project,
                         fields,
