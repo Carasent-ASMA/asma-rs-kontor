@@ -212,7 +212,7 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes. |
 | `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
-| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. Without `--check` it asks the operator to confirm. |
+| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. Without `--check` the operator can close the goal manually. That stops outstanding orders without proving any check or satisfying a release gate. |
 
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.
@@ -269,8 +269,28 @@ dispatch. Provider limits, independent checks, release gates and runtime
 permissions stay as they are. No limit applies unless the operator sets
 one. At a limit, a pause or a stop nothing new starts, also outside the
 plan. After a stop only a tap on Start lifts this. Running work keeps
-its order. Kontor reminds a quiet lead and asks the operator after
-three reminders without progress.
+its order. Only Fleet attempts attributed to this goal count toward its
+run limit. A later verified Fleet result under the same goal restarts
+reminders even without another run. After three quiet reminders the card
+shows Waiting. The lead can still work and progress restarts reminders.
+
+Before requesting more scope, check the existing task owner with
+`kontor-fleet goal status --epic KEY-100 --task KEY-101` and check the
+project plan. Coordinate through the confirmed handoff route. A release
+target applies only to the approved result. It grants no permission to
+change a shared tool. If more authority is essential, the owning lead
+proposes the smallest change on its card with `--why` and the target.
+A question in chat cannot change permissions.
+
+For a pending check of a planned task, use
+`kontor-fleet goal say --waiting "Review the new build" --epic KEY-100 --task KEY-101 --role QA`
+(or `AUD`). Kontor checks the owning goal and delivery, task and role.
+A verified reply wakes only the waiting lead. It may be a rejection.
+Check the verdict, revision and remaining gates. An existing answer is
+reported immediately. To wait for a newer reply, repeat with the returned
+`--after SEQUENCE`. An owner change requires a fresh ownership check.
+A pause defers notification and Stop ends the wait. Reporting a new
+status replaces the wait. A chat message never proves installation.
 
 Every refusal gives `reason`, `owner`, `action` and `human_decision`.
 Follow `action`. Ask the operator only when `human_decision` is true.

@@ -42,6 +42,9 @@ describe("goal chip", () => {
     expect(goalChip(null).label).toBe("Goal");
     expect(goalChip(GOAL).label).toBe("Working · Dashboard");
     const { name, result, merge, release, limit } = GOAL;
+    expect(goalChip({ ...GOAL, status: "done", proven: false }).label).toBe("Closed by you · Dashboard");
+    expect(goalChip({ ...GOAL, status: "done", proven: true }).label).toBe("Done · Dashboard");
+    expect(goalChip({ ...GOAL, status: "checking", button: "resume" }).label).toBe("Waiting · Dashboard");
     expect(goalChip({ ...GOAL, suggested: { why: "", draft: { name, result, merge, release, limit } } }).label).toBe("Needs you · Dashboard");
     expect(goalChip(GOAL).icon).toBe(goalChip({ ...GOAL, name: "Other" }).icon);
   });
@@ -60,7 +63,7 @@ describe("goal chip", () => {
     expect(f.chips.get("lead")!.button).toMatchObject({ label: "Working · Dashboard", title: "Goal: Working · Dashboard" });
     expect(f.chips.get("other")!.button.label).toBe("Goal");
     f.feed([{ ...GOAL, status: "done" }]);
-    expect(f.chips.get("lead")!.button.label).toBe("Done · Dashboard");
+    expect(f.chips.get("lead")!.button.label).toBe("Closed · Dashboard");
     expect(f.client.addComposerPill).toHaveBeenCalledTimes(2);
     // A partial list never takes a chip away. A complete list and an archived chat do.
     f.list([entry("lead")], false);
@@ -91,7 +94,7 @@ describe("goal chip", () => {
     for (const until of ["2028-01-31T17:00:00Z", "2027-01-31T17:00:30Z"])
       expect(changes(from, { ...from, limit: { until } }).map((row) => row.label)).toEqual(["Limit"]);
     expect(changes(from, { ...from, release: "dev, stage", limit: { runs: 1 } })).toMatchObject([
-      { label: "Team may", before: "Build, test and fix", after: "Build, test and fix, release to dev, stage" }, { label: "Limit", after: "At most 1 agent run" }]);
+      { label: "Team may", before: "Build, test and fix", after: "Build, test and fix, release to dev, stage" }, { label: "Limit", after: "At most 1 Fleet run" }]);
   });
 
   it("keeps the place of a release, and an older goal means this Mac", () => {

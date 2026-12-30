@@ -103,6 +103,11 @@ def _commands() -> argparse.ArgumentParser:
     kinds = say.add_mutually_exclusive_group(required=True)
     kinds.add_argument("--now", help="What the team does now.")
     kinds.add_argument("--checking", help="What the independent tester checks now.")
+    kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --epic, --task and --role.")
+    say.add_argument("--epic", action=_Once)
+    say.add_argument("--task", action=_Once)
+    say.add_argument("--after", type=int, help="Wait past the existing verified sequence returned by this command.")
+    say.add_argument("--role", choices=("QA", "AUD"), action=_Once)
     kinds.add_argument("--needs", help="The question only the operator can answer.")
     steps.add_parser(
         "plan", help="Lead: name the work of the team inside the started goal.",
@@ -514,6 +519,10 @@ def run(args: argparse.Namespace):
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
             return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
         if args.step == "say":
+            if args.waiting is not None:
+                return lead_goal.submit("say", dict(kind="waiting", text=args.waiting, epic=args.epic, task=args.task, role=args.role, after=args.after))
+            if any((args.epic, args.task, args.role)) or args.after is not None:
+                raise ValueError("Use --epic, --task and --role only with --waiting.")
             kind = "working" if args.now else "checking" if args.checking else "needs"
             return lead_goal.submit("say", dict(kind=kind, text=args.now or args.checking or args.needs))
         if args.step == "finish":
