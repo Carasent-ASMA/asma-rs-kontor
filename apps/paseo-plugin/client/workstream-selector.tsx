@@ -4,7 +4,7 @@ import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { CONTROL_HEIGHT, Disclosure, type Colors } from "./page-controls";
 import { focusControl } from "./mobile-filters";
 import { OTHER_WORKSTREAM } from "./session-organization";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, textPrimary } from "./session-status-ink";
 import { workstreamOptionLabel, type WorkstreamOption } from "./plan-workstreams";
 
 /** Case, punctuation, spacing and "&"/"and" do not matter when finding an association. */
@@ -113,7 +113,7 @@ export function WorkstreamSelector({ options, hidden = [], selected, open, regis
         </Pressable>
         <Pressable testID={`workstream-details-${key}`} accessibilityRole="button" accessibilityLabel={`Details for ${label}`} accessibilityState={{ expanded: details === key }} aria-expanded={details === key}
           onPress={() => setDetails(details === key ? null : key)} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center", paddingHorizontal: 6 }}>
-          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16 }}>Details</Text>
+          <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16 }}>Details</Text>
         </Pressable>
       </View>
       {details === key ? <Text testID={`workstream-facts-${key}`} selectable style={{ marginLeft: 32, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{facts}</Text> : null}
@@ -122,7 +122,7 @@ export function WorkstreamSelector({ options, hidden = [], selected, open, regis
   const action = (testID: string, label: string, onPress: () => void, active: boolean) => <Pressable testID={testID} disabled={disabled} accessibilityRole="button"
     accessibilityState={{ selected: active, disabled }} aria-pressed={active} accessibilityLabel={label} onPress={onPress}
     style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, justifyContent: "center", borderRadius: 6, ...outlineFrame(colors, active, 10), backgroundColor: active ? colors.surface2 : colors.surface1 }}>
-    <Text style={{ color: active ? primaryInk(colors) : colors.foreground, ...textSize, fontWeight: active ? "600" : "400" }}>{label}</Text>
+    <Text style={{ color: active ? textPrimary(colors) : colors.foreground, ...textSize, fontWeight: active ? "600" : "400" }}>{label}</Text>
   </Pressable>;
   return <View testID="sessions-associations" style={{ gap: 6 }}>
     <Pressable ref={triggerRef} testID="sessions-associations-toggle" accessibilityRole="button" accessibilityState={{ expanded: open }} aria-expanded={open}

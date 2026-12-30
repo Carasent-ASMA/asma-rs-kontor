@@ -8,7 +8,7 @@ import type { Colors } from "../client/page-controls";
 import { buildTokenomics, paginateTokenomics, tokenomicsSummary, usageModel } from "../shared/tokenomics-model";
 import { tokenomicsQuerySchema } from "../shared/tokenomics";
 import { tokenomicsFixture, tokenomicsLiveFixture } from "./fixtures/tokenomics";
-const colors = { surface0: "#f4f3f0", surface1: "#fcfcfb", surface2: "#f0efec", border: "#e2e1dc", foreground: "#0b0b0b", foregroundMuted: "#52514e", accent: "#2a78d6" } as Colors;
+const colors = { surface0: "#f4f3f0", surface1: "#fcfcfb", surface2: "#f3f2ef", border: "#e2e1dc", foreground: "#0b0b0b", foregroundMuted: "#52514e", accent: "#20744A" } as Colors;
 const query = (input: object = {}) => tokenomicsQuerySchema.parse(input);
 describe("native Tokenomics visual contracts", () => {
   it("keeps native table values whole instead of shrinking below readable widths", () => {

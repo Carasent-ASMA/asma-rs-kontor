@@ -7,7 +7,7 @@ import type { DirectoryEntry } from "./session-directory";
 import { sessionState, STATE_LABELS } from "./session-organization";
 import { compactAge, lastActivity, rowOrigin, recordedChildUsageCompact, tokenTotals, type OriginTime, type SessionTotals } from "./session-row-format";
 import { SessionStateMarker } from "./session-state-marker";
-import { nativeFocus, primaryInk, readableInk } from "./session-status-ink";
+import { nativeFocus, textPrimary } from "./session-status-ink";
 import { exactTime, parseTime, type Clock } from "./session-time";
 import { rowModel } from "./session-usage";
 import { backgroundWorkLabel } from "./session-view";
@@ -161,11 +161,11 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
       </View>
       {/* Inside the body, so tapping the visible box or radio is the same single toggle or choice as the row. */}
       {mode.kind === "open" ? null : <View testID="session-row-choice" importantForAccessibility="no" accessibilityElementsHidden style={{ width: 36, marginLeft: 8, alignSelf: "stretch", alignItems: "center", justifyContent: "center", opacity: unavailable ? 0.4 : 1 }}>
-        <Icon name={mode.pending ? "Loader" : mode.kind === "select" ? mode.selected ? "CircleCheck" : "Circle" : mode.selected ? "CircleDot" : "Circle"} size={18} color={mode.selected ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
+        <Icon name={mode.pending ? "Loader" : mode.kind === "select" ? mode.selected ? "CircleCheck" : "Circle" : mode.selected ? "CircleDot" : "Circle"} size={18} color={mode.selected ? textPrimary(colors) : colors.foregroundMuted} />
       </View>}
     </Pressable>
     {mode.kind === "open" ? mode.actions : null}
     {/* Drawn over the row's edge, not as a border, so marking a row never moves its content. */}
-    {marked ? <View testID="session-row-marker" pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 2, backgroundColor: primaryInk(colors) }} /> : null}
+    {marked ? <View testID="session-row-marker" pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 2, backgroundColor: textPrimary(colors) }} /> : null}
   </View>;
 }

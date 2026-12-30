@@ -4,7 +4,7 @@ import { copyText, Icon, Modal } from "@getpaseo/plugin/client/react-native";
 import { useActionHelp } from "./control-help";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
-import { readableInk } from "./session-status-ink";
+import { textPrimary } from "./session-status-ink";
 
 /**
  * One action: shown with the reason it cannot run instead of hiding it, so the menu teaches what exists.
@@ -29,15 +29,15 @@ function ActionRow({ action, colors, onDone }: { action: SessionAction; colors: 
     style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 10,
       borderRadius: 6, borderWidth: 1, borderColor: focused ? colors.foreground : "transparent", backgroundColor: pressed || hovered ? colors.surface2 : undefined, ...focusRing(colors, focused) })}>
     {/* The grouped primary action carries the accent, as board C1 draws it. */}
-    <Icon name={action.icon} size={18} color={blocked ? colors.foregroundMuted : option ? readableInk(colors.accent, colors) : colors.foreground} />
+    <Icon name={action.icon} size={18} color={blocked ? colors.foregroundMuted : option ? textPrimary(colors) : colors.foreground} />
     <View style={{ flex: 1, minWidth: 0 }}>
-      <Text style={{ color: blocked ? colors.foregroundMuted : option ? readableInk(colors.accent, colors, 4.5) : colors.foreground, fontSize: 14, fontWeight: option ? "600" : "400" }}>{action.label}</Text>
+      <Text style={{ color: blocked ? colors.foregroundMuted : option ? textPrimary(colors) : colors.foreground, fontSize: 14, fontWeight: option ? "600" : "400" }}>{action.label}</Text>
       {blocked || action.detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{blocked ? action.unavailable : action.detail}</Text> : null}
     </View>
     {action.opens ? <Icon name="ChevronRight" size={16} color={colors.foregroundMuted} /> : null}
   </Pressable>;
   if (!option && !action.caption && !action.footer) return row;
-  return <View style={{ gap: 2, paddingBottom: 4, borderRadius: 8, borderWidth: option ? 1 : 0, borderColor: blocked ? colors.border : colors.accent }}>
+  return <View style={{ gap: 2, paddingBottom: 4, borderRadius: 8, borderWidth: option ? 1 : 0, borderColor: blocked ? colors.border : textPrimary(colors) }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingRight: 6 }}>
       {row}
       {option ? <Pressable testID={`session-action-${action.key}-option`} role="menuitem" accessibilityLabel={optionBlocked ? `${option.accessibilityLabel}. ${action.unavailable ?? option.unavailable}` : option.accessibilityLabel}

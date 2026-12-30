@@ -13,7 +13,7 @@ vi.mock("react", async (importOriginal) => {
 import { SessionStateMarker, SessionStatusIcon, runningMarkNode } from "../client/session-state-marker";
 import { ComposerPulse } from "../client/composer-pulse";
 import { RunningRainbowMark } from "../client/running-mark";
-import { sessionStatusInk } from "../client/session-status-ink";
+import { sessionStatusInk, TEXT_PRIMARY } from "../client/session-status-ink";
 import { QUICK_FILTER_ICONS } from "../client/mobile-quick-filter-options";
 import type { StatusFilter } from "../client/session-view";
 import { STATE_LABELS, type OrganizationState } from "../client/session-organization";
@@ -191,8 +191,8 @@ describe("compact session status markers", () => {
 
   it("keeps a readable ink helper for any future accent consumer despite the rainbow paint", () => {
     expect(contrast(dark.accent, dark.surface2)).toBeLessThan(3);
-    expect(sessionStatusInk("running", dark)).toBe(dark.foreground);
-    expect(sessionStatusInk("running", light)).toBe(light.accent);
+    expect(sessionStatusInk("running", dark)).toBe(TEXT_PRIMARY.dark);
+    expect(sessionStatusInk("running", light)).toBe(TEXT_PRIMARY.light);
     expect(drawing("failed", dark).color).toBe(dark.statusDanger);
   });
 });

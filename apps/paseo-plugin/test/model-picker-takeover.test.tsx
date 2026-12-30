@@ -11,6 +11,7 @@ vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string })
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
 
 import { Disclosure, ModelPicker } from "../client/model-picker";
+import { TEXT_PRIMARY } from "../client/session-status-ink";
 
 type Element = { type: unknown; props: Record<string, unknown> };
 /** The shared footer is hook-free and drawn in place, so its buttons and their order are visible. */
@@ -75,10 +76,10 @@ describe("ModelPicker in takeover mode", () => {
     expect(auto(p.tree)!.props.accessibilityState).toEqual({ checked: true });
   });
 
-  it("draws the checked mark in the green on light surfaces and in the foreground on the dark ones, where the green is under 3:1", () => {
+  it("draws the checked mark in the green of primary text, light and dark", () => {
     const check = (colors: object) => walk(auto(picker({ colors: colors as never }).tree)).find((node) => node.props.name === "CircleCheck")!.props.color;
-    expect(check({ ...(COLORS as object), surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", accent: "#20744A" })).toBe("#20744A");
-    expect(check({ ...(COLORS as object), surface0: "#181B1A", surface1: "#1E2120", surface2: "#272A29", foreground: "#fafafa", accent: "#20744A" })).toBe("#fafafa");
+    expect(check({ ...(COLORS as object), surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", accent: "#20744A" })).toBe(TEXT_PRIMARY.light);
+    expect(check({ ...(COLORS as object), surface0: "#181B1A", surface1: "#1E2120", surface2: "#272A29", foreground: "#fafafa", accent: "#20744A" })).toBe(TEXT_PRIMARY.dark);
   });
 
   it("returns to Auto when its row is pressed after a model was picked", () => {

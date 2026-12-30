@@ -1934,9 +1934,11 @@ it on compact screens). The same row includes the separate Select action and
 notice icon/count. All are 40 px high. While on, the toggle has a
 primary border (2px in the light theme, 1px in the dark one), primary icon and fill. Active filters look this way too, with
 a primary label and no check mark. Buttons that open something keep their normal
-look while open, and a click leaves no focus ring. The dark green theme uses a
-brighter green for all three; any other primary that is too dark or light to read
-takes its nearest readable shade. A deliberate long press opens the action title
+look while open, and a click leaves no focus ring. All green text, and any icon,
+check mark or border that belongs to it, takes its color from `textPrimary`:
+`#37C87F` in the dark green theme and `#00803F` in the light one. Any other primary
+that is too dark or light to read takes its nearest readable shade; fills keep the
+theme's own primary. A deliberate long press opens the action title
 and explanation without activating it; hover and keyboard focus show the same
 help. All Kontor hover help opens after the pointer rests for 1000 ms; keyboard
 focus opens it at once. Escape, outside touch, scroll or cancellation dismisses it. Pressable owns

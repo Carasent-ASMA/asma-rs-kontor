@@ -35,7 +35,7 @@ import { backgroundUnavailable, type SessionStateCount } from "./session-state-c
 import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
 import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
 import { SessionLayoutControl } from "./session-layout-control";
-import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./session-status-ink";
 import { ageInWords, useClock, type Clock } from "./session-time";
 import { matchesMembership, matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 import { useOrganizationSettings } from "./use-organization-settings";
@@ -244,7 +244,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
 }
 
 function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref }: { label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View> }) {
-  const hint = useActionHelp(help, ref), ink = selected ? primaryInk(colors) : undefined;
+  const hint = useActionHelp(help, ref), ink = selected ? textPrimary(colors) : undefined;
   return <Pressable {...hint.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={count ? `${label}, ${count}` : label} aria-pressed={selected} accessibilityState={{ selected }}
     onPress={() => { hint.dismiss(); onPress(); }}
     style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexBasis: "48%", flexGrow: 1, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,

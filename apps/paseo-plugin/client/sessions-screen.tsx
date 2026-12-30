@@ -145,7 +145,7 @@ import { archiveAckKey, archiveNoticeKey, configureArchiveNoticeStorage, notifyA
 import { ArchiveRecoverySheet } from "./archive-recovery";
 import { hideNotices, NoticeAction, NoticesButton, noticesHidden, NoticeTray, presentHidden, showNotices, type Notice } from "./notice-tray";
 import { useSessionAvailability } from "./use-session-availability";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, textPrimary } from "./session-status-ink";
 import { PendingQuestionsButton, SessionQuestionsSheet, pendingPermissionTotal, useSessionQuestions } from "./session-questions";
 
 type ThemeColors = PluginTheme["colors"];
@@ -953,7 +953,7 @@ export function ClearFiltersButton({
     >
       <Text
         style={{
-          color: readableInk(colors.accent, colors, 4.5),
+          color: textPrimary(colors),
           fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16,
           fontWeight: "600",
         }}
@@ -1250,7 +1250,7 @@ export function FilterChip({
   onPress: () => void;
   testID?: string;
 }) {
-  const ink = active ? primaryInk(colors) : undefined;
+  const ink = active ? textPrimary(colors) : undefined;
   return (
     <Pressable
       testID={testID}
@@ -1433,7 +1433,7 @@ function TextAction({ testID, label, accessibilityLabel, colors, compact, onPres
 }) {
   return <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} onPress={onPress}
     style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, maxWidth: "100%", flexShrink: 1, justifyContent: "center", paddingHorizontal: 6 }}>
-    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16, fontWeight: "600" }}>{label}</Text>
+    <Text style={{ color: textPrimary(colors), fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
 }
 
@@ -1482,7 +1482,7 @@ function Banner({
           onPress={onAction}
           style={{ alignSelf: "flex-start", minHeight: CONTROL_HEIGHT, justifyContent: "center" }}
         >
-          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+          <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
             {actionLabel}
           </Text>
         </Pressable>
@@ -2898,7 +2898,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             onPress={() => updateFilter({ query: "" })}
             style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 6 }}
           >
-            <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+            <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
               Clear
             </Text>
           </Pressable>
@@ -3420,7 +3420,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         accessibilityState={{ disabled: activeCount === 0 }} aria-disabled={activeCount === 0} disabled={activeCount === 0}
         accessibilityHint="Clears all search and filter choices; keeps this context and view preferences" onPress={handleClearFilters}
         style={{ minHeight: CONTROL_HEIGHT, paddingHorizontal: 6, justifyContent: "center", opacity: activeCount === 0 ? 0.45 : 1 }}>
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>Clear filters</Text>
+        <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>Clear filters</Text>
       </Pressable> : null}
     </View>
   );
@@ -3621,7 +3621,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
                 onPress={handleClearFilters}
                 style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 8 }}
               >
-                <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>
                   Clear filters
                 </Text>
               </Pressable>
@@ -3632,7 +3632,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
                 onPress={refresh}
                 style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}
               >
-                <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>
                   Retry
                 </Text>
               </Pressable>

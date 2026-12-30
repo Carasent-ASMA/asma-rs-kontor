@@ -7,6 +7,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- All green text in Kontor, with the icons and check marks that belong to it, has one readable color per theme: `#37C87F` in dark and `#00803F` in light. Before, some of it was too dark to read in the dark theme and some had no color there.
+- Tokenomics takes the primary color of the rest of Kontor in place of its own blue. In its charts, QA is now cyan, so it no longer looks like a second green.
+
 ### Fixed
 
 - Fleet can independently confirm an owner-recorded writer failure using its original findings and a fresh supervised review. Contradictory reviews and older orders without enough proof remain held. Confirmation preserves the original rejection and limits.

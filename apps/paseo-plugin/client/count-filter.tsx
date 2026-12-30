@@ -1,7 +1,7 @@
 import { Pressable, Text, View } from "react-native";
 import { compactCount } from "./capacity-view";
 import { CONTROL_HEIGHT, NO_PRESS_DELAY, type Colors } from "./page-controls";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, readableInk, textPrimary } from "./session-status-ink";
 
 export const filterRow = { flexDirection: "row", flexWrap: "wrap", gap: 6 } as const;
 
@@ -10,7 +10,7 @@ export function CountFilter({ label, value, total, colors, tone, selected, onPre
   label: string; value: number | null; total: number; colors: Colors; tone: string;
   selected: boolean; onPress: () => void;
 }) {
-  const ink = selected ? primaryInk(colors) : readableInk(tone, colors, 4.5);
+  const ink = selected ? textPrimary(colors) : readableInk(tone, colors, 4.5);
   return <Pressable accessibilityRole="button" accessibilityLabel={label + " " + (value ?? "unknown")}
     accessibilityState={{ selected, disabled: value === null }} aria-pressed={selected} disabled={value === null}
     {...NO_PRESS_DELAY} onPress={onPress} style={({ pressed }) => ({

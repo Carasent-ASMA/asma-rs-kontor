@@ -3,7 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useControlHelp } from "./control-help";
 import { deskIcon } from "./desk-icon";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
-import { nativeFocus, outlineFrame, primaryInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, textPrimary } from "./session-status-ink";
 
 /** IDs remain the saved scope values; short captions supplement the icons on every input type.
  * Outside desks keeps "Other work" as its saved ID, distinct from the Other work association group.
@@ -21,7 +21,7 @@ export function SessionScopeChip({ choice, count, active, colors, disabled = fal
   choice: Shortcut; count: number | null; active: boolean; colors: Colors; disabled?: boolean;
   onFocus?: () => void; onBlur?: () => void; onPress(): void; testID?: string;
 }) {
-  const ink = active ? primaryInk(colors) : colors.foreground;
+  const ink = active ? textPrimary(colors) : colors.foreground;
   const countLabel = count === null ? "desk count unavailable" : `${count} session${count === 1 ? "" : "s"}`;
   const explanation = count === null
     ? `${choice.help} The shared catalog does not carry session labels, so this desk count is unavailable. Search and other filters still apply.`

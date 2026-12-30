@@ -34,7 +34,9 @@ vi.mock("@tanstack/react-query", () => ({ useQuery: runtime.useQuery, useInfinit
 vi.mock("../client/tokenomics-choice", async (original) => ({ ...await original<object>(), TokenomicsChoice: ({ label, options, value, onChange }: { label: string; options: { value: string; label: string }[]; value: string[]; onChange(value: string[]): void }) =>
   runtime.React.createElement(runtime.View, null, runtime.React.createElement(runtime.Pressable, { accessibilityLabel: `${label}: ${options.find((o) => value.includes(o.value))?.label ?? "None"}` }), options.map((o) => runtime.React.createElement(runtime.Pressable, { key: o.value, accessibilityLabel: `Choose ${label} ${o.label}`, onPress: () => onChange([o.value]) }))) }));
 
-import { TokenomicsPage } from "../client/tokenomics-page";
+import { palette, TokenomicsPage } from "../client/tokenomics-page";
+import { chartColors } from "../client/tokenomics-charts";
+import { readableInk, textPrimary, TEXT_PRIMARY } from "../client/session-status-ink";
 import { roleTimeColor } from "../client/tokenomics-stages";
 import { emptyUsage, usageView } from "../shared/usage-ledger";
 import { tokenomicsQuerySchema } from "../shared/tokenomics";
@@ -78,6 +80,17 @@ const liveDelivery = () => {
 afterEach(async () => { roots.splice(0).forEach((root) => root.unmount()); await new Promise((resolve) => setTimeout(resolve, 0)); document.body.replaceChildren(); runtime.settled.clear(); runtime.held.on = runtime.held.fail = false; });
 
 describe("Tokenomics Overview page", () => {
+  it("keeps the theme's own primary, readable as text on every surface, and gives QA a cyan apart from Done", () => {
+    const base = colors as unknown as Parameters<typeof palette>[0], green = { ...base, accent: "#20744A" };
+    for (const [dark, ink, qa] of [[true, TEXT_PRIMARY.dark, "#4FD0E0"], [false, TEXT_PRIMARY.light, "#22B8CF"]] as const) {
+      const own = palette(green, dark);
+      expect(own.accent).toBe("#20744A");
+      expect(textPrimary(own)).toBe(ink);
+      expect(readableInk(ink, own, 4.5)).toBe(ink);
+      expect(chartColors(own).series[2]).toBe(qa);
+    }
+    expect(palette({ ...base, accent: "#9cbfff" }, true).accent).toBe("#9cbfff");
+  });
   it("offers agent hours beside tokens and cost, unless the host has not recorded them", async () => {
     open(); await until(() => text().includes("Review desk"));
     expect(text()).toContain("Agent hours3 h 40 m"); expect(text()).toContain("Role time"); expect(text()).toContain("Implementation2 hQA1 hPR review30 mDirect chat10 m");

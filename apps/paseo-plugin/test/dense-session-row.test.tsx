@@ -14,6 +14,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", copyText:
 
 import { DenseSessionRow, type DenseRowMode } from "../client/dense-session-row";
 import type { SessionTotals } from "../client/session-row-format";
+import { TEXT_PRIMARY } from "../client/session-status-ink";
 import { sessionEntry } from "./session-fixtures";
 
 type Element = ReactElement<Record<string, unknown>>;
@@ -130,18 +131,18 @@ describe("DenseSessionRow", () => {
     expect(onPress).not.toHaveBeenCalled();
   });
 
-  it("draws a checked mark in the green where it keeps 3:1, and in the foreground on the dark surfaces where it does not", () => {
+  it("draws a checked mark in the green of primary text, light and dark", () => {
     const mark = (colors: object) => {
       harness.fresh();
       const tree = elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a", { title: "Route review" }), colors: colors as never, clock: { now: NOW, zone: "UTC" },
         opened: null, mode: { kind: "select", selected: true }, onPress: vi.fn() })));
       return elements(byTestId(tree, "session-row-choice")!).find((node) => node.props.name === "CircleCheck")!.props.color;
     };
-    // The prototype host's two palettes; the forest green is 2.5:1 on the dark row surface.
+    // The prototype host's two palettes; the forest green itself is 2.5:1 on the dark row surface.
     const light = { surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", foreground: "#1a1a1e", foregroundMuted: "#71717a", accent: "#20744A" };
     const dark = { surface0: "#181B1A", surface1: "#1E2120", surface2: "#272A29", foreground: "#fafafa", foregroundMuted: "#A1A5A4", accent: "#20744A" };
-    expect(mark(light)).toBe("#20744A");
-    expect(mark(dark)).toBe("#fafafa");
+    expect(mark(light)).toBe(TEXT_PRIMARY.light);
+    expect(mark(dark)).toBe(TEXT_PRIMARY.dark);
   });
 
   it("keeps an unavailable choice listed but not pressable, and says why", () => {

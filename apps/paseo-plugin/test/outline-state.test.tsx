@@ -11,7 +11,7 @@ import { CountFilter } from "../client/count-filter";
 import { QuickToolbarButton } from "../client/mobile-quick-toolbar";
 import { NoticeAction } from "../client/notice-tray";
 import { Action, IconButton, type Colors } from "../client/page-controls";
-import { outlineFrame, primaryInk, readableInk } from "../client/session-status-ink";
+import { outlineFrame, readableInk, TEXT_PRIMARY, textPrimary } from "../client/session-status-ink";
 
 type Element = { type?: unknown; props: Record<string, unknown> };
 const walk = (node: unknown): Element[] => !node || typeof node !== "object" ? [] : Array.isArray(node) ? node.flatMap(walk) : [node as Element, ...walk((node as Element).props.children)];
@@ -21,16 +21,19 @@ const DARK = { foreground: "#fafafa", foregroundMuted: "#A1A5A4", surface0: "#18
 beforeEach(() => harness.fresh());
 
 describe("secondary outline buttons", () => {
-  it("take the chosen bright green in the dark green theme, and a readable primary as it is", () => {
-    expect(primaryInk(DARK)).toBe("#37C87F");
-    expect(readableInk("#37C87F", DARK, 4.5)).toBe("#37C87F");
-    expect(primaryInk(LIGHT)).toBe(LIGHT.accent);
-    expect(primaryInk({ ...DARK, accent: "#9cbfff" })).toBe("#9cbfff");
-    expect(primaryInk({ ...LIGHT, accent: "" })).toBe(LIGHT.foreground);
+  it("take the chosen green of each green theme, and a readable primary as it is", () => {
+    // The one place that repeats the two values.
+    expect(TEXT_PRIMARY).toEqual({ dark: "#37C87F", light: "#00803F" });
+    for (const [colors, ink] of [[DARK, TEXT_PRIMARY.dark], [LIGHT, TEXT_PRIMARY.light]] as const) {
+      expect(textPrimary(colors)).toBe(ink);
+      expect(readableInk(ink, colors, 4.5)).toBe(ink);
+    }
+    expect(textPrimary({ ...DARK, accent: "#9cbfff" })).toBe("#9cbfff");
+    expect(textPrimary({ ...LIGHT, accent: "" })).toBe(LIGHT.foreground);
   });
 
   it("lighten any other too-dark primary only until it reads as text", () => {
-    const dark = { ...DARK, accent: "#24478f" }, ink = primaryInk(dark);
+    const dark = { ...DARK, accent: "#24478f" }, ink = textPrimary(dark);
     expect([dark.accent, dark.foreground]).not.toContain(ink);
     expect(readableInk(ink, dark, 4.5)).toBe(ink);
   });
@@ -54,11 +57,11 @@ describe("secondary outline buttons", () => {
       const tree = harness.current.render(() => { let node = draw(on) as unknown as Element; while (typeof node.type === "function") node = (node.type as (props: unknown) => Element)(node.props); return node; });
       const nodes = walk(tree), button = nodes.find((node) => node.type === "Pressable")!;
       const style = (button.props.style as (state: object) => Record<string, unknown>)({ pressed: false });
-      expect(style).toMatchObject(on ? { borderWidth: 1, borderColor: primaryInk(DARK) } : { borderWidth: 1, borderColor: DARK.border });
+      expect(style).toMatchObject(on ? { borderWidth: 1, borderColor: textPrimary(DARK) } : { borderWidth: 1, borderColor: DARK.border });
       expect(nodes.some((node) => node.props.name === "Check")).toBe(false);
       const inks = nodes.filter((node) => node.type === "Icon" || node.type === "Text").map((node) => node.type === "Icon" ? node.props.color : (node.props.style as { color: string }).color);
       expect(inks.length).toBeGreaterThan(0);
-      if (on) expect(new Set(inks)).toEqual(new Set([primaryInk(DARK)])); else expect(inks).not.toContain(primaryInk(DARK));
+      if (on) expect(new Set(inks)).toEqual(new Set([textPrimary(DARK)])); else expect(inks).not.toContain(textPrimary(DARK));
     }
   });
 

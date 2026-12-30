@@ -4,7 +4,7 @@ import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { createChoiceProblem, featureDefault, inheritedModeProblem, keptFeatureValues, readCreateFeatures, takeoverModeChoice, type CreateFeature, type CreateProvider, type FeatureValues } from "../shared/session-create";
 import { Action, COARSE_POINTER, CONTROL_HEIGHT, NO_PRESS_DELAY, pressFeedback, spaceActivates, type Colors } from "./page-controls";
-import { nativeFocus, outlineFrame, primaryInk, readableInk, selectedBorder } from "./session-status-ink";
+import { nativeFocus, outlineFrame, selectedBorder, textPrimary } from "./session-status-ink";
 import { modelAlias, modelVendor, routeLabel, type Vendor } from "./session-usage";
 import { VendorMark, vendorName, vendorShortName } from "./vendor-mark";
 import { SheetFooter } from "./operation-sheet";
@@ -262,7 +262,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
         <Text numberOfLines={1} style={muted}>{group.route}{row.isCodex ? " · Codex default" : ""}</Text>
       </View>
       <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, paddingHorizontal: 6, paddingVertical: 2, borderWidth: 1, borderColor: colors.border, borderRadius: 4 }}>{row.alias}</Text>
-      <Icon name={checked ? "CircleCheck" : "Circle"} size={18} color={checked ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
+      <Icon name={checked ? "CircleCheck" : "Circle"} size={18} color={checked ? textPrimary(colors) : colors.foregroundMuted} />
     </Pressable>;
   };
   const body = <>
@@ -302,7 +302,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
             <VendorMark vendor={vendor} colors={colors} size={18} />
             <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{vendorShortName(vendor)}</Text>
             {holds ? <View testID="kontor-model-holds" importantForAccessibility="no" accessibilityElementsHidden style={{ position: "absolute", top: 2, right: 2 }}>
-              <Icon name="CircleCheck" size={12} color={readableInk(colors.accent, colors)} /></View> : null}
+              <Icon name="CircleCheck" size={12} color={textPrimary(colors)} /></View> : null}
           </Pressable>;
         })}
       </View>
@@ -319,12 +319,12 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
           accessibilityLabel={autoBlocked ? `Auto, unavailable. ${autoReason}` : "Auto, use each seat's chain"} disabled={autoBlocked}
           {...NO_PRESS_DELAY} {...(Platform.OS === "web" ? spaceActivates(() => { if (!autoBlocked) setPick(null); }) : {})} onPress={() => { if (!autoBlocked) setPick(null); }}
           style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, autoChecked), opacity: autoBlocked ? 0.5 : 1 })}>
-          <Icon name="RefreshCw" size={18} color={readableInk(colors.accent, colors)} />
+          <Icon name="RefreshCw" size={18} color={textPrimary(colors)} />
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>Auto</Text>
             <Text numberOfLines={2} style={muted}>{autoBlocked ? autoReason : "Use each seat's chain"}</Text>
           </View>
-          <Icon name={autoChecked ? "CircleCheck" : "Circle"} size={18} color={autoChecked ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
+          <Icon name={autoChecked ? "CircleCheck" : "Circle"} size={18} color={autoChecked ? textPrimary(colors) : colors.foregroundMuted} />
         </Pressable> : null}
         {shown.length ? shown.map((group) => <View key={group.provider.id} style={{ gap: ROW_GAP }}>
           <Text style={{ ...muted, fontWeight: "600" }}>{group.provider.label}</Text>
@@ -388,7 +388,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
         <Pressable testID="kontor-model-reset" accessibilityRole="button" accessibilityLabel={resetUnavailable ? `Reset to Codex default. ${resetUnavailable}` : "Reset to Codex default"} onPress={reset}
           disabled={!!resetUnavailable} aria-disabled={!!resetUnavailable || undefined} accessibilityState={{ disabled: !!resetUnavailable }}
           style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignSelf: "flex-start", opacity: resetUnavailable ? 0.5 : 1 }}>
-          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16 }}>Reset to Codex default</Text>
+          <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16 }}>Reset to Codex default</Text>
         </Pressable>
         {resetUnavailable ? <Text testID="kontor-model-reset-reason" style={muted}>{resetUnavailable}</Text> : null}
       </View> : null}
@@ -474,11 +474,11 @@ export function Choices({ label, options, selected, onSelect, colors, tall, empt
             ...(parts ? { flexGrow: 1, flexShrink: 1, flexBasis: "auto", alignItems: "center" } : {}),
             backgroundColor: checked ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1 })}>
           {list ? <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
-            {option.icon ? <Icon name={option.icon} size={16} color={checked ? primaryInk(colors) : colors.foreground} /> : null}
-            <View style={{ flex: 1, gap: 2 }}><Text style={{ color: checked ? primaryInk(colors) : colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>
+            {option.icon ? <Icon name={option.icon} size={16} color={checked ? textPrimary(colors) : colors.foreground} /> : null}
+            <View style={{ flex: 1, gap: 2 }}><Text style={{ color: checked ? textPrimary(colors) : colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>
               {option.note ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{option.note}</Text> : null}
             </View>
-          </View> : <Text style={{ color: checked ? primaryInk(colors) : colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>}
+          </View> : <Text style={{ color: checked ? textPrimary(colors) : colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>}
         </Pressable>;
       })}
     </View> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{empty}</Text>}

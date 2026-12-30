@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useActionHelp, useControlHelp } from "./control-help";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, readableInk, textPrimary } from "./session-status-ink";
 export type Colors = PluginTheme["colors"];
 /**
  * The one height of every button, select and single-line field, for a mouse and a finger. Used as a minimum, so larger text
@@ -50,7 +50,7 @@ export function Action({ label, accessibilityLabel, onPress, colors, icon, stack
   const strip = !stacked && (tab || trailing !== undefined);
   const compactButton = small && !stacked && !strip;
   // The outlined styles say selected with the shared frame and ink; an open menu button keeps its normal look.
-  const outlined = (hideLabel || compactButton), on = outlined && selected, ink = on ? primaryInk(colors) : undefined;
+  const outlined = (hideLabel || compactButton), on = outlined && selected, ink = on ? textPrimary(colors) : undefined;
   const [pending, setPending] = useState(false);
   // A ref, not state: a second tap can arrive before the pending render commits.
   const inFlight = useRef(false);
@@ -117,7 +117,7 @@ export function Disclosure({ label, accessibilityLabel, colors, children, open, 
   const expanded = open ?? local;
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }} aria-expanded={expanded} accessibilityLabel={accessibilityLabel ?? label} {...NO_PRESS_DELAY} onPress={() => { setLocal(!expanded); onToggle?.(!expanded); }} style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, justifyContent: "center", alignSelf: "flex-start", ...pressFeedback(colors, pressed) })}>
-      <Text style={{ color: small ? colors.foregroundMuted : colors.accent, fontSize: small ? 12 : 13, lineHeight: small ? 16 : undefined }}>{expanded ? "▾" : "▸"} {label}</Text>
+      <Text style={{ color: small ? colors.foregroundMuted : textPrimary(colors), fontSize: small ? 12 : 13, lineHeight: small ? 16 : undefined }}>{expanded ? "▾" : "▸"} {label}</Text>
     </Pressable>
     {expanded ? children : null}
   </View>;
