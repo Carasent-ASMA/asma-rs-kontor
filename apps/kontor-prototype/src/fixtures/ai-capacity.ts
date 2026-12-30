@@ -1,5 +1,5 @@
 import type {
-  CapacityHistoryInput, CapacityRow, CapacityScope, Period, Providers, Stats,
+  AccountSwitch, CapacityHistoryInput, CapacityRow, CapacityScope, Period, Providers, Stats,
 } from "../../../paseo-plugin/shared/ai-capacity";
 import type { CapacityHistory, HistoryCoverage, HistoryLimit, HistoryPoint, HistorySeries } from "../../../paseo-plugin/shared/capacity-history";
 
@@ -146,7 +146,19 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
       destination: agentId === "agt_model_report_0" ? "Codex · Account B" : null } };
   }
   if (method === "capacity.history") {
-    const events = linked ? [{ at: at(-5), reason: "limit", outcome: "stayed", continuation: "agt_model_report_1" }] : [];
+    const events: AccountSwitch[] = [];
+    if (linked && mode !== "empty") {
+      events.push(
+        { at: at(-5), reason: "limit", outcome: "stayed", continuation: "agt_model_report_1" },
+        { at: at(-330), reason: "exhausted", outcome: "switched", continuation: null,
+          route: { kind: "provider", from: "Claude", fromModel: "claude-sonnet-4-6", to: "Codex", toModel: "gpt-5",
+            automatic: true, sourceAccount: "account_claude_d" } },
+        { at: at(-331), reason: "exhausted", outcome: "stayed", continuation: null,
+          route: { kind: "account", from: "account_claude_d", to: "account_claude_d" } },
+        { at: at(-480), reason: "limit", outcome: "switched", continuation: null,
+          route: { kind: "account", from: "account_claude_c", to: "account_claude_d" } },
+      );
+    }
     return { ...input, status: "ok", data: { events, partial: false } };
   }
   throw new Error("Unknown capacity method");

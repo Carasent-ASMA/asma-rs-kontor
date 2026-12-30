@@ -83,7 +83,7 @@ export function contributeCapacity(
     if (!scope.agentId) return null;
     const page = await paseo.agents.ref(scope.agentId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 100 });
     if (page.agentId !== scope.agentId || page.error || page.gap || page.hasNewer) throw new Error();
-    return recentSwitches(page.entries, scope.agentId);
+    return recentSwitches(page.entries, scope.agentId, scope.hostId, history.identity, server);
   }));
   server.handle(readTimeline, (input, { paseo }) => {
     const scope = { hostId: input.hostId, agentId: null, range: input.range };

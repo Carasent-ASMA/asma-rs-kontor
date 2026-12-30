@@ -226,6 +226,23 @@ stable opaque tag, and never invent a letter for an offline account.
   only when weekly series are absent or fewer), and separate model windows stay
   separate series. A live snapshot still shows the current route in
   **Session account**; a changed route is never inferred as a switch.
+- In **Capacity & cost**, select **Switch history by chat** to inspect the
+  last 100 canonical entries in a chat, within the selected period. Account
+  filters use exact private keys. Unmatched provider changes stay visible
+  when no account or provider filter is set. A continuation alone proves no
+  change of vendor. The timeline can show a switch during a limit without
+  establishing why the switch happened.
+- **Automatic takeover** requires a successful Kontor move, its original
+  exhaustion event and a matching host, chat, provider pair and event time.
+  Only the latest 1,024 receipts in the running plugin are available. A
+  restart drops those receipts. Native history can still prove the move.
+  Model names are limited to recognized public identifiers.
+- The availability bars distinguish observed coverage from confirmed closed
+  limits. Account time adds the closed spans. Elapsed time counts concurrent
+  limits once. Work delayed requires a recorded limit cause and both ready
+  and start times. Shares require historical token attribution. Dated fees
+  and metered spend use their recorded currencies. Missing evidence stays
+  unknown. No charges are estimated from balances or subscription limits.
 - The exact table under **Coverage, gaps and exact values** pages 40
   observations at a time. Coverage is the union of continuous observed
   intervals in the selected series, not the sum of account or source coverage

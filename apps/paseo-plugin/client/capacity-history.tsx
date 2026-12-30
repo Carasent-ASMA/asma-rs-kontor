@@ -17,11 +17,14 @@ import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene }
 import { elapsedHistory, historyWindow } from "./account-limits";
 import { primaryInk } from "./session-status-ink";
 import { LimitComparison } from "./limit-comparison";
+import type { CapacityFacts, TraceScope } from "./capacity-trace";
 import { LimitSummary } from "./limit-summary";
 import { percent } from "./provider-view";
 
 type Props = {
   portfolio?: boolean;
+  facts?: CapacityFacts;
+  switches?: (period:TraceScope,name:(key:string)=>string)=>import("react").ReactNode;
   hostId: string;
   colors: Colors;
   reports: Reading<CapacityReports>;
@@ -176,7 +179,7 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
   </View>;
 }
 
-export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels, portfolio }: Props) {
+export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels, portfolio, facts, switches }: Props) {
   const read = useRpc(readTimeline);
   const [range, selectRange] = useState<HistoryRange>(() => lastRange(portfolio ? 30 : 7, "days")!);
   const [dayEnd, setDayEnd] = useState<number | null>(null);
@@ -232,7 +235,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     const live = liveLabel(key);
     if (live) return live;
     const item = value?.series.find(series => series.accountKey === key);
-    return item ? `${item.provider} · ${shortTag(item.accountTag)}` : `Account ${shortTag(key)}`;
+    return item ? `${item.provider} · ${shortTag(item.accountTag)}` : "Unmatched account";
   };
   const providers = [...new Set(value?.series.map(item => item.provider) ?? [])].sort();
   const accounts = baseAccounts.map(account => ({ ...account, name: liveLabel(account.key) ?? `${account.provider} · ${shortTag(account.accountTag)}` }));
@@ -384,7 +387,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       loading: "Reading history…", unsupported: "History is unsupported on this host.", timeout: "History read timed out.",
       unavailable: "History is unavailable. The private store may be unreadable.",
     }[data] : "No elapsed time in this period."}</Copy> : <>
-      <LimitSummary data={value} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
+      <LimitSummary data={value} facts={facts} switches={switches} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
       {!portfolio ? <Action colors={colors} label="Compare previous period" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} /> : null}
       {compare ? <LimitComparison key={JSON.stringify([hostId, range, revision, dayEnd])} hostId={hostId} dayEnd={dayEnd ? dayEnd - 86400000 : null} range={dayEnd ? rollingDay(dayEnd - 86400000) : precedingRange(range)}
         providers={providerFilter} accounts={accountFilter} colors={colors} /> : null}
@@ -449,7 +452,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       <Disclosure colors={colors} label="Coverage, gaps and exact values">
         <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{`${spans.length ? `Observed-reading union ${(coverage / 3600000).toFixed(1)} h of ${(spanMs / 3600000).toFixed(1)} h.` : "No observed-reading span to assess."} ${spans.length ? (gaps.length ? `${gaps.length} gap(s): ` + gaps.slice(0, 4).map(gap => `${new Date(gap.from).toLocaleString()}–${new Date(gap.to).toLocaleString()}`).join(", ") + (gaps.length > 4 ? "…" : "") : "No gap between observed readings.") : ""}`}</Text>
         <Copy small muted colors={colors}>Coverage is the union of actual observed readings, never summed across accounts or claimed from sampler heartbeats. A sparse series may still have few readings inside the union.</Copy>
-        <Copy small muted colors={colors}>Switches remain the explicit per-session ZeroSub timeline in Session account; a route change is not inferred as a switch.</Copy>
+        <Copy small muted colors={colors}>Switch history uses recorded chat events. Automatic takeovers require a matching Kontor receipt from this plugin run.</Copy>
         {active.map(item => <ExactValues key={item.key} item={item} name={accountName(item)} colors={colors}
           sampleIntervalMs={value.sampleIntervalMs} from={value.from} to={value.to} />)}
       </Disclosure>

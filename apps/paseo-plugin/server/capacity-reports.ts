@@ -1,3 +1,5 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { confirmedMove } from "./automatic-moves";
 import { z } from "zod";
 import type { AccountHistory, AccountRouting, AccountSwitch, CapacityReports, CapacityRow } from "../shared/ai-capacity";
 import type { OpaqueIdentity } from "./opaque-identity";
@@ -5,7 +7,7 @@ import type { OpaqueIdentity } from "./opaque-identity";
 // Labels, display names, problems, details and account fields can contain
 // credentials or identities. Only known source names and local references leave.
 const sources = new Map(Object.entries({
-  codex: "Codex", claude: "Claude", cursor: "Cursor", copilot: "Copilot", kimi: "Kimi", grok: "Grok",
+  opencode: "OpenCode", codex: "Codex", claude: "Claude", cursor: "Cursor", copilot: "Copilot", kimi: "Kimi", grok: "Grok",
   zai: "Z.ai", "zai-coding-plan": "Z.ai Coding Plan", minimax: "MiniMax", "opencode-go": "OpenCode Go", "openrouter-host": "OpenRouter",
   pi: "Pi", antigravity: "Antigravity",
 }));
@@ -227,23 +229,65 @@ export function historyRouting(value: unknown, hostId: string, identity: OpaqueI
 const switchItem = z.object({
   type: z.literal("plugin"), pluginId: z.literal("zerosub"), kind: z.literal("zerosub-switch"), version: z.literal(1),
   data: z.object({
-    at: timestamp, family: key, from: z.string().nullable(), to: z.string(), continued: z.boolean(),
+    at: timestamp, family: key, toFamily: key.nullish(), from: key.nullable(), to: key, continued: z.boolean(),
     reason: z.enum(["limit", "signed_out", "manual", "default", "removed", "disabled", "enabled", "exhausted", "room", "pacing", "near_limit"]),
     outcome: z.enum(["switched", "pending", "continued", "stayed", "reset"]),
     continuedIn: z.object({ agentId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/), title: z.string() }).nullish(),
   }),
 });
-export function recentSwitches(entries: readonly { item: unknown }[], agentId: string): AccountHistory {
+// The SDK also accepts an arbitrary routed model string, sometimes including
+// the account. Only pass recognized public model IDs, never the original route.
+export function publicModel(value: unknown) {
+  if (typeof value !== "string" || value.length > 128) return null;
+  const leaf = value.split("/").at(-1)!;
+  return /^(?:claude-(?:opus|sonnet|haiku)|gpt|grok|deepseek|glm|gemini|muse-ember)(?:[-.]\d{1,2}){0,3}(?:-(?:xhigh|pro|flash|high|codex|astra|terra|sol))?$/i.test(leaf) ? leaf : null;
+}
+
+export function recentSwitches(entries: readonly { item: unknown; timestamp?: string }[], agentId: string,
+  hostId = "", identity: OpaqueIdentity | null = null, server?: PluginServerContext): AccountHistory {
   const events: AccountSwitch[] = [];
   let partial = false;
-  for (const { item } of entries.slice(-100)) {
+  const tail = entries.slice(-100);
+  let stopped: { id: string; family: string; account: string | null } | undefined;
+  for (const { item, timestamp: stamp } of tail) {
+    const prior = stopped;
+    if (!item || typeof item !== "object" || !("type" in item) || item.type !== "plugin") stopped = undefined;
+    if (item && typeof item === "object" && "type" in item && item.type === "provider_switch") {
+      const data = item as Record<string,unknown>;
+      const at = time(stamp);
+      const from = typeof data.fromProvider === "string" ? sources.get(data.fromProvider) : undefined;
+      const to = typeof data.toProvider === "string" ? sources.get(data.toProvider) : undefined;
+      if (!at || !from || !to || from === to) { partial = true; continue; }
+      // Require the exact ZeroSub row and a successful automatic switch receipt.
+      const receipt = prior && prior.family === data.fromProvider
+        ? confirmedMove(server, hostId, agentId, prior.id, data.fromProvider, data.toProvider, Date.parse(at)) : undefined;
+      const proof = receipt && prior ? { automatic: true as const, sourceAccount: prior.account } : undefined;
+      events.push({ at, reason: proof ? "exhausted" : "unknown", outcome: "switched", continuation: null,
+        route: { kind: "provider", from, to, fromModel: publicModel(data.fromModel ?? receipt?.fromModel),
+          toModel: publicModel(data.toModel ?? receipt?.toModel), ...proof } });
+      continue;
+    }
     if (!item || typeof item !== "object" || !("pluginId" in item) || item.pluginId !== "zerosub" || !("kind" in item) || item.kind !== "zerosub-switch") continue;
+    stopped = undefined;
     const row = switchItem.safeParse(item).data?.data;
     if (!row) { partial = true; continue; }
     // continued is only a follow-up message. Even a "stayed" row can
     // reference a real continuation, and only continuedIn establishes it.
     const target = row.continuedIn?.agentId;
-    events.push({ at: row.at, reason: row.reason, outcome: row.outcome, continuation: target && target !== agentId ? target : null });
+    const route = hostId && identity ? {
+      kind: "account" as const,
+      from: row.from ? identity.key("account", hostId, row.family, row.from) : null,
+      to: identity.key("account", hostId, row.toFamily ?? row.family, row.to),
+    } : undefined;
+    if (row.reason === "exhausted" && row.outcome === "stayed" && row.from === row.to && !target &&
+      "id" in item && typeof item.id === "string" && tail.filter(entry => entry.item && typeof entry.item === "object" &&
+        "id" in entry.item && entry.item.id === item.id).length === 1) {
+      stopped = { id: item.id, family: row.family, account: route?.from ?? null };
+    }
+    events.push({ at: row.at, reason: row.reason, outcome: row.outcome,
+      continuation: target && target !== agentId ? target : null, ...(route ? { route } : {}) });
   }
-  return { events: events.reverse(), partial };
+  // Duplicate canonical entries must not count as distinct transitions.
+  const distinct = new Map(events.map(event => [JSON.stringify(event), event]));
+  return { events: [...distinct.values()].reverse(), partial };
 }

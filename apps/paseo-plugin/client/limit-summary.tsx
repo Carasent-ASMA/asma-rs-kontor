@@ -1,18 +1,22 @@
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CapacityHistory } from "../shared/capacity-history";
+import { reportedFacts, type CapacityFacts, type TraceScope } from "./capacity-trace";
 import { accountLimits, durationMs, formatObservedTime } from "./account-limits";
 import { CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { readableInk, surfaceIsDark } from "./session-status-ink";
 
-export function LimitSummary({ data, providers, accounts, colors, accountName }: {
+export function LimitSummary({ data, providers, accounts, colors, accountName, switches, facts }: {
+  facts?: CapacityFacts;
+  switches?: (period:TraceScope,name:(key:string)=>string)=>import("react").ReactNode;
   data: CapacityHistory; providers: string[]; accounts: string[]; colors: Colors; accountName: (key: string) => string;
 }) {
   const [selected, select] = useState<string | null>(null);
   const report = accountLimits(data, providers, accounts);
   const { start, end, rows, partial, unattributed } = report;
   const missing = unattributed ? unattributed + " accounts with unknown provider or missing history" : "";
-  if (!rows.length) return <Copy colors={colors} small muted>{missing || "No account routing history for this selection"}. Limits unknown.</Copy>;
+  const scope = { start,end,keys:rows.map(row => row.key),filtered:!!(providers.length || accounts.length),intervals:rows };
+  const evidence = reportedFacts(facts,scope);
   const position = (t: number): `${number}%` => `${100 * (t - start) / Math.max(1, end - start)}%`;
   const dark = surfaceIsDark(colors);
   const amber = readableInk(dark ? "#ffcc74" : "#805009", colors, 4.5);
@@ -27,7 +31,7 @@ export function LimitSummary({ data, providers, accounts, colors, accountName }:
       {[
         ["Limit hits", partial && !report.count ? "Unknown" : String(report.count) + (partial ? "+" : ""), amber],
         ["Time limited", formatObservedTime(report.accountMs, partial && !report.accountMs), colors.foreground],
-        ["Work delayed", "Unknown", blue],
+        ["Work delayed", evidence.delay === null ? "Unknown" : formatObservedTime(evidence.delay,false), blue],
       ].map(([label, value, ink]) => <View key={label} style={{ ...frame, flexGrow: 1, flexBasis: 88, gap: 5, padding: 8 }}>
         <Copy small muted colors={colors}>{label}</Copy>
         <Text style={{ color: ink, fontWeight: "700", fontSize: 17 }}>{value}</Text>
@@ -46,6 +50,7 @@ export function LimitSummary({ data, providers, accounts, colors, accountName }:
         <Copy small muted colors={colors}>{date(start)}</Copy>
         <Copy small muted colors={colors}>{date(end - 1)}</Copy>
       </View>
+      {!rows.length ? <Copy small colors={colors}>No account routing history for this selection. Limits unknown.</Copy> : null}
       {rows.map(row => {
         const label = accountName(row.key);
         const count = row.conflict ? "Conflict" : row.partial && !row.blocks.length ? "—" : row.blocks.length + (row.partial ? "+" : "");
@@ -70,6 +75,7 @@ export function LimitSummary({ data, providers, accounts, colors, accountName }:
             </View>
           </Pressable>
           {expanded ? <>
+            <RoleShares facts={facts} scope={{...scope,filtered:true,keys:[row.key]}} colors={colors} />
             <Copy colors={colors} small>{observed} covered · weekly peak {row.peak === null ? "unknown" : Math.round(row.peak) + "%"}</Copy>
             {row.blocks.map(block => <Copy key={block.observedAt} small colors={colors}>
               {new Date(block.observedAt).toLocaleString()} → {block.endedAt ? new Date(block.endedAt).toLocaleString() : "no ready reading"}
@@ -85,5 +91,46 @@ export function LimitSummary({ data, providers, accounts, colors, accountName }:
         <Copy small muted colors={colors}>Time limited sums observed closed blocks across accounts. Marks show limit entries. A quota reading alone cannot prove availability, a vendor outage or work delayed.</Copy>
       </Disclosure>
     </View>
+    {switches?.(scope,accountName)}
+    <Disclosure colors={colors} label="Work delayed and vendor outages">
+      <Copy small colors={colors}>{evidence.delay === null ? "No confirmed ready-to-start wait with a limit cause." :
+        formatObservedTime(evidence.delay,false) + " observed across " + evidence.waits.size + " chats. Overlapping waits in a chat count once."}</Copy>
+      <Copy small muted colors={colors}>Vendor incidents · all providers in this period</Copy>
+      {!evidence.outages.length ? <Copy small colors={colors}>No outage evidence available.</Copy> : null}
+      {evidence.outages.map((incident,i) => <Copy small colors={colors} key={i}>
+        {incident.provider} · {new Date(incident.start).toLocaleString()} → {new Date(incident.end).toLocaleString()}
+      </Copy>)}
+    </Disclosure>
+    <Disclosure colors={colors} label="Token shares by role">
+      <RoleShares facts={facts} scope={scope} colors={colors} />
+    </Disclosure>
+    <Disclosure colors={colors} label="Subscriptions and metered spend">
+      {(["subscription","metered"] as const).map(kind => {
+        const charges = evidence.charges.filter(c => c.kind === kind);
+        return <View key={kind} style={{gap:4}}>
+          <Copy colors={colors}>{kind === "subscription" ? "Dated fees" : "Metered spend"}{charges.length ? "" : " · unknown"}</Copy>
+          {charges.map(c => {
+            const format = new Intl.NumberFormat(undefined,{style:"currency",currency:c.currency,currencyDisplay:"code"});
+            const amount = c.minor / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2);
+            return <Copy small key={c.id} colors={colors}>{new Date(c.at).toLocaleDateString()} · {accountName(c.account)} · {format.format(amount)}</Copy>;
+          })}
+        </View>;
+      })}
+      <Copy small muted colors={colors}>Only recorded charges in their original currencies. Balances and API estimates are separate.</Copy>
+    </Disclosure>
+  </View>;
+}
+
+function RoleShares({facts,scope,colors}:{facts?:CapacityFacts;scope:TraceScope;colors:Colors}) {
+  const { roles } = reportedFacts(facts,scope);
+  if (!roles.length) return <Copy small colors={colors} muted>No tokens linked to this account selection for the period.</Copy>;
+  return <View style={{gap:6}}>
+    <Copy small muted colors={colors}>Share of recorded tokens, including unassigned usage. Quota costs vary by model.</Copy>
+    {roles.map(row => <View key={row.role} style={{gap:3}}>
+      <Copy colors={colors} small>{row.role} · {row.tokens.toLocaleString()} tokens · {row.percent.toFixed(1)}%</Copy>
+      <View style={{borderRadius:4,height:7,backgroundColor:colors.surface2}}>
+        <View style={{borderRadius:4,height:7,width:(row.percent+"%") as `${number}%`,backgroundColor:colors.accent}} />
+      </View>
+    </View>)}
   </View>;
 }

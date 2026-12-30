@@ -12,11 +12,13 @@ import { SessionUsageLines } from "./session-usage-view";
 import { Bar, OpenCode, useProviders } from "./provider-usage";
 import { affected, money, percent, recent, remaining, warning } from "./provider-view";
 import { readableInk } from "./session-status-ink";
+import { traceEvents, type CapacityFacts, type TraceScope } from "./capacity-trace";
 import { CapacityHistory } from "./capacity-history";
 
 type Props = {
   hostId: string; online: boolean; colors: Colors;
   initialOpen?: boolean;
+  facts?: CapacityFacts;
   directory?: readonly DirectoryEntry[];
   onOpen?: (entry: DirectoryEntry) => void;
   session?: { entry: DirectoryEntry; entries: readonly DirectoryEntry[]; onOpen?: (entry: DirectoryEntry) => void };
@@ -53,20 +55,32 @@ function Quota({ row, now, colors, inline }: { inline?: boolean; row: CapacityRo
   </View>;
 }
 
-function Switches({ scope, session, colors, explicit }: { explicit?: boolean; scope: CapacityScope; session: NonNullable<Props["session"]>; colors: Colors }) {
+type SwitchTrace = { period:TraceScope; name:(key:string) => string };
+function Switches({ scope, session, colors, explicit, trace }: { trace?: SwitchTrace; explicit?: boolean; scope: CapacityScope; session: NonNullable<Props["session"]>; colors: Colors }) {
   const read = useRpc(readSwitches);
   const [history, setHistory] = useState<Reading<AccountHistory>>("loading");
   useEffect(() => observeCapacity(scope, read, setHistory), [scope.hostId, scope.agentId, read]);
   if (typeof history === "string") return <Copy colors={colors} small muted>Switch history · {gap[history]}</Copy>;
-  if (!history.events.length && !history.partial) return explicit ? <Copy colors={colors} small>No switches in the last 100 timeline entries.</Copy> : null;
+  const events = traceEvents(history.events,trace?.period);
+  if (!events.length && !history.partial) return explicit ? <Copy colors={colors} small>No matching route events in the last 100 timeline entries.</Copy> : null;
+  const count = events.filter(row => row.changed).length;
   return <View style={{ gap: 6 }}>
-    <Copy colors={colors}>ZeroSub switches · Last 100 timeline entries</Copy>
+    <Copy colors={colors}>{history.partial ? (count ? count + "+" : "Unknown") : count} confirmed changes · Last 100 timeline entries</Copy>
     {history.partial ? <Copy colors={colors} small>Some events use an unsupported format.</Copy> : null}
-    {history.events.map((event, index) => {
+    {events.map(({event, changed, inBlock}, index) => {
+      const route = event.route;
+      const name = (key: string | null) => key && trace ? trace.name(key) : "Unmatched account";
+      const label = route?.kind === "provider" ?
+        [route.from,route.fromModel].filter(Boolean).join(" · ") + " → " + [route.to,route.toModel].filter(Boolean).join(" · ")
+        : route ? name(route.from) + (changed ? " → " + name(route.to) : "") : null;
       const target = session.entries.find(entry => entry.id === event.continuation && !entry.catalogCopyAt &&
         !isArchivedSession(entry) && freshAvailability(entry)?.state !== "missing");
-      return <View key={index}>
-        <Copy colors={colors} small>{date(event.at)} · {event.reason.replace("_", " ")} · {event.outcome}</Copy>
+      return <View key={index} style={{ gap: 3, paddingVertical: 6, paddingLeft: 9, borderLeftWidth: 3,
+        borderLeftColor: changed ? colors.accent : colors.border }}>
+        {route?.kind === "provider" && route.automatic ? <Copy colors={colors} small>Automatic takeover · vendor accounts exhausted{route.sourceAccount ? " · " + name(route.sourceAccount) : ""}</Copy> : null}
+        {label ? <Text style={{color:colors.foreground, fontWeight:"600",fontSize:14}}>{label}</Text> : null}
+        {inBlock ? <Copy colors={colors} small>During a recorded limit on the source account</Copy> : null}
+        <Copy colors={colors} small>{date(event.at)} · {event.reason === "unknown" ? "cause unknown" : event.reason.replace("_", " ")} · {event.outcome}</Copy>
         {event.continuation ? target && session.onOpen ?
           <Action colors={colors} label="Open continuation" accessibilityLabel={`Open continuation · ${target.title}`} onPress={() => session.onOpen?.(target)} /> :
           <Copy colors={colors} small muted>Continuation unavailable here</Copy> : null}
@@ -203,7 +217,8 @@ function AffectedSessions({ entries, colors, select }: {
   </Disclosure>;
 }
 
-function SwitchExplorer({ hostId, directory, colors, onOpen }: {
+function SwitchExplorer({ hostId, directory, colors, onOpen, trace }: {
+  trace: SwitchTrace;
   hostId: string; directory: readonly DirectoryEntry[]; colors: Colors; onOpen?: Props["onOpen"];
 }) {
   const [chosen, setChosen] = useState<string | null>(null);
@@ -211,11 +226,11 @@ function SwitchExplorer({ hostId, directory, colors, onOpen }: {
   const candidates = directory.filter(item => !item.catalogCopyAt && !isArchivedSession(item) && freshAvailability(item)?.state !== "missing");
   const entry = candidates.find(item => item.id === chosen);
   return <Disclosure colors={colors} label="Switch history by chat">
-    <Copy small colors={colors} muted>Recent switch reasons and recorded continuations on this host, independent of the date range. A continuation alone does not prove a model change or successful work.</Copy>
+    <Copy small colors={colors} muted>Select a chat to check route events in this period. A continuation does not prove a takeover.{trace.period.filtered ? " Changes without an account match are hidden." : ""}</Copy>
     {entry ? <View style={{ gap: 6 }}>
       <Action label="Choose another chat" onPress={() => setChosen(null)} colors={colors} />
       <Copy colors={colors}>{entry.title}</Copy>
-      <Switches key={JSON.stringify([hostId, entry.id])} explicit scope={{ hostId, agentId: entry.id }} colors={colors} session={{ entry, entries: directory, onOpen }} />
+      <Switches key={JSON.stringify([hostId, entry.id])} explicit trace={trace} scope={{ hostId, agentId: entry.id }} colors={colors} session={{ entry, entries: directory, onOpen }} />
     </View> : <>
       {candidates.slice(0, limit).map(item => <Action key={item.id} label={item.title} accessibilityLabel={"Switch history for " + item.title}
         colors={colors} onPress={() => setChosen(item.id)} />)}
@@ -225,7 +240,7 @@ function SwitchExplorer({ hostId, directory, colors, onOpen }: {
   </Disclosure>;
 }
 
-function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Props) {
+function Dashboard({ hostId, colors, initialOpen, facts, directory = [], onOpen }: Props) {
   const [open, setOpen] = useState(!!initialOpen);
   const [mode, setMode] = useState<"accounts" | "history" | "usage">(initialOpen ? "history" : "accounts");
   const [days, setDays] = useState<Period>(7);
@@ -275,8 +290,8 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   const heading = { color: colors.foreground, fontWeight: "600", fontSize: 15 } as const;
   const legend = { fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, textAlign: "right" } as const;
   const historyPanel = mode === "history" && open ? <>
-    <CapacityHistory key={hostId} portfolio={initialOpen} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels} />
-    <SwitchExplorer key={hostId + "-switches"} hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} />
+    <CapacityHistory key={hostId} portfolio={initialOpen} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels}
+      facts={facts} switches={(period,name) => <SwitchExplorer hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} trace={{period,name}} />} />
   </> : null;
   return <View style={{ gap: 10 }}>
     {initialOpen ? historyPanel : null}

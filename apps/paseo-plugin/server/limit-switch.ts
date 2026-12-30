@@ -4,6 +4,8 @@ import { z } from "zod";
 import { limitNoteKind, limitSwitchSettings, permissionLevel, VENDORS, type NextVendor } from "../shared/limit-switch";
 import { createChoiceProblem, createProviders } from "../shared/session-create";
 import { connected, openLocal } from "./capacity-host";
+import { publicModel } from "./capacity-reports";
+import { rememberMove } from "./automatic-moves";
 import { hasRouteOwner } from "./labels";
 import type { SwitchSession } from "./session-switch";
 
@@ -165,6 +167,8 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         : level < 0 || level > ceiling ? "its permission mode in Settings is not known to be as strict as this chat's"
         : createChoiceProblem([target], { provider: choice.provider, model: choice.model, effort: choice.effort, modeId: choice.mode });
       if (why) { skipped.push(`${name}: ${why.replace(/\.$/, "")}`); continue; }
+      const started = now();
+      const from = agent.provider, fromModel = publicModel(agent.model);
       const outcome = await switchSession({
         agentId: agent.id, expectedProvider: agent.provider, expectedModel: agent.model ?? null, expectedWorkspaceId: agent.workspaceId ?? null,
         provider: choice.provider, model: choice.model, thinkingOptionId: choice.effort, modeId: choice.mode,
@@ -176,7 +180,13 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         const row = openRow(await tail(paseo, agent.id), agent.provider, now());
         return typeof row === "object" && row.id === rowId ? null : "The chat changed.";
       } });
-      if (outcome.state === "switched") return null;
+      if (outcome.state === "switched") {
+        if (outcome.agentId === agent.id && outcome.provider === choice.provider) {
+          rememberMove(server, { host: self, agent: agent.id, row: rowId, from, fromModel, to: choice.provider,
+            toModel: publicModel(outcome.model), start: started, end: now() });
+        }
+        return null;
+      }
       if (outcome.state === "queued") return `Messages are waiting in this chat's queue. It moves to ${name} after them.`;
       // The chat went on without this row: it moved after all, or a person took it over. Paseo shows both.
       const row = openRow(await tail(paseo, agent.id), agent.provider, now());

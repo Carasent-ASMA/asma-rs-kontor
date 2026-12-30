@@ -253,3 +253,38 @@ describe("scoped capacity RPCs", () => {
     expect((await call(readSwitches)).status).toBe("unavailable");
   });
 });
+
+describe("private switch history", () => {
+  const routeChange = { timestamp:date, item:{ type:"provider_switch", fromProvider:"claude", toProvider:"codex",
+    fromModel:"claude-opus-4-6", toModel:"gpt-5.4", fromSessionId:privateText, toSessionId:privateText } };
+  it("projects a confirmed provider change once, without guessing its reason", () => {
+    const history = recentSwitches([routeChange,routeChange], "one", "local", identity);
+    expect(history.events).toEqual([{ at:date, reason:"unknown",outcome:"switched",continuation:null,
+      route:{ kind:"provider",from:"Claude",to:"Codex",fromModel:"claude-opus-4-6",toModel:"gpt-5.4" } }]);
+    expect(JSON.stringify(history)).not.toContain(privateText);
+    expect(readSwitches.output.safeParse({hostId:"local",agentId:"one",status:"ok",data:history}).success).toBe(true);
+  });
+  it("uses a host-scoped account key and respects continuation versus provider change", () => {
+    const data = { ...item.data, from:"first",to:"second",outcome:"switched",continuedIn:null };
+    const entries = [{item:{...item,data}}];
+    const here = recentSwitches(entries,"one","local",identity);
+    const elsewhere = recentSwitches(entries,"one","another",identity);
+    expect(here.events[0]?.route).toEqual({kind:"account",from:identity.key("account","local","codex","first"),
+      to:identity.key("account","local","codex","second")});
+    expect(here.events[0]?.route).not.toEqual(elsewhere.events[0]?.route);
+    expect(JSON.stringify(here)).not.toContain("second");
+    expect(recentSwitches([{item}],"one","local",identity).events[0]).toMatchObject({outcome:"stayed",continuation:"two"});
+    expect(recentSwitches([{item:{...item,data:{...data,toFamily:"claude"}}}],"one","local",identity).events[0]?.route?.to)
+      .toBe(identity.key("account","local","claude","second"));
+  });
+  it("rejects unsupported or private model text, uncertain transitions and malformed dates", () => {
+    const masked = { ...routeChange, item:{...routeChange.item,fromModel:privateText,toModel:"gpt-5.4-"+privateText} };
+    const result = recentSwitches([masked,{...routeChange,timestamp:"2026-01-01"},
+      {...routeChange,item:{...routeChange.item,toProvider:"claude"}},
+      {...routeChange,item:{...routeChange.item,toProvider:privateText}}],"one","local",identity);
+    expect(result.partial).toBe(true);
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0]?.route).toMatchObject({fromModel:null,toModel:null});
+    expect(JSON.stringify(result)).not.toContain(privateText);
+  });
+});
