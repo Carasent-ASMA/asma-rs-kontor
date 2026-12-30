@@ -7127,7 +7127,10 @@ def _dispatch(
                     lead_subscribed = False
             check_inputs(strict=True)
             history_check = recheck_orders(final=True)
-            if explicit_correction and "checkpoint_path" in intent:
+            if explicit_correction and (
+                "checkpoint_path" in intent
+                or (state.get("correction_proof") or {}).get("standalone_disposition")
+            ):
                 # Subscription and timeline readback are external operations.
                 # Reconfirm the attested files, repository and current checkout
                 # after both, before the last ledger and lease fences.

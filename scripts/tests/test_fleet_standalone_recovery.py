@@ -782,6 +782,39 @@ class StandaloneRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(delivery.Hold, "history proof changed"):
             self._publish(place=prior)
 
+    def test_final_subscription_requires_unchanged_evidence(self):
+        case = self.template
+        self._publish()
+        receipt = Path(case["intent4"]["evidence_path"])
+        original = receipt.read_bytes()
+
+        def orders():
+            return sum(
+                m["kind"] == "order"
+                for m in self.h.world.agents[case["worker"]]["messages"]
+            )
+
+        before = orders()
+
+        def change(*args, **kwargs):
+            receipt.write_bytes(b"{}")
+            return True
+
+        try:
+            with (
+                patch.object(d.follow, "subscribe", change),
+                self.assertRaises(ValueError),
+            ):
+                self.h.deliver(case["job4"], case["place4"])
+            self.assertEqual(receipt.read_bytes(), b"{}")
+            self.h.world.process_requests()
+            self.assertEqual(orders(), before)
+            self.assertNotEqual(
+                self.h.state(case["goals"][-1]).get("phase"), "accepted"
+            )
+        finally:
+            receipt.write_bytes(original)
+
     def test_same_goal_and_one_use(self):
         case = self.template
         self._publish()
