@@ -95,7 +95,7 @@ class LifecycleTests(unittest.TestCase):
         finally:
             sdk.write_bytes(original)
 
-    def verify(self, role, verdict):
+    def verify(self, role, verdict, *, during=lambda: None):
         h = self.h
         proposal = self.propose(role)
         self.assertEqual(self.propose(role), proposal)
@@ -109,6 +109,7 @@ class LifecycleTests(unittest.TestCase):
         reviewer = h.state(goal)["attempts"][-1]["agent_id"]
         self.assertNotEqual(reviewer, self.case.worker)
         h.world.process_requests()
+        during()
         self.terminal(job, placement, binding, verdict)
         result, digest = h.record(goal, outcome="verified", executor=reviewer,
                                   evidence={"revision": self.commit, "verdict": verdict, "role": role, "answer": verdict.upper()})

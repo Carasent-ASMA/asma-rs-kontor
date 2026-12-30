@@ -97,6 +97,31 @@ describe("contributeGoals", () => {
     expect(readdirSync(f.root)).not.toContain("order-1-aa.json");
   });
 
+  it("refuses an order of an archived chat and of a chat whose parent is unclear", async () => {
+    const f = setup();
+    f.follow();
+    for (const change of [() => { f.lead.archivedAt = "2026-12-30T10:00:00Z"; }, () => { f.lead.archivedAt = null; f.lead.labels = { role: "LSA", "paseo.parent-agent-id": "not an id" }; }]) {
+      change();
+      f.order();
+      await f.goals.look();
+      expect(JSON.parse(readFileSync(join(f.root, "order-1-aa.result.json"), "utf8"))).toMatchObject({ reason: "not_a_lead" });
+    }
+    expect(f.runEdit).not.toHaveBeenCalled();
+  });
+
+  it("does nothing more after the plugin stopped", async () => {
+    const f = setup();
+    f.write({ status: "working" });
+    f.follow();
+    await f.goals.look();
+    f.goals.stop();
+    f.order();
+    f.pass(600_000);
+    await f.goals.look();
+    await f.goals.remind();
+    expect(f.runEdit).not.toHaveBeenCalled();
+  });
+
   it("carries out a lead's order and shows one card for a new suggestion", async () => {
     const f = setup();
     f.order();
