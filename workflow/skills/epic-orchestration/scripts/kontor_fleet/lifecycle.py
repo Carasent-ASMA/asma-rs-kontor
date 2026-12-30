@@ -357,7 +357,8 @@ def anchor(db, identity, task, role, commit, path):
 
 def verify_reply(state, attempt, payload):
     """Input acceptance is not a verdict. Bind the result to the retained native answer."""
-    proof = dict(state.get("reply_proof") or {})
+    retiring = payload.get("verdict") == "unconfirmed"
+    proof = dict(state.get("review_end" if retiring else "reply_proof") or {})
     seal = proof.pop("return_readback_sha256", None)
     active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
     answer = guidance._text(payload.get("answer"))
@@ -366,6 +367,14 @@ def verify_reply(state, attempt, payload):
     # never a passing gate or a statement that the reviewer chose HOLD.
     verdict = last.lower() if last in ("PASS", "REJECT", "HOLD") else "unreadable"
     terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
+    if "review_end" in state and not retiring:
+        raise guidance.GuidanceError("Unconfirmed review has no verified verdict.")
+    if retiring:
+        if (terminals or verdict != "pass"
+                or not _ended(state, attempt, state["delivery"]["goal"])):
+            raise guidance.GuidanceError("Cannot retire this review.")
+        terminals = {"review_end_sha256"}
+        verdict = "unconfirmed"
     if (seal != guidance._hash(proof) or len(terminals) != 1
             or proof.get("scope") != state["scope"] or proof.get("goal_id") != state["delivery"]["goal"]
             or proof.get("assignment_id") != attempt["assignment_id"]
@@ -375,6 +384,29 @@ def verify_reply(state, attempt, payload):
             or verdict != payload["verdict"]):
         raise guidance.GuidanceError("Require the exact terminal answer and matching independent verdict.")
     guidance._sha(proof[terminals.pop()])
+
+
+def _ended(state: dict, attempt: dict, goal: str) -> bool:
+    """Recheck the retained observation before assigning a successor."""
+    from . import reply
+
+    end = dict(state.get("review_end") or {})
+    seal = end.pop("return_readback_sha256", None)
+    return bool(
+        end and seal == guidance._hash(end) and end.get("review_end_sha256")
+        and "reply_proof" not in state and "checkpoint_proof" not in state
+        and not {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(end)
+        and state["delivery"].get("lifecycle") and not state["recovery"]["attempts"]
+        and state["attempts"] == [attempt] and end["route_sha256"] == reply._route(attempt)
+        and state["recovery"]["watch"] == state["watch_intent"]
+        and state["phase"] == "accepted" and end["scope"] == state["scope"]
+        and end["goal_id"] == goal == state["delivery"]["goal"]
+        and end["assignment_id"] == attempt["assignment_id"]
+        and end["input_id"] == attempt["accepted_id"]
+        and end["input_sha256"] == attempt["prompt_hash"]
+        and end["session_sha256"] == state["recovery"]["session"]
+        and end["reviewer"]["native_id"] == attempt["agent_id"]
+    )
 
 
 def _next(db, identity, review):
@@ -391,7 +423,9 @@ def _next(db, identity, review):
         if not prior:
             # A valid rejection cannot be classified as inconclusive.
             attempt = state["attempts"][-1]
-            if (not state.get("reply_proof")
+            observed = (_ended(state, attempt, goal) if "review_end" in state
+                        else state.get("reply_proof"))
+            if (not observed
                     or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
                         WHERE goal_id=? AND assignment_id=? AND outcome='inconclusive'""",
                         (goal, attempt["assignment_id"])).fetchone()):

@@ -297,6 +297,26 @@ any adverse evidence and obtain a fresh independent decision. For a
 confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
+
+A parent can receive a report while the observer misses the completion
+event. For an unchanged, watched QA or AUD assignment delivered by the
+parent to Claude, Fleet can report `review_unconfirmed` if both histories
+agree on the finished turn. The reviewer can be idle or closed with
+a finished status. Both histories must agree on the shell activity.
+A failed shell command with exit code 1 or 2 needs a later successful
+command. A context compaction must start and complete in the same turn. This preserves an observation without certifying
+the result. A passive read cannot create that observation. Use the
+existing authorized watch or reattach as the original lead. Keep the
+original assignment and placement. Do not send another input.
+
+Only the original lead can record this case. Preserve the complete report
+ending in `PASS` and the exact assignment, role and revision. Use verdict
+`unconfirmed` with outcome `inconclusive`. Keep every finding and hold.
+Recheck the same revision with a new independent cycle that reconciles
+the predecessor. Never resubmit the old order or use the observation
+as approval. Missing evidence, a rejection or conflicting history still
+requires reconciliation before proceeding.
+
 Continue to [formal review](#supervised-formal-review) through its own
 authorized operation where required. Keep approval, release, installation,
 regression and parent receipt as separate obligations. Only close after

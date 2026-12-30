@@ -7,6 +7,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fleet can request a fresh independent check when the parent received a completed review but the observer missed its completion event. Finished peer sessions can be reconciled after closure and a complete context compaction. The original lead must preserve the report and record an inconclusive result. The report grants no approval.
+
 ## [0.4.1] - 2026-12-27
 
 ### Fixed
