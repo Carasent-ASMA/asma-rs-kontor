@@ -162,13 +162,13 @@ export function GoalReviewCard({ goal, colors, children, chat, shortcut }: { goa
   </View>;
 }
 
-export function GoalView({ goal, colors, busy = false, onSave, onAction, onEditing, sheet, message, connections }: { connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onEditing?(editing: boolean): void; onAction(action: GoalAction): unknown }) {
+export function GoalView({ goal, colors, busy = false, onSave, onAction, onHold, sheet, message, connections }: { connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onHold?(held: boolean): void; onAction(action: GoalAction): unknown }) {
   // The goal and version the person started to edit. Their text stays until it is saved or cancelled, also when a new goal follows.
-  const shown = `${goal.id} ${goal.version}`, [editing, setEditing] = useState<string | null>(null), [stopping, setStopping] = useState(false);
-  const edit = (version: string | null) => { setEditing(version); onEditing?.(version !== null); };
-  useEffect(() => () => onEditing?.(false), []); // Closing the sheet also ends the editing.
-  if (editing !== null) return <GoalSurface colors={colors} sheet={sheet}><GoalForm goal={goal} colors={colors} busy={busy} moved={shown !== editing} onCancel={() => edit(null)}
-    onSave={async (draft) => { if (await onSave(draft)) edit(null); }} />{message}</GoalSurface>;
+  const shown = `${goal.id} ${goal.version}`, [editing, setEditing] = useState<string | null>(null), [asked, setAsked] = useState<string | null>(null);
+  const stopping = asked === goal.id, setStopping = (stop: boolean) => setAsked(stop ? goal.id : null); // A question about one goal never stops the next one.
+  useEffect(() => () => onHold?.(false), []); // Closing the sheet also ends the editing.
+  if (editing !== null) return <GoalSurface colors={colors} sheet={sheet}><GoalForm goal={goal} colors={colors} busy={busy} moved={shown !== editing} onCancel={() => { setEditing(null); if (shown === editing) onHold?.(false); }}
+    onSave={async (draft) => { if (await onSave(draft)) setEditing(null); }} />{message}</GoalSurface>;
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
     <Action key={action} small colors={colors} label={label} icon={icon} disabled={busy} {...(main ? { selected: true } : {})} onPress={() => { setStopping(false); return onAction(action); }} />;
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";
@@ -184,7 +184,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onEditi
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <GoalMark status={status} colors={colors} />
       <Text style={{ flex: 1, color: STATUS[status].ink(colors), fontSize: 13, fontWeight: "600" }}>{goalWord(goal)}</Text>
-      <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); edit(shown); }} />
+      <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(shown); onHold?.(true); }} />
     </View>
     <View style={{ gap: 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 17, lineHeight: 22, fontWeight: "600" }}>{goal.name}</Text>

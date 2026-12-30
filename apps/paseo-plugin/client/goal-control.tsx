@@ -66,8 +66,8 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
   </View>;
 }
 
-/** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. */
-export function GoalPanel({ agentId, colors, close, sheet, onEditing }: { sheet?: boolean; onEditing?(editing: boolean): void; agentId: string; colors: Colors; close?(): void }) {
+/** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. `onHold`: stay open although the goal changed, because the person writes here or still has to read an answer. */
+export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: boolean; onHold?(held: boolean): void; agentId: string; colors: Colors; close?(): void }) {
   const goal = useGoal(agentId), tap = useRpc(goalTap);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
   /** True when Kontor saved the tap. */
@@ -75,10 +75,11 @@ export function GoalPanel({ agentId, colors, close, sheet, onEditing }: { sheet?
     if (busy) return false;
     setBusy(true);
     setMessage(null);
+    onHold?.(true);
     try {
       const reply = await tap({ agentId, action, ...(goal ? { version: goal.version } : {}), ...(draft ? { draft } : {}) });
       setMessage(reply.message);
-      if (!reply.message && action !== "save") close?.();
+      if (!reply.message) { onHold?.(false); if (action !== "save") close?.(); }
       return reply.saved;
     } catch { setMessage("Kontor did not answer. Look at the goal again before you repeat the tap."); }
     finally { setBusy(false); }
@@ -88,7 +89,7 @@ export function GoalPanel({ agentId, colors, close, sheet, onEditing }: { sheet?
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
   return goal ? <GoalView goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
     connections={<GoalLinks goal={goal} colors={colors} close={close} />}
-    onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} onEditing={onEditing} />
+    onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} onHold={onHold} />
     : <GoalSurface sheet={sheet} colors={colors}>
       {warning}
       <Copy colors={colors} muted small>This chat has no goal yet. Agree on one with the lead, or write a short name and one full sentence here.</Copy>
@@ -107,12 +108,12 @@ export const pendingGoal = (goal: Goal | null) => !!goal && (goal.status === "st
 
 /** Bind the review to this exact chat and revision, never to the active chat or an ID found in a message. */
 export function GoalQuestion({ agentId, colors, chat, shortcut }: { agentId: string; colors: Colors; chat?: string; shortcut?: boolean }) {
-  const goal = useGoal(agentId), [writing, setWriting] = useState<string | null>(null);
-  if (!goal || goal.owner !== agentId || (!writing && (!goalNeedsInput(goal) || (shortcut && !pendingGoal(goal))))) return null;
-  // A new version closes the review, but never while the person writes in it.
+  const goal = useGoal(agentId), [held, setHeld] = useState<string | null>(null);
+  if (!goal || goal.owner !== agentId || (!held && (!goalNeedsInput(goal) || (shortcut && !pendingGoal(goal))))) return null;
+  // A new version closes the review, but never while the person writes in it or has to read why a tap was refused.
   const revision = JSON.stringify([agentId, goal.id, goal.version]);
-  return <GoalReviewCard key={writing ?? revision} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
-    <GoalPanel sheet agentId={agentId} colors={colors} onEditing={(editing) => setWriting(editing ? revision : null)} />
+  return <GoalReviewCard key={held ?? revision} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
+    <GoalPanel sheet agentId={agentId} colors={colors} onHold={(hold) => setHeld(hold ? held ?? revision : null)} />
   </GoalReviewCard>;
 }
 
@@ -181,9 +182,10 @@ export function contributeGoalControl(client: PluginClientContext, navigate?: Op
   const stopFooter = (client as FooterHost).addChatFooterItem?.({ id: "goal-review", Component: PendingGoal });
   const stopCard = client.addTimelineRenderer?.({ kind: goalCardKind, version: 1, schema: goalCard,
     Component: ({ agentId, item: { data }, theme: { colors } }) => {
-      const goal = useGoal(agentId), open = goal?.id === data.goalId && goal.version === data.version && pendingGoal(goal);
+      const goal = useGoal(agentId), [held, setHeld] = useState(false);
+      const open = held || (goal?.id === data.goalId && goal.version === data.version && pendingGoal(goal));
       return open ? <View testID="kontor-goal-card" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
-        <GoalPanel agentId={agentId} colors={colors} /></View>
+        <GoalPanel agentId={agentId} colors={colors} onHold={setHeld} /></View>
         : <Text testID="kontor-goal-past" style={{ color: colors.foregroundMuted }}>{`Goal suggested: ${data.name}. The chip below shows the current goal.`}</Text>;
     } });
   return () => { if (openLead === navigate) openLead = undefined; stopped = true; stopDirectory(); stopGoals(); stopFeed(); stopFooter?.(); stopCard?.(); for (const id of [...chips.keys()]) remove(id); };

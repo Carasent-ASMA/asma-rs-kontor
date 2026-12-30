@@ -43,7 +43,7 @@ vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: () => () 
 vi.mock("../client/goal-store", () => ({ followGoals: () => () => {}, goalOf: () => null, subscribeGoals: () => () => {}, useGoalMap: () => new Map(),
   useGoal: () => runtime.React.useSyncExternalStore((listen: () => void) => { runtime.listeners.add(listen); return () => runtime.listeners.delete(listen); }, () => runtime.goal) }));
 
-import { GoalPanel, GoalQuestion } from "../client/goal-control";
+import { contributeGoalControl, GoalPanel, GoalQuestion } from "../client/goal-control";
 
 const GOAL: Goal = { owner: "lead", id: "goal-1", version: 3, status: "working", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
   limit: null, now: "The lead continues.", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
@@ -102,10 +102,13 @@ it("keeps the text when Save is refused or not answered, and closes only after i
   expect(versions).toEqual([3, 4]);
 });
 
+const review = "Review goal change · Dashboard";
+const mount = (node: ReactNode) => act(() => root.render(node));
+const page = () => dom.window.document.body.textContent;
+
 it("keeps the review sheet open while the person writes in it, and lets it follow the goal afterwards", async () => {
-  const review = "Review goal change · Dashboard";
   await show(CHANGED);
-  await act(() => root.render(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never })));
+  await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never }));
   await press(review);
   await show({ ...CHANGED, version: 5 }); // Without typed text a new version closes the review.
   expect(find("Close sheet")).toBeNull();
@@ -113,6 +116,41 @@ it("keeps the review sheet open while the person writes in it, and lets it follo
   await show({ ...GOAL, version: 6 });
   expect(find("Result").value).toBe(TEXT);
   expect(moved()).not.toBeNull();
+  await press("Cancel"); // As the warning says, the change is shown first.
+  expect(find("Close sheet")).not.toBeNull();
+  expect(page()).toContain(GOAL.result);
   await press("Close sheet");
-  expect(dom.window.document.body.textContent).toBe("");
+  expect(page()).toBe("");
+});
+
+it("shows in the review sheet why a tap was refused or whether the lead was told", async () => {
+  await show(CHANGED);
+  await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never }));
+  await press(review);
+  runtime.tap = async () => { await show({ ...CHANGED, version: 5 }); return { saved: false, message: "The goal changed meanwhile. Look at it again." }; };
+  await press("Keep current");
+  expect(page()).toContain("The goal changed meanwhile");
+  runtime.tap = async () => { await show({ ...GOAL, version: 6 }); return { saved: true, message: null }; };
+  await press("Keep current");
+  expect(page()).toBe("");
+});
+
+it("keeps typed text in the goal card of the chat until it is saved", async () => {
+  let Card: unknown;
+  contributeGoalControl({ addComposerPill: () => ({}), addTimelineRenderer: ({ Component }: { Component: unknown }) => { Card = Component; return () => {}; } } as never);
+  await show(CHANGED);
+  await mount(runtime.React.createElement(Card, { agentId: "lead", item: { data: { goalId: GOAL.id, version: 4, name: GOAL.name } }, theme: { colors: {} } }));
+  await press("Edit goal"); await type("Result", TEXT);
+  await show({ ...CHANGED, version: 5 });
+  expect(find("Result").value).toBe(TEXT);
+  runtime.tap = async () => { await show({ ...GOAL, version: 6, result: TEXT }); return { saved: true, message: null }; };
+  await press("Save");
+  expect(page()).toContain("The chip below shows the current goal");
+});
+
+it("never carries the question whether to stop over to the next goal", async () => {
+  await press("Cancel"); await press("Stop");
+  expect(find("Stop goal")).not.toBeNull();
+  await show({ ...GOAL, id: "goal-2" });
+  expect(find("Stop goal")).toBeNull();
 });
