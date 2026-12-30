@@ -642,6 +642,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
         d._budget(db, identity, terms, debit=1)
     if pending_writer:
         team.idle(json.loads(body), terms)
+        _writer_checkout(_workspace(record, task), commit, json.loads(body))
     verified_qa.checkout(root, commit)
     digest = verified_qa.pin(bundle, root, commit, role=role)
     line = verified_qa.directive(bundle, digest, role=role)

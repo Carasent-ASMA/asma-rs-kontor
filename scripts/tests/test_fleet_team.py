@@ -3,6 +3,7 @@
 import json
 import os
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 import test_fleet_lifecycle as fixture
@@ -279,6 +280,134 @@ class Team(unittest.TestCase):
         h.git_at(h.cwd, "worktree", "add", "-qb", "verify", str(frozen), commit)
         assignment = state["attempts"][-1]["assignment_id"]
         return frozen, commit, assignment
+
+    def _inert(self, worker):
+        agent = self.h.world.agents[worker]
+        self.h.world.add_entry(
+            agent,
+            dict(type="reasoning", text="Background search finished."),
+            "inert-turn",
+        )
+        self.h.world.add_entry(
+            agent,
+            dict(
+                type="assistant_message",
+                messageId=str(uuid.uuid4()),
+                text="Background search finished.",
+            ),
+            "inert-turn",
+            metrics=True,
+        )
+        self.h.world.write()
+
+    def test_inert_background_turn_allows_initial_check_and_settlement(self):
+        import test_fleet_lead_corrections as native
+        from kontor_fleet import dispatch
+
+        h = self.h
+        frozen, commit, assignment = self._frozen()
+        self._inert(self.case.worker)
+        brief = h.root / "brief"
+        brief.write_text("QA • SYN-2 • Review the frozen result\nVerify the file.")
+        bundle = h.root / "inert-check-bundle"
+        bundle.mkdir(mode=0o700)
+        (bundle / "links").mkdir(mode=0o700)
+        (bundle / "links/0001").symlink_to(os.path.relpath(brief, bundle / "links"))
+        (bundle / "QA.md").write_text(
+            f"Verified QA v1\nCheckout: {frozen}\nCommit: {commit}\nRead links/0001.\n"
+        )
+        (bundle / "QA.md").chmod(0o600)
+
+        def prepare():
+            return lifecycle.cycle(
+                h.root,
+                "SYN-1",
+                "SYN-2",
+                "QA",
+                brief,
+                bundle,
+                None,
+                pending_writer=assignment,
+            )
+
+        (h.cwd / "dirty-before.txt").write_text("dirty\n")
+        with self.assertRaises(ValueError):
+            prepare()
+        (h.cwd / "dirty-before.txt").unlink()
+        extra = h.commit_file("extra.txt", "later\n")
+        self.assertNotEqual(extra, commit)
+        with self.assertRaises(ValueError):
+            prepare()
+        h.git_at(h.cwd, "reset", "--hard", commit)
+        proposal = prepare()
+        self.assertEqual(proposal["placement"]["commit"], commit)
+        job, place = self.suite.files(proposal)
+        goal = proposal["assignment"]["goal_id"]
+        listed = dispatch._listed
+
+        def spaces(*args):
+            result = listed(*args)
+            if args == ("workspace", "ls"):
+                result.append(
+                    dict(
+                        name="ASW • SYN-2 • INITIAL QA",
+                        project=native.PROJECT_NAME,
+                        workspaceId="w2",
+                        isolation="worktree",
+                        cwd=str(frozen),
+                    )
+                )
+            return result
+
+        with patch.object(dispatch, "_listed", side_effect=spaces):
+            self.assertEqual(
+                h.deliver(job, place, binding=fixture.QA, excluded=("red",))["status"],
+                "accepted",
+            )
+            reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+            h.world.process_requests()
+            with patch.dict(os.environ, PASEO_AGENT_ID=reviewer):
+                self.assertEqual(
+                    delegation.accept(h.root, goal, self.watch)["executor"], reviewer
+                )
+            self.suite.terminal(job, place, fixture.QA, "pass")
+        h.record(
+            goal,
+            outcome="verified",
+            executor=reviewer,
+            evidence={
+                "revision": commit,
+                "role": "QA",
+                "verdict": "pass",
+                "answer": "PASS",
+            },
+        )
+        self.enterContext(patch.object(team, "_supervisor", return_value=self.watch))
+        evidence = dict(
+            revision=commit,
+            initial_qa_receipt=str(h.root / (goal + ".evidence.json")),
+        )
+
+        def settle():
+            return h.record(
+                self.case.root,
+                outcome="verified",
+                executor=self.case.worker,
+                verifier=reviewer,
+                evidence=evidence,
+            )[0]
+
+        (h.cwd / "dirty-after.txt").write_text("dirty\n")
+        with self.assertRaises(ValueError):
+            settle()
+        (h.cwd / "dirty-after.txt").unlink()
+        later = h.commit_file("later.txt", "later\n")
+        self.assertNotEqual(later, commit)
+        with self.assertRaises(ValueError):
+            settle()
+        h.git_at(h.cwd, "reset", "--hard", commit)
+        self.assertTrue(settle()["recorded"])
+        self.assertEqual(self.case.charges(), 2)
 
     def test_frozen_initial_check_holds_until_sealed_pass(self):
         import test_fleet_lead_corrections as native

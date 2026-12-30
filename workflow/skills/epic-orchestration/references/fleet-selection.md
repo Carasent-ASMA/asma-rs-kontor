@@ -444,6 +444,14 @@ result with that QA executor as verifier, the same `evidence.revision`
 and the absolute QA evidence path in `evidence.initial_qa_receipt`.
 A failed, inconclusive, unsealed or reassessed review cannot support
 success. Preserve all further QA, audit, security and release gates.
+After the accepted turn is complete, the runtime can open one extra turn
+by itself when a background job ends. Kontor also accepts the session when
+every entry after that complete turn is only reasoning or assistant text
+in a distinct new turn, with no input, tool call, image, agent message,
+plugin or provider switch, rejection or sequence gap, and the last entry
+is an assistant message with the native completion marker. The original
+started check still works, and preparation and settlement still require
+the exact clean revision.
 
 Regular lifecycle reviews require a settled writer. For goals without
 a delegated initial check, retain the independent project procedure.
