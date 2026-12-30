@@ -5,7 +5,7 @@ import { COARSE_POINTER, CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { focusControl } from "./mobile-filters";
 import { normalizeChoice } from "./workstream-selector";
 import type { ScopeChoice } from "./session-scope";
-import { readableInk } from "./session-status-ink";
+import { textPrimary } from "./session-status-ink";
 import { onEscape } from "./web";
 
 /** Searchable single choice; the selected key survives an unavailable inventory. */
@@ -53,7 +53,7 @@ export function SessionScopeSelector({ id, label, options, selected, open, color
       {choices.map(row)}
       {!choices.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>No other {label.toLowerCase()} matches.</Text> : null}
       <Pressable testID={`sessions-${id}-close`} accessibilityRole="button" accessibilityLabel={`Close ${label.toLowerCase()} choices`} onPress={() => close.current()}
-        style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}><Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16 }}>Done</Text></Pressable>
+        style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}><Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16 }}>Done</Text></Pressable>
     </View> : null}
   </View>;
 }

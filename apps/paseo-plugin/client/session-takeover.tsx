@@ -8,7 +8,7 @@ import type { PickedModel } from "./model-picker";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
-import { readableInk } from "./session-status-ink";
+import { textPrimary } from "./session-status-ink";
 import { modelAlias } from "./session-usage";
 
 /** One operation's route: null is Auto, each seat's own chain; a picked model applies to these seats only and changes no default. `modeId` is the operating mode chosen for this takeover when none could be inherited. */
@@ -234,7 +234,7 @@ export function TakeoverResults({ run, colors, onClose, onRetry, onSeat, onProfi
   const remaining = run.seats.filter(retryable).length, muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   const button = (testID: string, label: string, spoken: string, onPress: () => void) => <Pressable key={testID} testID={testID} accessibilityRole="button" accessibilityLabel={spoken} disabled={run.running}
     aria-disabled={run.running || undefined} accessibilityState={{ disabled: run.running }} onPress={onPress} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", opacity: run.running ? 0.5 : 1 }}>
-    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>{label}</Text>
+    <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
   return <OperationSheet testID="takeover-results" title="Takeover results" colors={colors} onClose={onClose}
     footer={<SheetFooter colors={colors} note="Completed seats are not restarted." secondary={{ testID: "takeover-results-close", label: "Close", onPress: onClose }}

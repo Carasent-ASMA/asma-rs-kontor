@@ -1098,6 +1098,19 @@ reconcile any late workspace with the operator before trying another start.
   strictly as Paseo validates it: a malformed one, or one the host stops
   reporting, shows as not reported and is never carried forward. The manifest
   requires Paseo `>=0.19.1`.
+- **Working subagents.** The same line starts with how many subagents work now,
+  such as `2 subagents · 1 background task`, with a turning spinner while a
+  background task runs or a subagent works. Finished subagents are not
+  mentioned, so only the spoken label and Details add the word working. Paseo's
+  session record has no subagents, so that server's own Kontor asks its Paseo
+  for them (`sessions.subagents`, counts only) and adds the child sessions that
+  run now. It asks about running and idle sessions
+  only: for a closed one Paseo would first load the whole history. It asks at
+  once for a changed set of sessions and otherwise about every 5 seconds, while
+  a live list is open in a foreground app. A session it gets no answer for
+  shows no count, and Details says **Not reported**. The count changes no
+  state, filter, order or action. Reduce Motion, or a list that is not live,
+  stops or hides the spinner.
 - **Reconnect reconciliation.** A dropped host marks the visible rows stale and
   stops claiming to be live. A new subscription snapshot triggers a fresh page
   walk before the directory is current again. Failed refreshes keep the last
@@ -1906,8 +1919,10 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 ## Organization and read-only pages
 
 The plugin body has Overview, Sessions, Plan, Board and More on compact clients.
-Desktop also exposes Graph and Delivery directly. More contains the remaining
-destinations, including Inbox, Search and Settings. The compact context picker
+On desktop the header has two rows: Back, the project control, Start or switch
+and the native status, then the views as one line of tabs. The tabs show as many
+views as fit the width, in the same order, and More holds only the rest; with
+room for all of them there is no More. The compact context picker
 offers All projects, observed native projects, confirmed epic keys and configured
 plans on every main view, including Sessions. Native project identity is separate
 from the selected epic or plan; the selector names both when applicable. Sessions,
@@ -1934,9 +1949,11 @@ it on compact screens). The same row includes the separate Select action and
 notice icon/count. All are 40 px high. While on, the toggle has a
 primary border (2px in the light theme, 1px in the dark one), primary icon and fill. Active filters look this way too, with
 a primary label and no check mark. Buttons that open something keep their normal
-look while open, and a click leaves no focus ring. The dark green theme uses a
-brighter green for all three; any other primary that is too dark or light to read
-takes its nearest readable shade. A deliberate long press opens the action title
+look while open, and a click leaves no focus ring. All green text, and any icon,
+check mark or border that belongs to it, takes its color from `textPrimary`:
+`#37C87F` in the dark green theme and `#00803F` in the light one. Any other primary
+that is too dark or light to read takes its nearest readable shade; fills keep the
+theme's own primary. A deliberate long press opens the action title
 and explanation without activating it; hover and keyboard focus show the same
 help. All Kontor hover help opens after the pointer rests for 1000 ms; keyboard
 focus opens it at once. Escape, outside touch, scroll or cancellation dismisses it. Pressable owns
@@ -2472,7 +2489,7 @@ failure marks retained data/preferences unavailable or stale and disables editin
 
 ### Fleet page
 
-**More → Fleet** (direct on desktop) reads the registered project's
+**More → Fleet** (direct on a wide desktop) reads the registered project's
 `orchestration/fleet.yml` and lets a person review and apply fleet changes
 without editing the file by hand. The page lists each team and role. A role row
 shows its name and its ordered steps. On a wide screen the steps use their full

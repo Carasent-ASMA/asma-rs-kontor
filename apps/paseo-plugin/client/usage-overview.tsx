@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
-import { outlineFrame, primaryInk } from "./session-status-ink";
+import { outlineFrame, textPrimary } from "./session-status-ink";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { TokenomicsChoice } from "./tokenomics-choice";
 import { chartColors } from "./tokenomics-charts";
@@ -50,8 +50,8 @@ export function UsagePath({ view, usage, colors, onUsage, onLink }: { view: Usag
     {steps.map((p, i) => { const here = i === steps.length - 1; return <View key={i} style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "100%" }}>
       {i ? <Icon name="ChevronRight" size={14} color={colors.foregroundMuted} /> : null}
       <Pressable accessibilityRole="button" accessibilityLabel={here ? `Showing ${p.label}` : `Back to ${p.label}`} disabled={here} onPress={() => onUsage({ path: path.slice(0, p.keep), by: p.by, rows: 10 })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", flexShrink: 1 }}>
-        <Text numberOfLines={1} style={{ color: here ? colors.foreground : colors.accent, fontSize: 14, lineHeight: 20, fontWeight: here ? "600" : "400" }}>{p.label}</Text></Pressable></View>; })}
-  </View>{jira ? <Pressable accessibilityRole="link" accessibilityLabel={`Open ${last.value} in Jira`} onPress={() => onLink(jira)} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}><Text style={{ color: colors.accent, fontSize: 14, lineHeight: 20 }}>Jira</Text><Icon name="ExternalLink" size={14} color={colors.accent} /></Pressable> : null}</View>;
+        <Text numberOfLines={1} style={{ color: here ? colors.foreground : textPrimary(colors), fontSize: 14, lineHeight: 20, fontWeight: here ? "600" : "400" }}>{p.label}</Text></Pressable></View>; })}
+  </View>{jira ? <Pressable accessibilityRole="link" accessibilityLabel={`Open ${last.value} in Jira`} onPress={() => onLink(jira)} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}><Text style={{ color: textPrimary(colors), fontSize: 14, lineHeight: 20 }}>Jira</Text><Icon name="ExternalLink" size={14} color={textPrimary(colors)} /></Pressable> : null}</View>;
 }
 
 /** `usage` is the selection `view` answers. */
@@ -65,7 +65,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const card = (testID: string, children: ReactNode, style: object = {}) => <View testID={testID} style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, padding: compact ? 12 : 16, gap: 12, ...style }}>{children}</View>;
   const chip = (label: string, selected: boolean, onPress: () => void, joined?: "left" | "middle" | "right") => <Pressable key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected }} aria-pressed={selected} onPress={onPress} hitSlop={2}
     style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", ...outlineFrame(colors, selected, 12, 4), borderRadius: 8, backgroundColor: selected ? colors.surface2 : colors.surface1, ...(joined && joined !== "right" ? { borderTopRightRadius: 0, borderBottomRightRadius: 0 } : {}), ...(joined && joined !== "left" ? { borderTopLeftRadius: 0, borderBottomLeftRadius: 0, marginLeft: -1 } : {}) }}>
-    <Text style={{ color: selected ? primaryInk(colors) : colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: selected ? "600" : "400" }}>{label}</Text></Pressable>;
+    <Text style={{ color: selected ? textPrimary(colors) : colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: selected ? "600" : "400" }}>{label}</Text></Pressable>;
 
   const where = view.path.at(-1);
   const roleSummary = view.stages
@@ -177,7 +177,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8 }}>{txt(r.note, { muted: true, size: 12, lines: 1 })}{txt([...measures.filter((m) => m !== measure).map(cell), percent(size(r.totals), whole), change].filter(Boolean).join(" · "), { muted: true, size: 12, right: true })}</View>
       </Pressable>; })}</View>
     {!view.rows.length ? txt("No recorded usage in this period.", { muted: true }) : null}
-    {view.rowCount > view.rows.length ? <Pressable accessibilityRole="button" onPress={() => onUsage({ rows: usage.rows < 50 ? 50 : Math.min(usage.rows * 4, 100_000) })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center", borderTopWidth: 1, borderColor: colors.border }}>{txt(<Text style={{ color: colors.accent }}>{`Show more · ${(view.rowCount - view.rows.length).toLocaleString("en-US")} left, ${show(view.rest)}`}</Text>)}</Pressable> : null}</>;
+    {view.rowCount > view.rows.length ? <Pressable accessibilityRole="button" onPress={() => onUsage({ rows: usage.rows < 50 ? 50 : Math.min(usage.rows * 4, 100_000) })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center", borderTopWidth: 1, borderColor: colors.border }}>{txt(<Text style={{ color: textPrimary(colors) }}>{`Show more · ${(view.rowCount - view.rows.length).toLocaleString("en-US")} left, ${show(view.rest)}`}</Text>)}</Pressable> : null}</>;
 
   const c = view.coverage, meter = (label: string, value: number) => <View key={label} style={{ gap: 4 }}><View style={{ flexDirection: "row", gap: 8 }}>{txt(label, { grow: true })}{txt(percent(value, totals.tokens), { bold: true })}</View><View style={{ height: 6, borderRadius: 3, backgroundColor: colors.surface2, overflow: "hidden" }}><View style={{ width: `${(100 * value) / Math.max(1, totals.tokens)}%`, height: 6, backgroundColor: colors.accent }} /></View></View>;
   const fact = (label: string, value: string) => <View key={label} style={{ flexDirection: "row", gap: 12 }}>{txt(label, { muted: true, size: 13 })}{txt(value, { size: 13, right: true, grow: true })}</View>;
@@ -187,7 +187,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
     {fact("Without a price", totals.unpriced ? `${reportNumber(totals.unpriced)} · ${c.unpricedModels.slice(0, 3).join(", ")}${c.unpricedModels.length > 3 ? ` +${c.unpricedModels.length - 3}` : ""}` : "none")}
     {fact("Daily checks since", c.since)}
     {fact("Missed checks", c.gaps.map(([a, b]) => `${a} – ${b}`).join(", ") || "none")}
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded: covered }} aria-expanded={covered} onPress={() => setCovered(!covered)} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}>{txt(<Text style={{ color: colors.accent }}>{covered ? "Hide how this is counted" : "How this is counted"}</Text>)}</Pressable>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: covered }} aria-expanded={covered} onPress={() => setCovered(!covered)} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}>{txt(<Text style={{ color: textPrimary(colors) }}>{covered ? "Hide how this is counted" : "How this is counted"}</Text>)}</Pressable>
     {covered ? txt(`Each request is counted once, from the daily copy of the tools' own records, so usage stays after a tool deletes its files. Work is linked through the session's ticket, epic and parent seat. Cost uses public list prices, not the invoice; a + means some tokens have no price.${view.timed ? " Agent hours add up the working time of every session, so ten sessions working for one hour count as ten hours. Sub-agents inside one Codex or Claude Code session count once. OpenCode and Copilot CLI record how long an answer took; for Codex and Claude Code the time since the session's previous request counts, at most five minutes." : ""}`, { muted: true, size: 13 }) : null}</>;
 
   const warning = usageWarning(view);

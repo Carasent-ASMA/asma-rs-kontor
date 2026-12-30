@@ -112,7 +112,7 @@ import { allGroupKeys, buildOrganizationTree, declaredScope, defaultGroupExpande
 import { rowKey, sessionSeparated, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
 import { OrganizationRowView, stateColor as sessionStateColor } from "./organization-row";
 import { SessionPulseContext, SessionStatusIcon } from "./session-state-marker";
-import { CompactRetirementNotice, compactRetirementNotice, sessionRowDetails } from "./session-compact-content";
+import { CompactRetirementNotice, compactRetirementNotice, SessionNativeDetails } from "./session-compact-content";
 import { DenseSessionRow, rowSeparator, type DenseRowMode } from "./dense-session-row";
 import { sessionWork, totalsDetail } from "./session-row-format";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
@@ -145,7 +145,7 @@ import { archiveAckKey, archiveNoticeKey, configureArchiveNoticeStorage, notifyA
 import { ArchiveRecoverySheet } from "./archive-recovery";
 import { hideNotices, NoticeAction, NoticesButton, noticesHidden, NoticeTray, presentHidden, showNotices, type Notice } from "./notice-tray";
 import { useSessionAvailability } from "./use-session-availability";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, textPrimary } from "./session-status-ink";
 import { PendingQuestionsButton, SessionQuestionsSheet, pendingPermissionTotal, useSessionQuestions } from "./session-questions";
 
 type ThemeColors = PluginTheme["colors"];
@@ -953,7 +953,7 @@ export function ClearFiltersButton({
     >
       <Text
         style={{
-          color: readableInk(colors.accent, colors, 4.5),
+          color: textPrimary(colors),
           fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16,
           fontWeight: "600",
         }}
@@ -1250,7 +1250,7 @@ export function FilterChip({
   onPress: () => void;
   testID?: string;
 }) {
-  const ink = active ? primaryInk(colors) : undefined;
+  const ink = active ? textPrimary(colors) : undefined;
   return (
     <Pressable
       testID={testID}
@@ -1433,7 +1433,7 @@ function TextAction({ testID, label, accessibilityLabel, colors, compact, onPres
 }) {
   return <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} onPress={onPress}
     style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, maxWidth: "100%", flexShrink: 1, justifyContent: "center", paddingHorizontal: 6 }}>
-    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16, fontWeight: "600" }}>{label}</Text>
+    <Text style={{ color: textPrimary(colors), fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
 }
 
@@ -1482,7 +1482,7 @@ function Banner({
           onPress={onAction}
           style={{ alignSelf: "flex-start", minHeight: CONTROL_HEIGHT, justifyContent: "center" }}
         >
-          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+          <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
             {actionLabel}
           </Text>
         </Pressable>
@@ -2898,7 +2898,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             onPress={() => updateFilter({ query: "" })}
             style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 6 }}
           >
-            <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+            <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
               Clear
             </Text>
           </Pressable>
@@ -3167,7 +3167,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           <SessionTimeLines entry={detailsEntry} freshness={{ live: timesLive, readAt: state.lastUpdatedAt }} colors={colors} />
         </SessionDetailSection>
         <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete ? planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]) : null, detailsLabelsComplete ? derivedSource(detailsEntry) : null, detailsLabelsComplete)} colors={colors} />
-        <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry)} colors={colors} />
+        <SessionNativeDetails entry={detailsEntry} colors={colors} />
         {detailsWork.task || detailsWork.pr ? <SessionDetailSection title="Task and pull request" colors={colors} values={[
           ...(detailsWork.task ? [{ label: "Task", value: detailsWork.task }] : []), ...(detailsWork.pr ? [{ label: "Pull request", value: detailsWork.pr }] : [])]} /> : null}
         {retirement?.projections.get(detailsEntry.id) ? <SessionRetirementDetails projection={retirement.projections.get(detailsEntry.id)!} colors={colors} /> : null}
@@ -3420,7 +3420,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         accessibilityState={{ disabled: activeCount === 0 }} aria-disabled={activeCount === 0} disabled={activeCount === 0}
         accessibilityHint="Clears all search and filter choices; keeps this context and view preferences" onPress={handleClearFilters}
         style={{ minHeight: CONTROL_HEIGHT, paddingHorizontal: 6, justifyContent: "center", opacity: activeCount === 0 ? 0.45 : 1 }}>
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>Clear filters</Text>
+        <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>Clear filters</Text>
       </Pressable> : null}
     </View>
   );
@@ -3621,7 +3621,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
                 onPress={handleClearFilters}
                 style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 8 }}
               >
-                <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>
                   Clear filters
                 </Text>
               </Pressable>
@@ -3632,7 +3632,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
                 onPress={refresh}
                 style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}
               >
-                <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: textPrimary(colors), fontSize: 13, fontWeight: "600" }}>
                   Retry
                 </Text>
               </Pressable>

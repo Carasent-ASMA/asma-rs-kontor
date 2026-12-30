@@ -164,7 +164,7 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
         <Text style={{ color: hostStatus === "online" ? colors.foregroundMuted : colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{hostStatus}</Text>
         <Icon name="ChevronDown" size={15} color={colors.foregroundMuted} />
       </Pressable> : <Text testID="kontor-sidebar-host" accessibilityLabel={`Sessions on ${hostLabel} (${hostStatus})`} numberOfLines={1}
-        style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 1 }}>{`${hostLabel} · ${hostStatus}`}</Text>}
+        style={{ flexShrink: 0, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 1 }}>{`${hostLabel} · ${hostStatus}`}</Text>}
       {header}{body}{footer}{overlay}
       {selectable && choosing ? <AnchoredMenu testID="kontor-server-menu" label="Switch server" anchor={trigger} root={root} rootSize={size}
         placement={{ align: "stretch", width: size.width, maxHeight: 360 }} colors={colors} onClose={() => setChoosing(false)}>

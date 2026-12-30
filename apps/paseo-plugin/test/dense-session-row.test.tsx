@@ -12,8 +12,13 @@ vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform:
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", copyText: async () => {},
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }) }));
 
+const subagents = vi.hoisted(() => ({ working: undefined as number | undefined }));
+vi.mock("../client/session-subagents", () => ({ useWorkingSubagents: () => subagents.working }));
+
 import { DenseSessionRow, type DenseRowMode } from "../client/dense-session-row";
 import type { SessionTotals } from "../client/session-row-format";
+import { TEXT_PRIMARY } from "../client/session-status-ink";
+import { WorkSpinner } from "../client/work-spinner";
 import { sessionEntry } from "./session-fixtures";
 
 type Element = ReactElement<Record<string, unknown>>;
@@ -40,7 +45,7 @@ function row(mode?: DenseRowMode, totals?: SessionTotals | null, note?: string, 
 }
 const tap = (node: Element) => (node.props.onPress as () => void)();
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); subagents.working = undefined; });
 
 describe("DenseSessionRow", () => {
   it("marks the open session with a 2px bar over its square edge, moving nothing and leaving no outline after a click", () => {
@@ -114,6 +119,21 @@ describe("DenseSessionRow", () => {
     expect(byTestId(row().tree, "session-row-note")).toBeUndefined();
   });
 
+  it("starts the note with the working subagents, speaks that they work, and turns a spinner only while something runs", () => {
+    const look = (working: number | undefined, backgroundWork?: { count: number; runningCount?: number }, note?: string) => {
+      subagents.working = working;
+      const { tree, body } = row(undefined, undefined, note, { backgroundWork });
+      const line = byTestId(tree, "session-row-note");
+      return { note: line && text(line), spoken: body.props.accessibilityLabel, spinners: tree.filter((node) => node.type === WorkSpinner).length };
+    };
+    expect(look(2, { count: 1 }, "Earlier error")).toEqual({ note: "2 subagents · 1 background task · Earlier error", spoken: expect.stringContaining("2 subagents working · 1 background task · Earlier error"), spinners: 1 });
+    expect(look(1)).toEqual({ note: "1 subagent", spoken: expect.stringContaining("1 subagent working"), spinners: 1 });
+    expect(look(undefined, { count: 1 })).toMatchObject({ note: "1 background task", spinners: 1 });
+    expect(look(0, { count: 1, runningCount: 0 }, "Earlier error")).toMatchObject({ note: "1 background task · waiting · Earlier error", spinners: 0 });
+    expect(look(0, undefined, "Earlier error")).toMatchObject({ note: "Earlier error", spinners: 0 });
+    for (const nothing of [0, undefined]) expect(look(nothing)).toMatchObject({ note: undefined, spinners: 0 });
+  });
+
   it("toggles a selectable row once on Space, ignoring a held key and other keys", () => {
     const { body, onPress } = row({ kind: "select", selected: false });
     const key = (name: string, repeat = false) => (body.props.onKeyDown as (event: object) => void)({ key: name, repeat, preventDefault: () => {}, stopPropagation: () => {} });
@@ -130,18 +150,18 @@ describe("DenseSessionRow", () => {
     expect(onPress).not.toHaveBeenCalled();
   });
 
-  it("draws a checked mark in the green where it keeps 3:1, and in the foreground on the dark surfaces where it does not", () => {
+  it("draws a checked mark in the green of primary text, light and dark", () => {
     const mark = (colors: object) => {
       harness.fresh();
       const tree = elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a", { title: "Route review" }), colors: colors as never, clock: { now: NOW, zone: "UTC" },
         opened: null, mode: { kind: "select", selected: true }, onPress: vi.fn() })));
       return elements(byTestId(tree, "session-row-choice")!).find((node) => node.props.name === "CircleCheck")!.props.color;
     };
-    // The prototype host's two palettes; the forest green is 2.5:1 on the dark row surface.
+    // The prototype host's two palettes; the forest green itself is 2.5:1 on the dark row surface.
     const light = { surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", foreground: "#1a1a1e", foregroundMuted: "#71717a", accent: "#20744A" };
     const dark = { surface0: "#181B1A", surface1: "#1E2120", surface2: "#272A29", foreground: "#fafafa", foregroundMuted: "#A1A5A4", accent: "#20744A" };
-    expect(mark(light)).toBe("#20744A");
-    expect(mark(dark)).toBe("#fafafa");
+    expect(mark(light)).toBe(TEXT_PRIMARY.light);
+    expect(mark(dark)).toBe(TEXT_PRIMARY.dark);
   });
 
   it("keeps an unavailable choice listed but not pressable, and says why", () => {

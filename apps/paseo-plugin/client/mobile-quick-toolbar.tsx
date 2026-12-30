@@ -1,4 +1,4 @@
-import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./session-status-ink";
 import { useEffect, useImperativeHandle, useRef, useState, type ComponentRef, type ReactNode, type Ref, type RefObject } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
@@ -19,7 +19,7 @@ export function QuickToolbarButton({ label, help = label, icon, iconNode, iconCo
   selected?: boolean; expanded?: boolean; count?: SessionStateCount; caption?: string; testID?: string; target?: number; ref?: Ref<View>;
 }) {
   const controlHelp = useActionHelp(help, ref);
-  const on = !!selected, ink = on ? primaryInk(colors) : undefined;
+  const on = !!selected, ink = on ? textPrimary(colors) : undefined;
   // Selected, the primary color replaces a state's own ink and Running's rainbow; its shape still names the state.
   const glyph = (size: number) => ink ? <Icon name={icon} size={size} color={ink} /> : iconNode ?? <Icon name={icon} size={size} color={iconColor ?? colors.foreground} />;
   return <Pressable {...controlHelp.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={label}

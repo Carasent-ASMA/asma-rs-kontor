@@ -164,10 +164,18 @@ scenarios and light/dark appearance. Query parameters:
 
 - `scenario=<id>`
 - `theme=light|dark`
-- `layout=both|phone|desktop`
+- `layout=both|phone|desktop|custom`
+- `width=320..3840&height=320..3840&pointer=touch` with `layout=custom` only
+  (defaults: 1280 × 800 with a mouse). A preset sets the pointer too; any other
+  size keeps the last one, and the line under the frame names it
 - `sidebar=paseo|kontor`
 - `hosts=1|2` (the studio defaults to 2, a single embed to 1)
 - `embed=1&pointer=coarse|fine` for a single standalone frame
+
+**Custom size** shows one frame at any size. Drag its right edge, bottom edge or
+corner, type a size or choose a preset; the page inside keeps its state. Arrow
+keys on a handle or size field step 10 px, with Shift 1 px, to find an exact
+breakpoint. **100%**, the default, scrolls; **Fit** scales the frame down to show all of it.
 
 ## Host substitutions
 

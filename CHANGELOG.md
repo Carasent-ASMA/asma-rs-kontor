@@ -11,7 +11,16 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Each lead chat has one visible goal in a chip above the message box, the same on phone and desktop. One tap on Start approves all of its work. The operator can change, pause or stop it there. The lead can suggest any change, such as a limit or the right to release, and each one waits for a tap. An open goal reminds a quiet lead. Kontor saves the approval of a full Fleet delivery from this goal. The separate "trusted publisher" is gone, and a lead cannot start its own goal or give itself more rights.
 
+### Changed
+
+- On desktop, Kontor's header keeps Back, the project control, Start or switch and the native status on one row, with the views as larger, underlined tabs below that do not move when another is chosen. The tabs show every view the width has room for, and More holds only the rest.
+- All green text in Kontor, with the icons and check marks that belong to it, has one readable color per theme: `#37C87F` in dark and `#00803F` in light. Before, some of it was too dark to read in the dark theme and some had no color there.
+- A session row says how many of its subagents are working, before the background tasks on the same line, with a spinner while any of that work runs. Details has the same count.
+- Tokenomics takes the primary color of the rest of Kontor in place of its own blue. In its charts, QA is now cyan, so it no longer looks like a second green.
+
 ### Fixed
+
+- The server line of Kontor's sidebar keeps its height above a long list, so the list no longer jumps when another filter tile is chosen.
 
 - Fleet can independently confirm an owner-recorded writer failure using its original findings and a fresh supervised review. Contradictory reviews and older orders without enough proof remain held. Confirmation preserves the original rejection and limits.
 

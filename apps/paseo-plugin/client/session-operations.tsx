@@ -16,7 +16,7 @@ import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { SessionAction } from "./session-actions-menu";
 import { hasRunningBackgroundWork, type DirectoryEntry } from "./session-directory";
 import { AttachSheet, SummarySheet } from "./session-summary";
-import { readableInk } from "./session-status-ink";
+import { textPrimary } from "./session-status-ink";
 import { seatAction, TAKEOVER_EFFECTS, takeoverBusy, takeoverSummary, TakeoverResults, unresolved, useTakeoverRun, type TakeoverRoute } from "./session-takeover";
 import { useNavigatorCapabilities } from "./use-navigator";
 
@@ -282,7 +282,7 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
   // Unresolved seats outlive their sheet; this reopens them from any surface of the host, including archived predecessors.
   const notice = pending.length && sheet === null ? <Pressable testID="takeover-unfinished" accessibilityRole="button" accessibilityLabel={`${takeoverSummary(pending)}. Open takeover results`}
     onPress={() => setSheet({ kind: "results" })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 8 }}>
-    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{`Takeover unfinished: ${takeoverSummary(pending)} · Open results`}</Text>
+    <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{`Takeover unfinished: ${takeoverSummary(pending)} · Open results`}</Text>
   </Pressable> : null;
   return {
     actions, layer, notice,

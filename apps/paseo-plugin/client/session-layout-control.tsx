@@ -3,7 +3,7 @@ import { Platform, Pressable, Text, View, useWindowDimensions, type GestureRespo
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useActionHelp } from "./control-help";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
-import { nativeFocus, outlineFrame, primaryInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, textPrimary } from "./session-status-ink";
 import type { SessionLayout } from "./session-view-store";
 
 const HELP = {
@@ -42,7 +42,7 @@ export function SessionLayoutControl({ value, colors, onChange, disabled }: {
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, ...outlineFrame(colors, on, 8, 6),
         alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: on || pressed ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1,
         ...(nativeFocus(focused) ? { borderColor: colors.foreground } : {}) })}>
-      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"><Icon name="ListTree" size={18} color={on ? primaryInk(colors) : colors.foregroundMuted} /></View>
+      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"><Icon name="ListTree" size={18} color={on ? textPrimary(colors) : colors.foregroundMuted} /></View>
     </Pressable>
     {native && disabled && note ? <View testID="sessions-tree-view-note" pointerEvents="none" style={{ position: "absolute", bottom: CONTROL_HEIGHT + 4, [note]: 0, width: NOTE_WIDTH, padding: 10,
       borderWidth: 1, borderColor: colors.border, borderRadius: 7, backgroundColor: colors.surface2, elevation: 12, zIndex: 100 }}>

@@ -29,6 +29,7 @@ import { registerSummaryAttachments, SummaryAttachmentAvailability } from "./cli
 import { HostMonitorFooterItem } from "./client/host-monitor/footer";
 import { readProjectHost } from "./shared/project-folders";
 import { readSessionPage } from "./shared/session-page";
+import { readSessionSubagents } from "./shared/session-subagents";
 
 export const SESSIONS_SCREEN_ID = "sessions";
 export const SESSIONS_SIDEBAR_ID = "sessions";
@@ -187,6 +188,7 @@ export default function contribute(client: PluginClientContext): () => void {
     hide() { withdraw(present); withdraw(older); },
     open() { client.openScreen(overviewEntry()); },
     readPage: (input) => client.rpc(readSessionPage, input),
+    readSubagents: (input) => client.rpc(readSessionSubagents, input),
   };
   const sidebarView: Omit<PluginSidebarViewContribution, "id"> = {
     title: "Kontor",

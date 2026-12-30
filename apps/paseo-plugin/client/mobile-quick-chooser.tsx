@@ -1,5 +1,5 @@
 import type { SessionStateCount } from "./session-state-counts";
-import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./session-status-ink";
 import { useRef, type RefObject } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
@@ -35,9 +35,9 @@ export function MobileQuickChooser({ root, rootSize, anchor, colors, status, cou
         onPress={() => { onStatus(choice); close(); }}
         style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 7,
           ...outlineFrame(colors, choice === status || nativeFocus(focused), 8, 8), backgroundColor: choice === status || pressed ? colors.surface2 : colors.surface1 })}>
-        {choice === "running" && choice !== status ? <ComposerPulse colors={colors} size={20} name="Play" /> : <Icon name={QUICK_FILTER_ICONS[choice]} size={20} color={choice === status ? primaryInk(colors) : sessionStatusInk(choice, colors)} />}
+        {choice === "running" && choice !== status ? <ComposerPulse colors={colors} size={20} name="Play" /> : <Icon name={QUICK_FILTER_ICONS[choice]} size={20} color={choice === status ? textPrimary(colors) : sessionStatusInk(choice, colors)} />}
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={{ color: choice === status ? primaryInk(colors) : colors.foreground, fontSize: 14, fontWeight: "600" }}>{quickFilterLabel(choice)} · {counts[choice].text}{choice === status ? " · Selected" : ""}</Text>
+          <Text style={{ color: choice === status ? textPrimary(colors) : colors.foreground, fontSize: 14, fontWeight: "600" }}>{quickFilterLabel(choice)} · {counts[choice].text}{choice === status ? " · Selected" : ""}</Text>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{counts[choice].label}. {QUICK_FILTER_MEANINGS[choice]}</Text>
         </View>
       </Pressable>)}

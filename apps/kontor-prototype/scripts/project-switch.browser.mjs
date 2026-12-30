@@ -246,8 +246,13 @@ try {
     if (hosts === 2) {
       await switcher.click();
       await expect(switcher).toContainText("Personal host");
-      await page.getByRole("button", { name: /^More Kontor views/ }).click();
-      await page.getByText("Settings", { exact: true }).last().click();
+      // Settings is a tab where the header has room for every view, and in More otherwise.
+      const settings = page.getByRole("tab", { name: "Settings", exact: true });
+      if (await settings.count()) await settings.click();
+      else {
+        await page.getByRole("button", { name: /^More Kontor views/ }).click();
+        await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
+      }
       await expect(page.getByText("Organization and projects", { exact: true })).toBeVisible();
       await expect(page.getByText("Personal host · Online", { exact: true })).toBeVisible();
     }
