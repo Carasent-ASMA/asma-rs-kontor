@@ -39,6 +39,7 @@ import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./sess
 import { ageInWords, useClock, type Clock } from "./session-time";
 import { matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 import { useOrganizationSettings } from "./use-organization-settings";
+import { GoalQuestion } from "./goal-control";
 import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { useStartSwitchArchive } from "./start-switch-archive";
@@ -545,8 +546,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
         : { kind: "open", actions: <SessionActionsMenu entry={entry} colors={colors} actions={actionsFor(entry)} /> }}
       onPress={() => selecting ? select(entry) : openable ? onOpen(entry) : toast.error("This session cannot be opened until its server is connected and lists it.")} />;
     // On a phone a deliberate leftward swipe is the row menu's Archive; selection and an unavailable Archive leave the row still.
-    const inner = compact ? <SwipeToArchive key={entry.id} colors={colors} onArchive={() => { void archive.onArchive(entry); }}
+    const swipeRow = compact ? <SwipeToArchive key={entry.id} colors={colors} onArchive={() => { void archive.onArchive(entry); }}
       enabled={!selecting && entry.archivedAt === null && !archive.disabled && !archive.held(entry)}>{dense}</SwipeToArchive> : dense;
+    // Keep review outside the row's navigation, long press and archive gestures.
+    const inner = status === "needs_input" && !selecting && entry.goal?.question ? <View key={entry.id}>
+      {swipeRow}
+      <GoalQuestion agentId={entry.id} colors={colors} chat={entry.title} />
+    </View> : swipeRow;
     if (!nativeGated || nativeHostScrolls) return inner;
     return <View key={entry.id} testID={testID ? `${testID}-gate` : `session-row-gate-${entry.id}`}
       ref={(node) => { if (node) pulseGate.register(entry.id, node); else pulseGate.forget(entry.id); }}
@@ -616,6 +622,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
       archiveRead={directory.includeArchived} query={query} scoped={!!project} onStatus={choose} onSessions={() => showView()} />
   </AnchoredMenu> : null;
   // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
+  // A pending decision must be visible even if its chat has dropped out of Last visited.
+  const proposals = selection.selecting || status === "needs_input" || status === "archived" || query.trim()
+    ? [] : entries.filter(entry => entry.goal?.proposal);
   const header = mode === "new" ? null
     : <View style={{ gap: 6, paddingBottom: 4 }}>
       {selection.selecting ? <SelectionHeader count={selection.selected.length} total={matches.length} hidden={selection.hidden} colors={colors} onDone={selection.clear}
@@ -625,6 +634,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
         <Text testID="kontor-switch-create-status" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{unavailable}</Text>
         {connected ? <Action small label="Refresh project" colors={colors} onPress={() => create.refresh()} /> : null}
       </View> : null}
+      {proposals.length === 1 ? <GoalQuestion shortcut agentId={proposals[0]!.id} chat={proposals[0]!.title} colors={colors} />
+        : proposals.length > 1 ? <Action small colors={colors} icon="Target" label={`Review ${proposals.length} goal proposals`} onPress={() => choose("needs_input")} /> : null}
       {tools}
     </View>;
   const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 4 } as const;

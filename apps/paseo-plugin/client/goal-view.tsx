@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
-import { Text, TextInput, useWindowDimensions, View } from "react-native";
+import { Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
 import { placesFit, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { goalWord, shownStatus, type Display } from "./goal-status";
-export { goalWord, shownStatus } from "./goal-status";
+export { goalActionLabel, goalWord, shownStatus } from "./goal-status";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, IconButton, type Colors } from "./page-controls";
 
 /** Each status has its own shape as well as its colour. */
@@ -128,23 +128,40 @@ export function GoalSurface({ sheet, colors, children, actions }: {
   </View>;
 }
 
-/** One live entry beside the latest messages, even when the original proposal is far back in the chat. */
-export function GoalReviewCard({ goal, colors, children }: { goal: Goal; colors: Colors; children: ReactNode }) {
+/** A message asking for help does not authorize a goal change, even if it mentions another proposal. */
+export function reviewPrompt(goal: Goal) {
+  if (goal.suggested) return { kind: "Proposed change", title: "Review goal change" };
+  if (goal.status === "start") return { kind: "Proposed goal", title: "Review goal" };
+  if (goal.button === "limit") return { kind: "Goal limit reached", title: "Review limit" };
+  if (goal.button === "done") return { kind: "Close this goal?", title: "Review completion" };
+  return { kind: "Message from the lead", title: "View question" };
+}
+
+/** Shared by the chat footer and the Questions lists. Opening the card never submits a decision. */
+export function GoalReviewCard({ goal, colors, children, chat, shortcut }: { goal: Goal; colors: Colors; children: ReactNode; chat?: string; shortcut?: boolean }) {
   const [open, setOpen] = useState(false);
-  const change = !!goal.suggested;
-  const title = change ? "Review goal change" : "Review goal";
-  return <View testID="goal-review-card" style={{ margin: 8, padding: 12, gap: 8, borderRadius: 10,
-    borderWidth: 1, borderColor: colors.statusWarning, backgroundColor: colors.surface1 }}>
-    <Copy colors={colors} small muted>{change ? "Proposed change" : "Proposed goal"}</Copy>
-    <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{goal.name}</Text>
-    <Action colors={colors} label={title} icon="Target" onPress={() => setOpen(true)} />
-    {open ? <Modal open title={title} onOpenChange={setOpen}>
+  const { title } = reviewPrompt(goal);
+  const proposal = !!goal.suggested || goal.status === "start";
+  const ink = proposal ? colors.accentForeground : colors.foreground;
+  return <View testID="goal-review-card" style={{ margin: shortcut ? 0 : 8 }}>
+    <Pressable accessibilityRole="button" accessibilityLabel={`${title} · ${goal.name}`} onPress={() => setOpen(true)}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 8, minHeight: 52,
+        opacity: pressed ? 0.75 : 1, borderRadius: 9, borderWidth: 1, borderColor: proposal ? colors.accent : colors.border,
+        backgroundColor: proposal ? colors.accent : colors.surface1 })}>
+      <Icon name={proposal ? "Target" : "MessageCircleQuestion"} color={ink} size={18} />
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ color: ink, fontSize: 14, fontWeight: "600" }}>{title}</Text>
+        <Text numberOfLines={shortcut ? 1 : 2} style={{ color: ink, fontSize: 13 }}>{goal.name}</Text>
+      </View>
+      <Icon name="ChevronRight" color={ink} size={18} />
+    </Pressable>
+    {open ? <Modal open title={chat ? `${title} · ${chat}` : title} onOpenChange={setOpen}>
       <Modal.Content scrollable={false} contentContainerStyle={{ padding: 0, gap: 0 }}>{children}</Modal.Content>
     </Modal> : null}
   </View>;
 }
 
-export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, message }: { sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): unknown; onAction(action: GoalAction): unknown }) {
+export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, message, dependency }: { dependency?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): unknown; onAction(action: GoalAction): unknown }) {
   const [editing, setEditing] = useState(false), [stopping, setStopping] = useState(false);
   if (editing) return <GoalSurface colors={colors} sheet={sheet}><GoalForm goal={goal} colors={colors} busy={busy} onCancel={() => setEditing(false)} onSave={(draft) => { setEditing(false); return onSave(draft); }} />{message}</GoalSurface>;
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
@@ -152,7 +169,10 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, 
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";
   const decision = goal.suggested ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}
+  </View> : goal.status === "start" ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+    {button("Start", "start", "Play", true)}{button("Not now", "decline")}
   </View> : null;
+  const question = !goal.suggested && status === "needs";
   return <GoalSurface sheet={sheet} colors={colors} actions={decision}>
     {message}
     <View testID="kontor-goal" style={{ gap: 10 }}>
@@ -163,6 +183,13 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, 
     </View>
     <View style={{ gap: 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 17, lineHeight: 22, fontWeight: "600" }}>{goal.name}</Text>
+      {question ? <View testID="goal-question" style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
+        <Text style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>{reviewPrompt(goal).kind}</Text>
+        <Copy colors={colors}>{goal.now}</Copy>
+        {!goal.button && !dependency ? <Copy small muted colors={colors}>There is no proposal to accept in this chat. Open Questions to review proposals from other chats.</Copy> : null}
+      </View> : null}
+      {dependency && !question ? <Copy colors={colors}>{goal.now}</Copy> : null}
+      {dependency}
       {!goal.suggested ? <Copy colors={colors}>{goal.result}</Copy> : null}
     </View>
     {goal.suggested ? <View testID="kontor-goal-change" style={{ gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
@@ -181,7 +208,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, 
         </View>
       </Disclosure>
     </View> : null}
-    <Copy colors={colors}>{goal.now}</Copy>
+    {!question && !dependency ? <Copy colors={colors}>{goal.now}</Copy> : null}
     <Copy colors={colors} muted small>{[goal.status === "done" || goal.status === "stopped" ? "No new work" : `Team may: ${may(goal)}`,
       goal.status === "done" || goal.status === "stopped" ? "" : limitText(goal),
       goal.started ? `${runsText(goal.runs)} under this goal since ${when(goal.started, false)}` : "", goal.verified ? `Last verified Fleet result ${goal.verified}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
@@ -189,8 +216,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, 
       <Copy colors={colors}>Stop this goal? Your approval ends and nothing new starts. Finished work stays.</Copy>
       <View style={{ flexDirection: "row", gap: 8 }}>{button("Stop goal", "stop", "CircleStop", true)}<Action small colors={colors} label="Keep going" onPress={() => setStopping(false)} /></View>
     </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-      {waiting ? button(goal.started ? "Start again" : "Start", "start", "Play", true) : null}
-      {goal.status === "start" ? button("Not now", "decline") : null}
+      {goal.status === "stopped" ? button(goal.started ? "Start again" : "Start", "start", "Play", true) : null}
       {goal.status === "needs" && goal.button === "done" ? button("Close goal", "done", "CircleStop") : null}
       {goal.status === "paused" || goal.button === "resume" ? button("Resume", "resume", "Play", true) : null}
       {open && goal.status !== "paused" ? button("Pause", "pause", "Pause") : null}

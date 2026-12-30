@@ -11,7 +11,8 @@ vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 32, Action: "Action"
 vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: (listener: (state: unknown) => void) => { directory.listener = listener; return () => { directory.listener = null; }; } }));
 
 import { contributeGoalControl, goalChip, hasGoal, pendingGoal } from "../client/goal-control";
-import { changes, utcOf, when } from "../client/goal-view";
+import { relatedLead } from "../client/goal-status";
+import { changes, reviewPrompt, utcOf, when } from "../client/goal-view";
 
 const GOAL: Goal = { owner: "lead", id: "goal-1", version: 1, status: "working", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
   limit: null, now: "", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
@@ -39,7 +40,41 @@ function setup(removeFooter?: () => void) {
 describe("goal chip", () => {
   beforeEach(() => { vi.useRealTimers(); });
 
-  it("registers a live review only for open proposals and releases the footer on teardown", () => {
+  it("links only an unambiguous, open local lead and prefers a recorded wait owner", () => {
+    const report = { ...GOAL, now: "Waiting for the TEST-12 lead’s repairs TEST-21 and TEST-22." };
+    const a = entry("a", { title: "LSA • TEST-12 • Release" });
+    const b = entry("b", { labels: { role: "LSA", ticket: "TEST-12" } });
+    expect(relatedLead(report, [a])).toBe(a);
+    expect(relatedLead(report, [b])).toBe(b);
+    expect(relatedLead(report, [a, b])).toBeNull();
+    expect(relatedLead({ ...report, waiting: { owner: "b", epic: "TEST-12", task: "TEST-21", role: "QA" } }, [a, b])).toBe(b);
+    expect(relatedLead({ ...report, now: "In the TEST-12 chat, open the proposal." }, [a])).toBe(a);
+    for (const patch of [{ id: "lead" }, { parentAgentId: "parent" }, { archivedAt: "then" }, { catalogCopyAt: "then" }, { title: "LSA • TEST-123 • Release" }])
+      expect(relatedLead(report, [{ ...a, ...patch }])).toBeNull();
+    expect(relatedLead({ ...GOAL, now: "Try TEST-12 or a link in a message." }, [a])).toBeNull();
+  });
+
+  it("labels a reported dependency without losing an actual decision", () => {
+    const dependency = { ...GOAL, now: "Waiting for goal TEST-12 to finish." };
+    expect(goalChip(dependency).label).toBe("Waiting on TEST-12 · Dashboard");
+    expect(goalChip({ ...dependency, status: "needs" }).label).toBe("View question · Dashboard");
+    expect(goalChip({ ...dependency, status: "needs", button: "limit" }).label).toBe("Needs you · Dashboard");
+    expect(goalChip({ ...dependency, suggested: { why: "Check", draft: GOAL } }).label).toBe("Review goal change · Dashboard");
+  });
+
+  it("distinguishes a message about another proposal from a real decision", () => {
+    const question = { ...GOAL, status: "needs" as const, now: "Tap Use new goal in the other chat." };
+    expect(pendingGoal(question)).toBe(false);
+    expect(goalChip(question).label).toBe("View question · Dashboard");
+    expect(goalChip({ ...GOAL, status: "start" }).label).toBe("Review goal · Dashboard");
+    expect(reviewPrompt(question).title).toBe("View question");
+    expect(reviewPrompt({ ...question, button: "limit" }).title).toBe("Review limit");
+    expect(reviewPrompt({ ...question, button: "done" }).title).toBe("Review completion");
+    expect(reviewPrompt({ ...question, suggested: { why: "Add a check", draft: GOAL } }).title).toBe("Review goal change");
+    expect(reviewPrompt({ ...GOAL, status: "start" }).title).toBe("Review goal");
+  });
+
+  it("registers a live review and releases the footer on teardown", () => {
     const remove = vi.fn(), f = setup(remove);
     expect(f.client.addChatFooterItem).toHaveBeenCalledWith({ id: "goal-review", Component: expect.any(Function) });
     expect(pendingGoal(null)).toBe(false);
@@ -57,7 +92,7 @@ describe("goal chip", () => {
     expect(goalChip({ ...GOAL, status: "done", proven: false }).label).toBe("Closed by you · Dashboard");
     expect(goalChip({ ...GOAL, status: "done", proven: true }).label).toBe("Done · Dashboard");
     expect(goalChip({ ...GOAL, status: "checking", button: "resume" }).label).toBe("Waiting · Dashboard");
-    expect(goalChip({ ...GOAL, suggested: { why: "", draft: { name, result, merge, release, limit } } }).label).toBe("Needs you · Dashboard");
+    expect(goalChip({ ...GOAL, suggested: { why: "", draft: { name, result, merge, release, limit } } }).label).toBe("Review goal change · Dashboard");
     expect(goalChip(GOAL).icon).toBe(goalChip({ ...GOAL, name: "Other" }).icon);
   });
 

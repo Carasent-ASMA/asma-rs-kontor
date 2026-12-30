@@ -105,6 +105,7 @@ import {
   type ScrollAccumulator,
   type ToolbarVisibility,
 } from "./toolbar-visibility";
+import { GoalQuestion } from "./goal-control";
 import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { DEFAULT_ORGANIZATION_SETTINGS, type OrganizationSettings } from "../shared/organization";
@@ -3044,6 +3045,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       <DenseSessionRow testID={`sessions-row-${id}`} entry={entry} colors={colors} clock={rowClock} opened={opened.get(id) ?? null} originTime={includeArchived ? "archived" : undefined} highlighted={highlighted} totals={rowTotals.get(id) ?? null}
         note={note} spokenDetail={[extras.spoken, retirementLabel, highlighted ? "Shown from search results" : null].filter(Boolean).join(". ")}
         mode={mode} onPress={() => openOrSelect(entry)} onSelectStart={active ? () => selectForArchive(entry) : undefined} />
+      {view.status === "needs_input" && mode.kind === "open" && entry.goal?.question ?
+        <GoalQuestion agentId={id} colors={colors} chat={entry.title} /> : null}
       {archiveFeedbackShown(feedback) || refreshable || (projection && compactRetirementNotice(projection)) ? <View style={{ paddingLeft: 40, gap: 2 }}>
         {/* A row still listed keeps its unresolved archive's state after the batch that sent it is gone. */}
         <ArchiveRowFeedback row={feedback} colors={colors} />

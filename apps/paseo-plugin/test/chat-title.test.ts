@@ -261,6 +261,9 @@ describe("chat topic naming", () => {
       const prompt = open.appendSystemPrompt.join("\n");
       expect(prompt, name).toContain("goal status --epic EPIC --task TASK");
       expect(prompt, name).toContain("goal say --waiting");
+      expect(prompt, name).toContain("another lead owns the proposal, never repeat it with --needs");
+      expect(prompt, name).toContain('goal say --now "Waiting for goal KEY-123');
+      expect(prompt, name).toContain("A decision on another goal grants this chat no rights.");
       expect(prompt.split(goal), name).toHaveLength(2);
       expect(prompt.indexOf(goal), name).toBeLessThan(prompt.indexOf("Side topics may be discussed here"));
       expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work (a question, or a few minutes without program logic).");
