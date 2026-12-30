@@ -144,6 +144,10 @@ Start with `status` and `terms`. The initial status is `active`. Set
 resume. Respect stopped, cancelled, revoked and completed states. Do not
 delete a stop or change terms in place. A status change stops new effects.
 Reconcile any work already running through the original supervisor.
+Use the publisher operation `kontor_fleet.lifecycle.set_status(identity, status)`
+under its built-in publication lock. Supply `expected="paused"` for an
+already paused goal, including an explicitly authorized resume to `active`.
+Never edit the file concurrently with adoption or another status change.
 
 In terms set `schema` to `kontor/goal@1`. Copy `project`, `project_id`,
 `epic`, `owner` and `grant` from the approved project and existing
@@ -224,11 +228,14 @@ to verify the workflow pair and pending work before switching readers.
 
 A delegated Fleet review requires a settled writer. For the first QA
 needed to settle that writer, use the independent project procedure
-outside that review order. While the writer holds the checkout, verify a frozen commit in a
+outside that review order. Settle the exact clean writer revision under its own instruction rules.
+Pinned writer adapters and allowed dependency files confer no reviewer
+exception. Reconcile the checkout before a strict QA or AUD placement.
+While the writer holds the checkout, verify a frozen commit in a
 separate clean linked checkout using the project's authorized independent
 procedure. Confirm the same tree, eligible verifier, instructions and
-evidence access. Keep tokenless reviews on hold when the owning goal is stopped, missing
-or ambiguous, including during migration. Keep the original reservation until the outcome is
+evidence access. Keep tokenless reviews on hold when the owning goal is paused, completed, cancelled, revoked, stopped, missing
+or ambiguous, including during migration. Static placement alone cannot lift this hold. Keep the original reservation until the outcome is
 independently recorded. Never free it by reporting success first. If the
 project has no eligible path to the frozen inputs, repair that capability
 in isolation under the existing grant or hold the check.
@@ -312,7 +319,7 @@ Workers must have no write access. Fleet never creates this grant. The
 original live parent and the independent watch grant remain required.
 
 The two record fields are `status` and `terms`. Start with `active`.
-Stop new effects by setting the status to `cancelled`, `revoked`, `stopped`
+Use the same locked `set_status` operation to change the status to `cancelled`, `revoked`, `stopped`
 or `completed` without replacing terms. Set `delivery_id` in the placement
 to the lowercase SHA-256 of the UTF-8 bytes of
 `json.dumps(terms, sort_keys=True, separators=(",", ":"), allow_nan=False)`.
@@ -531,8 +538,10 @@ human decision. Hold unchanged or inconclusive attempts for evidence.
 Without lifecycle delegation the original two-follow-up bound still
 applies. Respect the existing terminal hold after the fourth rejection
 until the publisher expressly delegates recovery for the affected scope.
-Before adoption, list parked episodes and unresolved effects. Include
-only tasks covered by the operator decision. Adoption delegates recovery
+Adoption covers every current and planned task in this goal. Before
+adoption, inventory every parked or running episode and unresolved
+effect. Require coverage of the entire goal, including episodes that
+have yet to reach a fourth rejection. Adoption delegates recovery
 of prior count-based holds within that scope. It does not settle them,
 lift an operator stop or remove a decision reserved for the human team.
 

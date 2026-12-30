@@ -217,7 +217,7 @@ class LifecycleTests(unittest.TestCase):
         # A pre-goal writer on a planned task must match the original scope.
         original_record = delivery._read(self.goal.stem, envelope=True)
         planned = dict(self.extension, planned={"SYN-3": str(h.root / "future")})
-        old = dict(state, attempts=[dict(first, work_key=["SWE", "SYN-3"], writer_epic="SYN-1")])
+        old = dict(state, attempts=[dict(first, work_key=["SWE", "SYN-3"], writer_epic=None)])
         old.pop("delivery")
         mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(old), self.case.root))
         with patch.object(delivery, "_read", return_value=dict(original_record, lifecycle=planned)):
@@ -231,13 +231,80 @@ class LifecycleTests(unittest.TestCase):
             check()
         self.assertEqual(machine.selected(), reclassified)
 
+    def test_publisher_serializes_stops_with_adoption(self):
+        from kontor_fleet import supervision
+
+        self.adopt()
+        identity = self.goal.stem
+        original = json.loads(self.goal.read_text())
+        with self.assertRaisesRegex(ValueError, "operator_required"):
+            lifecycle.set_status(identity, "paused")
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID")
+            with supervision.owner(self.h.project, "publish-" + identity) as held:
+                self.assertTrue(held)
+                with self.assertRaisesRegex(ValueError, "publisher_busy"):
+                    lifecycle.set_status(identity, "paused")
+            lifecycle.set_status(identity, "paused")
+            with self.assertRaisesRegex(ValueError, "paused"):
+                lifecycle.adopt(identity, self.extension)
+            lifecycle.set_status(identity, "active", expected="paused")
+            self.assertEqual(json.loads(self.goal.read_text()), original)
+            lifecycle.set_status(identity, "revoked")
+            with self.assertRaises(ValueError):
+                lifecycle.set_status(identity, "active", expected="revoked")
+            self.assertEqual(json.loads(self.goal.read_text()), dict(original, status="revoked"))
+
+    def test_adapters_require_the_original_writer_pin(self):
+        from test_fleet_dispatch import InstructionCheckoutTests
+        from kontor_fleet import continuation
+
+        case = InstructionCheckoutTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        anchor, _ = continuation.snapshot(case.place)
+        attempt = dict(writer_instruction_digest=case.place["instruction_digest"])
+        state = dict(attempts=[attempt], recovery=dict(checkout=anchor))
+
+        def check():
+            lifecycle._writer_checkout(case.root, case.place["commit"], state)
+
+        check()
+        extra = case.root / "extra"
+        extra.write_text("dirty")
+        with self.assertRaises(ValueError):
+            check()
+        extra.unlink()
+        attempt.clear()
+        check()
+        state["recovery"]["checkout"] = "0"*64
+        with self.assertRaises(ValueError):
+            check()
+        state["recovery"]["checkout"] = anchor
+        (case.root / ".cursor/rules/example.mdc").write_text("changed")
+        for pin in ({}, dict(writer_instruction_digest=case.place["instruction_digest"])):
+            attempt.update(pin)
+            with self.assertRaises(ValueError):
+                check()
+
     def test_new_writer_needs_exact_revision_before_settlement(self):
         self.adopt()
         self.case.start()
         h = self.h
         goal = self.case.root
         h.finish(self.case.worker, "Done.")
+        h.commit_file(".gitignore", "node_modules/\nAGENTS.local.md\n")
         commit = h.commit_file("value", "1")
+        dependency = h.cwd / "node_modules/pkg/CLAUDE.md"
+        dependency.parent.mkdir(parents=True)
+        dependency.write_text("dependency")
+        with self.assertRaises(ValueError):
+            lifecycle.verified_qa.checkout(h.cwd, commit)
+        override = h.cwd / "AGENTS.local.md"
+        override.write_text("override")
+        with self.assertRaisesRegex(ValueError, "exact clean writer revision"):
+            h.record(goal, outcome="verified", executor=self.case.worker, evidence=dict(revision=commit))
+        override.unlink()
         for payload in (dict(checks=["passed"]), dict(revision=h.original_commit), dict(revision="HEAD")):
             with self.assertRaisesRegex(ValueError, "exact clean writer revision"):
                 h.record(goal, outcome="verified", executor=self.case.worker, evidence=payload)
