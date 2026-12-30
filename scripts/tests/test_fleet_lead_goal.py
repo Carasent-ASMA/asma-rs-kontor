@@ -611,7 +611,27 @@ class LeadGoal(unittest.TestCase):
         for number in range(70):
             lead_goal.submit("say", dict(kind="checking", text=f"Check {number}."))
         rows = [row["text"] for row in self.goal()["history"]]
-        self.assertEqual((len(rows), rows[0], rows[-1]), (60, "Check 69.", "You started the goal."))
+        self.assertEqual((len(rows), rows[0], rows[-1]), (60, "The lead: Check 69.", "You started the goal."))
+
+    def test_long_reports_never_block_a_stop(self):
+        self.begin()
+        for _ in range(60):
+            self.assertEqual(lead_goal.submit("say", dict(kind="needs", text="\U0001f600" * 300))["status"], "needs")
+        self.tap("stop")
+        self.assertEqual(self.goal()["status"], "stopped")
+
+    def test_every_check_must_be_newer_than_the_wanted_result(self):
+        self.built()
+        qa = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        aud = self.checked("AUD")
+        self.assertIn("changed after the QA check of SYN-2", self.finish(qa, aud)["action"])
+
+    def test_an_open_order_from_before_the_goal_is_not_done(self):
+        self.case.start()
+        self.begin()
+        self.assertEqual(self.plan(dict(self.order, tasks=self.second_task()))["started_before"], ["SYN-2"])
+        self.assertIn("no result yet: SYN-2", self.finish("any")["action"])
 
     def test_a_tap_without_a_ready_project_says_why(self):
         from kontor_fleet import __main__ as program
@@ -624,6 +644,11 @@ class LeadGoal(unittest.TestCase):
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.outside(program.main), 1)
             self.assertIn("not ready for goals on this computer: ", json.loads(out.getvalue())["action"])
+        out = io.StringIO()
+        with patch("sys.argv", ["kontor-fleet", "goal", "plan", "--order", "/no/such/file.json"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(program.main(), 1)
+        self.assertIn("Check the command and its file: ", json.loads(out.getvalue())["action"])
 
     def test_reminders_follow_fixed_rules(self):
         self.assertIsNone(self.remind(9999)["notice"])
