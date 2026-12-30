@@ -76,6 +76,8 @@ def _commands() -> argparse.ArgumentParser:
     authorize.add_argument("--label", help="Name the authorized watcher job.")
     authorize.add_argument("--standing-sha256", required=True)
     authorize.add_argument("--binding-key", required=True, action="append")
+    accept = commands.add_parser("accept", allow_abbrev=False, help="Validate this child's supervised delivery.")
+    accept.add_argument("--goal", required=True, action=_Once)
     cycle = commands.add_parser("cycle", allow_abbrev=False, help="Prepare a delegated review without sending.")
     for name in ("epic", "task"):
         cycle.add_argument("--" + name, required=True, action=_Once)
@@ -447,6 +449,13 @@ def run(args: argparse.Namespace):
         if args.action == "recover":
             return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
+    if args.action == "accept":
+        from .delegation import accept
+
+        setting = watcher_setting(config) if machine is not None else None
+        if not setting:
+            raise ValueError("Require a registered project and its selected watcher.")
+        return accept(target.selected() if target else folder, args.goal, _watch_owner(machine, *setting))
     if args.action == "cycle":
         from .lifecycle import cycle
 

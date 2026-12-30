@@ -331,7 +331,25 @@ def task_terms(place, *, fields=None, db=None, reassessed=None):
     record = _read(place["delivery_id"], envelope=True)
     terms = record["terms"]
     if "tasks" not in terms:
-        _require(not fields or fields["role"] not in lifecycle.OPERATIONS)
+        if fields and fields["role"] in lifecycle.OPERATIONS:
+            # A publisher can bind one exact, independently placed audit for
+            # a legacy order. It cannot replace a goal's lifecycle or limits.
+            from . import verified_qa
+
+            _require(fields["role"] == terms["role"] == "AUD"
+                     and fields["operation"] == "evidence-audit"
+                     and terms["deadline"] and not terms["replacement"]
+                     and "fresh_checkpoint" not in terms and "correction" not in place
+                     and "writer_receipt" not in place and verified_qa.bundle_role(place) == "AUD"
+                     and terms["root_goal"] == fields["goal_id"]
+                     and terms["brief_hash"] == guidance._hash(fields["brief"])
+                     and not _enrolled(db, terms["project"], terms["epic"], terms["task"])[0],
+                     "review_not_delegated")
+            verified_qa.require_pin(place)
+            target = place.get("verification_of")
+            header = fields["brief"].splitlines()[1:2]
+            if target or (header and header[0].startswith("Verify QA assignment ")):
+                _require(target and header == ["Verify QA assignment " + target] and db is not None)
         return terms
     name = place["task"]
     task = terms["tasks"].get(name)
@@ -439,6 +457,9 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
     if fields["role"] in lifecycle.OPERATIONS:
         with _reader(project, False) as db:
             terms = task_terms(place, fields=fields, db=db, reassessed=reassessed)
+            if target := place.get("verification_of"):
+                from . import delegation
+                delegation._target(db, target, place, watch["parent"], None, watch)
     else:
         terms = task_terms(place)
     _require(terms["grant"] == watch["grant"])
@@ -448,6 +469,11 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
                                  scope=_scope(fields, place), lease_until=0)
     else:
         _require(prior["scope"] == _scope(fields, place))
+    if target := place.get("verification_of"):
+        scope = {k:place[k] for k in (*_SCOPE, "commit", "expires_at")}
+        token = state["delivery"]
+        _require(token.setdefault("verification_of", target) == target
+                 and token.setdefault("verification_scope", scope) == scope)
     if "tasks" in terms:
         token = state["delivery"]
         _require(token.setdefault("terms_hash", terms["terms_hash"]) == terms["terms_hash"], "goal_changed")

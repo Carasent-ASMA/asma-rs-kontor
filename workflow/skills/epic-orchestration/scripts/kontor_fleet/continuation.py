@@ -832,9 +832,30 @@ try {
         typeof sid!=="string" || !sid.trim() ||
         (runtimeSid!=null && runtimeSid!==sid) ||
         !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
-    console.log(JSON.stringify({parent:hash(JSON.stringify(
+    const owner=parent.labels?.["paseo.parent-agent-id"]??parent.parentAgentId??null;
+    if (parent.parentAgentId!=null && parent.parentAgentId!==owner) throw Error();
+    console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
+  } else if (operation?.step==="receive") {
+    if (!parent || process.env.PASEO_AGENT_ID!==id || parent.owner===id) throw Error();
+    const page=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+    const a=page.agent, sid=a?.persistence?.sessionId, inputs=page.entries.filter(isInput);
+    const now=await readDaemonInstance(home);
+    if (!now || !isSameDaemonInstance(instance,now) || page.agentId!==id || !page.epoch ||
+        page.error!==null || page.hasNewer!==false || page.retirements?.length!==0 ||
+        [page.gap,page.reset,page.staleCursor].some(v=>v!==false) ||
+        a?.id!==id || a.archivedAt || a.status!=="running" || a.lastError ||
+        a.pendingPermissions?.length!==0 || a.nextTurnPending || a.providerUnavailable ||
+        typeof sid!=="string" || !sid || a.runtimeInfo?.sessionId!==sid ||
+        a.persistence.provider!==a.provider || a.runtimeInfo.provider!==a.provider ||
+        inputs.length!==2 || !inputs[1].turnId || inputs[1].rejected ||
+        inputs[1].item.messageId!==parent.id || inputs[1].item.type!=="parent_input") throw Error();
+    console.log(JSON.stringify({
+      session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
+      prompt:hash(inputs[1].item.text),workspace:a.workspaceId,cwd:a.cwd,provider:a.provider,
+      model:a.model,mode:a.currentModeId,effort:a.effectiveThinkingOptionId??a.thinkingOptionId??null
+    }));
   } else if (operation?.step==="owner-notice") {
     const {session,messageId,text,gate}=operation, sending=gate!==undefined;
     const pageLimit=32, exhausted=Symbol();

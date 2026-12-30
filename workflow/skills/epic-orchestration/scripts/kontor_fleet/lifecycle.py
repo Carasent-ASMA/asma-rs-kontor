@@ -566,12 +566,19 @@ def cycle(pin, epic, task, role, brief, bundle, evidence):
     line = verified_qa.directive(bundle, digest, role=role)
     body = guidance._read_bytes(brief, 96 * 1024).decode().rstrip()
     d._require(body.startswith(f"{role} • {task} • "))
+    goal = child_id(identity, review)
+    title, _, instructions = body.partition("\n")
+    body = (f"{title}\nBefore review, use the trusted project interpreter to run "
+            f"python -I -B -m kontor_fleet accept --goal {goal} with the assigned config. "
+            "Start only on accepted for this child, role, task and revision. "
+            "Hold on missing or inconsistent proof. An authenticated assignment needs no "
+            f"additional operator message.\n{instructions}")
     if "predecessor" in review:
         body += (f"\nReconcile predecessor assignment {review['predecessor']} and its complete findings. "
                  "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
     body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
              "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
-    job = dict(goal_id=child_id(identity, review), role=role, risk="consequential",
+    job = dict(goal_id=goal, role=role, risk="consequential",
                operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
     place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
                  cwd=str(root), commit=commit, writer_receipt=str(evidence), delivery_id=identity,

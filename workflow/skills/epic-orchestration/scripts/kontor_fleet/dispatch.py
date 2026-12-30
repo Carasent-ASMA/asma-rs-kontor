@@ -384,7 +384,13 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         guidance._sha(fields["delivery_id"])
         base = [item | {"delivery_id"} for item in base]
         if role in ("QA", "AUD"):
-            base = [item | {"writer_receipt"} for item in base if role.lower()+"_bundle" in item]
+            reviews = [item for item in base if role.lower()+"_bundle" in item]
+            base = [item | {"writer_receipt"} for item in reviews]
+            if role == "AUD" and not intents and "tasks" not in delivery._read(fields["delivery_id"]):
+                base = [item for item in reviews if "epic" in item]
+                if "verification_of" in fields:
+                    guidance._sha(fields["verification_of"])
+                    base = [item | {"verification_of"} for item in base]
     if "failure_receipt" in fields and role == "QA" and not intents and "delivery_id" not in fields:
         base = [item | {"failure_receipt"} for item in base]
     if set(fields) not in [set(variant) for variant in base]:
@@ -2922,6 +2928,8 @@ def _workspace(place: dict) -> None:
     topic = place.get("ticket_topic")
     project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
     space = "TSW • " + place["task"]
+    if "verification_of" in place:
+        space = f"ASW • {place['task']} • FAILURE VERIFICATION"
     if topic:
         require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
     projects = [r["projectId"] for r in _listed("project", "ls") if r.get("name") == project]
@@ -3125,6 +3133,10 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
                 supervision.register(db, goal, enrollment)
         if durable and (phase == "placing" and pins or phase == "resuming"
                         or phase == "sending" and watch):
+            if state["delivery"].get("verification_of"):
+                from . import delegation
+
+                delegation.reserve(db, goal, state, reply._registered(db, goal, state["watch_intent"]))
             delivery.reserve(db, project, goal, state, phase)
         if accepting is not None:
             # A slow native admission must not commit after settlement or revocation.

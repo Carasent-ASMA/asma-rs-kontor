@@ -185,6 +185,42 @@ original delivery ID. The same live parent, watch grant, verified
 instructions, current policy, independent checks and P12 rules apply.
 A static preflight does not send work or prove available provider funds.
 
+#### Receive a delegated verification
+
+Use an attached, supervised QA or AUD worker for work inside the goal.
+`offer_new_lsa` opens a separate lead for another topic. Its bootstrap,
+summary, chat replies and quoted decisions carry no work authority.
+Do not turn that lead into a verifier by sending more text. Use the
+review cycle below, the selected binding, verified instructions, vendor
+exclusions and the usual supervised dispatch. Keep the original lead.
+
+The fresh worker answers the placement probe with READY only. Its first
+assignment is a separate native parent input. Before doing any review,
+use the trusted project Python environment containing the installed
+workflow pack and the assigned `KONTOR_CONFIG_DIR`:
+
+```sh
+python -I -B -m kontor_fleet accept --goal "$GOAL"
+```
+
+The goal ID locates a reservation. It grants nothing. Match the accepted
+executor, parent, role, task and revision to the assignment. Begin the
+bounded review immediately on a match. Never ask for another operator
+message to repeat that decision. A refusal, missing proof or uncertainty
+means HOLD. Return the reason to the owner without attempting the work.
+Only the original owner may reconcile uncertain delivery. Use the existing
+supervisor for continuations, including lease renewal and provider changes.
+Do not replay the first assignment.
+
+Acceptance checks the current native session, exact parent message,
+original grant, live publisher status, reservation, role and order,
+deadline, lease and existing spend. It neither charges a second time nor
+settles a result. A zero remaining balance after the reserved effect
+permits no further effect. Keep external provider limits, revocation,
+separation, formal review and release gates. An authenticated order does
+not expand a grant or authorize installation. The operator retains
+decisions beyond the mandate, including new irreversible effects.
+
 #### Repeat independent checks
 
 A full delivery goal includes verification and rework through acceptance.
@@ -1772,7 +1808,22 @@ QA worker as `executor`, and a distinct independent native verifier as
 `verifier` (not the QA worker, the original placement owner or the original
 failed worker). That verifier must inspect the native command, exit status,
 output and original findings, then submit the first verified QA result from
-their own authorized live Paseo session. The original parent can read back
+their own authorized live Paseo session. For a historical failure without an enrolled goal, the trusted issuer
+must first verify the original mandate and remaining allocation independently.
+Where already authorized, the existing single-order format can pin one
+read-only AUD order in a separate linked workspace at the rejected revision.
+Use the original parent and project, the same epic and task, a verified AUD
+bundle, operation `evidence-audit`, consequential risk, a finite deadline
+within both earlier ceilings, no replacement, and the exact brief digest.
+Set the AUD placement field `verification_of` to the QA assignment ID.
+Use `ASW • <task> • FAILURE VERIFICATION` for its workspace. On line two
+of the brief put `Verify QA assignment <QA assignment ID>` with the exact ID.
+Include the sealed QA proof, receipt locations and review criteria. Include the
+[receiver check](#receive-a-delegated-verification). Use the selected
+audit binding and exclude contributing vendors. Keep the original QA
+reservation. A missing allocation or approval stays held. Neither a lead
+nor its child can publish these terms. Never use a separate order to
+replace or bypass a goal. The original parent can read back
 that result and submit the separate confirmation. Fleet saves a digest of
 the live verifier session and its binding to this exact receipt in the
 first result transaction. A result recorded with an older CLI lacks that
