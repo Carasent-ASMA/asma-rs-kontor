@@ -1,6 +1,6 @@
 ---
 goal: 'The installed Kontor plugin on the approved Mac opens Mission Control and lets the operator trace live delivery, capacity, takeovers and team effort to evidence in Portfolio on desktop and mobile layouts.'
-version: '2'
+version: '3'
 date_created: '2026-12-29'
 last_updated: '2026-12-30'
 status: 'In progress'
@@ -27,7 +27,7 @@ Load when implementing or verifying the operations dashboard. For existing repor
 | ID | Requirement or constraint | Verification |
 | --- | --- | --- |
 | REQ-001 | One reporting model separates observable activity, progress, delivery, resource pressure and actual delay. | Trace representative rows to authorized native records. |
-| REQ-002 | Keep the existing Overview tab and host layout. Inside Overview show Mission Control first and Portfolio second with Delivery, Capacity and cost, Effort and effectiveness. | Mobile and desktop navigation, scoped drill-down, chart alternatives and return. |
+| REQ-002 | Make Mission Control the first tab and default page. Replace Overview with Portfolio containing Delivery, Capacity and cost, Effort and effectiveness. | Mobile and desktop navigation, scoped drill-down, chart alternatives and return. |
 | CON-001 | No fabricated fallback, raw chat bodies, personal identifiers in reports or new scheduler, hook or permission changes. | Negative fixtures and release diff review. |
 | CON-002 | Preserve isolation, keyboard and touch access and unknown data. | Both themes, 320, 390, 768 and 1440 px with enlarged type. |
 
@@ -39,7 +39,7 @@ Each view reports the scope, age and coverage of the evidence it displays. Use t
 | --- | --- | --- | --- | --- | --- |
 | TASK-001 | ASMA-9899 | Unify live dashboard evidence in Kontor | A bounded read model joins confirmed work, chat, role and delivery events with source times, scope and explicit gaps. | | |
 | TASK-002 | ASMA-9900 | Open Kontor on live Mission Control | The landing page identifies urgent decisions, owners, progress, recovery and possible loops with traceable events. | | |
-| TASK-003 | ASMA-9901 | Show verified progress in Portfolio Delivery | Portfolio opens inside Overview with evidence-backed milestones and comparable delivery periods without losing existing tools. | | |
+| TASK-003 | ASMA-9901 | Show verified progress in Portfolio Delivery | Portfolio opens as a peer of Mission Control with evidence-backed milestones and comparable delivery periods without losing existing tools. | | |
 | TASK-004 | ASMA-9902 | Trace account limits and model takeovers | The operator can trace account limits and outages to confirmed route changes and any measured job delay. | | |
 | TASK-005 | ASMA-9903 | Compare Kontor role and desk effort with outcomes | Effort and effectiveness reconciles role, desk, Keeper, goal and account totals with measured outcomes and attributable usage. | | |
 | TASK-006 | ASMA-9904 | Explain workflow gaps from recorded events | The dashboard identifies repeated work, human rescues and missing delivery evidence with deterministic, inspectable explanations. | | |
@@ -53,21 +53,21 @@ Missing metadata must not create an event, false zero or delivery. Test conflict
 
 ### TASK-002
 
-The Overview interface can be developed directly against the existing session directory, decision and portfolio reads. Use the installed plugin's source states and existing navigation. Where a signal requires new cross-source evidence, support the state in the interface and exercise it with test fixtures only. Keep it unknown on a live host until TASK-006 integrates the accepted reader.
+The Mission Control interface can be developed directly against the existing session directory, decision and portfolio reads. Use the installed plugin's source states and existing navigation. Where a signal requires new cross-source evidence, support the state in the interface and exercise it with test fixtures only. Keep it unknown on a live host until TASK-006 integrates the accepted reader.
 
-Keep the installed host layout unchanged. Preserve the Overview route and label, desktop context strip, compact Overview, Sessions, Plan, Board and More bar, existing order, Back, scope, session switching, and all other destinations. Mission Control opens inside Overview with Portfolio one tap away within that content. No side menu or new global controls. Rank chats and show goals, current role, last proven change, explicit decisions with deadline and safe navigation, time-aligned strips, all updates with Mark seen, desk, Keeper and freshness. Preserve other destinations and keyboard, touch and focus behaviour.
+Use the host's desktop context strip and compact bottom bar. Start on Mission Control, followed by Portfolio, Sessions, Plan, Board, Graph and More on desktop. On compact screens show Mission Control, Portfolio, Sessions and More. Move Sessions into More on the narrowest screens. Keep all other destinations reachable, including Tokenomics. Keep Back, scope, session switching and old Overview links. No additional sidebar. Rank chats and show goals, current role, last proven change, explicit decisions with deadline and safe navigation, time-aligned strips, all updates with Mark seen, desk, Keeper and freshness. Preserve other destinations and keyboard, touch and focus behaviour.
 
 Verify all goal links on phone and desktop, including a delivered item and a conflicting filter. A retry stays recovering until the check passes.
 
 ### TASK-003
 
-Keep the installed host layout unchanged. Preserve the Overview route and label, desktop context strip, compact Overview, Sessions, Plan, Board and More bar, existing order, Back, scope, session switching, and all other destinations. Mission Control opens inside Overview with Portfolio one tap away within that content. No side menu or new global controls. Reuse navigation and period controls. Show current workstream scope separately from historical trends, dependencies and investment. Retain Tokenomics, account history and review access. Support 24 hours, 7, 30, 90 days, one year where recorded, custom windows and previous-period comparisons.
+Use the host's desktop context strip and compact bottom bar. Start on Mission Control, followed by Portfolio, Sessions, Plan, Board, Graph and More on desktop. On compact screens show Mission Control, Portfolio, Sessions and More. Move Sessions into More on the narrowest screens. Keep all other destinations reachable, including Tokenomics. Keep Back, scope, session switching and old Overview links. No additional sidebar. Reuse navigation and period controls. Show current workstream scope separately from historical trends, dependencies and investment. Retain Tokenomics, account history and review access. Support 24 hours, 7, 30, 90 days, one year where recorded, custom windows and previous-period comparisons.
 
 Separate merged, qualified, released and deployed. Test midnight, daylight changes, filters, restoration and unsupported history.
 
 ### TASK-004
 
-The existing capacity history and usage interfaces support independent development of this view. Keep its ownership separate from the Overview shell. Use only recorded account and routing evidence. The integrated chat and goal links require TASK-006.
+The existing capacity history and usage interfaces support independent development of this view. Keep its ownership separate from the dashboard shell. Use only recorded account and routing evidence. The integrated chat and goal links require TASK-006.
 
 Build on capacity history with bounded private records of actual route changes, continuations, reasons and readiness. Show multi-account strips, eligible overlaps, outages, transitions, affected chats, recorded waits and role consumption. Separate dated fees and metered spend by currency from estimates. No billing actions, account changes or guessed prices.
 
@@ -260,7 +260,7 @@ The dashboard targets the existing Paseo plugin. Use feat/ASMA-9898-kontor-dashb
 
 ## 8. Compatibility
 
-Keep existing Overview links, conversation return, session switching, scope and reporting tools working. Preserve the current desktop and mobile layout.
+Keep existing Overview links, conversation return, session switching, scope and reporting tools working. Route legacy Overview links to Mission Control. Reuse the host navigation on both screen sizes.
 
 ## 9. Decisions and open questions
 
