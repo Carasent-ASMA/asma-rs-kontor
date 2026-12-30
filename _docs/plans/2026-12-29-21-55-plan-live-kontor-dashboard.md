@@ -1,8 +1,8 @@
 ---
 goal: 'The installed Kontor plugin on the approved Mac opens Mission Control and lets the operator trace live delivery, capacity, takeovers and team effort to evidence in Portfolio on desktop and mobile layouts.'
-version: '1'
+version: '2'
 date_created: '2026-12-29'
-last_updated: '2026-12-29'
+last_updated: '2026-12-30'
 status: 'In progress'
 epic: ASMA-9898
 workstream: kontor
@@ -53,6 +53,8 @@ Missing metadata must not create an event, false zero or delivery. Test conflict
 
 ### TASK-002
 
+The Overview interface can be developed directly against the existing session directory, decision and portfolio reads. Use the installed plugin's source states and existing navigation. Where a signal requires new cross-source evidence, support the state in the interface and exercise it with test fixtures only. Keep it unknown on a live host until TASK-006 integrates the accepted reader.
+
 Keep the installed host layout unchanged. Preserve the Overview route and label, desktop context strip, compact Overview, Sessions, Plan, Board and More bar, existing order, Back, scope, session switching, and all other destinations. Mission Control opens inside Overview with Portfolio one tap away within that content. No side menu or new global controls. Rank chats and show goals, current role, last proven change, explicit decisions with deadline and safe navigation, time-aligned strips, all updates with Mark seen, desk, Keeper and freshness. Preserve other destinations and keyboard, touch and focus behaviour.
 
 Verify all goal links on phone and desktop, including a delivered item and a conflicting filter. A retry stays recovering until the check passes.
@@ -65,6 +67,8 @@ Separate merged, qualified, released and deployed. Test midnight, daylight chang
 
 ### TASK-004
 
+The existing capacity history and usage interfaces support independent development of this view. Keep its ownership separate from the Overview shell. Use only recorded account and routing evidence. The integrated chat and goal links require TASK-006.
+
 Build on capacity history with bounded private records of actual route changes, continuations, reasons and readiness. Show multi-account strips, eligible overlaps, outages, transitions, affected chats, recorded waits and role consumption. Separate dated fees and metered spend by currency from estimates. No billing actions, account changes or guessed prices.
 
 Prove no duplicate reporting, spurious takeover or inferred wait. Exercise partial coverage, window overlap, unknown fees and independent fallback routes.
@@ -76,6 +80,8 @@ Show linked shares, agent time, tokens, activity and period deltas. Preserve unk
 Reconcile every grouping to the same denominator. Test missing data, a handoff mid-session, no outcome, repeated work and simultaneous roles.
 
 ### TASK-006
+
+Integrate the independently accepted TASK-001 evidence model into the completed views. Verify the live cross-source joins, coverage, recovery indicators and every drill-down together. No release can proceed without this integration. Presentation work does not authorize a second implementation of the reader or a change to its existing review requirements.
 
 Use completed checks, revisions, role actions and milestones. Flag suspected loops and handoff churn separately from confirmed recovery. Compare outcomes and effort across periods. Summarize changes on demand from dated facts without scheduling new jobs.
 
@@ -111,9 +117,7 @@ Verify supported install, previous version, rollback and permissions before acti
       "phase": "Phase 2",
       "jira": "ASMA-9900",
       "kontor_id": null,
-      "depends_on": [
-        "TASK-001"
-      ]
+      "depends_on": []
     },
     {
       "id": "TASK-003",
@@ -131,9 +135,7 @@ Verify supported install, previous version, rollback and permissions before acti
       "phase": "Phase 4",
       "jira": "ASMA-9902",
       "kontor_id": null,
-      "depends_on": [
-        "TASK-001"
-      ]
+      "depends_on": []
     },
     {
       "id": "TASK-005",
@@ -153,6 +155,7 @@ Verify supported install, previous version, rollback and permissions before acti
       "jira": "ASMA-9904",
       "kontor_id": null,
       "depends_on": [
+        "TASK-001",
         "TASK-005"
       ]
     },
@@ -181,16 +184,14 @@ Verify supported install, previous version, rollback and permissions before acti
 <!-- plan-graph:derived:start -->
 
 ```text
-wave 0   TASK-001   (1 nodes)
-wave 1   TASK-002  TASK-004   (2 nodes)
-wave 2   TASK-003   (1 nodes)
-wave 3   TASK-005   (1 nodes)
-wave 4   TASK-006   (1 nodes)
-wave 5   TASK-007   (1 nodes)
+wave 0   TASK-001  TASK-002  TASK-004   (3 nodes)
+wave 1   TASK-003   (1 nodes)
+wave 2   TASK-005   (1 nodes)
+wave 3   TASK-006   (1 nodes)
+wave 4   TASK-007   (1 nodes)
 
 Dependencies (prerequisite -> dependent):
-  TASK-001 -> TASK-002
-  TASK-001 -> TASK-004
+  TASK-001 -> TASK-006
   TASK-002 -> TASK-003
   TASK-003 -> TASK-005
   TASK-004 -> TASK-005
@@ -199,12 +200,12 @@ Dependencies (prerequisite -> dependent):
 
 ASMA-9898
   TASK-001 · ASMA-9899 · Phase 1 · wave 0 · Unify live dashboard evidence in Kontor
-  TASK-002 · ASMA-9900 · Phase 2 · wave 1 · Open Kontor on live Mission Control
-  TASK-003 · ASMA-9901 · Phase 3 · wave 2 · Show verified progress in Portfolio Delivery
-  TASK-004 · ASMA-9902 · Phase 4 · wave 1 · Trace account limits and model takeovers
-  TASK-005 · ASMA-9903 · Phase 5 · wave 3 · Compare Kontor role and desk effort with outcomes
-  TASK-006 · ASMA-9904 · Phase 6 · wave 4 · Explain workflow gaps from recorded events
-  TASK-007 · ASMA-9905 · Phase 7 · wave 5 · Qualify and activate the Kontor dashboard locally
+  TASK-002 · ASMA-9900 · Phase 2 · wave 0 · Open Kontor on live Mission Control
+  TASK-003 · ASMA-9901 · Phase 3 · wave 1 · Show verified progress in Portfolio Delivery
+  TASK-004 · ASMA-9902 · Phase 4 · wave 0 · Trace account limits and model takeovers
+  TASK-005 · ASMA-9903 · Phase 5 · wave 2 · Compare Kontor role and desk effort with outcomes
+  TASK-006 · ASMA-9904 · Phase 6 · wave 3 · Explain workflow gaps from recorded events
+  TASK-007 · ASMA-9905 · Phase 7 · wave 4 · Qualify and activate the Kontor dashboard locally
 ```
 
 Structural waves only; external fences, gates and capacity still govern admission.
