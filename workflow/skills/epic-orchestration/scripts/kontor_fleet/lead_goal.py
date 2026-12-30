@@ -94,7 +94,7 @@ def _peek(path):
 
 
 def _write(path, value):
-    raw = json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False).encode()
+    raw = json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False).encode(errors="replace")
     d._require(len(raw) <= 128 * 1024)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".", delete=False) as out:
         out.write(raw)
@@ -421,10 +421,11 @@ def _prove(db, goal, identity, receipts):
     early = db.execute("""SELECT json_extract(body,'$.attempts[#-1].work_key[1]') FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]') IN (SELECT value FROM json_each(?))
+          AND json_type(body,'$.attempts[#-1].parent_input') IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
                        (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
     need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
-    given = {}
+    given, newest = {}, 0
     for path in receipts:
         try:
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
@@ -439,6 +440,10 @@ def _prove(db, goal, identity, receipts):
             """SELECT body FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
                 AND json_extract(body,'$.delivery.review.writer')=? ORDER BY rowid""", (identity, writer)))}
         need(reviews, f"Nobody checked the newest builder result of {task}.")
+        # Work that an earlier goal of this epic finished keeps its own checks.
+        mine = db.execute("""SELECT 1 FROM dispatch, json_each(body,'$.attempts') a
+            WHERE json_extract(a.value,'$.assignment_id')=? AND json_extract(a.value,'$.goal_run')=?""",
+                          (writer, goal["id"])).fetchone()
         for role, state in reviews.items():
             attempt = state["attempts"][-1]
             settled = db.execute("""SELECT r.sequence, r.evidence_hash FROM results r LEFT JOIN reassessments a
@@ -450,8 +455,9 @@ def _prove(db, goal, identity, receipts):
             facts = lifecycle._receipt(path, attempt["assignment_id"], settled[1], attempt["agent_id"])
             need(facts.get("verdict") == "pass", f"The newest {role} check of {task} is not a PASS.")
             lifecycle.verify_reply(state, attempt, facts)
-            need(settled[0] > goal["mark"]["result"], f"The wanted result changed after the {role} check of {task}. "
-                 "Check the ticket again.")
+            newest = max(newest, settled[0])
+            need(settled[0] > goal["mark"]["result"] or not mine, f"The wanted result changed after the {role} check of {task}.")
+    need(newest > goal["mark"]["result"], "No check is newer than the wanted result.")
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()
