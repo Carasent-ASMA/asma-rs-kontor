@@ -6,7 +6,8 @@ export const goalDraft = z.object({
   name: z.string().min(1).max(48),
   result: z.string().min(1).max(600),
   merge: z.boolean(),
-  release: z.boolean(),
+  /** Where the team may release, in the person's words, or false. Goals from before this choice say true for this Mac. */
+  release: z.union([z.boolean(), z.string().min(1).max(120)]).transform((place) => place === true ? "this Mac" : place),
   /** Null means no limit, the default. `until` is UTC, for example 2026-12-31T17:00:00Z. */
   limit: z.union([z.object({ runs: z.number().int().positive() }).strict(), z.object({ until: z.string() }).strict()]).nullable(),
 }).strict();

@@ -201,7 +201,7 @@ the goal or give itself more. Run these commands in the lead's own chat.
 
 ```sh
 kontor-fleet goal status
-kontor-fleet goal propose --name "Dashboard release" --result "The dashboard runs on my Mac." --merge --release
+kontor-fleet goal propose --name "Dashboard release" --result "The dashboard runs on my Mac." --merge --release "this Mac"
 kontor-fleet goal plan --order "$ORDER"
 kontor-fleet goal say --now "The builder fixes the last finding."
 kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --check "$AUD_RECEIPT"
@@ -209,7 +209,7 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 
 | Step | Rule |
 | --- | --- |
-| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
+| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes. |
 | `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. Without `--check` it asks the operator to confirm. |
@@ -256,6 +256,12 @@ dispatch it as usual.
   }
 }
 ```
+
+`--release` names every place where the team may release, in the words of
+the operator, for example `dev`, `stage`, `production` or `this Mac`. Ask
+when the place is unclear. It allows a release there and nowhere else.
+Another place is a change of the goal and waits for a tap. The release
+steps, checks and approvals of the project still apply.
 
 The goal can hold a new order but never grants one beyond the ordinary
 dispatch. Provider limits, independent checks, release gates and runtime

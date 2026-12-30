@@ -32,6 +32,7 @@ from . import delivery as d, guidance, lifecycle
 
 SCHEMA = "kontor/lead-goal@1"
 DRAFT = ("name", "result", "merge", "release", "limit")
+THIS_MAC = "this Mac"  # What `release: true` meant before a goal named the place.
 OPEN = ("working", "needs", "checking", "paused")
 FRESH = 30  # Seconds. The plugin renews its sign of life every few seconds.
 WAIT = 60
@@ -143,8 +144,10 @@ def _draft(value):
             d._require(d.stamp(until) == limit["until"], "goal_invalid")
             if until <= d.now():
                 raise _hold("goal_invalid", "Give an end date in the future.")
-    d._require(type(value["merge"]) is bool and type(value["release"]) is bool, "goal_invalid")
-    return dict(value, name=_line(value["name"], 48, 3), result=_line(value["result"], 600, 10))
+    d._require(type(value["merge"]) is bool, "goal_invalid")
+    place = THIS_MAC if value["release"] is True else value["release"]
+    return dict(value, name=_line(value["name"], 48, 3), result=_line(value["result"], 600, 10),
+                release=place is not False and _line(place, 120))
 
 
 def read(owner, root=None):
@@ -152,6 +155,9 @@ def read(owner, root=None):
     if goal is not None:
         d._require(goal.get("schema") == SCHEMA and goal.get("owner") == owner
                    and goal.get("status") in ("start", "stopped", "done", *OPEN), "goal_invalid")
+        for draft in filter(None, (goal, goal["suggested"] and goal["suggested"]["draft"])):
+            if draft["release"] is True:
+                draft["release"] = THIS_MAC
     return goal
 
 
@@ -186,7 +192,8 @@ def _save(root, goal, text=None):
 
 
 def may(goal):
-    return ", ".join(["build, test and fix"] + ["merge"] * goal["merge"] + ["release on this Mac"] * goal["release"])
+    return ", ".join(["build, test and fix"] + ["merge"] * goal["merge"]
+                     + (["release to " + goal["release"]] if goal["release"] else []))
 
 
 def limit_text(goal):

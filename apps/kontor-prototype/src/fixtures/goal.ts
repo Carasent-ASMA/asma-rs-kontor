@@ -7,7 +7,7 @@ export const GOAL_STATES: readonly { id: GoalState; label: string }[] = [
   { id: "checking", label: "Checking" }, { id: "paused", label: "Paused" }, { id: "done", label: "Done" }, { id: "stopped", label: "Stopped" },
 ];
 const draft: GoalDraft = {
-  name: "Dashboard release", merge: true, release: true, limit: null,
+  name: "Dashboard release", merge: true, release: "this Mac", limit: null,
   result: "The progress dashboard runs on my Mac and shows the real status of every Kontor team.",
 };
 const day = (date: number, hour: number, minute: number) => new Date(2026, 11, date, hour, minute).toISOString();
