@@ -436,7 +436,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
     pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
   // Filter display only. Archive preflight still needs every child on the host.
-  const directoryEntries = useGoalRows(archive.directory.entries, sameHost && hostStatus === "online");
+  const directoryEntries = useGoalRows(archive.directory.entries, sameHost && hostStatus === "online", directory.live && directory.inventoryComplete === true);
   const entries = useMemo(() => folder ? directoryEntries.filter(folder.includes) : directoryEntries, [directoryEntries, folder]);
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));

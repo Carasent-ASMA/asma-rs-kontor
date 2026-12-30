@@ -1492,7 +1492,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   liveDirectory.current = rawState.status === "ready" && rawState.live && rawState.inventoryComplete === true;
   const availability = useSessionAvailability(host.id, rawState.entries, hostOnline && rawState.status === "ready" && view.status === "attention");
   // Keep the complete host inventory for lifecycle, child and archive preflight.
-  const visibleEntries = useGoalRows(availability.entries, hostOnline);
+  const visibleEntries = useGoalRows(availability.entries, hostOnline, rawState.live && rawState.inventoryComplete === true);
   const inFolder = useMemo(() => folder ? visibleEntries.filter(folder.includes) : visibleEntries, [folder, visibleEntries]);
   const state = useMemo(() => ({ ...rawState, entries: inFolder.filter((entry) => matchesMembership(entry, view.status)) }), [rawState, inFolder, view.status]);
   const lifecycleChanged = (rows: Parameters<Parameters<typeof useSessionLifecycle>[1]>[0]) => {

@@ -115,7 +115,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const originAge = origin.length && (originTime === "archived" ? /^(archived|upd) / : /^(asked|upd) /).test(origin.at(-1)!) ? origin.at(-1)! : null;
   const originLead = [...(finished ? [stateLabel] : []), ...(originAge ? origin.slice(0, -1) : origin)].join(" · ");
   const openedAge = current ? "now" : compactAge(opened, clock.now);
-  const stateHelp = useControlHelp(`${stateLabel}. ${times}.`);
+  const stateHelp = useControlHelp(`${entry.goal ? entry.goal.label + ". " : ""}${stateLabel}. ${times}.`);
   const choice = mode.kind === "open" ? null : mode.selected;
   const unavailable = mode.kind === "open" ? null : mode.unavailable ?? null;
   const spoken = [`${entry.title}. ${stateLabel}. ${origin.join(", ")}. ${vendorName(model.vendor)} ${model.full}${model.effort ? `, effort ${model.effort}` : ""}. ${tokens.spoken}. ${times}.`,
@@ -144,7 +144,9 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
         {...(Platform.OS === "web" ? { onPointerEnter: stateHelp.bindings.onHoverIn, onPointerLeave: stateHelp.bindings.onHoverOut } : {})}
         style={{ width: STATE_SPACE, height: STATE_SPACE, marginTop: -4, alignSelf: "flex-start", alignItems: "center", justifyContent: "center" }}>
         {/* The mark can be redrawn while its help closes under a press; a press must land on what stays. */}
-        <View pointerEvents="none"><SessionStateMarker state={state} colors={colors} size={STATE_ICON} session /></View>
+        <View pointerEvents="none">{state === "idle" && entry.goal?.waitingFor
+          ? <Icon name="Clock" size={STATE_ICON} color={colors.foregroundMuted} />
+          : <SessionStateMarker state={state} colors={colors} size={STATE_ICON} session />}</View>
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
@@ -164,7 +166,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
         </View>
         {visibleNote ? <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           {work.running ? <WorkSpinner colors={colors} /> : null}
-          <Text testID="session-row-note" numberOfLines={1} style={{ ...SMALL, minWidth: 0, flexShrink: 1, color: colors.foregroundMuted }}>{visibleNote}</Text>
+          <Text testID="session-row-note" numberOfLines={entry.goal?.neededBy || entry.goal?.waitingFor ? 3 : 1} style={{ ...SMALL, minWidth: 0, flexShrink: 1, color: colors.foregroundMuted }}>{visibleNote}</Text>
         </View> : null}
       </View>
       {/* Inside the body, so tapping the visible box or radio is the same single toggle or choice as the row. */}

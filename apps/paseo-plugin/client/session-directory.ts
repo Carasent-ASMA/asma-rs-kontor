@@ -83,7 +83,8 @@ export type DirectoryEntry = {
   /** Native needs-input parity: permission wait wins over raw lifecycle. */
   readonly needsInput: boolean;
   /** Local view only, independent of native permissions. */
-  readonly goal?: { readonly label: string; readonly question: boolean; readonly proposal: boolean };
+  readonly goal?: { readonly label: string; readonly question: boolean; readonly proposal: boolean;
+    readonly waitingFor?: { from: string; key: string; owner: string | null; name: string | null }; readonly neededBy?: string };
   readonly archivedAt: string | null;
   readonly createdAt: string;
   /** Paseo's last change to the session, metadata included; not activity alone (see session-time). */

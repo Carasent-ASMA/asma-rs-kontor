@@ -50,6 +50,7 @@ import { linkedPlans } from "./navigation-state";
 import { GraphPage } from "./graph-page";
 import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./navigation-state";
 import { NativeFreshnessPill } from "./native-freshness";
+import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { useInstallations } from "./installations";
 import { openSessionServer, selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
@@ -222,10 +223,11 @@ function HostScreen(props: PluginScreenProps) {
   const projectRoots = useMemo(() => new Map([...workspaces.entries.map((workspace) => [workspace.projectId, workspace.projectRootPath] as const), ...workspaces.projects.map((project) => [project.projectId, project.projectRootPath] as const)]), [workspaces.entries, workspaces.projects]);
   const selectedPlan = route.sourceId ? sourceState.sources.find((source) => source.id === route.sourceId && source.kind === "plan") : undefined;
   const scopedEpic = selectedPlan ? sourceEpic(selectedPlan, sourceState.reads[selectedPlan.id]) : route.epicKey;
-  const entries = useMemo(() => directory.state.entries.filter((entry) => (route.projectId === null || entry.projectKey === route.projectId)
+  const goalEntries = useGoalRows(directory.state.entries, hostStatus === "online", directory.state.live && directory.state.inventoryComplete === true);
+  const entries = useMemo(() => goalEntries.filter((entry) => (route.projectId === null || entry.projectKey === route.projectId)
     && (selectedPlan ? saved.planAssociations[entry.id]?.includes(selectedPlan.id) || scopedEpic !== null && declaredScope(entry, saved.displayMappings).epic?.toUpperCase() === scopedEpic
       : scopedEpic === null || declaredScope(entry, saved.displayMappings).epic?.toUpperCase() === scopedEpic)),
-    [directory.state.entries, route.projectId, scopedEpic, selectedPlan, saved.planAssociations, saved.displayMappings]);
+    [goalEntries, route.projectId, scopedEpic, selectedPlan, saved.planAssociations, saved.displayMappings]);
   const sourcesInContext = sourceState.sources.filter((source) => sourceInProject(source, sourceState.reads[source.id], route.projectId, projectEpics)
     && (source.kind === "jira" || (scopedEpic === null || sourceEpic(source, sourceState.reads[source.id]) === scopedEpic)
       && (route.tab !== "Overview" || route.sourceId === null || source.id === route.sourceId || (source.kind !== "plan" && scopedEpic !== null))));

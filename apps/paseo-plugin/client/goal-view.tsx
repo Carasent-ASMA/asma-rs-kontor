@@ -161,7 +161,7 @@ export function GoalReviewCard({ goal, colors, children, chat, shortcut }: { goa
   </View>;
 }
 
-export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, message, dependency }: { dependency?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): unknown; onAction(action: GoalAction): unknown }) {
+export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, message, connections }: { connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): unknown; onAction(action: GoalAction): unknown }) {
   const [editing, setEditing] = useState(false), [stopping, setStopping] = useState(false);
   if (editing) return <GoalSurface colors={colors} sheet={sheet}><GoalForm goal={goal} colors={colors} busy={busy} onCancel={() => setEditing(false)} onSave={(draft) => { setEditing(false); return onSave(draft); }} />{message}</GoalSurface>;
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
@@ -186,10 +186,10 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, 
       {question ? <View testID="goal-question" style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
         <Text style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>{reviewPrompt(goal).kind}</Text>
         <Copy colors={colors}>{goal.now}</Copy>
-        {!goal.button && !dependency ? <Copy small muted colors={colors}>There is no proposal to accept in this chat. Open Questions to review proposals from other chats.</Copy> : null}
+        {!goal.button ? <Copy small muted colors={colors}>Reply in this chat. Changes to a goal require a separate proposal.</Copy> : null}
       </View> : null}
-      {dependency && !question ? <Copy colors={colors}>{goal.now}</Copy> : null}
-      {dependency}
+      {status === "waiting" && !question ? <Copy colors={colors}>{goal.now}</Copy> : null}
+      {connections}
       {!goal.suggested ? <Copy colors={colors}>{goal.result}</Copy> : null}
     </View>
     {goal.suggested ? <View testID="kontor-goal-change" style={{ gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
@@ -208,7 +208,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, sheet, 
         </View>
       </Disclosure>
     </View> : null}
-    {!question && !dependency ? <Copy colors={colors}>{goal.now}</Copy> : null}
+    {!question && status !== "waiting" ? <Copy colors={colors}>{goal.now}</Copy> : null}
     <Copy colors={colors} muted small>{[goal.status === "done" || goal.status === "stopped" ? "No new work" : `Team may: ${may(goal)}`,
       goal.status === "done" || goal.status === "stopped" ? "" : limitText(goal),
       goal.started ? `${runsText(goal.runs)} under this goal since ${when(goal.started, false)}` : "", goal.verified ? `Last verified Fleet result ${goal.verified}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
