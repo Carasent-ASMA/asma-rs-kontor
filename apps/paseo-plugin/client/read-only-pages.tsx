@@ -44,12 +44,12 @@ function sessionDetail(entry: DirectoryEntry, labelsKnown = true): string {
 /** Compact native session rows; opening one uses Paseo's own session view. `label` adds exact values to the row's label. */
 function SessionRows({ entries, colors, onOpen, detail, label, labelsKnown = true }: { entries: readonly DirectoryEntry[]; colors: Colors; onOpen: (entry: DirectoryEntry) => void; detail?: (entry: DirectoryEntry) => string; label?: (entry: DirectoryEntry) => string; labelsKnown?: boolean }) {
   if (!entries.length) return null;
-  const detailOf = (entry: DirectoryEntry) => [(detail ?? ((item) => sessionDetail(item, labelsKnown)))(entry), entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null].filter(Boolean).join(" · ");
+  const detailOf = (entry: DirectoryEntry) => [entry.goal?.label, (detail ?? ((item) => sessionDetail(item, labelsKnown)))(entry), entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null].filter(Boolean).join(" · ");
   return <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}>
-    {entries.map((entry, index) => <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={`Open session ${entry.title}${label ? `, ${label(entry)}` : ""}`} onPress={() => onOpen(entry)}
+    {entries.map((entry, index) => <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={`Open session ${entry.title}${entry.goal ? ", " + entry.goal.label : ""}${label ? `, ${label(entry)}` : ""}`} onPress={() => onOpen(entry)}
       style={{ minHeight: 44, justifyContent: "center", gap: 2, paddingHorizontal: 12, paddingVertical: 7, borderTopWidth: index ? 1 : 0, borderColor: colors.border }}>
       <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{entry.title}</Text>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detailOf(entry)}</Text>
+      <Text numberOfLines={entry.goal ? 3 : 1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detailOf(entry)}</Text>
     </Pressable>)}
   </View>;
 }
@@ -166,7 +166,7 @@ export function ReadOnlyPage(props: PageProps) {
   const asOf = props.directory.lastUpdatedAt ? new Date(props.directory.lastUpdatedAt).toISOString() : "Unknown";
   // Pages without Source details keep their scope statement one tap away: About this page on Inbox
   // and Search, and the coverage cue's own disclosure on Activity.
-  const inboxScope = "Native needs-input, errors and attention in the current inventory. Opening a session uses Paseo’s own controls. Unseen routing is not captured.";
+  const inboxScope = "Goal decisions, permission requests, errors and attention in the current inventory. Opening a session uses Paseo’s own controls. Unseen routing is not captured.";
   const activity = props.tab === "Activity" ? [...props.entries].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) : [];
   const activityScope = `Partial coverage: current session updatedAt values only, as of ${asOf}. This is not a durable audit log or a transcript history.`;
   return <ScrollView ref={scroller}

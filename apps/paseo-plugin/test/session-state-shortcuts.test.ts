@@ -116,7 +116,7 @@ describe("Goals in Questions", () => {
     }
     const report = { now: "Waiting for goal TEST-12 to finish." };
     const both = [...rows(report), { ...lead, id: "other", goal: { question: true, label: "Goal · Needs you", proposal: true } }];
-    expect(both[0]?.goal?.label).toBe("Goal · Waiting");
+    expect(both[0]?.goal?.label).toBe("Goal · Waiting on TEST-12");
     expect(startSwitchCounts({ ...state, entries: both }, "Live").needs_input.text).toBe("1");
     expect(filterDirectoryEntries(both, { ...VIEW, status: "needs_input" }).map(entry => entry.id)).toEqual(["other"]);
     expect(rows({})[0]?.goal?.label).toBe("Goal · Working");

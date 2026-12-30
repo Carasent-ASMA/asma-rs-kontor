@@ -1,11 +1,11 @@
 import { useEffect, useState, type ComponentType } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginButtonContentProps, type PluginButtonIconProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
 import { goalCard, goalCardKind, goalTap, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
-import { hasGoal, goalActionLabel, relatedChat, relatedLead } from "./goal-status";
+import { hasGoal, goalActionLabel, goalLinks, goalNeedsInput, relatedChat, confirmedLead, waitingOn, type WaitingGoal } from "./goal-status";
 export { hasGoal } from "./goal-status";
-import { followGoals, goalOf, subscribeGoals, useGoal } from "./goal-store";
-import { GoalForm, GoalMark, GoalReviewCard, GoalSurface, GoalView, goalWord, shownStatus } from "./goal-view";
+import { followGoals, goalOf, subscribeGoals, useGoal, useGoalMap } from "./goal-store";
+import { GoalForm, GoalMark, GoalReviewCard, GoalSurface, GoalView, shownStatus } from "./goal-view";
 import { Action, Copy, type Colors } from "./page-controls";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { bindHostDirectory } from "./use-session-directory";
@@ -15,28 +15,53 @@ export const GOAL_CONTROL_ID = "goal";
 type OpenLead = (id: string) => string | null;
 let openLead: OpenLead | undefined;
 
-/** The link only opens the owning session. The destination renders its own versioned controls. */
-function GoalLink({ goal, colors, close }: { goal: Goal; colors: Colors; close?(): void }) {
+/** A wait is information, never a decision. Only the other chat can present its own actions. */
+function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?(): void }) {
   const [directory, setDirectory] = useState<DirectoryState | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => bindHostDirectory(setDirectory), []);
-  const ref = relatedChat(goal)!;
-  const entry = directory?.status === "ready" && directory.inventoryComplete && directory.live
-    ? relatedLead(goal, directory.entries) : null;
-  const other = useGoal(entry?.id ?? "");
-  function open() {
-    if (!entry || !openLead) return;
-    const problem = openLead(entry.id);
+  const goals = useGoalMap();
+  const ref = relatedChat(goal);
+  const entries = directory?.status === "ready" && directory.inventoryComplete && directory.live ? directory.entries : [];
+  const incoming = goalLinks(entries, goals).get(goal.owner)?.waiting ?? [];
+  if (!ref && !incoming.length) return null;
+  const entry = ref ? confirmedLead(goal, entries, goals) : null;
+  const other = entry && goals.get(entry.id);
+  const local = entries.find(item => item.id === goal.owner);
+  function open(id: string) {
+    if (!openLead) return;
+    const problem = openLead(id);
     if (problem) setError(problem);
     else close?.();
   }
-  return <View testID="goal-dependency" style={{ marginVertical: 6, padding: 10, gap: 6, borderWidth: 1, borderColor: colors.border, borderRadius: 10 }}>
-    <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{other?.name ?? entry?.title ?? ref.key}</Text>
-    <Copy colors={colors} small>{!entry || !openLead ? `Search Kontor for ${ref.key}. A single open lead chat could not be confirmed.`
-      : pendingGoal(other) ? "Open that chat and review its proposal there."
-      : other && shownStatus(other) === "needs" ? "Open that chat to see what the lead needs."
-      : other ? `${goalWord(other)} · No proposal to approve there. ${other.now}` : "Open the lead chat to check its progress."}</Copy>
-    {entry && openLead ? <Action small colors={colors} icon="ArrowUpRight" label={`Open ${ref.key}`} onPress={open} /> : null}
+  const heading = { color: colors.foreground, fontSize: 14, fontWeight: "600" } as const;
+  return <View testID="goal-dependency" style={{ marginVertical: 6, padding: 10, gap: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 10 }}>
+    {ref ? <>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <GoalMark status="waiting" colors={colors} />
+        <Text style={{ ...heading, flex: 1 }}>{goal.waiting && !entry ? `Waiting for ${goal.waiting.role} on ${goal.waiting.task}`
+          : waitingOn(goal) ? `${goal.name} is waiting on ${ref.key}` : `Related chat · ${ref.key}`}</Text>
+      </View>
+      {other ? <Copy colors={colors}>{`${other.name} · ${goalActionLabel(other)}`}</Copy> : null}
+      <Copy colors={colors} small>{goal.waiting && !entry ? "The original goal could not be confirmed. The lead needs to check who owns this task."
+        : !entry || !openLead ? `Search Kontor for ${ref.key}. A single open lead chat could not be confirmed.`
+        : entry.needsInput ? `Open ${ref.key} for a permission request.`
+        : pendingGoal(other ?? null) ? `Review the proposal in ${ref.key}.`
+        : other && goalNeedsInput(other) ? `Open ${ref.key} for the lead’s question.`
+        : !other ? "Open the lead chat to check its progress."
+        : local?.needsInput || goalNeedsInput(goal) ? "This chat has a separate request for you."
+        : shownStatus(other) === "done" || shownStatus(other) === "closed" || shownStatus(other) === "stopped"
+          ? "The other goal has ended. This lead still reports a wait."
+          : "No action needed from you."}</Copy>
+      {entry && openLead ? <Action small colors={colors} icon="ArrowUpRight" label={`Open ${ref.key}`} onPress={() => open(entry.id)} /> : null}
+    </> : null}
+    {incoming.length ? <>
+      <Text style={heading}>{incoming.length === 1 ? "1 goal is waiting on this chat" : `${incoming.length} goals are waiting on this chat`}</Text>
+      {incoming.map(item => <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Open ${item.key ?? ""} ${item.name}`}
+        disabled={!openLead} onPress={() => open(item.id)} style={{ minHeight: 44, justifyContent: "center", borderTopWidth: 1, borderColor: colors.border }}>
+        <Text style={{ color: colors.foreground, fontSize: 14 }}>{[item.key, item.name].filter(Boolean).join(" · ")} ›</Text>
+      </Pressable>)}
+    </> : null}
     {error ? <Copy colors={colors} small>{error}</Copy> : null}
   </View>;
 }
@@ -59,7 +84,7 @@ export function GoalPanel({ agentId, colors, close, sheet }: { sheet?: boolean; 
   const warning = message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message"
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
   return goal ? <GoalView key={goal.id + goal.version} goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
-    dependency={relatedChat(goal) ? <GoalLink goal={goal} colors={colors} close={close} /> : null}
+    connections={<GoalLinks goal={goal} colors={colors} close={close} />}
     onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
     : <GoalSurface sheet={sheet} colors={colors}>
       {warning}
@@ -80,7 +105,7 @@ export const pendingGoal = (goal: Goal | null) => !!goal && (goal.status === "st
 /** Bind the review to this exact chat and revision, never to the active chat or an ID found in a message. */
 export function GoalQuestion({ agentId, colors, chat, shortcut }: { agentId: string; colors: Colors; chat?: string; shortcut?: boolean }) {
   const goal = useGoal(agentId);
-  if (!goal || goal.owner !== agentId || (!pendingGoal(goal) && (shortcut || shownStatus(goal) !== "needs"))) return null;
+  if (!goal || goal.owner !== agentId || !goalNeedsInput(goal) || (shortcut && !pendingGoal(goal))) return null;
   return <GoalReviewCard key={JSON.stringify([agentId, goal.id, goal.version])} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
     <GoalPanel sheet agentId={agentId} colors={colors} />
   </GoalReviewCard>;
@@ -88,8 +113,11 @@ export function GoalQuestion({ agentId, colors, chat, shortcut }: { agentId: str
 
 function PendingGoal({ agentId, theme: { colors } }: FooterProps) {
   const goal = useGoal(agentId);
-  if (goal && shownStatus(goal) === "waiting" && relatedChat(goal)) return <GoalLink goal={goal} colors={colors} />;
-  return <GoalQuestion agentId={agentId} colors={colors} />;
+  if (!goal) return null;
+  return <>
+    {goalNeedsInput(goal) ? <GoalQuestion agentId={agentId} colors={colors} /> : null}
+    <GoalLinks goal={goal} colors={colors} />
+  </>;
 }
 
 // One component per status keeps an unchanged icon mounted.
@@ -99,22 +127,29 @@ const iconFor = (status: ReturnType<typeof shownStatus> | null) => function Goal
 const ICONS = { waiting: iconFor("waiting"), closed: iconFor("closed"), none: iconFor(null), start: iconFor("start"), working: iconFor("working"), needs: iconFor("needs"), checking: iconFor("checking"),
   paused: iconFor("paused"), done: iconFor("done"), stopped: iconFor("stopped") };
 
-export function goalChip(goal: Goal | null) {
+export function goalChip(goal: Goal | null, waiting: readonly WaitingGoal[] = []) {
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
-  const label = goal ? `${goalActionLabel(goal)} · ${goal.name}` : "Goal";
+  const suffix = waiting.length ? ` · Needed by ${waiting.length}` : "";
+  const label = goal ? `${goalActionLabel(goal)}${suffix} · ${goal.name}` : "Goal";
   return { label, title: goal ? `Goal: ${label}` : "Set a goal for this chat", icon: ICONS[goal ? shownStatus(goal) : "none"] };
 }
 /** One chip above the message box of every lead chat, the same on phone and desktop. */
 export function contributeGoalControl(client: PluginClientContext, navigate?: OpenLead): () => void {
   openLead = navigate;
   const chips = new Map<string, { workspaceId: string; registration: PluginButtonRegistration; shown: ReturnType<typeof goalChip> }>();
-  let stopped = false, entries = new Map<string, DirectoryEntry>();
+  let confirmed = false, stopped = false, entries = new Map<string, DirectoryEntry>();
   const remove = (id: string) => { const chip = chips.get(id); chips.delete(id); chip?.registration.remove(); };
   function draw() {
     if (stopped) return;
     for (const id of [...chips.keys()]) if (!entries.has(id)) remove(id);
+    const current = new Map<string, Goal>();
+    for (const id of entries.keys()) {
+      const goal = goalOf(id);
+      if (goal) current.set(id, goal);
+    }
+    const links = confirmed ? goalLinks([...entries.values()], current) : null;
     for (const [id, entry] of entries) {
-      const shown = goalChip(goalOf(id)), chip = chips.get(id), workspaceId = entry.workspaceId!.trim();
+      const shown = goalChip(goalOf(id), links?.get(id)?.waiting), chip = chips.get(id), workspaceId = entry.workspaceId!.trim();
       try {
         if (chip?.workspaceId === workspaceId) {
           if (chip.shown.label !== shown.label || chip.shown.icon !== shown.icon) { chip.registration.update(shown); chip.shown = shown; }
@@ -127,6 +162,7 @@ export function contributeGoalControl(client: PluginClientContext, navigate?: Op
     }
   }
   const stopDirectory = bindHostDirectory((state: DirectoryState) => {
+    confirmed = state.status === "ready" && state.inventoryComplete === true && state.live;
     const leads = new Map(state.entries.filter(hasGoal).map((entry) => [entry.id, entry]));
     // A first page or partial read may omit older chats. Only a complete list removes a chip, or a chat it lists without one.
     if (!(state.status === "ready" && state.inventoryComplete === true)) {

@@ -124,7 +124,8 @@ export function OverviewPage(props: Props) {
   const total = nativeSummary(props.entries);
   const decisions = recordedDecisions(reads);
   const inbox = inboxEntries(props.entries).length;
-  const waiting = props.entries.filter(entry => entry.needsInput && !entry.archivedAt);
+  const waiting = props.entries.filter(entry => (entry.needsInput || entry.goal?.question) && !entry.archivedAt);
+  const dependencies = props.entries.filter(entry => entry.goal?.waitingFor && !entry.archivedAt);
   const first = waiting.find(entry => entry.pendingPermissionCount > 0) ?? waiting[0];
   const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
   const portfolioOpen = props.scoped || FILTERS.some(key => props.query === key);
@@ -147,13 +148,12 @@ export function OverviewPage(props: Props) {
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 20 : 23, fontWeight: "600" }}>{props.contextLabel ?? "All projects"}</Text>
       <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     </View>
-    {props.capacity}
     {!props.scoped ? <>
       {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session waiting for input: ${first.title}`}
         onPress={() => props.onOpen(first)} style={{ gap: 3, minHeight: 48, justifyContent: "center", paddingLeft: 12,
           borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
         <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
-          {first.pendingPermissionCount ? "Permission requested" : "Input requested"} · {first.title} ›
+          {first.pendingPermissionCount ? "Permission requested" : first.goal?.question ? first.goal.label : "Input requested"} · {first.title} ›
         </Text>
         {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more waiting in Inbox</Copy> : null}
       </Pressable> : null}
@@ -163,6 +163,24 @@ export function OverviewPage(props: Props) {
         <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
       </View>
     </> : null}
+    {dependencies.length ? <View testID="goal-waits" style={{ gap: 4 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>Waiting on other chats</Text>
+      {dependencies.map(entry => {
+        const target = entry.goal!.waitingFor!;
+        const lead = props.entries.find(item => item.id === target.owner);
+        return <View key={entry.id} style={{ borderBottomWidth: 1, borderColor: colors.border, paddingVertical: 4 }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Open ${target.from}`} onPress={() => props.onOpen(entry)}
+            style={{ minHeight: 44, justifyContent: "center" }}>
+            <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{target.from} ›</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" disabled={!lead} accessibilityLabel={lead ? `Open ${target.key} for ${target.from}` : undefined}
+            onPress={() => { if (lead) props.onOpen(lead); }} style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12, borderLeftWidth: 2, borderColor: colors.border }}>
+            <Copy colors={colors} small>{`Waiting on ${target.key}${target.name ? " · " + target.name : ""}${lead ? " ›" : ""}`}</Copy>
+          </Pressable>
+        </View>;
+      })}
+    </View> : null}
+    {props.capacity}
     <ProjectSessions {...props} />
     {!props.scoped ? props.desk : null}
     {!props.scoped ?

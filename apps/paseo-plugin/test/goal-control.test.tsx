@@ -58,7 +58,7 @@ describe("goal chip", () => {
     const dependency = { ...GOAL, now: "Waiting for goal TEST-12 to finish." };
     expect(goalChip(dependency).label).toBe("Waiting on TEST-12 · Dashboard");
     expect(goalChip({ ...dependency, status: "needs" }).label).toBe("View question · Dashboard");
-    expect(goalChip({ ...dependency, status: "needs", button: "limit" }).label).toBe("Needs you · Dashboard");
+    expect(goalChip({ ...dependency, status: "needs", button: "limit" }).label).toBe("Review limit · Dashboard");
     expect(goalChip({ ...dependency, suggested: { why: "Check", draft: GOAL } }).label).toBe("Review goal change · Dashboard");
   });
 

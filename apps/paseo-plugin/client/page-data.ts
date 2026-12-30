@@ -88,7 +88,7 @@ export function nativeSummary(entries: readonly DirectoryEntry[]) {
     idle: entries.filter((entry) => entry.status === "idle").length,
     closed: entries.filter((entry) => entry.status === "closed").length,
     attention: entries.filter(hasSessionAttention).length,
-    needsInput: entries.filter((entry) => entry.needsInput).length,
+    needsInput: entries.filter((entry) => entry.needsInput || entry.goal?.question).length,
     errors: entries.filter((entry) => entry.status === "error").length };
 }
 /** The current host's scoped directory, in its native order. Only the project ID establishes membership. */
@@ -175,7 +175,7 @@ export function portfolioFilter(row: PortfolioRow, filter: PortfolioFilter): boo
   return true;
 }
 export function inboxEntries(entries: readonly DirectoryEntry[]): DirectoryEntry[] {
-  return entries.filter((entry) => entry.needsInput || entry.status === "error" || hasSessionAttention(entry));
+  return entries.filter((entry) => entry.needsInput || entry.goal?.question || entry.status === "error" || hasSessionAttention(entry));
 }
 export function searchRecords(entries: readonly DirectoryEntry[], reads: readonly SourceRead[], query: string) {
   const needle = query.trim().toLocaleLowerCase();

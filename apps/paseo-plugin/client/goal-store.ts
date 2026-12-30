@@ -21,9 +21,10 @@ export function subscribeGoals(listener: () => void): () => void {
 export const useGoal = (agentId: string): Goal | null => useSyncExternalStore(subscribeGoals, () => goalOf(agentId), () => goalOf(agentId));
 
 const snapshot = () => goals;
-export function useGoalRows(entries: readonly DirectoryEntry[], local: boolean) {
-  const current = useSyncExternalStore(subscribeGoals, snapshot, snapshot);
-  return useMemo(() => goalRows(entries, current, local), [entries, current, local]);
+export const useGoalMap = () => useSyncExternalStore(subscribeGoals, snapshot, snapshot);
+export function useGoalRows(entries: readonly DirectoryEntry[], local: boolean, confirmed: boolean) {
+  const current = useGoalMap();
+  return useMemo(() => goalRows(entries, current, local, confirmed), [entries, current, local, confirmed]);
 }
 
 /** Follows the host's goals. Paseo reconnects by itself; only a feed the host closed is opened again here. */
