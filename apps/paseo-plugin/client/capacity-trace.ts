@@ -78,7 +78,7 @@ export function reportedFacts(facts: CapacityFacts | undefined, scope: TraceScop
   const roles = total && Number.isSafeInteger(total) ? [...totals].map(([role,tokens]) =>
     ({role,tokens,percent:100*tokens/total})).sort((a,b) => b.tokens-a.tokens) : [];
   const charges = unique(facts?.charges ?? []).filter(c => visible(c) &&
-    (c.kind === "subscription" || c.kind === "metered") && /^[A-Z]{3}$/.test(c.currency) && Number.isSafeInteger(c.minor));
+    (c.kind === "subscription" || c.kind === "metered") && /^[A-Z]{3}$/.test(c.currency) && Number.isSafeInteger(c.minor) && c.minor >= 0);
   // Provider incidents are independent of an account filter.
   const incidents = new Map<string,Span & {provider:string}>();
   for (const row of facts?.outages ?? []) {

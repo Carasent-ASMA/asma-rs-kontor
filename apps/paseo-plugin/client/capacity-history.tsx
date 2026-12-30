@@ -17,13 +17,12 @@ import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene }
 import { elapsedHistory, historyWindow } from "./account-limits";
 import { primaryInk } from "./session-status-ink";
 import { LimitComparison } from "./limit-comparison";
-import type { CapacityFacts, TraceScope } from "./capacity-trace";
+import type { TraceScope } from "./capacity-trace";
 import { LimitSummary } from "./limit-summary";
 import { percent } from "./provider-view";
 
 type Props = {
   portfolio?: boolean;
-  facts?: CapacityFacts;
   switches?: (period:TraceScope,name:(key:string)=>string)=>import("react").ReactNode;
   hostId: string;
   colors: Colors;
@@ -179,7 +178,7 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
   </View>;
 }
 
-export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels, portfolio, facts, switches }: Props) {
+export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels, portfolio, switches }: Props) {
   const read = useRpc(readTimeline);
   const [range, selectRange] = useState<HistoryRange>(() => lastRange(portfolio ? 30 : 7, "days")!);
   const [dayEnd, setDayEnd] = useState<number | null>(null);
@@ -387,7 +386,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       loading: "Reading history…", unsupported: "History is unsupported on this host.", timeout: "History read timed out.",
       unavailable: "History is unavailable. The private store may be unreadable.",
     }[data] : "No elapsed time in this period."}</Copy> : <>
-      <LimitSummary data={value} facts={facts} switches={switches} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
+      <LimitSummary data={value} facts={value.facts} switches={switches} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
       {!portfolio ? <Action colors={colors} label="Compare previous period" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} /> : null}
       {compare ? <LimitComparison key={JSON.stringify([hostId, range, revision, dayEnd])} hostId={hostId} dayEnd={dayEnd ? dayEnd - 86400000 : null} range={dayEnd ? rollingDay(dayEnd - 86400000) : precedingRange(range)}
         providers={providerFilter} accounts={accountFilter} colors={colors} /> : null}

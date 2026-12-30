@@ -9,6 +9,7 @@ import {
   type CapacityHistory, type HistoryCoverage, type HistoryLimit, type HistoryPoint,
   type HistoryPointQuality, type HistoryRange, type HistorySeries,
 } from "../shared/capacity-history";
+import { readCapacityRecords } from "./capacity-records";
 import { readConfig } from "./config";
 import { safeProviderName, safeWindowLabel, type HistoryRouting } from "./capacity-reports";
 import { createOpaqueIdentity, type OpaqueIdentity } from "./opaque-identity";
@@ -397,7 +398,10 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         .sort((left, right) => left.at - right.at)
         .slice(-1000)
         .map(item => ({ accountKey: item.account, at: iso(item.at), until: item.until !== null ? iso(item.until) : null, state: item.state }));
+      const records = await privateRoot() ? await readCapacityRecords(root, hostId, identity, from, to, now())
+        : { recordState: "absent" as const };
       return capacityHistorySchema.parse({
+        ...records,
         from: span.from.toISOString(), to: span.to.toISOString(),
         series: series.slice(0, MAX_OUTPUT_SERIES), coverage: coverage.slice(-1000),
         limits, partial, truncated: store.truncated, reduced: store.reduced, sampleIntervalMs,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { capacityRecordsSchema } from "./capacity-records";
 
 /** The only ranges the History control offers; the server also caps custom spans. */
 export const HISTORY_PRESETS = ["7d", "14d", "28d", "3m", "12m"] as const;
@@ -68,6 +69,8 @@ const limitSchema = z.object({
 export type HistoryLimit = z.infer<typeof limitSchema>;
 
 export const capacityHistorySchema = z.object({
+  recordState: z.enum(["absent", "unavailable", "recorded"]).optional(),
+  facts: capacityRecordsSchema.optional(),
   from: timestamp,
   to: timestamp,
   series: z.array(historySeriesSchema).max(128),

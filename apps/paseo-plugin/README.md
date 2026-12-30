@@ -329,6 +329,45 @@ with a restricted environment. Custom project settings and alternate data
 homes are outside this view. Each command has an eight-second deadline and
 a 512 KiB output cap. Concurrent requests for the same read share one run.
 
+### Optional account records
+
+**Capacity & cost** reads an optional, host-local snapshot alongside quota history.
+It does not contact billing or status services. Without this source, waits,
+account-attributed role shares, fees and outages remain unknown. Use only
+records from an authorized export or confirmed manual entries. A usage report
+without an account identity cannot supply account shares.
+
+An authorized local data owner can atomically replace
+`<paseoHome>/plugin-state/kontor/capacity-history-v1/records.json` with a
+private regular file (mode `0600`, one link, at most 1 MiB) in the existing
+owner-only history directory. The plugin reads the file on each history
+request. It neither creates nor modifies the import. Use the exact server ID
+and opaque ZeroSub `accountKey` from that host's capacity history. Do not
+supply credentials, names, transcripts, or raw account IDs. The following
+example uses fictional values.
+
+```json
+{
+  "version": 1,
+  "hostId": "example-host",
+  "asOf": "2026-12-04T22:00:00Z",
+  "usage": [{"id":"request1","account":"a1234567890abcdef0","at":"2026-12-04T09:00:00Z","role":"Keeper","tokens":200}],
+  "charges": [{"id":"invoice1","account":"a1234567890abcdef0","at":"2026-12-04T08:00:00Z","kind":"subscription","currency":"EUR","minor":3000}],
+  "waits": [{"chat":"job1","account":"a1234567890abcdef0","ready":"2026-12-04T09:01:00Z","started":"2026-12-04T09:12:00Z","cause":"limit"}],
+  "outages": [{"provider":"Codex","start":"2026-12-04T10:00:00Z","end":"2026-12-04T10:08:00Z"}]
+}
+```
+
+Give each usage entry and charge a stable identifier. Identical duplicates
+count once. Conflicting identifiers invalidate the import. Use a known
+Kontor role or `null` for unassigned usage. Subscription and metered charges
+use nonnegative minor units and the original ISO currency. Only a limit-caused
+wait with a recorded start contributes to observed delay. Record outages
+independently of account status. Use explicit offsets and a snapshot time at
+or after every record. The limits are 4,096 usage entries, 512 charges,
+1,024 waits and 256 incidents. The host masks identifiers before returning
+records. A missing, mismatched or unreadable import leaves quota history intact.
+
 ### Optional provider balances
 
 Balances are off by default. Only an authorized host administrator can opt in

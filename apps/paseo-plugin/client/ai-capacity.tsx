@@ -12,13 +12,12 @@ import { SessionUsageLines } from "./session-usage-view";
 import { Bar, OpenCode, useProviders } from "./provider-usage";
 import { affected, money, percent, recent, remaining, warning } from "./provider-view";
 import { readableInk } from "./session-status-ink";
-import { traceEvents, type CapacityFacts, type TraceScope } from "./capacity-trace";
+import { traceEvents, type TraceScope } from "./capacity-trace";
 import { CapacityHistory } from "./capacity-history";
 
 type Props = {
   hostId: string; online: boolean; colors: Colors;
   initialOpen?: boolean;
-  facts?: CapacityFacts;
   directory?: readonly DirectoryEntry[];
   onOpen?: (entry: DirectoryEntry) => void;
   session?: { entry: DirectoryEntry; entries: readonly DirectoryEntry[]; onOpen?: (entry: DirectoryEntry) => void };
@@ -240,7 +239,7 @@ function SwitchExplorer({ hostId, directory, colors, onOpen, trace }: {
   </Disclosure>;
 }
 
-function Dashboard({ hostId, colors, initialOpen, facts, directory = [], onOpen }: Props) {
+function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Props) {
   const [open, setOpen] = useState(!!initialOpen);
   const [mode, setMode] = useState<"accounts" | "history" | "usage">(initialOpen ? "history" : "accounts");
   const [days, setDays] = useState<Period>(7);
@@ -291,7 +290,7 @@ function Dashboard({ hostId, colors, initialOpen, facts, directory = [], onOpen 
   const legend = { fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, textAlign: "right" } as const;
   const historyPanel = mode === "history" && open ? <>
     <CapacityHistory key={hostId} portfolio={initialOpen} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels}
-      facts={facts} switches={(period,name) => <SwitchExplorer hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} trace={{period,name}} />} />
+      switches={(period,name) => <SwitchExplorer hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} trace={{period,name}} />} />
   </> : null;
   return <View style={{ gap: 10 }}>
     {initialOpen ? historyPanel : null}

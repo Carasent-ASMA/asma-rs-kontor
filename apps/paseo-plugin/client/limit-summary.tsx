@@ -92,9 +92,14 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
       </Disclosure>
     </View>
     {switches?.(scope,accountName)}
+    {data.recordState ? <Copy small muted colors={colors}>{data.facts
+      ? "Imported records · as of " + new Date(data.facts.asOf).toLocaleString()
+      : data.recordState === "absent" ? "No supplementary account records on this host."
+        : "Supplementary records unavailable. Check the private import."}</Copy> : null}
     <Disclosure colors={colors} label="Work delayed and vendor outages">
       <Copy small colors={colors}>{evidence.delay === null ? "No confirmed ready-to-start wait with a limit cause." :
-        formatObservedTime(evidence.delay,false) + " observed across " + evidence.waits.size + " chats. Overlapping waits in a chat count once."}</Copy>
+        formatObservedTime(evidence.delay,false) + " observed across " + evidence.waits.size +
+        (evidence.waits.size === 1 ? " chat." : " chats.") + " Overlapping waits in a chat count once."}</Copy>
       <Copy small muted colors={colors}>Vendor incidents · all providers in this period</Copy>
       {!evidence.outages.length ? <Copy small colors={colors}>No outage evidence available.</Copy> : null}
       {evidence.outages.map((incident,i) => <Copy small colors={colors} key={i}>

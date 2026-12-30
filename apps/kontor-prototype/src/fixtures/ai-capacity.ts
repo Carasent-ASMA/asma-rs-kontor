@@ -39,12 +39,12 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
     report("window_codex_a_five", "account_codex_a", "Codex", "aa000001", "5 hours", fiveHour(0)),
     report("window_codex_a_weekly", "account_codex_a", "Codex", "aa000001", "Weekly", weekly(18, 6)),
     report("window_codex_b_weekly", "account_codex_b", "Codex", "bb000002", "Weekly", weekly(6, 4)),
-    report("window_claude_c_weekly_opus", "account_claude_c", "Claude", "cc000003", "Weekly · Opus", weekly(46, 12),
+    report("window_claude_c_weekly_opus", "a123456789cc000003", "Claude", "cc000003", "Weekly · Opus", weekly(46, 12),
       time => time > now - 2 * 86400000 && time < now - 1.75 * 86400000),
     report("route_codex_a_weekly", "route_codex_a", "Codex", "ee000005", "Weekly", weekly(55, 12)),
     report("route_codex_b_weekly", "route_codex_b", "Codex", "ff000006", "Weekly", weekly(8, 4)),
-    report("window_claude_d_five", "account_claude_d", "Claude", "dd000004", "5 hours", fiveHour(37)),
-    report("window_claude_d_weekly", "account_claude_d", "Claude", "dd000004", "Weekly", weekly(42, 5)),
+    report("window_claude_d_five", "a123456789dd000004", "Claude", "dd000004", "5 hours", fiveHour(37)),
+    report("window_claude_d_weekly", "a123456789dd000004", "Claude", "dd000004", "Weekly", weekly(42, 5)),
   ];
   const coverage: HistoryCoverage[] = empty || visibleFrom >= visibleTo ? [] : [
     { from: iso(Math.max(from, now - 30 * 86400000)), to: iso(Math.min(to, now)), source: "paseo", status: "ok" },
@@ -59,9 +59,9 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
       if (stamp >= from && stamp < to) limits.push({ accountKey, at: iso(stamp), until: null, state });
     }
   }
-  block("account_claude_c", -7800, -7580);
-  block("account_claude_d", -7690, -7520);
-  block("account_claude_c", -490, -300);
+  block("a123456789cc000003", -7800, -7580);
+  block("a123456789dd000004", -7690, -7520);
+  block("a123456789cc000003", -490, -300);
   block("route_codex_b", -360, -250);
   block("route_codex_a", -31);
   if (mode === "partial") block("route_codex_b", -250);
@@ -70,6 +70,22 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
     ...input, status: "ok",
     data: {
       from: iso(from), to: iso(to), series, coverage, limits,
+      ...(!empty && now - 480 * 60000 >= from && now - 300 * 60000 < to ? {
+        recordState: "recorded" as const,
+        facts: {
+          asOf: iso(now),
+          usage: [
+            { id: "role1", account: "a123456789cc000003", at: at(-450), role: "Keeper" as const, tokens: 200 },
+            { id: "role2", account: "a123456789dd000004", at: at(-375), role: "QA" as const, tokens: 800 },
+          ],
+          charges: [
+            { id: "subscription", account: "a123456789cc000003", at: at(-475), kind: "subscription" as const, currency: "EUR", minor: 3000 },
+            { id: "metered", account: "a123456789dd000004", at: at(-315), kind: "metered" as const, currency: "USD", minor: 720 },
+          ],
+          waits: [{ chat: "demo", account: "a123456789cc000003", ready: at(-480), started: at(-469), cause: "limit" as const }],
+          outages: [{ provider: "Codex", start: at(-400), end: at(-340) }],
+        },
+      } : { recordState: "absent" as const }),
       partial: mode === "partial", truncated: false, reduced: !empty && to - from > 7 * 86400000, sampleIntervalMs: 600000,
     },
   };
@@ -138,8 +154,8 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
     const rows: CapacityRow[] = mode !== "empty" && (linked || !agentId) ? [{ ...report, key: "route_codex_a", label: "Codex · Account A", status: "limited", until: at(21) }] : [];
     if (!agentId && mode !== "empty") rows.push(
       { ...report, key: "route_codex_b", label: "Codex · Account B", status: "ready", windows: [{ key: "window_codex_b_weekly", label: "Weekly", left: 85, reset: at(125) }, { key: "window_codex_a_weekly", label: "Weekly", left: 54, reset: at(1800) }] },
-      { ...report, key: "account_claude_c", label: "Claude · Account C", status: "ready" },
-      { ...report, key: "account_claude_d", label: "Claude · Account D", status: "ready" },
+      { ...report, key: "a123456789cc000003", label: "Claude · Account C", status: "ready" },
+      { ...report, key: "a123456789dd000004", label: "Claude · Account D", status: "ready" },
     );
     return { ...input, status: "ok", data: { rows, observedAt: at(-1),
       routes: (mode === "many" ? [2, 3, 4, 5, 6, 7, 8] : [8]).map(i => ({ agentId: "agt_model_report_" + i, account: "Codex · Account A" })),
@@ -152,11 +168,11 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
         { at: at(-5), reason: "limit", outcome: "stayed", continuation: "agt_model_report_1" },
         { at: at(-330), reason: "exhausted", outcome: "switched", continuation: null,
           route: { kind: "provider", from: "Claude", fromModel: "claude-sonnet-4-6", to: "Codex", toModel: "gpt-5",
-            automatic: true, sourceAccount: "account_claude_d" } },
+            automatic: true, sourceAccount: "a123456789dd000004" } },
         { at: at(-331), reason: "exhausted", outcome: "stayed", continuation: null,
-          route: { kind: "account", from: "account_claude_d", to: "account_claude_d" } },
+          route: { kind: "account", from: "a123456789dd000004", to: "a123456789dd000004" } },
         { at: at(-480), reason: "limit", outcome: "switched", continuation: null,
-          route: { kind: "account", from: "account_claude_c", to: "account_claude_d" } },
+          route: { kind: "account", from: "a123456789cc000003", to: "a123456789dd000004" } },
       );
     }
     return { ...input, status: "ok", data: { events, partial: false } };
