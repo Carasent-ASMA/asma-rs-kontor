@@ -136,26 +136,46 @@ def _publish(identity, lifecycle, record, verification=None):
                 d._require(known[assignment] == fact, "checkpoint_mismatch")
                 return digest
             updated["verified_revisions"] = {**known, assignment: fact}
-        dest = d._folder() / (identity + ".json")
-        raw = json.dumps(updated, sort_keys=True).encode()
-        d._require(len(raw) <= 128 * 1024)
-        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
-            tmp = Path(out.name)
-            out.write(raw)
-            out.flush()
-            os.fsync(out.fileno())
-        try:
-            d._require(d._read(identity, envelope=True) == record, "goal_changed")
-            os.replace(tmp, dest)
-            fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            d._require(d._read(identity, envelope=True) == updated, "goal_changed")
-        finally:
-            tmp.unlink(missing_ok=True)
+        _replace(identity, record, updated)
     return digest
+
+
+def set_status(identity, status, *, expected="active"):
+    """Publisher only. Require an explicit paused predecessor to resume."""
+    from . import supervision
+
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
+    d._require(expected in ("active", "paused") and status != expected and
+               status in ("active", "paused", "stopped", "revoked", "cancelled", "completed"))
+    record = d._read(identity, envelope=True, publisher_status=expected)
+    with supervision.owner(record["terms"]["project"], "publish-" + identity) as held:
+        d._require(held, "publisher_busy")
+        if status == "active":
+            d._time(record["terms"]["deadline"] or d._NO_DEADLINE)
+        _replace(identity, record, dict(record, status=status))
+
+
+def _replace(identity, record, updated):
+    """Called under the publisher lock. Compare both sides of the atomic update."""
+    dest = d._folder() / (identity + ".json")
+    raw = json.dumps(updated, sort_keys=True).encode()
+    d._require(len(raw) <= 128 * 1024)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+        tmp = Path(out.name)
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    try:
+        d._require(d._read(identity, envelope=True, publisher_status=record["status"]) == record, "goal_changed")
+        os.replace(tmp, dest)
+        fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        d._require(d._read(identity, envelope=True, publisher_status=updated["status"]) == updated, "goal_changed")
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def planned_owner(db, project, epic, task):
@@ -255,6 +275,32 @@ def _workspace(record, task):
     return Path(record["lifecycle"]["planned"][task])
 
 
+def _writer_checkout(root, revision, state):
+    """Recheck the writer under its own admission rules. Never infer an adapter pin."""
+    from . import continuation
+
+    attempt = state["attempts"][-1]
+    expected = (state.get("recovery") or {}).get("checkout")
+    pin = attempt.get("writer_instruction_digest")
+    if "instruction_scope" in attempt:
+        verified_qa.writer_checkout(root, revision, baseline=attempt.get("placement_commit"))
+        return
+    place = dict(cwd=str(root), commit=revision)
+    if not pin:
+        try:
+            verified_qa.writer_checkout(root, revision)
+            if not expected or continuation.snapshot(place)[0] == expected:
+                return
+        except ValueError:
+            if not expected:
+                raise
+        # An older adapter placement may retain only the envelope-bound anchor.
+        pin, _ = continuation.instruction_inventory(root)
+    anchor, status = continuation.snapshot(dict(place, instruction_digest=pin))
+    d._require(not expected or expected == anchor, "checkout_changed")
+    d._require(status == hashlib.sha256(b"").hexdigest(), "checkout_changed")
+
+
 def writer_result(state, payload):
     """Check a new writer success before it becomes an immutable final result."""
     from . import legacy
@@ -263,7 +309,7 @@ def writer_result(state, payload):
     if token.get("terms_hash") and not token.get("review") and (token.get("lifecycle") or legacy.delegated(state)):
         record = d._read(token["id"], expected=token["terms_hash"], envelope=True)
         try:
-            verified_qa.checkout(_workspace(record, token["task"]), payload.get("revision"))
+            _writer_checkout(_workspace(record, token["task"]), payload.get("revision"), state)
         except (OSError, ValueError, KeyError) as error:
             raise guidance.GuidanceError("Verify the exact clean writer revision before settlement.") from error
 
@@ -285,7 +331,9 @@ def _confirmation(db, identity, record, verification):
                and isinstance(facts.get("checks"), list) and facts["checks"], "checkpoint_mismatch")
     for check in facts["checks"]:
         guidance._text(check)
-    verified_qa.checkout(_workspace(record, task), facts.get("revision"))
+    body, = db.execute("SELECT body FROM dispatch JOIN pins ON goal_id=goal WHERE assignment_id=?",
+                       (assignment,)).fetchone()
+    _writer_checkout(_workspace(record, task), facts.get("revision"), json.loads(body))
     return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
 
 
@@ -400,7 +448,7 @@ def contributors(db, pin, identity, task):
         SELECT body FROM dispatch WHERE
         (json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
           AND json_type(body,'$.delivery.review') IS NULL)
-        OR (json_extract(body,'$.attempts[#-1].writer_epic')=?
+        OR (coalesce(json_extract(body,'$.attempts[#-1].writer_epic'),'') IN (?, '')
           AND json_extract(body,'$.attempts[#-1].work_key[1]')=?
           AND json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.phase')='accepted')

@@ -108,7 +108,7 @@ def _folder():
     return root / "kontor/delivery"
 
 
-def _read(identity, *, expected=None, envelope=False):
+def _read(identity, *, expected=None, envelope=False, publisher_status=None):
     """The path is machine-owned. No supplied path, checkout or command can install it."""
     identity = guidance._sha(identity)
     folder = _folder()
@@ -132,11 +132,14 @@ def _read(identity, *, expected=None, envelope=False):
             _require(expected is None or guidance._hash(terms) == expected, "goal_changed")
         else:
             _require(expected is None and guidance._hash(terms) == identity)
-        if record["status"] == "paused":
+        if publisher_status is not None:
+            _require(envelope and record["status"] == publisher_status, "goal_changed")
+        elif record["status"] == "paused":
             raise Hold("paused", "Wait for the goal owner to resume this objective.")
-        if record["status"] in ("stopped", "revoked", "cancelled", "completed"):
+        elif record["status"] in ("stopped", "revoked", "cancelled", "completed"):
             raise Hold(record["status"], "No further execution under this mandate.", terminal=True)
-        _require(record["status"] == "active")
+        else:
+            _require(record["status"] == "active")
         if delegated:
             _validate_goal(terms)
         else:

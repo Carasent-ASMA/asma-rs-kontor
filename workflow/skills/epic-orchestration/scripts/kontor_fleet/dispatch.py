@@ -6671,6 +6671,8 @@ def _dispatch(
                     attempt["writer_policy"] = policy_hash
                     if "terms_hash" in state["delivery"]:
                         attempt["writer_workspace"] = place["workspace_id"]
+                        if "instruction_digest" in place:
+                            attempt["writer_instruction_digest"] = place["instruction_digest"]
             if bundle_role == "SWE":
                 attempt["instruction_scope"] = _instruction_scope(place)
             if "seat_scope" in state:
