@@ -39,10 +39,10 @@ function Content({ theme, close, ...target }: PluginButtonContentProps) {
 }
 
 // One component per status keeps an unchanged icon mounted.
-const iconFor = (status: Goal["status"] | null) => function GoalIcon({ theme, size }: PluginButtonIconProps) {
+const iconFor = (status: ReturnType<typeof shownStatus> | null) => function GoalIcon({ theme, size }: PluginButtonIconProps) {
   return <GoalMark status={status} colors={theme.colors} size={size} />;
 };
-const ICONS = { none: iconFor(null), start: iconFor("start"), working: iconFor("working"), needs: iconFor("needs"), checking: iconFor("checking"),
+const ICONS = { waiting: iconFor("waiting"), closed: iconFor("closed"), none: iconFor(null), start: iconFor("start"), working: iconFor("working"), needs: iconFor("needs"), checking: iconFor("checking"),
   paused: iconFor("paused"), done: iconFor("done"), stopped: iconFor("stopped") };
 
 export function goalChip(goal: Goal | null) {

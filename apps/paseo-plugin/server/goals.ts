@@ -18,7 +18,7 @@ const ORDER_FILE = /^order-[0-9]+-[0-9a-f]+\.json$/;
 const MISSING = "Kontor could not save this. Check that the kontor-fleet program is up to date, then try again.";
 
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
-type Answer = { status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
+type Answer = { acknowledge?: boolean; progress?: boolean; status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
   results?: { step?: string; status?: string; card?: boolean }[] };
 export type GoalDeps = { root?: string; runEdit?: RunEdit; now?: () => number; timers?: boolean };
 
@@ -124,18 +124,31 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     finally { looking = false; }
   }
 
+  async function deliverReminder(owner: string, answer: Answer) {
+    if (answer.progress || answer.notice) quietSince.set(owner, now());
+    if (answer.notice && await tell(owner, answer) && answer.acknowledge && answer.notice_id) {
+      await inTurn(owner, () => program(["remind", "--lead", owner, "--received", answer.notice_id!]));
+    }
+  }
+
   async function remindOne(goal: Goal) {
     const agent = await lead(goal.owner);
     if (!agent) return;
     if (agent.archivedAt) { await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner, "--archived"])); return; }
-    if (goal.status === "needs" || goal.status === "paused") return; // The next step is the person's.
+    if (goal.status === "paused") return;
+    if (goal.status === "needs") {
+      // Refresh counts and let Fleet distinguish an old automatic hold from an actual question.
+      const answer = await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner]));
+      await deliverReminder(goal.owner, answer);
+      return;
+    }
     const workers = async () => (await paseo!.agents.list({ filter: { labels: { "paseo.parent-agent-id": goal.owner }, includeArchived: false }, page: { limit: 200 } }))
       .entries.some(({ agent: worker }) => worker.status === "running" || worker.status === "initializing");
     if (busy(agent) || await workers()) quietSince.set(goal.owner, now());
     const since = quietSince.get(goal.owner) ?? now();
     quietSince.set(goal.owner, since);
     const answer = await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner, "--quiet", String(Math.floor((now() - since) / 1000))]));
-    if (answer.notice) { quietSince.set(goal.owner, now()); await tell(goal.owner, answer); }
+    await deliverReminder(goal.owner, answer);
   }
   async function remind() {
     if (!paseo || reminding || stopped) return;

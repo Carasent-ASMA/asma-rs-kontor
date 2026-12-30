@@ -259,6 +259,8 @@ describe("chat topic naming", () => {
       const s = await setup();
       const open = await s.open(label ? { labels: { ...s.agent.labels, ...label } } : {});
       const prompt = open.appendSystemPrompt.join("\n");
+      expect(prompt, name).toContain("goal status --epic EPIC --task TASK");
+      expect(prompt, name).toContain("goal say --waiting");
       expect(prompt.split(goal), name).toHaveLength(2);
       expect(prompt.indexOf(goal), name).toBeLessThan(prompt.indexOf("Side topics may be discussed here"));
       expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work (a question, or a few minutes without program logic).");

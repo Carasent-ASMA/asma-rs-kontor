@@ -30,6 +30,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
       if (action === "keep") return next(now, "working", "The lead continues with the current goal.", "You kept the current goal.");
       if (action === "start") return next(now, "working", "The lead plans the work and hires the team.", "You started the goal.");
       if (action === "pause") return next(now, "paused", "Nothing new starts until you resume.", "You paused the goal.");
+      if (action === "resume" && now.waiting) return next(now, "checking", goalIn("waiting")!.now, "You resumed the goal.");
       if (action === "resume") return next(now, "working", "The lead continues.", "You resumed the goal.");
       if (action === "stop") return next(now, "stopped", "You stopped this goal. Nothing new starts.", "You stopped the goal.");
       return null; // Not now: the suggestion goes away.

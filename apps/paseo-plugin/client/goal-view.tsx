@@ -5,19 +5,30 @@ import { placesFit, type Goal, type GoalAction, type GoalDraft } from "../shared
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, IconButton, type Colors } from "./page-controls";
 
 /** Each status has its own shape as well as its colour. */
-const STATUS: Record<Goal["status"], { word: string; icon: string; ink: (colors: Colors) => string }> = {
+type Display = Goal["status"] | "closed" | "waiting";
+const STATUS: Record<Display, { word: string; icon: string; ink: (colors: Colors) => string }> = {
   start: { word: "Start?", icon: "CirclePlay", ink: (c) => c.statusWarning },
   working: { word: "Working", icon: "Target", ink: (c) => c.statusSuccess },
   needs: { word: "Needs you", icon: "CircleAlert", ink: (c) => c.statusWarning },
   checking: { word: "Checking", icon: "ScanSearch", ink: (c) => c.statusSuccess },
   paused: { word: "Paused", icon: "CirclePause", ink: (c) => c.foregroundMuted },
+  waiting: { word: "Waiting", icon: "Clock", ink: (c) => c.foregroundMuted },
+  closed: { word: "Closed", icon: "CircleStop", ink: (c) => c.foregroundMuted },
   done: { word: "Done", icon: "CircleCheck", ink: (c) => c.statusSuccess },
   stopped: { word: "Stopped", icon: "CircleStop", ink: (c) => c.foregroundMuted },
 };
 /** An open suggestion waits for the person, although the work goes on. */
-export const shownStatus = (goal: Goal): Goal["status"] => goal.suggested ? "needs" : goal.status;
-export const goalWord = (goal: Goal) => STATUS[shownStatus(goal)].word;
-export function GoalMark({ status, colors, size = 16 }: { status: Goal["status"] | null; colors: Colors; size?: number }) {
+export function shownStatus(goal: Goal): Display {
+  if (goal.suggested) return "needs";
+  if (goal.status === "done" && !goal.proven) return "closed";
+  if (goal.button === "resume" || (goal.status === "checking" && goal.waiting)) return "waiting";
+  return goal.status;
+}
+export function goalWord(goal: Goal) {
+  const status = shownStatus(goal);
+  return status === "closed" && goal.proven === false ? "Closed by you" : STATUS[status].word;
+}
+export function GoalMark({ status, colors, size = 16 }: { status: Display | null; colors: Colors; size?: number }) {
   // No goal yet: the same target, quiet.
   const { icon, ink } = status ? STATUS[status] : { icon: "Target", ink: (c: Colors) => c.foregroundMuted };
   return <Icon name={icon} size={size} color={ink(colors)} />;
@@ -42,7 +53,7 @@ export function utcOf(text: string, now = Date.now()): string | null {
 function tomorrow() { const date = new Date(); date.setDate(date.getDate() + 1); date.setHours(18, 0, 0, 0); return local(date); }
 
 const may = (goal: Pick<GoalDraft, "merge" | "release">) => ["Build, test and fix", goal.merge ? "merge" : "", goal.release ? `release to ${goal.release}` : ""].filter(Boolean).join(", ");
-const runsText = (count: number | string) => `${count} agent run${Number(count) === 1 ? "" : "s"}`;
+const runsText = (count: number | string) => `${count} Fleet run${Number(count) === 1 ? "" : "s"}`;
 const limitText = ({ limit }: GoalDraft) => !limit ? "No limit" : "runs" in limit ? `At most ${runsText(limit.runs)}` : `Until ${when(limit.until)}`;
 
 /** Only the lines that differ, old above new. */
@@ -93,10 +104,10 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, o
         <View style={{ gap: 4 }}>{label("Limit")}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Action small colors={colors} label="No limit" selected={kind === "none"} onPress={() => setKind("none")} />
-            <Action small colors={colors} label="Agent runs" selected={kind === "runs"} onPress={() => setKind("runs")} />
+            <Action small colors={colors} label="Fleet runs" selected={kind === "runs"} onPress={() => setKind("runs")} />
             <Action small colors={colors} label="Date" selected={kind === "until"} onPress={() => setKind("until")} />
           </View>
-          {kind === "runs" ? <TextInput accessibilityLabel="Most agent runs" value={runs} onChangeText={setRuns} inputMode="numeric" style={field(colors)} /> : null}
+          {kind === "runs" ? <TextInput accessibilityLabel="Most Fleet runs" value={runs} onChangeText={setRuns} inputMode="numeric" style={field(colors)} /> : null}
           {kind === "until" ? <TextInput accessibilityLabel="End date" value={until} onChangeText={setUntil} style={field(colors)} /> : null}</View>
       </View>
     </Disclosure>
@@ -136,15 +147,16 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction }: { goa
       </View>)}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}</View>
     </View> : null}
-    <Copy colors={colors} muted small>{[`Team may: ${may(goal)}`, limitText(goal),
-      goal.started ? `${runsText(goal.runs)} since ${when(goal.started, false)}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
+    <Copy colors={colors} muted small>{[goal.status === "done" || goal.status === "stopped" ? "No new work" : `Team may: ${may(goal)}`,
+      goal.status === "done" || goal.status === "stopped" ? "" : limitText(goal),
+      goal.started ? `${runsText(goal.runs)} under this goal since ${when(goal.started, false)}` : "", goal.verified ? `Last verified Fleet result ${goal.verified}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
     {stopping ? <View style={{ gap: 8 }}>
       <Copy colors={colors}>Stop this goal? Your approval ends and nothing new starts. Finished work stays.</Copy>
       <View style={{ flexDirection: "row", gap: 8 }}>{button("Stop goal", "stop", "CircleStop", true)}<Action small colors={colors} label="Keep going" onPress={() => setStopping(false)} /></View>
     </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
       {waiting ? button(goal.started ? "Start again" : "Start", "start", "Play", true) : null}
       {goal.status === "start" ? button("Not now", "decline") : null}
-      {goal.status === "needs" && goal.button === "done" ? button("Done", "done", "Check", true) : null}
+      {goal.status === "needs" && goal.button === "done" ? button("Close goal", "done", "CircleStop") : null}
       {goal.status === "paused" || goal.button === "resume" ? button("Resume", "resume", "Play", true) : null}
       {open && goal.status !== "paused" ? button("Pause", "pause", "Pause") : null}
       {open ? <Action small colors={colors} label="Stop" icon="CircleStop" onPress={() => setStopping(true)} /> : null}
