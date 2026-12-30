@@ -555,7 +555,7 @@ def _review_owner() -> str | None:
     return os.environ.get("PASEO_AGENT_ID")
 
 
-def _verify_supervised_result(db, fields, payload):
+def _verify_supervised_result(db, fields, payload, *, replay=False):
     """A supervised worker may never attest to its own work under an alias."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return
@@ -565,7 +565,10 @@ def _verify_supervised_result(db, fields, payload):
     correction = state.get("correction_proof") or {}
     attempt = (state.get("attempts") or [{}])[-1]
     review = state.get("delivery", {}).get("review")
-    if not (review or correction or state.get("supervisor_scope") or attempt.get("consequential_writer")):
+    key = attempt.get("work_key") or []
+    writer = key[:1] in (["SWE"], ["DEV"]) or attempt.get("writer_epic")
+    failed_writer = writer and fields["outcome"] == "failed" and not replay
+    if not (review or correction or state.get("supervisor_scope") or attempt.get("consequential_writer") or failed_writer):
         return
     if state.get("phase") != "accepted":
         from .dispatch import _never_sent
@@ -604,7 +607,8 @@ def _verify_supervised_result(db, fields, payload):
     if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
             or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
             or verifier in (owner, correction.get("prior_owner"), correction.get("original_agent_id"))):
-        raise GuidanceError("Require the assigned worker and an independent native verifier.")
+        raise GuidanceError("Require the assigned worker and an independent native verifier. "
+                            "For an existing owner-recorded failure use confirm-failure-v1.")
 
 
 def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: str) -> dict:
@@ -952,6 +956,12 @@ def record(config_dir: Path, result: Path) -> dict:
     request, _ = _json(result, _MAX_EVIDENCE_BYTES, recovery=True)
     if request == {"kind": "inventory-work-v1"}:
         return _inventory(config_dir)
+    if request.get("kind") in ("confirm-failure-v1", "propose-failure-confirmation-v1"):
+        from . import confirmation
+
+        if request.get("kind") == "propose-failure-confirmation-v1":
+            return confirmation.propose(config_dir, request)
+        return confirmation.record(config_dir, request)
     if _recovery_request(request):
         return _recover_work(config_dir, result)
     if request.keys() not in (_RESULT, _REASSESSMENT):
@@ -976,8 +986,8 @@ def record(config_dir: Path, result: Path) -> dict:
     payload_hash = _hash(payload)
     project, _ = _config(config_dir)
     with _history(project) as db:
-        _verify_supervised_result(db, fields, payload)
         if "original_evidence_hash" in fields:
+            _verify_supervised_result(db, fields, payload)
             return _reassess(db, fields, digest, payload_hash)
         row = db.execute(
             """
@@ -991,6 +1001,7 @@ def record(config_dir: Path, result: Path) -> dict:
         goal, previous, _ = row
         if previous is not None and row[1:] != (_hash(fields), digest):
             raise GuidanceError("The assignment already has a different result.")
+        _verify_supervised_result(db, fields, payload, replay=previous is not None)
         if previous is None:
             # A continuation may have reached the worker before its reply
             # reached us. Keep the slot until the exact input is reconciled.
@@ -1020,6 +1031,87 @@ def record(config_dir: Path, result: Path) -> dict:
                             or payload != dict(separation_review=state["separation_review"],
                                                return_readback_sha256=proof["return_readback_sha256"])):
                         raise GuidanceError("Verify the exact observed separation decision.")
+                if state.get("confirmation_review") and outcome == "verified":
+                    from . import confirmation
+
+                    if not state.get("confirmation_findings"):
+                        raise GuidanceError("Require receipt-bound original findings.")
+                    confirmation.check_reviews(db, state["confirmation_failure"], goal)
+                    attempt = state["attempts"][-1]
+                    proof = state.get("reply_proof") or {}
+                    verifier = fields["verifier"]
+                    try:
+                        canonical = str(uuid.UUID(verifier, version=4))
+                    except ValueError:
+                        canonical = None
+                    original_executor = None
+                    failure = state.get("confirmation_failure")
+                    if isinstance(failure, str):
+                        source = db.execute(
+                            """SELECT d.body FROM pins p JOIN dispatch d ON p.goal_id=d.goal
+                               WHERE p.assignment_id=?""",
+                            (failure,),
+                        ).fetchone()
+                        if source and isinstance(source[0], str):
+                            try:
+                                prior_state = json.loads(source[0])
+                            except (TypeError, ValueError):
+                                prior_state = {}
+                            attempts = (
+                                prior_state.get("attempts")
+                                if isinstance(prior_state, dict)
+                                else None
+                            )
+                            if (
+                                isinstance(attempts, list)
+                                and attempts
+                                and isinstance(attempts[-1], dict)
+                                and isinstance(attempts[-1].get("agent_id"), str)
+                            ):
+                                original_executor = attempts[-1]["agent_id"]
+                    if (
+                        canonical != verifier
+                        or _hash(verifier.casefold()) == state.get("confirmation_owner")
+                        or (
+                            original_executor is not None
+                            and _hash(verifier.casefold())
+                            == _hash(original_executor.casefold())
+                        )
+                    ):
+                        raise GuidanceError("Use an independent verifier's full native ID.")
+                    bound = {
+                        key: value
+                        for key, value in proof.items()
+                        if key != "return_readback_sha256"
+                    }
+                    seal = proof.get("return_readback_sha256")
+                    reviewer = proof.get("reviewer")
+                    if (
+                        state.get("phase") != "accepted"
+                        or fields["executor"] != attempt.get("agent_id")
+                        or identity != attempt.get("assignment_id")
+                        or proof.get("result_sha256") != state["confirmation_review"]
+                        or not isinstance(seal, str)
+                        or _hash(bound) != seal
+                        or proof.get("input_id") != attempt.get("accepted_id")
+                        or proof.get("input_sha256") != attempt.get("prompt_hash")
+                        or proof.get("assignment_id") != identity
+                        or proof.get("goal_id") != goal
+                        or not isinstance(reviewer, dict)
+                        or reviewer.get("native_id") != attempt.get("agent_id")
+                        or not (
+                            proof.get("terminal_event_sha256")
+                            or proof.get("terminal_commit_sha256")
+                        )
+                        or payload
+                        != dict(
+                            confirmation_review=state["confirmation_review"],
+                            return_readback_sha256=seal,
+                        )
+                    ):
+                        raise GuidanceError(
+                            "Verify the exact observed failure confirmation reply."
+                        )
                 if "review_supersession" in state:
                     if (
                         state["phase"] != "superseded"

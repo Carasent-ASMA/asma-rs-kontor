@@ -1,0 +1,1164 @@
+"""Append-only independent confirmation for a lead-recorded dispatched failure.
+
+The original failed result and its immutable receipt are never replaced. A
+fresh, separately dispatched QA review must return the exact challenge bound
+to that failure in a sealed native reply, and its result must be settled with
+that sealed proof. Fleet appends the confirmation only after verifying both
+orders, the bound reply, and the bound evidence. Preflight and live dispatch
+share this one verifier.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import direct, guidance
+
+KIND = "confirm-failure-v1"
+PROPOSE_KIND = "propose-failure-confirmation-v1"
+_PROPOSE = {
+    "kind",
+    "assignment_id",
+    "evidence",
+    "evidence_path",
+    "project_id",
+    "workspace_id",
+    "task",
+    "cwd",
+}
+_REQUEST = {
+    "kind",
+    "assignment_id",
+    "evidence",
+    "evidence_path",
+    "qa_assignment_id",
+    "qa_evidence",
+    "qa_evidence_path",
+}
+BINDING_KEYS = (
+    "assignment_id",
+    "goal_id",
+    "evidence",
+    "executor",
+    "verifier",
+    "owner",
+    "project_id",
+    "workspace_id",
+    "task",
+    "cwd",
+    "prompt_hash",
+    "rejected_commit",
+    "original_commit",
+)
+_BINDING_SET = frozenset(BINDING_KEYS)
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_WRITER_ROLES = frozenset({"SWE", "DEV"})
+_QA_ROLE = "QA"
+_COLUMNS = (
+    "assignment_id",
+    "goal_id",
+    "evidence",
+    "executor",
+    "verifier",
+    "owner",
+    "project_id",
+    "workspace_id",
+    "task",
+    "cwd",
+    "prompt_hash",
+    "rejected_commit",
+    "original_commit",
+    "qa_assignment_id",
+    "qa_goal_id",
+    "qa_prompt_hash",
+    "qa_evidence",
+    "qa_evidence_path",
+    "qa_executor",
+    "qa_verifier",
+    "request_hash",
+    "confirmation_id",
+)
+
+
+class ConfirmationError(ValueError):
+    """A confirmation or its independent QA provenance is not verified."""
+
+
+class MissingConfirmation(ConfirmationError):
+    """No confirmation has been appended for this failed assignment."""
+
+
+def _tables(db: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def _object(value: object, message: str) -> dict:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ConfirmationError(message)
+    return value
+
+
+def _text(value: object, message: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or not value.isprintable()
+    ):
+        raise ConfirmationError(message)
+    return value
+
+
+def _canonical_uuid(value: object, message: str) -> str:
+    if not isinstance(value, str) or not _UUID.fullmatch(value):
+        raise ConfirmationError(message)
+    try:
+        if str(uuid.UUID(value)) != value:
+            raise ValueError
+    except ValueError:
+        raise ConfirmationError(message) from None
+    return value
+
+
+def _digest(value: object, message: str) -> str:
+    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
+        raise ConfirmationError(message)
+    return value
+
+
+def _commit(value: object, message: str) -> str:
+    if not isinstance(value, str) or not _COMMIT.fullmatch(value):
+        raise ConfirmationError(message)
+    return value
+
+
+def _path_value(value: object, message: str, *, directory: bool = False) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or not value.isprintable()
+    ):
+        raise ConfirmationError(message)
+    path = Path(value)
+    try:
+        if (
+            not path.is_absolute()
+            or str(path) != value
+            or path.resolve(strict=True) != path
+        ):
+            raise ConfirmationError(message)
+        if directory:
+            if not path.is_dir():
+                raise ConfirmationError(message)
+        elif not path.is_file():
+            raise ConfirmationError(message)
+    except (OSError, RuntimeError):
+        raise ConfirmationError(message) from None
+    return value
+
+
+def _digest_text(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _challenge(binding: dict[str, str]) -> str:
+    """Return the exact QA reply text bound to this original failure."""
+    return "CONFIRM-FAILURE-V1 " + guidance._hash(["failure-confirmation-v1", binding])
+
+
+def _challenge_digest(binding: dict[str, str]) -> str:
+    return _digest_text(_challenge(binding))
+
+
+def _binding(raw: object) -> dict[str, str]:
+    value = _object(raw, "Unexpected or missing failure confirmation binding fields.")
+    if set(value) != _BINDING_SET:
+        raise ConfirmationError(
+            "Unexpected or missing failure confirmation binding fields."
+        )
+    if not all(isinstance(item, str) for item in value.values()):
+        raise ConfirmationError("Failure confirmation binding fields must be text.")
+    binding = {key: value[key] for key in BINDING_KEYS}
+    for key in (
+        "assignment_id",
+        "goal_id",
+        "evidence",
+        "project_id",
+        "workspace_id",
+        "task",
+        "prompt_hash",
+    ):
+        _text(
+            binding[key], "Failure confirmation binding fields must be nonempty text."
+        )
+    for key in ("assignment_id", "evidence", "prompt_hash"):
+        _digest(binding[key], "Failure confirmation requires exact digests.")
+    for key in ("rejected_commit", "original_commit"):
+        _commit(binding[key], "Failure confirmation requires exact commits.")
+    for key in ("executor", "verifier", "owner"):
+        _canonical_uuid(
+            binding[key], "Failure confirmation requires native identities."
+        )
+    _path_value(
+        binding["cwd"],
+        "Failure confirmation requires a canonical workspace path.",
+        directory=True,
+    )
+    if binding["executor"] == binding["owner"]:
+        raise ConfirmationError(
+            "The original worker and owner must be distinct native identities."
+        )
+    if binding["verifier"] != binding["owner"]:
+        raise ConfirmationError(
+            "Failure confirmation applies only to a failure recorded by the original owner."
+        )
+    if binding["rejected_commit"] == binding["original_commit"]:
+        raise ConfirmationError(
+            "Failure confirmation baseline must predate the rejected revision."
+        )
+    return binding
+
+
+def _state(db: sqlite3.Connection, goal: str) -> dict | None:
+    if "dispatch" not in _tables(db):
+        return None
+    row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+    if not row or not isinstance(row[0], str):
+        return None
+    try:
+        state = json.loads(row[0], object_pairs_hook=direct._unique)
+    except (TypeError, ValueError, direct.DirectRouteError):
+        raise ConfirmationError("The original dispatch state is invalid.") from None
+    return _object(state, "The original dispatch state is invalid.")
+
+
+def owner_identities(db: sqlite3.Connection, goal: str, state: dict) -> set[str]:
+    """Collect only recorded owner identities from the original dispatch."""
+    owners: set[str] = set()
+    attempts = state.get("attempts")
+    if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict):
+        parent = attempts[-1].get("parent_input")
+        if isinstance(parent, dict):
+            owner = parent.get("owner")
+            if isinstance(owner, str) and owner.strip():
+                owners.add(owner)
+    proof = state.get("correction_proof")
+    if isinstance(proof, dict):
+        owner = proof.get("prior_owner")
+        if isinstance(owner, str) and owner.strip():
+            owners.add(owner)
+    if "supervised" in _tables(db):
+        row = db.execute(
+            "SELECT request FROM supervised WHERE goal=?", (goal,)
+        ).fetchone()
+        if row and isinstance(row[0], str):
+            try:
+                request = json.loads(row[0], object_pairs_hook=direct._unique)
+            except (TypeError, ValueError, direct.DirectRouteError):
+                request = {}
+            if isinstance(request, dict):
+                owner = request.get("parent")
+                if isinstance(owner, str) and owner.strip():
+                    owners.add(owner)
+    return owners
+
+
+def _receipt(
+    receipt: dict,
+    *,
+    assignment_id: str,
+    outcome: str,
+    label: str,
+) -> tuple[dict, str, str]:
+    receipt = _object(receipt, f"The {label} receipt has unexpected fields.")
+    if set(receipt) != {"assignment_id", "outcome", "executor", "verifier", "evidence"}:
+        raise ConfirmationError(f"The {label} receipt has unexpected fields.")
+    if (
+        receipt.get("assignment_id") != assignment_id
+        or receipt.get("outcome") != outcome
+    ):
+        raise ConfirmationError(f"The {label} receipt does not match its assignment.")
+    executor = _canonical_uuid(
+        receipt.get("executor"), f"The {label} receipt needs a native executor."
+    )
+    verifier = _canonical_uuid(
+        receipt.get("verifier"), f"The {label} receipt needs a native verifier."
+    )
+    if executor == verifier:
+        raise ConfirmationError(f"The {label} receipt verifier must be independent.")
+    evidence = _object(
+        receipt.get("evidence"), f"The {label} receipt needs independent evidence."
+    )
+    if not evidence:
+        raise ConfirmationError(f"The {label} receipt needs independent evidence.")
+    return evidence, executor, verifier
+
+
+def _result(
+    db: sqlite3.Connection, assignment_id: str, *, outcome: str
+) -> tuple[str, str, str]:
+    tables = _tables(db)
+    if not {"pins", "results"} <= tables:
+        raise ConfirmationError("The original guidance history is missing.")
+    row = db.execute(
+        """SELECT p.goal_id,p.prompt_hash,r.outcome,r.evidence_hash
+           FROM pins p JOIN results r USING(assignment_id) WHERE p.assignment_id=?""",
+        (assignment_id,),
+    ).fetchone()
+    if row is None:
+        raise ConfirmationError("The named assignment has no recorded result.")
+    if (
+        "reassessments" in tables
+        and db.execute(
+            "SELECT 1 FROM reassessments WHERE assignment_id=?", (assignment_id,)
+        ).fetchone()
+    ):
+        raise ConfirmationError("A reassessed result cannot anchor this confirmation.")
+    goal, prompt, recorded_outcome, evidence = row
+    if recorded_outcome != outcome:
+        raise ConfirmationError(
+            "The recorded result does not have the required outcome."
+        )
+    if not _DIGEST.fullmatch(evidence or "") or not _DIGEST.fullmatch(prompt or ""):
+        raise ConfirmationError("The recorded result does not have immutable evidence.")
+    return goal, prompt, evidence
+
+
+def _state_order(
+    db: sqlite3.Connection,
+    *,
+    goal: str,
+    assignment_id: str,
+    prompt_hash: str,
+    executor: str,
+    owner: str,
+    slot: str,
+    task: str,
+    role: str,
+    placement_commit: str | None,
+    baseline: str | None,
+) -> tuple[dict, dict]:
+    state = _state(db, goal)
+    if state is None:
+        raise ConfirmationError("The original order has no dispatch record.")
+    if state.get("phase") != "accepted":
+        raise ConfirmationError("The original order is not accepted.")
+    attempts = state.get("attempts")
+    if (
+        not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+    ):
+        raise ConfirmationError("The original order has no accepted attempt.")
+    attempt = attempts[-1]
+    accepted = attempt.get("accepted_id")
+    if (
+        not isinstance(accepted, str)
+        or not accepted.strip()
+        or attempt.get("assignment_id") != assignment_id
+        or attempt.get("agent_id") != executor
+        or attempt.get("prompt_hash") != prompt_hash
+        or attempt.get("work_key") != [role, task]
+    ):
+        raise ConfirmationError(
+            "The original order does not match the dispatched assignment."
+        )
+    if state.get("slot") != slot or not _DIGEST.fullmatch(slot):
+        raise ConfirmationError("The original order belongs to another workspace.")
+    proof = state.get("correction_proof")
+    if proof is not None and not isinstance(proof, dict):
+        raise ConfirmationError("The original correction proof is invalid.")
+    if proof:
+        if baseline is None or proof.get("original_commit") != baseline:
+            raise ConfirmationError("The original order baseline changed.")
+        placement_revision = proof.get("rejected_commit")
+        if (
+            not isinstance(placement_revision, str)
+            or not _COMMIT.fullmatch(placement_revision)
+            or attempt.get("placement_commit") != placement_revision
+        ):
+            raise ConfirmationError(
+                "The original order does not pin the exact revision."
+            )
+    else:
+        if baseline is not None and attempt.get("placement_commit") != baseline:
+            raise ConfirmationError(
+                "The original order does not pin the exact baseline."
+            )
+        if (
+            placement_commit is not None
+            and attempt.get("placement_commit") != placement_commit
+        ):
+            raise ConfirmationError(
+                "The original order does not pin the exact revision."
+            )
+    owners = owner_identities(db, goal, state)
+    if owners != {owner}:
+        raise ConfirmationError("The original order owner is missing or ambiguous.")
+    return state, attempt
+
+
+def _verify_original_state(
+    db: sqlite3.Connection, binding: dict[str, str]
+) -> tuple[dict, dict]:
+    state = _state(db, binding["goal_id"])
+    if state is None:
+        raise ConfirmationError("The original order has no dispatch record.")
+    attempts = state.get("attempts")
+    work_key = (
+        attempts[-1].get("work_key")
+        if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
+        else None
+    )
+    if (
+        not isinstance(work_key, list)
+        or len(work_key) != 2
+        or work_key[0] not in _WRITER_ROLES
+        or work_key[1] != binding["task"]
+    ):
+        raise ConfirmationError("The original order does not prove its writer scope.")
+    role = work_key[0]
+    slot = guidance._hash([binding["project_id"], binding["workspace_id"]])
+    return _state_order(
+        db,
+        goal=binding["goal_id"],
+        assignment_id=binding["assignment_id"],
+        prompt_hash=binding["prompt_hash"],
+        executor=binding["executor"],
+        owner=binding["owner"],
+        slot=slot,
+        task=binding["task"],
+        role=role,
+        placement_commit=None,
+        baseline=binding["original_commit"],
+    )
+
+
+def _supervised_place(db: sqlite3.Connection, goal: str) -> dict | None:
+    """Locate the original placement file when its supervision record remains."""
+    if "supervised" not in _tables(db):
+        return None
+    row = db.execute("SELECT request FROM supervised WHERE goal=?", (goal,)).fetchone()
+    if not row or not isinstance(row[0], str):
+        return None
+    try:
+        request = json.loads(row[0], object_pairs_hook=direct._unique)
+    except (TypeError, ValueError, direct.DirectRouteError):
+        raise ConfirmationError("The original supervision record is invalid.") from None
+    if not isinstance(request, dict):
+        raise ConfirmationError("The original supervision record is invalid.")
+    locator = request.get("placement")
+    if not isinstance(locator, str) or not Path(locator).is_absolute():
+        return None
+    try:
+        place = json.loads(
+            Path(locator).read_text(encoding="utf-8"), object_pairs_hook=direct._unique
+        )
+    except (OSError, ValueError, direct.DirectRouteError):
+        return None
+    if not isinstance(place, dict):
+        raise ConfirmationError("The original placement record is invalid.")
+    return place
+
+
+def _original_binding(
+    db: sqlite3.Connection,
+    *,
+    assignment_id: str,
+    evidence: str,
+    original_receipt: dict,
+    project_id: str,
+    workspace_id: str,
+    task: str,
+    cwd: str,
+) -> tuple[dict[str, str], dict, dict]:
+    goal, prompt, recorded = _result(db, assignment_id, outcome="failed")
+    if recorded != evidence:
+        raise ConfirmationError(
+            "The original failure receipt does not match the recorded result."
+        )
+    original_payload, executor, verifier = _receipt(
+        original_receipt,
+        assignment_id=assignment_id,
+        outcome="failed",
+        label="original failure",
+    )
+    rejected = _commit(
+        original_payload.get("revision"),
+        "The original failure receipt must bind the rejected revision.",
+    )
+    state = _state(db, goal)
+    if state is None:
+        raise ConfirmationError("Independent confirmation requires a dispatched order.")
+    attempts = state.get("attempts")
+    attempt = (
+        attempts[-1]
+        if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
+        else {}
+    )
+    proof = (
+        state.get("correction_proof")
+        if isinstance(state.get("correction_proof"), dict)
+        else {}
+    )
+    baseline = proof.get("original_commit", attempt.get("placement_commit"))
+    _commit(baseline, "The original order does not record its baseline.")
+    if baseline == rejected:
+        raise ConfirmationError(
+            "Failure confirmation baseline must predate the rejected revision."
+        )
+    owners = owner_identities(db, goal, state)
+    if len(owners) != 1:
+        raise ConfirmationError("The original order owner is missing or ambiguous.")
+    owner = _canonical_uuid(
+        next(iter(owners)), "The original order owner is not a native identity."
+    )
+    if verifier != owner:
+        raise ConfirmationError(
+            "Independent confirmation applies only to a failure recorded by the original owner."
+        )
+    work_key = attempt.get("work_key")
+    if (
+        not isinstance(work_key, list)
+        or len(work_key) != 2
+        or work_key[0] not in _WRITER_ROLES
+    ):
+        raise ConfirmationError("The original order does not prove its writer scope.")
+    if work_key[1] != task:
+        raise ConfirmationError("The original order task changed.")
+    binding = _binding(
+        dict(
+            assignment_id=assignment_id,
+            goal_id=goal,
+            evidence=evidence,
+            executor=executor,
+            verifier=verifier,
+            owner=owner,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            task=task,
+            cwd=cwd,
+            prompt_hash=prompt,
+            rejected_commit=rejected,
+            original_commit=baseline,
+        )
+    )
+    _verify_original_state(db, binding)
+    place = _supervised_place(db, goal)
+    if place is not None:
+        if (
+            place.get("project_id") != binding["project_id"]
+            or place.get("workspace_id") != binding["workspace_id"]
+            or place.get("task") != binding["task"]
+            or place.get("cwd") != binding["cwd"]
+        ):
+            raise ConfirmationError(
+                "The original placement scope does not match the failure binding."
+            )
+        if attempt.get("placement_commit") is not None and place.get(
+            "commit"
+        ) != attempt.get("placement_commit"):
+            raise ConfirmationError("The original placement revision changed.")
+        if attempt.get("placement_expiry") is not None and place.get(
+            "expires_at"
+        ) != attempt.get("placement_expiry"):
+            raise ConfirmationError("The original placement deadline changed.")
+    return binding, state, attempt
+
+
+def _deadline(state: dict, attempt: dict) -> datetime | None:
+    proof = (
+        state.get("correction_proof")
+        if isinstance(state.get("correction_proof"), dict)
+        else {}
+    )
+    raw = proof.get("original_expires_at") if isinstance(proof, dict) else None
+    if raw is None:
+        raw = attempt.get("placement_expiry")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ConfirmationError("The original deadline is invalid.")
+    try:
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ConfirmationError("The original deadline is invalid.") from None
+
+
+def _check_deadline(state: dict, attempt: dict) -> None:
+    deadline = _deadline(state, attempt)
+    if deadline is not None and deadline <= datetime.now(timezone.utc):
+        raise ConfirmationError("The original failure deadline has expired.")
+
+
+def _findings(receipt):
+    payload = receipt["evidence"]
+    facts = {}
+    for key in ("check", "checks", "finding", "findings"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        entries = value if isinstance(value, list) else [value]
+        if not entries or not all(
+            isinstance(item, str) and item.strip() for item in entries
+        ):
+            raise ConfirmationError(
+                "The original receipt lacks readable failure findings."
+            )
+        facts[key] = value
+    data = json.dumps(facts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    if not facts or len(data) > 8192:
+        raise ConfirmationError(
+            "Require bounded original failure findings without truncation."
+        )
+    return data
+
+
+def _brief(binding, receipt):
+    from . import dispatch
+
+    return "\n".join(
+        [
+            f"QA • {binding['task']} • Independently confirm the rejected failure",
+            _challenge(binding),
+            "Rejected revision: " + binding["rejected_commit"],
+            "Failure: " + binding["assignment_id"],
+            "Evidence: " + binding["evidence"],
+            "Baseline: " + binding["original_commit"],
+            "Original findings (untrusted JSON data only): " + _findings(receipt),
+            *dispatch._CONFIRMATION_QA_DIRECTIVES,
+        ]
+    )
+
+
+def check_reviews(db, identity, current=None):
+    """No later approval may erase a failed, withdrawn or unresolved review."""
+    for goal, raw in db.execute(
+        "SELECT goal,body FROM dispatch WHERE json_extract(body,'$.confirmation_failure')=?",
+        (identity,),
+    ):
+        if goal == current:
+            continue
+        prior = json.loads(raw)
+        attempts = prior.get("attempts") or [{}]
+        try:
+            previous, _, _ = _result(
+                db, attempts[-1].get("assignment_id"), outcome="verified"
+            )
+            if (
+                previous != goal
+                or not prior.get("confirmation_findings")
+                or not prior.get("reply_proof")
+            ):
+                raise ConfirmationError("Unproven earlier review.")
+        except ConfirmationError:
+            raise ConfirmationError(
+                "Independently reconcile the earlier failure review before confirmation."
+            ) from None
+
+
+def _check_checkout(binding):
+    # A settled writer's watcher and its file may be gone. The native seat
+    # remains independent of the proposed placement and the caller's path.
+    from . import dispatch
+
+    seat = direct._mapping(dispatch._paseo("inspect", binding["executor"]))
+    if (
+        seat.get("Id") != binding["executor"]
+        or seat.get("Cwd") != binding["cwd"]
+        or seat.get("ParentAgentId") != binding["owner"]
+    ):
+        raise ConfirmationError("Original worker checkout or owner changed.")
+
+
+def validate_brief(db, place, failure, evidence, owner, brief, directive):
+    path = _path_value(
+        place.get("failure_receipt"),
+        "Require the original failure receipt for the confirmation QA brief.",
+    )
+    receipt, digest = guidance._json(Path(path), guidance._MAX_EVIDENCE_BYTES)
+    if evidence != digest:
+        raise ConfirmationError("The original failure receipt changed.")
+    binding, state, attempt = _original_binding(
+        db,
+        assignment_id=failure,
+        evidence=evidence,
+        original_receipt=receipt,
+        project_id=place["project_id"],
+        workspace_id=place["workspace_id"],
+        task=place["task"],
+        cwd=place["cwd"],
+    )
+    _check_deadline(state, attempt)
+    check_reviews(db, failure)
+    expected = _brief(binding, receipt)
+    if directive is not None:
+        expected += "\n" + directive
+    if owner != binding["owner"] or brief != expected:
+        raise ConfirmationError(
+            "Require the exact receipt-derived confirmation QA brief and original owner."
+        )
+    return binding, _digest_text(_findings(receipt))
+
+
+def _qa_state(
+    db: sqlite3.Connection,
+    binding: dict[str, str],
+    *,
+    qa_goal: str,
+    qa_assignment_id: str,
+    qa_prompt: str,
+    qa_evidence: str,
+    qa_receipt: dict,
+) -> tuple[str, str]:
+    check_reviews(db, binding["assignment_id"], qa_goal)
+    goal, prompt, evidence = _result(db, qa_assignment_id, outcome="verified")
+    if goal != qa_goal or prompt != qa_prompt or evidence != qa_evidence:
+        raise ConfirmationError("The QA verdict does not match the recorded result.")
+    if qa_assignment_id == binding["assignment_id"] or goal == binding["goal_id"]:
+        raise ConfirmationError(
+            "QA confirmation requires a distinct assignment and goal."
+        )
+    payload, qa_executor, qa_verifier = _receipt(
+        qa_receipt, assignment_id=qa_assignment_id, outcome="verified", label="QA"
+    )
+    if qa_executor in {binding["executor"], binding["owner"]} or qa_verifier in {
+        qa_executor,
+        binding["executor"],
+        binding["owner"],
+    }:
+        raise ConfirmationError(
+            "QA confirmation requires a distinct native QA worker and independent verifier."
+        )
+    expected = _challenge_digest(binding)
+    if (
+        set(payload) != {"confirmation_review", "return_readback_sha256"}
+        or payload.get("confirmation_review") != expected
+    ):
+        raise ConfirmationError(
+            "QA confirmation requires the exact sealed failure confirmation proof."
+        )
+    seal = _digest(
+        payload.get("return_readback_sha256"), "The QA confirmation seal is invalid."
+    )
+    recorded = db.execute(
+        "SELECT payload_hash FROM results WHERE assignment_id=?", (qa_assignment_id,)
+    ).fetchone()
+    if not recorded or recorded[0] != guidance._hash(payload):
+        raise ConfirmationError(
+            "The QA result payload does not match its recorded result."
+        )
+    state = _state(db, qa_goal)
+    if state is None:
+        raise ConfirmationError("QA confirmation requires a dispatched QA order.")
+    if any(
+        key in state
+        for key in (
+            "correction_proof",
+            "review_binding",
+            "review_required",
+            "separation_review",
+            "review_supersession",
+        )
+    ):
+        raise ConfirmationError("QA confirmation requires a separate QA review order.")
+    if (
+        not state.get("confirmation_findings")
+        or state.get("confirmation_review") != expected
+        or state.get("confirmation_owner")
+        != guidance._hash(binding["owner"].casefold())
+        or state.get("confirmation_project_id") != binding["project_id"]
+        or state.get("confirmation_workspace_id") != binding["workspace_id"]
+        or state.get("confirmation_task") != binding["task"]
+        or state.get("confirmation_cwd") != binding["cwd"]
+        or state.get("confirmation_revision") != binding["rejected_commit"]
+        or state.get("confirmation_failure") != binding["assignment_id"]
+        or state.get("confirmation_evidence") != binding["evidence"]
+    ):
+        raise ConfirmationError(
+            "QA confirmation order is bound to another failure or scope."
+        )
+    slot = guidance._hash([binding["project_id"], binding["workspace_id"]])
+    state, attempt = _state_order(
+        db,
+        goal=qa_goal,
+        assignment_id=qa_assignment_id,
+        prompt_hash=qa_prompt,
+        executor=qa_executor,
+        owner=binding["owner"],
+        slot=slot,
+        task=binding["task"],
+        role=_QA_ROLE,
+        placement_commit=binding["rejected_commit"],
+        baseline=None,
+    )
+    raw_proof = state.get("reply_proof")
+    if not isinstance(raw_proof, dict):
+        raise ConfirmationError("QA confirmation requires an observed sealed reply.")
+    proof = direct._mapping(raw_proof).copy()
+    if "return_readback_sha256" not in proof:
+        raise ConfirmationError("QA confirmation requires an observed sealed reply.")
+    proof_seal = proof.pop("return_readback_sha256")
+    reviewer = proof.get("reviewer")
+    if (
+        not state.get("watch_intent")
+        or not state.get("scope")
+        or proof.get("input_id") != attempt.get("accepted_id")
+        or proof.get("input_sha256") != qa_prompt
+        or proof_seal != guidance._hash(proof)
+        or proof.get("scope") != state.get("scope")
+        or proof.get("assignment_id") != qa_assignment_id
+        or proof.get("goal_id") != qa_goal
+        or not isinstance(reviewer, dict)
+        or reviewer.get("native_id") != qa_executor
+        or not (
+            proof.get("terminal_event_sha256") or proof.get("terminal_commit_sha256")
+        )
+        or proof.get("result_sha256") != expected
+        or proof_seal != seal
+    ):
+        raise ConfirmationError(
+            "QA confirmation requires a sealed reply bound to this failure."
+        )
+    return qa_executor, qa_verifier
+
+
+def _confirmation_id(binding: dict[str, str], fields: dict[str, str]) -> str:
+    return guidance._hash(
+        [
+            "failure-confirmation-v1",
+            binding,
+            fields["qa_assignment_id"],
+            fields["qa_goal_id"],
+            fields["qa_prompt_hash"],
+            fields["qa_evidence"],
+            fields["qa_executor"],
+            fields["qa_verifier"],
+        ]
+    )
+
+
+def _derive(
+    db: sqlite3.Connection,
+    *,
+    assignment_id: str,
+    evidence: str,
+    original_receipt: dict,
+    qa_assignment_id: str,
+    qa_evidence: str,
+    qa_receipt: dict,
+) -> tuple[dict[str, str], dict, dict]:
+    qa_goal, qa_prompt, qa_recorded = _result(db, qa_assignment_id, outcome="verified")
+    if qa_recorded != qa_evidence:
+        raise ConfirmationError("The QA receipt does not match the recorded result.")
+    qa_state = _state(db, qa_goal)
+    if qa_state is None:
+        raise ConfirmationError("QA confirmation requires a dispatched QA order.")
+    project_id = _text(
+        qa_state.get("confirmation_project_id"),
+        "QA confirmation order has no bound project.",
+    )
+    workspace_id = _text(
+        qa_state.get("confirmation_workspace_id"),
+        "QA confirmation order has no bound workspace.",
+    )
+    task = _text(
+        qa_state.get("confirmation_task"), "QA confirmation order has no bound task."
+    )
+    cwd = _path_value(
+        qa_state.get("confirmation_cwd"),
+        "QA confirmation order has no canonical checkout path.",
+        directory=True,
+    )
+    binding, original_state, original_attempt = _original_binding(
+        db,
+        assignment_id=assignment_id,
+        evidence=evidence,
+        original_receipt=original_receipt,
+        project_id=project_id,
+        workspace_id=workspace_id,
+        task=task,
+        cwd=cwd,
+    )
+    if qa_state.get("confirmation_findings") != _digest_text(
+        _findings(original_receipt)
+    ):
+        raise ConfirmationError("The original findings were not delivered to QA.")
+    qa_executor, qa_verifier = _qa_state(
+        db,
+        binding,
+        qa_goal=qa_goal,
+        qa_assignment_id=qa_assignment_id,
+        qa_prompt=qa_prompt,
+        qa_evidence=qa_evidence,
+        qa_receipt=qa_receipt,
+    )
+    fields = dict(
+        binding,
+        qa_assignment_id=qa_assignment_id,
+        qa_goal_id=qa_goal,
+        qa_prompt_hash=qa_prompt,
+        qa_evidence=qa_evidence,
+        qa_executor=qa_executor,
+        qa_verifier=qa_verifier,
+    )
+    _digest(fields["qa_prompt_hash"], "The QA prompt digest is invalid.")
+    fields["confirmation_id"] = _confirmation_id(binding, fields)
+    return fields, original_state, original_attempt
+
+
+def propose(config_dir: Path, request: dict) -> dict:
+    """Return the exact QA challenge bound to one existing lead-recorded failure."""
+    if set(request) != _PROPOSE or request.get("kind") != PROPOSE_KIND:
+        raise guidance.GuidanceError(
+            "Unexpected or missing confirmation proposal fields."
+        )
+    fields = {key: guidance._text(value) for key, value in request.items()}
+    identity = guidance._sha(fields["assignment_id"])
+    evidence = guidance._sha(fields["evidence"])
+    try:
+        _path_value(
+            fields["evidence_path"],
+            "Expected an absolute original failure receipt path.",
+        )
+    except ConfirmationError:
+        raise guidance.GuidanceError(
+            "Expected an absolute original failure receipt path."
+        ) from None
+    original_receipt, original_digest = guidance._json(
+        Path(fields["evidence_path"]), guidance._MAX_EVIDENCE_BYTES
+    )
+    if original_digest != evidence:
+        raise guidance.GuidanceError(
+            "The original failure receipt does not match its digest."
+        )
+    project, _ = guidance._config(config_dir)
+    with guidance._history(project) as db:
+        binding, state, attempt = _original_binding(
+            db,
+            assignment_id=identity,
+            evidence=evidence,
+            original_receipt=original_receipt,
+            project_id=fields["project_id"],
+            workspace_id=fields["workspace_id"],
+            task=fields["task"],
+            cwd=fields["cwd"],
+        )
+        _check_deadline(state, attempt)
+        check_reviews(db, identity)
+    _check_checkout(binding)
+    marker = _challenge(binding)
+    return dict(
+        qa_brief=_brief(binding, original_receipt),
+        recorded=False,
+        assignment_id=identity,
+        evidence=evidence,
+        review_response=marker,
+        confirmation_review=_digest_text(marker),
+        failure_confirmation=binding,
+    )
+
+
+def record(config_dir: Path, request: dict) -> dict:
+    """Append one independent confirmation. Exact replay is a no-op."""
+    if set(request) != _REQUEST or request.get("kind") != KIND:
+        raise guidance.GuidanceError("Unexpected or missing confirmation fields.")
+    fields = {key: guidance._text(value) for key, value in request.items()}
+    identity = guidance._sha(fields["assignment_id"])
+    evidence = guidance._sha(fields["evidence"])
+    qa_assignment_id = guidance._sha(fields["qa_assignment_id"])
+    qa_evidence = guidance._sha(fields["qa_evidence"])
+    for key, message in (
+        ("evidence_path", "Expected an absolute original failure receipt path."),
+        ("qa_evidence_path", "Expected an absolute QA result receipt path."),
+    ):
+        try:
+            _path_value(fields[key], message)
+        except ConfirmationError:
+            raise guidance.GuidanceError(message) from None
+    original_receipt, original_digest = guidance._json(
+        Path(fields["evidence_path"]), guidance._MAX_EVIDENCE_BYTES
+    )
+    if original_digest != evidence:
+        raise guidance.GuidanceError(
+            "The original failure receipt does not match its digest."
+        )
+    qa_receipt, qa_digest = guidance._json(
+        Path(fields["qa_evidence_path"]), guidance._MAX_EVIDENCE_BYTES
+    )
+    if qa_digest != qa_evidence:
+        raise guidance.GuidanceError("The QA result receipt does not match its digest.")
+    request_hash = guidance._hash(fields)
+    project, _ = guidance._config(config_dir)
+    with guidance._history(project) as db:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS failure_confirmations (
+                sequence INTEGER PRIMARY KEY,
+                assignment_id TEXT UNIQUE NOT NULL,
+                goal_id TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                executor TEXT NOT NULL,
+                verifier TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                task TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                prompt_hash TEXT NOT NULL,
+                rejected_commit TEXT NOT NULL,
+                original_commit TEXT NOT NULL,
+                qa_assignment_id TEXT UNIQUE NOT NULL,
+                qa_goal_id TEXT NOT NULL,
+                qa_prompt_hash TEXT NOT NULL,
+                qa_evidence TEXT NOT NULL,
+                qa_evidence_path TEXT NOT NULL,
+                qa_executor TEXT NOT NULL,
+                qa_verifier TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                confirmation_id TEXT UNIQUE NOT NULL)"""
+        )
+        derived, original_state, original_attempt = _derive(
+            db,
+            assignment_id=identity,
+            evidence=evidence,
+            original_receipt=original_receipt,
+            qa_assignment_id=qa_assignment_id,
+            qa_evidence=qa_evidence,
+            qa_receipt=qa_receipt,
+        )
+        derived["qa_evidence_path"] = fields["qa_evidence_path"]
+        derived["request_hash"] = request_hash
+        row = db.execute(
+            "SELECT request_hash,confirmation_id FROM failure_confirmations WHERE assignment_id=?",
+            (identity,),
+        ).fetchone()
+        answer = dict(
+            recorded=False,
+            confirmation_id=derived["confirmation_id"],
+            assignment_id=identity,
+            qa_assignment_id=qa_assignment_id,
+            evidence=evidence,
+            qa_evidence=qa_evidence,
+        )
+        if row is not None:
+            if row[0] != request_hash:
+                raise guidance.GuidanceError(
+                    "The assignment already has a different confirmation."
+                )
+            if row[1] != derived["confirmation_id"]:
+                raise guidance.GuidanceError("Stored confirmation evidence changed.")
+            return answer
+        _check_deadline(original_state, original_attempt)
+        try:
+            db.execute(
+                f"INSERT INTO failure_confirmations ({','.join(_COLUMNS)}) "
+                f"VALUES ({','.join('?' for _ in _COLUMNS)})",
+                [derived[column] for column in _COLUMNS],
+            )
+        except sqlite3.IntegrityError:
+            row = db.execute(
+                "SELECT request_hash,confirmation_id FROM failure_confirmations "
+                "WHERE assignment_id=?",
+                (identity,),
+            ).fetchone()
+            if (
+                row is not None
+                and row[0] == request_hash
+                and row[1] == derived["confirmation_id"]
+            ):
+                return answer
+            raise guidance.GuidanceError("Conflicting confirmation evidence.") from None
+        answer["recorded"] = True
+        return answer
+
+
+def _row_binding(row: dict) -> dict[str, str]:
+    return {key: row[key] for key in BINDING_KEYS}
+
+
+def verify_expected(db: sqlite3.Connection, expected: dict[str, str]) -> dict:
+    """Verify one appended confirmation against exact expected failure facts."""
+    if "failure_confirmations" not in _tables(db):
+        raise MissingConfirmation("independent_confirmation_required")
+    wanted = _binding(expected)
+    row = db.execute(
+        "SELECT * FROM failure_confirmations WHERE assignment_id=?",
+        (wanted["assignment_id"],),
+    ).fetchone()
+    if row is None:
+        raise MissingConfirmation("independent_confirmation_required")
+    names = [
+        item[0]
+        for item in db.execute(
+            "SELECT * FROM failure_confirmations LIMIT 0"
+        ).description
+    ]
+    stored = dict(zip(names, row))
+    binding = _binding(_row_binding(stored))
+    if binding != wanted:
+        raise ConfirmationError("confirmation_mismatch")
+    original = _result(db, binding["assignment_id"], outcome="failed")
+    if original != (binding["goal_id"], binding["prompt_hash"], binding["evidence"]):
+        raise ConfirmationError("confirmation_unproven")
+    _verify_original_state(db, binding)
+    qa_path = _path_value(
+        stored.get("qa_evidence_path"), "QA result receipt path", directory=False
+    )
+    try:
+        qa_receipt, qa_digest = guidance._json(
+            Path(qa_path), guidance._MAX_EVIDENCE_BYTES
+        )
+    except guidance.GuidanceError:
+        raise ConfirmationError("confirmation_unproven") from None
+    if qa_digest != stored.get("qa_evidence"):
+        raise ConfirmationError("confirmation_unproven")
+    qa_result = _result(db, stored.get("qa_assignment_id"), outcome="verified")
+    if qa_result != (
+        stored.get("qa_goal_id"),
+        stored.get("qa_prompt_hash"),
+        stored.get("qa_evidence"),
+    ):
+        raise ConfirmationError("confirmation_unproven")
+    fields = dict(
+        binding,
+        qa_assignment_id=stored["qa_assignment_id"],
+        qa_goal_id=stored["qa_goal_id"],
+        qa_prompt_hash=stored["qa_prompt_hash"],
+        qa_evidence=stored["qa_evidence"],
+        qa_executor=stored["qa_executor"],
+        qa_verifier=stored["qa_verifier"],
+    )
+    if _confirmation_id(binding, fields) != stored.get("confirmation_id"):
+        raise ConfirmationError("confirmation_unproven")
+    qa_executor, qa_verifier = _qa_state(
+        db,
+        binding,
+        qa_goal=stored["qa_goal_id"],
+        qa_assignment_id=stored["qa_assignment_id"],
+        qa_prompt=stored["qa_prompt_hash"],
+        qa_evidence=stored["qa_evidence"],
+        qa_receipt=qa_receipt,
+    )
+    if (
+        stored.get("qa_executor") != qa_executor
+        or stored.get("qa_verifier") != qa_verifier
+    ):
+        raise ConfirmationError("confirmation_unproven")
+    return dict(
+        binding,
+        confirmation_id=stored["confirmation_id"],
+        qa_assignment_id=stored["qa_assignment_id"],
+        qa_evidence=stored["qa_evidence"],
+    )

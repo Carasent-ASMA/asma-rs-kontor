@@ -370,6 +370,19 @@ def proof(
         last_id = _id(rows[-1].get("messageId"))
     if not inputs:
         raise ValueError("No accepted review input.")
+    if state.get("confirmation_findings") and last_hash == state["confirmation_review"]:
+        # An echo without any work cannot confirm a reproduction. The
+        # independent verifier must still inspect what actually ran.
+        start = next((i for i, row in enumerate(rows)
+                      if row.get("messageId") == attempt["accepted_id"]), None)
+        if start is None or not any(
+            row.get("type") == "tool_call" and row.get("status") == "completed"
+            and row.get("error") is None and (row.get("detail") or {}).get("type") == "shell"
+            and row["detail"].get("exitCode") == 0 and row["detail"].get("cwd") == place["cwd"]
+            and row["detail"].get("command") and row["detail"].get("output")
+            for row in rows[start + 1:]
+        ):
+            raise ValueError("Require evidence of the independent reproduction.")
     admission = None
     if previous:
         transport = active.get("resume") or active.get("switch")
@@ -427,7 +440,8 @@ def proof(
             or state.get("watch_rechecks") is not True or not recovery.get("watch")
             or recovery["watch"] != state.get("watch_intent") or "initiator" in state
             or state.get("review_required") or state.get("review_binding")
-            or state.get("separation_review") or "checkpoint_proof" in state
+            or state.get("separation_review") or state.get("confirmation_review")
+            or "checkpoint_proof" in state
             or not attempt.get("parent_input") or attempt["provider"] != "claude"
             or "reuse" in attempt or "correction" in attempt
             or trace != _intermediate_tools(rows)
