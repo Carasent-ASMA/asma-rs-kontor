@@ -225,7 +225,7 @@ independently recorded. Never free it by reporting success first. If the
 project has no eligible path to the frozen inputs, repair that capability
 in isolation under the existing grant or hold the check.
 
-After writer settlement, locate the verified writer receipt. Check its
+After writer settlement, use the absolute path of the verified writer receipt. Check its
 `evidence.revision` against the current commit. Generate the verified
 bundle for that revision. Prepare a plain text brief with the required
 first line, goal, constraints, findings to recheck and evidence requested. Omit the final
@@ -240,7 +240,11 @@ kontor-fleet --config-dir "$CONFIG" cycle --epic "$EPIC" --task "$TASK" \
 Use `QA` for a delegated verification. Save the returned `assignment` and
 `placement` privately. With the returned `binding`, run preflight and
 [supervised dispatch](#dispatch-a-new-routine-assignment). Pass all
-contributor vendor exclusions. Check live capacity, watch, effective
+contributor vendor exclusions. Fleet checks each earlier writer model
+against its original policy in the same registered project's retained
+snapshots. Keep that history through policy changes. If evidence is
+missing, restore the verified original snapshot without changing the
+selected route or relaxing exclusions. Check live capacity, watch, effective
 permissions and funding. Preparing inputs grants no permission and
 sends nothing. Observe the same reservation on interruption. A closed
 reviewer with a confirmed reply can still supply evidence. Reconcile

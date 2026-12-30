@@ -16,6 +16,17 @@ def snapshot(db):
     db.execute("CREATE UNIQUE INDEX legacy_identity ON legacy_pins(assignment_id)")
 
 
+def delegated(state):
+    """A late settlement can belong to a writer placed before goal adoption."""
+    from . import lifecycle
+
+    record = state.get("delivery") or {}
+    try:
+        return bool(record.get("id") and lifecycle.extension(record["id"], expected=record.get("lifecycle")))
+    except ValueError:
+        return False  # Preserve adverse evidence even after an explicit stop.
+
+
 def park(db, goal, identity, digest):
     """Persist one decision per original assignment, including late adverse results."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
@@ -33,16 +44,7 @@ def park(db, goal, identity, digest):
     failures = chain + [[identity, goal, digest]]
     inserted = db.execute("INSERT OR IGNORE INTO parked_work VALUES (?,?,?)",
                           (root, proof["prior_owner"], json.dumps(failures))).rowcount
-    from . import lifecycle
-
-    identity = state.get("delivery", {}).get("id")
-    delegated = False
-    if identity:
-        try:
-            delegated = bool(lifecycle.extension(identity))
-        except ValueError:
-            pass  # A stop cannot prevent settlement of earlier adverse evidence.
-    exhausted = len(failures) >= 4 and not delegated
+    exhausted = len(failures) >= 4 and not delegated(state)
     action = ("Recovery exhausted. Keep parked for human disposition." if exhausted else
               "Before a bounded follow-up, identify the new evidence and explicitly authorize "
               "the next goal under the original limits. Otherwise leave parked.")

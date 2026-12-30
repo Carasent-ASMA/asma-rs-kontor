@@ -1,6 +1,8 @@
 """Real linked Git, Fleet CAS, guidance and settlement with the local provider double."""
 import json
 import os
+import shutil
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -155,9 +157,61 @@ class LifecycleTests(unittest.TestCase):
         self.verify("QA", "pass")
         self.verify("AUD", "pass")
         self.assertEqual(self.case.charges(), 9)
+        self.adopt()  # Replaying an unchanged adoption spends nothing.
         with delivery._snapshot(self.h.project) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM reassessments").fetchone(), (2,))
             self.assertEqual(db.execute("SELECT count(*) FROM results").fetchone(), (9,))
+
+    def test_retained_policy_evidence_survives_selection_change(self):
+        from kontor_fleet.project import Project
+
+        h = self.h
+        config = h.root / "registered"
+        shutil.copytree(h.config, config / "orchestration")
+        machine = Project(config)
+        original = machine.bind()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        self.adopt()
+        proposed = self.propose()
+        job, place = self.files(proposed)
+        fleet = config / "orchestration/fleet.yml"
+        fleet.write_text(fleet.read_text() + "\n# reviewed policy revision\n")
+        current = machine.current(force=True)
+        self.assertNotEqual(original, current)
+
+        def check(receipt=self.receipt):
+            return lifecycle.cycle(current, "SYN-1", "SYN-2", "AUD", h.root / "AUD",
+                                   h.root / ("AUD" + self.commit), receipt)
+
+        with self.assertRaisesRegex(ValueError, "absolute_writer_receipt_required"):
+            check(self.receipt.name)
+        self.assertEqual(check(), proposed)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(lifecycle.contributors(db, current, self.goal.stem, "SYN-2"), {"red"})
+        self.assertEqual(delivery.preflight(current, AUD, job, place)["status"], "ready")
+        with self.assertRaisesRegex(ValueError, "missing_history"):
+            lifecycle.contributors(None, current, self.goal.stem, "SYN-2")
+        self.assertEqual(machine.selected(), current)
+        # The legacy writer has only its pinned guidance scope. A later
+        # attempt records another policy in which the same model has a new vendor.
+        mixed = sqlite3.connect(":memory:")
+        self.addCleanup(mixed.close)
+        with delivery._snapshot(h.project) as db:
+            db.backup(mixed)
+        state = h.state(self.case.root)
+        first, = state["attempts"]
+        first.pop("writer_policy")
+        fleet.write_text(fleet.read_text().replace("vendor: red,", "vendor: orange,"))
+        reclassified = machine.current(force=True)
+        state["attempts"].append(dict(first, writer_policy=leases.fixture.sha_file(fleet)))
+        mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(state), self.case.root))
+        self.assertEqual(lifecycle.contributors(mixed, current, self.goal.stem, "SYN-2"), {"red", "orange"})
+        self.assertEqual(machine.selected(), reclassified)
+        original.rename(original.with_name("not-a-snapshot"))
+        with self.assertRaisesRegex(ValueError, "missing_history"):
+            check()
+        self.assertEqual(machine.selected(), reclassified)
 
     def test_upgrade_retains_pins_stop_and_spend(self):
         self.case.start()
@@ -274,6 +328,8 @@ class LifecycleTests(unittest.TestCase):
         parked = dict(state, correction_proof=dict(lineage=[1, 2, 3, 4]))
         event = recovery_events._incident(parked, dict(status="active"), ("failed", "evidence"), None)
         self.assertEqual(event[0], "parked")
+        parked["delivery"].pop("lifecycle")
+        self.assertEqual(recovery_events._incident(parked, dict(status="active"), ("failed", "evidence"), None)[0], "parked")
         with self.assertRaisesRegex(ValueError, "financial_exhausted"):
             with delivery._snapshot(self.h.project) as db:
                 delivery._budget(db, self.goal.stem, self.terms, debit=8)
