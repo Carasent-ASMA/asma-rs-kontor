@@ -1843,6 +1843,9 @@ def placement_pin(state, watch, path, original_scope):
         not correction.get("explicit")
         or "accepted_id" in attempt
         or "ready_id" in attempt
+        or "unissued" in attempt
+        or "send_expiry" in attempt
+        or "parent_input" in attempt
         or not state.get("correction_message_id")
         or not state.get("correction_order_message_id")
         or state["correction_message_id"] != correction.get("message_id")

@@ -966,6 +966,32 @@ class StandaloneRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(count(), before + 1)
 
+    def test_post_readiness_placement_cannot_change_pin(self):
+        from kontor_fleet.project import Project
+
+        watch = dict(grant="active", parent_proof="owner", config=str(self.root))
+        state = dict(
+            phase="placing",
+            attempts=[
+                dict(
+                    correction=dict(
+                        explicit=True, message_id="probe", order_message_id="work"
+                    ),
+                    unissued=dict(ready_id="probe", history="retained"),
+                )
+            ],
+            correction_message_id="probe",
+            correction_order_message_id="work",
+            correction_proof=dict(standalone_disposition=dict(sha256="a" * 64)),
+        )
+        before = deepcopy(state)
+        with patch.object(Project, "snapshot_owner") as lookup:
+            self.assertIsNone(
+                standalone.placement_pin(state, watch, self.root, lambda p: "unused")
+            )
+            lookup.assert_not_called()
+        self.assertEqual(state, before)
+
     def test_only_pack_revision_may_change(self):
         key = Path("orchestration/workflow-pack.yml")
 
