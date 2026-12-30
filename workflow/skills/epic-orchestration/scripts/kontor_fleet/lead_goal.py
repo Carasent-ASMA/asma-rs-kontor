@@ -43,8 +43,8 @@ UNLIMITED = [1_000_000, 0, 1]
 LEASE = 300
 NOTICE = "Automatic Kontor notice, not from a person. "
 COMMAND = "kontor-fleet goal "
-RESTORE = ("Kontor may have just restarted. Repeat the same command in two minutes. If it still fails, open Paseo on any device "
-           "or run on this Mac: paseo plugin reload kontor.")
+RESTORE = ("Kontor may have just restarted. It answers again after the next message in any chat or when somebody opens Paseo on "
+           "any device. Repeat the same command in two minutes. If it still fails then, run on this Mac: paseo plugin reload kontor.")
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Characters that a screen does not show. The operator must see everything that a tap approves.
