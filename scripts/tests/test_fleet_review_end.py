@@ -194,6 +194,8 @@ class ReviewEnd(unittest.TestCase):
                           tool("Read", "read", "failed", tool_use_id="another"), tool("Read", "read", "failed", is_error=False),
                           tool("Bash", "shell", "failed", content="Exit code 137\nkilled"),
                           tool("Bash", "shell", output="Command running in background with ID: a1"),
+                          tool("Bash", "shell", output="Command was manually backgrounded by user with ID: a1"),
+                          tool("Bash", "shell", output="Command was moved to the background (ID: a1)"),
                           tool("Bash", "shell", output="Part one\nCommand did not complete within its 600s timeout")):
                 with self.subTest(wrong=wrong, closed=closed), self.assertRaises((ValueError, KeyError, TypeError)):
                     end(wrong, closed)

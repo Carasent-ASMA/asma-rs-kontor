@@ -276,7 +276,7 @@ def watched_resume(state):
 # The checkout is compared separately, so a file written there still holds the review.
 _TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
               WebFetch="fetch", WebSearch="search", ToolSearch="unknown")
-_BACKGROUND = re.compile(r"(?m)^Command (running in background with ID|did not complete within )")
+_BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
 
 
 def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
