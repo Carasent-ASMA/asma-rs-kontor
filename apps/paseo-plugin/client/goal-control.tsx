@@ -2,7 +2,7 @@ import { useEffect, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginButtonContentProps, type PluginButtonIconProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
 import { goalCard, goalCardKind, goalTap, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
-import { hasGoal, goalActionLabel, goalLinks, goalNeedsInput, relatedChat, relatedLead, type WaitingGoal } from "./goal-status";
+import { hasGoal, goalActionLabel, goalLinks, goalNeedsInput, relatedChat, confirmedLead, waitingOn, type WaitingGoal } from "./goal-status";
 export { hasGoal } from "./goal-status";
 import { followGoals, goalOf, subscribeGoals, useGoal, useGoalMap } from "./goal-store";
 import { GoalForm, GoalMark, GoalReviewCard, GoalSurface, GoalView, shownStatus } from "./goal-view";
@@ -25,7 +25,7 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
   const entries = directory?.status === "ready" && directory.inventoryComplete && directory.live ? directory.entries : [];
   const incoming = goalLinks(entries, goals).get(goal.owner)?.waiting ?? [];
   if (!ref && !incoming.length) return null;
-  const entry = ref ? relatedLead(goal, entries) : null;
+  const entry = ref ? confirmedLead(goal, entries, goals) : null;
   const other = entry && goals.get(entry.id);
   const local = entries.find(item => item.id === goal.owner);
   function open(id: string) {
@@ -39,10 +39,12 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
     {ref ? <>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <GoalMark status="waiting" colors={colors} />
-        <Text style={{ ...heading, flex: 1 }}>{shownStatus(goal) === "waiting" ? `${goal.name} is waiting on ${ref.key}` : `Related chat · ${ref.key}`}</Text>
+        <Text style={{ ...heading, flex: 1 }}>{goal.waiting && !entry ? `Waiting for ${goal.waiting.role} on ${goal.waiting.task}`
+          : waitingOn(goal) ? `${goal.name} is waiting on ${ref.key}` : `Related chat · ${ref.key}`}</Text>
       </View>
       {other ? <Copy colors={colors}>{`${other.name} · ${goalActionLabel(other)}`}</Copy> : null}
-      <Copy colors={colors} small>{!entry || !openLead ? `Search Kontor for ${ref.key}. A single open lead chat could not be confirmed.`
+      <Copy colors={colors} small>{goal.waiting && !entry ? "The original goal could not be confirmed. The lead needs to check who owns this task."
+        : !entry || !openLead ? `Search Kontor for ${ref.key}. A single open lead chat could not be confirmed.`
         : entry.needsInput ? `Open ${ref.key} for a permission request.`
         : pendingGoal(other ?? null) ? `Review the proposal in ${ref.key}.`
         : other && goalNeedsInput(other) ? `Open ${ref.key} for the lead’s question.`

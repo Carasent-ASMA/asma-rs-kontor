@@ -23,7 +23,7 @@ export const goalSchema = goalDraft.extend({
   status: z.enum(["start", "working", "needs", "checking", "paused", "done", "stopped"]),
   /** One sentence: what happens now, or the question for the person. */
   proven: z.boolean().optional(), verified: z.number().int().nonnegative().optional(),
-  waiting: z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string() }).optional(),
+  waiting: z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string(), source: z.string().optional() }).optional(),
   now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
   /** A change the lead suggests. Work continues under the current goal until the person answers. */
   suggested: z.object({ draft: goalDraft, why: z.string() }).nullable(),

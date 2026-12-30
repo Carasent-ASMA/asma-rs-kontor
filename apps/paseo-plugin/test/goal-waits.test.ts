@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Goal } from "../shared/goal";
+import { goalSchema, type Goal } from "../shared/goal";
 import { goalActionLabel, goalLinks, goalRows } from "../client/goal-status";
 import { nativeSummary, inboxEntries } from "../client/page-data";
 import { matchesStatus } from "../client/session-view";
@@ -43,12 +43,32 @@ describe("Visible dependencies and independent decisions", () => {
     expect(rows[1]?.goal?.question).toBe(false);
   });
   it("keeps an explicit check bound to its owner, even with another lead for the epic", () => {
-    const check: Goal = { ...a, now: "Waiting for QA", status: "checking", waiting: { epic: "TEST-12", task: "TEST-18", role: "QA", owner: source.id } };
+    const check: Goal = { ...a, now: "Waiting for QA", status: "checking", waiting: { epic: "TEST-12", task: "TEST-18", role: "QA", owner: source.id, source: current.id } };
     const all = [...directory, entry("ambiguous", "TEST-12")];
     const links = goalLinks(all, feed(current, check, b));
     expect(links.get(source.id)?.waiting.map(row => row.id)).toEqual(["first"]);
     expect(links.get(second.id)).toBeUndefined();
     expect(questions(goalRows(all, feed(current, check, b), true))).toEqual([]);
+  });
+  it("checks the source goal ID across the public feed and never routes to a replacement", () => {
+    const check = goalSchema.parse({ ...a, status: "checking", waiting: { epic: "TEST-12", task: "TEST-18", role: "AUD", owner: source.id, source: current.id } });
+    expect(check.waiting?.source).toBe(current.id);
+    for (const changed of [{ ...current, id: "replacement", suggested: { why: "New", draft: current } }, { ...current, status: "done" as const }]) {
+      const goals = feed(changed, check);
+      expect(goalLinks(directory, goals).size).toBe(0);
+      expect(goalRows(directory, goals, true)[1]?.goal?.waitingFor).toBeUndefined();
+    }
+    expect(goalLinks(directory, feed(current, { ...check, waiting: { ...check.waiting!, source: undefined } })).size).toBe(0);
+  });
+  it("keeps the check visible while the waiting goal has a local decision", () => {
+    const waiting = { epic: "TEST-12", task: "TEST-18", role: "QA" as const, owner: source.id, source: current.id };
+    for (const check of [{ ...a, waiting, status: "checking" as const, suggested: { why: "Edit", draft: current } },
+      { ...a, waiting, status: "needs" as const, button: "limit" as const }]) {
+      const rows = goalRows(directory, feed(current, check), true);
+      expect(questions(rows)).toEqual([first.id]);
+      expect(rows[0]?.goal?.neededBy).toBe("TEST-20");
+      expect(rows[1]?.goal?.waitingFor?.owner).toBe(source.id);
+    }
   });
   it("drops old and unverified relationships while preserving human decisions", () => {
     for (const status of ["paused", "done", "stopped", "needs"] as const)

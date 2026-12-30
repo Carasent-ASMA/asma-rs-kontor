@@ -7,9 +7,10 @@ const WORD: Record<Display, string> = {
 };
 /** A key in a lead's progress report is only a navigation hint. It never changes authority. */
 export function relatedChat(goal: Goal) {
-  if (goal.suggested || (goal.status !== "checking" && goal.status !== "working" && goal.status !== "needs")) return null;
-  if (goal.waiting && goal.waiting.owner !== goal.owner)
-    return { owner: goal.waiting.owner, key: goal.waiting.epic };
+  if (goal.status !== "checking" && goal.status !== "working" && goal.status !== "needs") return null;
+  if (goal.waiting)
+    return goal.waiting.owner === goal.owner ? null : { owner: goal.waiting.owner, key: goal.waiting.epic };
+  if (goal.suggested) return null;
   const key = goal.now.match(/^Waiting for (?:goal |the )([A-Z][A-Z0-9_]*-[1-9][0-9]*)\b/)?.[1]
     ?? goal.now.match(/\b[Ii]n the ([A-Z][A-Z0-9_]*-[1-9][0-9]*) chat\b/)?.[1];
   return key ? { owner: null, key } : null;
@@ -26,6 +27,15 @@ export function relatedLead(goal: Goal, entries: readonly DirectoryEntry[]) {
     return [entry.labels.ticket, entry.labels.task, entry.labels.epic, titleKey].includes(ref.key);
   });
   return matches.length === 1 ? matches[0]! : null;
+}
+
+/** Fleet pins the check to a particular goal, not just the reusable chat. */
+export function confirmedLead(goal: Goal, entries: readonly DirectoryEntry[], goals: ReadonlyMap<string, Goal>) {
+  const entry = relatedLead(goal, entries);
+  if (!entry || !goal.waiting) return entry;
+  const source = goals.get(entry.id);
+  return source && goal.waiting.source && source.owner === entry.id && source.id === goal.waiting.source
+    && source.status !== "start" && source.status !== "stopped" && source.status !== "done" ? entry : null;
 }
 
 /** An open suggestion waits for the person, although the work goes on. */
@@ -51,6 +61,7 @@ export function goalActionLabel(goal: Goal) {
     if (goal.button === "done") return "Review completion";
     return "View question";
   }
+  if (goal.waiting && shownStatus(goal) === "waiting") return `Waiting for ${goal.waiting.role} · ${goal.waiting.task}`;
   const ref = shownStatus(goal) === "waiting" ? relatedChat(goal) : null;
   return ref ? `Waiting on ${ref.key}` : goalWord(goal);
 }
@@ -63,6 +74,11 @@ export const hasGoal = (entry: Pick<DirectoryEntry, "labels" | "parentAgentId" |
 export function goalNeedsInput(goal: Goal): boolean {
   const status = shownStatus(goal);
   return status === "start" || status === "needs";
+}
+
+/** A decision takes priority in the chip. An explicit Fleet wait can coexist with it. */
+export function waitingOn(goal: Goal) {
+  return goal.waiting || shownStatus(goal) === "waiting" ? relatedChat(goal) : null;
 }
 
 export type WaitingGoal = { id: string; name: string; key: string | null };
@@ -81,8 +97,8 @@ export function goalLinks(entries: readonly DirectoryEntry[], goals: ReadonlyMap
   const leads = entries.filter(entry => !entry.catalogCopyAt && hasGoal(entry));
   for (const entry of leads) {
     const goal = goals.get(entry.id);
-    if (!goal || goal.owner !== entry.id || shownStatus(goal) !== "waiting") continue;
-    const lead = relatedLead(goal, leads);
+    if (!goal || goal.owner !== entry.id || !waitingOn(goal)) continue;
+    const lead = confirmedLead(goal, leads, goals);
     if (!lead) continue;
     get(entry.id).lead = lead;
     get(lead.id).waiting.push({ id: entry.id, name: goal.name, key: chatKey(entry, goal) });
@@ -103,11 +119,12 @@ export function goalRows(entries: readonly DirectoryEntry[], goals: ReadonlyMap<
     if (!goal || goal.owner !== entry.id || entry.catalogCopyAt || !hasGoal(entry)) return entry;
     const link = links?.get(entry.id);
     const waiting = link?.waiting ?? [];
-    const ref = shownStatus(goal) === "waiting" ? relatedChat(goal) : null;
+    const ref = waitingOn(goal);
     const question = goalNeedsInput(goal);
-    const description = ref || question ? goalActionLabel(goal) : goalWord(goal);
-    const label = [`Goal · ${description}`, waiting.length ? `Needed by ${waitingLabel(waiting)}` : null].filter(Boolean).join(" · ");
-    const waitingFor = ref ? { key: ref.key, owner: link?.lead?.id ?? null, name: link?.lead ? goals.get(link.lead.id)?.name ?? link.lead.title : null,
+    const description = ref || question || goal.waiting ? goalActionLabel(goal) : goalWord(goal);
+    const wait = ref && goal.waiting ? (link?.lead ? `Waiting on ${ref.key}` : "Check owner") : null;
+    const label = [`Goal · ${description}`, wait, waiting.length ? `Needed by ${waitingLabel(waiting)}` : null].filter(Boolean).join(" · ");
+    const waitingFor = ref && (!goal.waiting || link?.lead) ? { key: ref.key, owner: link?.lead?.id ?? null, name: link?.lead ? goals.get(link.lead.id)?.name ?? link.lead.title : null,
       from: [chatKey(entry, goal), goal.name].filter(Boolean).join(" · ") } : null;
     return { ...entry, goal: { label, question, proposal: !!goal.suggested || goal.status === "start",
       ...(waitingFor ? { waitingFor } : {}), ...(waiting.length ? { neededBy: waitingLabel(waiting) } : {}) } };
