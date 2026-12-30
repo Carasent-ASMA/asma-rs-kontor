@@ -1913,6 +1913,7 @@ Use a positive assertion that the exact expected failure was reproduced; never s
 Capture the expected failing command so the command itself exits 0 while preserving the real exit status and observed output.
 Every other command must also exit 0, so guard lookups that may find nothing.
 Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.
+Run the reproduction in one shell call with this exact whole-command form: cd <checkout> && { ( COMMAND ) 2>&1; printf '\nexit=%s\n' "$?"; }. COMMAND must be nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call must complete without error.
 Return only line two if the failure is confirmed; otherwise report why it is not.
 ```
 
@@ -1953,6 +1954,21 @@ Verified QA: before reviewing, read <bundle>/QA.md and its linked instructions; 
 No other trailing line is allowed. An unpinned QA order must not add a
 bundle directive. The bundle pin, checkout cleanliness, digest, placement
 and all stored confirmation identity checks remain enforced.
+
+The new directive names the exact whole-command form with the real canonical
+checkout path quoted for the shell, including a path with spaces:
+`cd <quoted checkout> && { ( COMMAND ) 2>&1; printf '\nexit=%s\n' "$?"; }`.
+Fleet accepts either a provider's native shell `exitCode` and `cwd` fields
+when both are present and correct, or this exact wrapper with a shell tool
+detail that stores only the command and output (for example Claude and
+OpenCode). A call with only one native field or a wrong native value cannot
+fall back to the wrapper. The wrapper's output must end with exactly one
+`exit=N` line where N is 1 through 255, have other nonblank diagnostic text
+before it, contain no other `exit=` line and no background-command marker,
+and the tool call itself must complete with no error. Before any session
+starts, Fleet refuses a confirmation reviewer routed to a provider other
+than `codex`, `claude` or `opencode` with reason `reviewer_cannot_prove`,
+because that provider is not known to store shell command and output.
 
 The QA tool call itself must exit 0 only when the exact expected failure is
 positively reproduced. A raw failing test command, a failed assertion, a
@@ -2046,7 +2062,22 @@ observed reply proof seal:
 ```
 
 The `fleet guidance-result` command refuses a missing or contradictory
-reply, a wrong verifier, or any lead-invented verdict or findings. Only after
+reply, a wrong verifier, or any lead-invented verdict or findings. If the
+confirmation review supplied no sealed proof, the original owner in its
+original live parent session may record that existing QA review as
+`inconclusive` through the same result command, with the original owner as
+`verifier` and the QA worker as `executor`. Fleet accepts that only when the
+QA order is accepted, its native session is finished or closed, or its own
+order deadline has passed without active, queued or background work, no
+sealed proof exists or remains derivable, and either the final reviewer text
+is exactly the challenge line or there is no final text and the QA order
+deadline passed. Any other final text is adverse and stays blocked. The
+inconclusive record changes nothing in the original failure, review, deadline
+or spending and never becomes a confirmation. It admits exactly one
+successor confirmation review with a new goal ID under the same original
+deadline and controls; the derived successor brief names the earlier review,
+says it supplied no proof and requires reading its findings. A third review,
+or a successor while the first review is still open, is refused. Only after
 that QA result is recorded, append the separate confirmation with the same
 command. For an original failure use:
 

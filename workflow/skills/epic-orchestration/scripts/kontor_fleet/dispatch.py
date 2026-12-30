@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -28,6 +29,7 @@ from . import confirmation, continuation, delivery, direct, follow, guidance, le
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
+_CONFIRMATION_REVIEWER_PROVIDERS = ("codex", "claude", "opencode")
 _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 _SEND_READBACK_SECONDS = 20
@@ -2027,8 +2029,16 @@ _CONFIRMATION_QA_DIRECTIVES = (
     "preserving the real exit status and observed output.",
     "Every other command must also exit 0, so guard lookups that may find nothing.",
     "Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.",
+    "Run the reproduction in one shell call with this exact whole-command form: "
+    "cd <checkout> && { ( COMMAND ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }. "
+    "COMMAND must be nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call must complete without error.",
     "Return only line two if the failure is confirmed; otherwise report why it is not.",
 )
+
+
+def _confirmation_directives(cwd: str) -> tuple[str, ...]:
+    quoted = shlex.quote(cwd)
+    return tuple(line.replace("<checkout>", quoted) for line in _CONFIRMATION_QA_DIRECTIVES)
 
 def _readiness_text(text, *, legacy=False):
     if legacy and text in (
@@ -3406,7 +3416,18 @@ def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
                 raise DispatchError(_WORKER_FRESH)
             if result is None:
                 raise DispatchError(f"Record the result of job {previous_goal} first.")
-            require(result[2] in ("verified", "failed"), _WORKER_FRESH)
+            allowed_outcome = result[2] in ("verified", "failed")
+            if not allowed_outcome and result[2] == "inconclusive":
+                failure = previous.get("confirmation_failure")
+                if (
+                    isinstance(failure, str)
+                    and confirmation._valid_inconclusive(
+                        db, failure, previous_goal, body
+                    )
+                    is not None
+                ):
+                    allowed_outcome = True
+            require(allowed_outcome, _WORKER_FRESH)
             prior = _effective(previous)
             if verified_only:
                 require(_verified_elsewhere(db, prior, previous_goal),
@@ -6891,6 +6912,13 @@ def _dispatch(
             and route["account"] not in failed,
             "Fleet or host changed. Reconcile this pin.",
         )
+        if state.get("confirmation_findings") or state.get("confirmation_review"):
+            require(
+                route.get("provider") in _CONFIRMATION_REVIEWER_PROVIDERS,
+                "reviewer_cannot_prove: reviewer provider "
+                + repr(route.get("provider"))
+                + " is not known to store shell command and output; use codex, claude or opencode.",
+            )
         mode = modes.get(route["provider"])
         require(
             mode in {"auto", "auto-review", "build", "default"},

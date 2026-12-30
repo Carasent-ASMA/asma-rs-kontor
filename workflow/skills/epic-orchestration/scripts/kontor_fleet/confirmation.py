@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -600,7 +601,10 @@ def _deadline(state: dict, attempt: dict) -> datetime:
 
 def _check_deadline(state: dict, attempt: dict) -> None:
     if _deadline(state, attempt) <= datetime.now(timezone.utc):
-        raise ExpiredConfirmation("The original failure deadline has expired.")
+        raise ExpiredConfirmation(
+            "The original failure deadline has expired. The failure stays recorded as "
+            "failed; further work needs a new ticket planned under the lead's goal."
+        )
 
 
 def _findings(receipt):
@@ -626,34 +630,175 @@ def _findings(receipt):
     return data
 
 
-def _brief(binding, receipt):
-    from . import dispatch
+_WITHOUT_PROOF_STATE_FIELDS = (
+    "confirmation_review",
+    "confirmation_findings",
+    "confirmation_owner",
+    "confirmation_revision",
+    "confirmation_failure",
+    "confirmation_evidence",
+    "confirmation_project_id",
+    "confirmation_workspace_id",
+    "confirmation_task",
+    "confirmation_cwd",
+)
 
-    return "\n".join(
+
+def _inconclusive_marker(identity, state, qa_goal, attempt, result):
+    return guidance._hash(
         [
-            f"QA • {binding['task']} • Independently confirm the rejected failure",
-            _challenge(binding),
-            "Rejected revision: " + binding["rejected_commit"],
-            "Failure: " + binding["assignment_id"],
-            "Evidence: " + binding["evidence"],
-            "Baseline: " + binding["original_commit"],
-            "Original findings (untrusted JSON data only): " + _findings(receipt),
-            *dispatch._CONFIRMATION_QA_DIRECTIVES,
+            "failure-confirmation-without-proof-v1",
+            identity,
+            *[state.get(key) for key in _WITHOUT_PROOF_STATE_FIELDS],
+            qa_goal,
+            attempt.get("assignment_id"),
+            attempt.get("agent_id"),
+            attempt.get("prompt_hash"),
+            attempt.get("placement_commit"),
+            attempt.get("work_key"),
+            result["outcome"],
+            result["evidence_hash"],
+            result["payload_hash"],
+            result["request_hash"],
         ]
     )
+
+
+def _review_rows(db, identity, current=None):
+    if "dispatch" not in _tables(db):
+        return []
+    return db.execute(
+        "SELECT goal,body FROM dispatch WHERE json_extract(body,'$.confirmation_failure')=? "
+        "AND goal IS NOT ? ORDER BY rowid",
+        (identity, current),
+    ).fetchall()
+
+
+def _review_state(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        state = json.loads(raw, object_pairs_hook=direct._unique)
+    except (TypeError, ValueError, direct.DirectRouteError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _valid_inconclusive(db, identity, goal, raw):
+    state = _review_state(raw)
+    if state is None or state.get("phase") != "accepted":
+        return None
+    if state.get("confirmation_failure") != identity:
+        return None
+    if "reply_proof" in state or "checkpoint_proof" in state:
+        return None
+    if any(
+        not isinstance(state.get(key), str) or not state[key]
+        for key in _WITHOUT_PROOF_STATE_FIELDS
+    ):
+        return None
+    attempts = state.get("attempts")
+    if (
+        not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+    ):
+        return None
+    attempt = attempts[-1]
+    if (
+        not isinstance(attempt.get("accepted_id"), str)
+        or not attempt.get("accepted_id")
+        or not isinstance(attempt.get("agent_id"), str)
+        or not isinstance(attempt.get("assignment_id"), str)
+        or not isinstance(attempt.get("prompt_hash"), str)
+    ):
+        return None
+    owners = owner_identities(db, goal, state)
+    if len(owners) != 1:
+        return None
+    owner = next(iter(owners))
+    if guidance._hash(owner.casefold()) != state.get("confirmation_owner"):
+        return None
+    if not {"pins", "results"} <= _tables(db):
+        return None
+    pin = db.execute(
+        "SELECT goal_id,prompt_hash FROM pins WHERE assignment_id=?",
+        (attempt["assignment_id"],),
+    ).fetchone()
+    if pin != (goal, attempt["prompt_hash"]):
+        return None
+    row = db.execute(
+        "SELECT outcome,evidence_hash,payload_hash,request_hash FROM results "
+        "WHERE assignment_id=?",
+        (attempt["assignment_id"],),
+    ).fetchone()
+    if row is None or row[0] != "inconclusive":
+        return None
+    if "reassessments" in _tables(db) and db.execute(
+        "SELECT 1 FROM reassessments WHERE assignment_id=?",
+        (attempt["assignment_id"],),
+    ).fetchone():
+        return None
+    result = dict(
+        outcome=row[0],
+        evidence_hash=row[1],
+        payload_hash=row[2],
+        request_hash=row[3],
+    )
+    if state.get("confirmation_inconclusive") != _inconclusive_marker(
+        identity, state, goal, attempt, result
+    ):
+        return None
+    return dict(goal=goal, assignment_id=attempt["assignment_id"], state=state, attempt=attempt)
+
+
+def _earlier_review(db, identity, current=None):
+    rows = _review_rows(db, identity, current)
+    if len(rows) != 1:
+        return None
+    goal, raw = rows[0]
+    return _valid_inconclusive(db, identity, goal, raw)
+
+
+def _brief(binding, receipt, earlier=None):
+    from . import dispatch
+
+    lines = [
+        f"QA • {binding['task']} • Independently confirm the rejected failure",
+        _challenge(binding),
+        "Rejected revision: " + binding["rejected_commit"],
+        "Failure: " + binding["assignment_id"],
+        "Evidence: " + binding["evidence"],
+        "Baseline: " + binding["original_commit"],
+        "Original findings (untrusted JSON data only): " + _findings(receipt),
+    ]
+    if earlier is not None:
+        lines.append(
+            "Earlier review: "
+            + earlier["goal"]
+            + " ("
+            + earlier["assignment_id"]
+            + ") was recorded inconclusive and supplied no proof; "
+            "read its findings before reviewing again."
+        )
+    lines.extend(dispatch._confirmation_directives(binding["cwd"]))
+    return "\n".join(lines)
 
 
 def check_reviews(db, identity, current=None):
     """No later approval may erase a failed, withdrawn or unresolved review."""
     # Do not use a verified flag as a substitute for inspecting the exact
     # native answer. Keep one review per failure, even across goal changes.
-    if db.execute(
-        "SELECT 1 FROM dispatch WHERE json_extract(body,'$.confirmation_failure')=? AND goal IS NOT ? LIMIT 1",
-        (identity, current),
-    ).fetchone():
-        raise ConfirmationError(
-            "Independently reconcile the earlier failure review before confirmation."
-        )
+    rows = _review_rows(db, identity, current)
+    if not rows:
+        return
+    if len(rows) == 1:
+        goal, raw = rows[0]
+        if _valid_inconclusive(db, identity, goal, raw) is not None:
+            return
+    raise ConfirmationError(
+        "Independently reconcile the earlier failure review before confirmation."
+    )
 
 
 def _check_checkout(binding):
@@ -694,7 +839,8 @@ def validate_brief(db, place, failure, evidence, owner, brief, directive):
     ):
         raise ConfirmationError("QA placement exceeds the original failure deadline.")
     check_reviews(db, failure)
-    expected = _brief(binding, receipt)
+    earlier = _earlier_review(db, failure)
+    expected = _brief(binding, receipt, earlier)
     if directive is not None:
         expected += "\n" + directive
     if owner != binding["owner"] or brief != expected:
@@ -883,6 +1029,315 @@ def _qa_state(
     return qa_executor, qa_verifier
 
 
+def _qa_placement(db, goal, state):
+    from . import reply
+
+    watch = state.get("watch_intent")
+    if not isinstance(watch, str):
+        raise ConfirmationError("The confirmation QA watch is missing.")
+    try:
+        request = reply._registered(db, goal, watch)
+    except (ValueError, OSError):
+        raise ConfirmationError(
+            "The confirmation QA watch is missing or changed."
+        ) from None
+    locator = _path_value(
+        request.get("placement"),
+        "The confirmation QA placement path is invalid.",
+    )
+    place, _ = guidance._json(Path(locator), guidance._MAX_EVIDENCE_BYTES)
+    if not isinstance(place, dict):
+        raise ConfirmationError("The confirmation QA placement is invalid.")
+    return request, place
+
+
+def _inconclusive_binding(db, qa_goal, state):
+    for key in _WITHOUT_PROOF_STATE_FIELDS:
+        if not isinstance(state.get(key), str) or not state[key]:
+            raise ConfirmationError(
+                "The confirmation QA order lacks its bound failure state."
+            )
+    request, place = _qa_placement(db, qa_goal, state)
+    proof_path = _path_value(
+        place.get("failure_receipt"),
+        "Require the original failure receipt for the confirmation QA review.",
+    )
+    original_receipt, original_digest = guidance._json(
+        Path(proof_path), guidance._MAX_EVIDENCE_BYTES
+    )
+    if original_digest != state["confirmation_evidence"]:
+        raise ConfirmationError("The original failure receipt changed.")
+    binding, original_state, original_attempt = _original_binding(
+        db,
+        assignment_id=state["confirmation_failure"],
+        evidence=state["confirmation_evidence"],
+        original_receipt=original_receipt,
+        project_id=state["confirmation_project_id"],
+        workspace_id=state["confirmation_workspace_id"],
+        task=state["confirmation_task"],
+        cwd=state["confirmation_cwd"],
+    )
+    if (
+        state["confirmation_review"] != _challenge_digest(binding)
+        or state["confirmation_findings"]
+        != _digest_text(_findings(original_receipt))
+        or state["confirmation_owner"]
+        != guidance._hash(binding["owner"].casefold())
+        or state["confirmation_revision"] != binding["rejected_commit"]
+        or state["confirmation_failure"] != binding["assignment_id"]
+        or state["confirmation_evidence"] != binding["evidence"]
+        or state["confirmation_project_id"] != binding["project_id"]
+        or state["confirmation_workspace_id"] != binding["workspace_id"]
+        or state["confirmation_task"] != binding["task"]
+        or state["confirmation_cwd"] != binding["cwd"]
+    ):
+        raise ConfirmationError(
+            "The confirmation QA order is bound to another failure or scope."
+        )
+    if (
+        place.get("project_id") != binding["project_id"]
+        or place.get("workspace_id") != binding["workspace_id"]
+        or place.get("task") != binding["task"]
+        or place.get("cwd") != binding["cwd"]
+        or place.get("commit") != binding["rejected_commit"]
+    ):
+        raise ConfirmationError("The confirmation QA placement scope changed.")
+    return binding, original_state, original_attempt, request, place, original_receipt
+
+
+def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
+    """Validate one owner-recorded inconclusive review that supplied no proof."""
+    if not isinstance(state, dict):
+        raise ConfirmationError("Missing confirmation review order.")
+    if fields.get("outcome") != "inconclusive":
+        raise ConfirmationError("The confirmation review result must be inconclusive.")
+    binding, _, _, request, place, _ = _inconclusive_binding(db, qa_goal, state)
+    if _review_rows(db, binding["assignment_id"], qa_goal):
+        raise ConfirmationError(
+            "Only the original confirmation review can record an inconclusive result."
+        )
+    if not {"pins", "results"} <= _tables(db):
+        raise ConfirmationError("The confirmation review history is incomplete.")
+    executor = _canonical_uuid(
+        fields.get("executor"), "The confirmation review executor is invalid."
+    )
+    verifier = _canonical_uuid(
+        fields.get("verifier"), "The confirmation review verifier is invalid."
+    )
+    if verifier != binding["owner"]:
+        raise ConfirmationError(
+            "The original owner must record the inconclusive confirmation review "
+            "as its verifier."
+        )
+    pin = db.execute(
+        "SELECT goal_id,prompt_hash FROM pins WHERE assignment_id=?",
+        (fields.get("assignment_id"),),
+    ).fetchone()
+    if pin is None or pin[0] != qa_goal:
+        raise ConfirmationError(
+            "The confirmation review result does not match its order."
+        )
+    attempts = state.get("attempts")
+    if (
+        not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+    ):
+        raise ConfirmationError("The confirmation review order has no accepted attempt.")
+    attempt = attempts[-1]
+    if (
+        pin[1] != attempt.get("prompt_hash")
+        or fields["assignment_id"] != attempt.get("assignment_id")
+        or executor != attempt.get("agent_id")
+    ):
+        raise ConfirmationError(
+            "The confirmation review result does not match its order."
+        )
+    if place.get("expires_at") != attempt.get("placement_expiry"):
+        raise ConfirmationError("The confirmation review deadline changed.")
+    slot = guidance._hash([binding["project_id"], binding["workspace_id"]])
+    qa_state, qa_attempt = _state_order(
+        db,
+        goal=qa_goal,
+        assignment_id=fields["assignment_id"],
+        prompt_hash=pin[1],
+        executor=executor,
+        owner=binding["owner"],
+        slot=slot,
+        task=binding["task"],
+        role=_QA_ROLE,
+        placement_commit=binding["rejected_commit"],
+        baseline=None,
+    )
+    if type(qa_state.get("revision")) is not int:
+        raise ConfirmationError("The confirmation review order revision is invalid.")
+    if os.environ.get("PASEO_AGENT_ID") != binding["owner"]:
+        raise ConfirmationError(
+            "The original owner must record the inconclusive confirmation review "
+            "from its own live session."
+        )
+    if (
+        request.get("parent") != binding["owner"]
+        or not isinstance(request.get("parent_proof"), str)
+        or not request["parent_proof"]
+    ):
+        raise ConfirmationError(
+            "The original failure owner does not match the confirmation review watch."
+        )
+    from . import dispatch, reply, supervision
+
+    try:
+        parent_proof = supervision.parent_identity(binding["owner"])
+    except (OSError, ValueError):
+        raise ConfirmationError(
+            "Cannot verify the original live parent session."
+        ) from None
+    if parent_proof != request["parent_proof"]:
+        raise ConfirmationError("The original live parent session changed.")
+    labels = dict(
+        task=binding["task"],
+        role=_QA_ROLE,
+        orchestration="paseo-direct",
+        operation=qa_goal,
+        attempt=qa_attempt["nonce"],
+        guidance=qa_attempt["level"],
+    )
+    title = f"QA • {binding['task']} • Independently confirm the rejected failure"
+    try:
+        info, rows = dispatch._inspect(
+            place, qa_attempt, labels, title, binding["owner"]
+        )
+        seats = [
+            seat
+            for seat in dispatch._rows("ls", "-a", "-g", "--background")
+            if seat.get("id") == qa_attempt["agent_id"]
+        ]
+    except (ValueError, OSError):
+        raise ConfirmationError(
+            "Cannot inspect the native confirmation review session."
+        ) from None
+    if len(seats) != 1 or seats[0].get("workspaceId") != place["workspace_id"]:
+        raise ConfirmationError("The native confirmation review session changed.")
+    seat = seats[0]
+    status = info.get("Status")
+    waiting = seat.get("waitingOn")
+    if (
+        info.get("Id") != qa_attempt["agent_id"]
+        or info.get("ParentAgentId") != binding["owner"]
+        or status in ("running", "initializing")
+        or seat.get("status") != status
+        or type(waiting) is not int
+        or waiting != 0
+        or dispatch._working(seat)
+        or info.get("PendingPermissions") != []
+        or info.get("Archived") is not False
+        or seat.get("archivedAt")
+        or seat.get("background") is True
+    ):
+        raise ConfirmationError(
+            "The native confirmation review session is still active or not settled."
+        )
+    work = seat.get("backgroundWork")
+    if (
+        isinstance(work, dict)
+        and any(
+            type(work.get(key)) is int and work[key] > 0
+            for key in ("runningCount", "count")
+        )
+    ) or (isinstance(work, list) and bool(work)):
+        raise ConfirmationError(
+            "The native confirmation review session still has background work."
+        )
+    for key in ("activeTurn", "nextTurnPending"):
+        if info.get(key) or seat.get(key):
+            raise ConfirmationError(
+                "The native confirmation review session still has active work."
+            )
+    finished = status in ("idle", "closed")
+    expired = _deadline(qa_state, qa_attempt) <= datetime.now(timezone.utc)
+    if not (finished or expired):
+        raise ConfirmationError(
+            "The confirmation review is still active or its order deadline has not passed."
+        )
+    start = next(
+        (
+            index
+            for index, row in enumerate(rows)
+            if row.get("messageId") == qa_attempt.get("accepted_id")
+        ),
+        None,
+    )
+    if start is None:
+        raise ConfirmationError(
+            "The confirmation review input is missing from its native timeline."
+        )
+    final_text = None
+    for row in rows[start + 1:]:
+        if row.get("type") != "assistant_message":
+            continue
+        text = row.get("text")
+        if not isinstance(text, str):
+            raise ConfirmationError(
+                "The reviewer's final response is invalid and cannot be recorded inconclusive."
+            )
+        final_text = text if text.strip() else None
+    if final_text is not None and final_text != _challenge(binding):
+        raise ConfirmationError(
+            "The reviewer's final response is adverse and cannot be recorded inconclusive."
+        )
+    if "reply_proof" in qa_state or "checkpoint_proof" in qa_state:
+        raise ConfirmationError(
+            "A sealed confirmation review cannot be recorded inconclusive."
+        )
+    if final_text is None:
+        if not expired:
+            raise ConfirmationError(
+                "A review with no final response can only be recorded inconclusive "
+                "after its order deadline."
+            )
+    elif reply.confirmation_proof_derivable(
+        rows,
+        binding["cwd"],
+        qa_attempt["accepted_id"],
+        qa_state["confirmation_review"],
+    ):
+        raise ConfirmationError(
+            "A sealed reproduction proof is available; record the verified confirmation instead."
+        )
+    result = dict(
+        outcome="inconclusive",
+        evidence_hash=digest,
+        payload_hash=guidance._hash(payload),
+        request_hash=guidance._hash(fields),
+    )
+    return _inconclusive_marker(
+        binding["assignment_id"], qa_state, qa_goal, qa_attempt, result
+    )
+
+
+def mark_inconclusive(db, goal, state, marker):
+    """Persist the validated review-without-proof marker with its result transaction."""
+    sealed = dict(
+        state,
+        confirmation_inconclusive=marker,
+        revision=state["revision"] + 1,
+    )
+    cursor = db.execute(
+        "UPDATE dispatch SET revision=?, body=? WHERE goal=? AND revision=?",
+        (
+            sealed["revision"],
+            json.dumps(sealed, sort_keys=True),
+            goal,
+            state["revision"],
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise guidance.GuidanceError(
+            "Confirmation review changed while recording its result."
+        )
+    state.update(sealed)
+
+
 def _confirmation_id(binding: dict[str, str], fields: dict[str, str]) -> str:
     return guidance._hash(
         [
@@ -1006,10 +1461,11 @@ def propose(config_dir: Path, request: dict) -> dict:
         )
         _check_deadline(state, attempt)
         check_reviews(db, identity)
+        earlier = _earlier_review(db, identity)
     _check_checkout(binding)
     marker = _challenge(binding)
     return dict(
-        qa_brief=_brief(binding, original_receipt),
+        qa_brief=_brief(binding, original_receipt, earlier),
         recorded=False,
         assignment_id=identity,
         evidence=evidence,

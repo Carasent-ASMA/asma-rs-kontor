@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import sqlite3
 import time
 from collections.abc import Callable
@@ -277,6 +278,105 @@ def watched_resume(state):
 _TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
               WebFetch="fetch", WebSearch="search", ToolSearch="unknown")
 _BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
+_CONFIRMATION_WRAPPER_SUFFIX = " ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+
+
+def confirmation_shell_command(cwd: str, command: str) -> str:
+    """Return the exact shell wrapper that captures status without a native exit field."""
+    return "cd " + shlex.quote(cwd) + " && { ( " + command + _CONFIRMATION_WRAPPER_SUFFIX
+
+
+def _confirmation_output(output: str) -> bool:
+    lines = output.splitlines()
+    if not lines:
+        return False
+    match = re.fullmatch(r"exit=([1-9][0-9]{0,2})", lines[-1])
+    if not match or not 1 <= int(match.group(1)) <= 255:
+        return False
+    if any(line.startswith("exit=") for line in lines[:-1]):
+        return False
+    if not any(line.strip() for line in lines[:-1]):
+        return False
+    return "CONFIRM-FAILURE-V1" not in output and not _BACKGROUND.search(output)
+
+
+def _confirmation_check(row: dict, cwd: str):
+    detail = row.get("detail")
+    if not isinstance(detail, dict) or detail.get("type") != "shell":
+        return None
+    detail_cwd = detail.get("cwd")
+    detail_exit = detail.get("exitCode")
+    command = detail.get("command")
+    output = detail.get("output")
+    if "cwd" in detail or "exitCode" in detail:
+        if (
+            "cwd" not in detail
+            or "exitCode" not in detail
+            or type(detail_exit) is not int
+            or detail_exit != 0
+            or detail_cwd != cwd
+            or not isinstance(command, str)
+            or not command
+            or not isinstance(output, str)
+        ):
+            return None
+        if (
+            re.search(r"(?m)^exit=[1-9][0-9]{0,2}$", output)
+            and re.sub(r"(?m)^exit=[0-9]+$", "", output).strip()
+            and "CONFIRM-FAILURE-V1 " not in output
+        ):
+            return [row.get("callId"), cwd, command, output]
+        return None
+    if not isinstance(command, str) or not isinstance(output, str):
+        return None
+    prefix = "cd " + shlex.quote(cwd) + " && { ( "
+    if not command.startswith(prefix) or not command.endswith(_CONFIRMATION_WRAPPER_SUFFIX):
+        return None
+    inner = command[len(prefix):len(command) - len(_CONFIRMATION_WRAPPER_SUFFIX)]
+    if not inner.strip() or "exit=" in inner or "CONFIRM-FAILURE-V1" in inner:
+        return None
+    if not _confirmation_output(output):
+        return None
+    return [row.get("callId"), cwd, command, output]
+
+
+def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
+    checks = []
+    for row in rows[start + 1:]:
+        if (
+            row.get("type") != "tool_call"
+            or row.get("status") != "completed"
+            or row.get("error") is not None
+        ):
+            continue
+        check = _confirmation_check(row, cwd)
+        if check is not None:
+            checks.append(check)
+    return checks
+
+
+def confirmation_proof_derivable(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> bool:
+    """Return whether the current native timeline already satisfies the proof predicate."""
+    if not rows:
+        return False
+    start = next(
+        (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
+        None,
+    )
+    if start is None or rows[-1].get("type") != "assistant_message":
+        return False
+    text = rows[-1].get("text")
+    if not isinstance(text, str) or not text.strip() or _digest(text) != review_digest:
+        return False
+    if not confirmation_checks(rows, start, cwd):
+        return False
+    calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
+    try:
+        return len({_id(row["callId"]) for row in calls}) == len(calls)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
@@ -385,19 +485,7 @@ def proof(
         # independent verifier can judge their technical sufficiency.
         start = next((i for i, row in enumerate(rows)
                       if row.get("messageId") == attempt["accepted_id"]), None)
-        checks = []
-        for row in rows[start + 1:] if start is not None else ():
-            detail = row.get("detail") or {}
-            if (row.get("type") != "tool_call" or row.get("status") != "completed"
-                    or row.get("error") is not None or detail.get("type") != "shell"
-                    or detail.get("exitCode") != 0 or detail.get("cwd") != place["cwd"]
-                    or not detail.get("command") or not isinstance(detail.get("output"), str)):
-                continue
-            output = detail["output"]
-            if (re.search(r"(?m)^exit=[1-9][0-9]{0,2}$", output)
-                    and re.sub(r"(?m)^exit=[0-9]+$", "", output).strip()
-                    and "CONFIRM-FAILURE-V1 " not in output):
-                checks.append([row.get("callId"), detail["cwd"], detail["command"], output])
+        checks = confirmation_checks(rows, start, place["cwd"]) if start is not None else []
         if not checks:
             raise ValueError("Require captured evidence of the independent reproduction.")
         calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
