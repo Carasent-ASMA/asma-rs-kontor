@@ -39,6 +39,7 @@ import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./sess
 import { ageInWords, useClock, type Clock } from "./session-time";
 import { matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 import { useOrganizationSettings } from "./use-organization-settings";
+import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { useStartSwitchArchive } from "./start-switch-archive";
 import { ARCHIVE_BATCH_LIMIT } from "../shared/session-lifecycle";
@@ -434,7 +435,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
     pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
   // Filter display only. Archive preflight still needs every child on the host.
-  const directoryEntries = archive.directory.entries;
+  const directoryEntries = useGoalRows(archive.directory.entries, sameHost && hostStatus === "online");
   const entries = useMemo(() => folder ? directoryEntries.filter(folder.includes) : directoryEntries, [directoryEntries, folder]);
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));

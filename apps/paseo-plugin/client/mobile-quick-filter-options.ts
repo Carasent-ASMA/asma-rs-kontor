@@ -15,7 +15,7 @@ export const QUICK_FILTER_MEANINGS: Record<StatusFilter, string> = {
   running: "Sessions currently running.",
   idle: "Sessions currently idle.",
   error: "Sessions currently in error. Earlier errors are separate.",
-  needs_input: "Sessions waiting for input or permission.",
+  needs_input: "Sessions with a goal decision, question or permission request.",
   attention: "Sessions currently marked for attention by Paseo, including finished notices. May overlap another state.",
   favorites: "Sessions you have starred in this host.",
   archived: "Only archived sessions, most recently archived first. Every other state leaves them out.",

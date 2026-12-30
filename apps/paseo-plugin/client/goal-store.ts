@@ -1,5 +1,7 @@
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { DirectoryEntry } from "./session-directory";
+import { goalRows } from "./goal-status";
 import { goalsFeed, type Goal } from "../shared/goal";
 
 /** The goals of this host's lead chats, as Kontor last sent them. */
@@ -17,6 +19,12 @@ export function subscribeGoals(listener: () => void): () => void {
   return () => { listeners.delete(listener); };
 }
 export const useGoal = (agentId: string): Goal | null => useSyncExternalStore(subscribeGoals, () => goalOf(agentId), () => goalOf(agentId));
+
+const snapshot = () => goals;
+export function useGoalRows(entries: readonly DirectoryEntry[], local: boolean) {
+  const current = useSyncExternalStore(subscribeGoals, snapshot, snapshot);
+  return useMemo(() => goalRows(entries, current, local), [entries, current, local]);
+}
 
 /** Follows the host's goals. Paseo reconnects by itself; only a feed the host closed is opened again here. */
 export function followGoals(client: PluginClientContext): () => void {

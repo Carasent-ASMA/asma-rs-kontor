@@ -109,7 +109,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const times = `${archivedAt === null ? "" : `Archive time: ${exactTime(archivedAt, clock.zone)}. `}${rowTimes(entry, opened, clock)}`;
   const catalogCopy = entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null;
   const work = rowWork(entry, useWorkingSubagents(entry.id));
-  const noteLine = (words: string | null) => [words, note, catalogCopy].filter(Boolean).join(" · ") || null;
+  const noteLine = (words: string | null) => [entry.goal?.label, words, note, catalogCopy].filter(Boolean).join(" · ") || null;
   const visibleNote = noteLine(work.label);
   // The time keeps its own room at the end of the origin line, so a long origin shortens before it.
   const originAge = origin.length && (originTime === "archived" ? /^(archived|upd) / : /^(asked|upd) /).test(origin.at(-1)!) ? origin.at(-1)! : null;

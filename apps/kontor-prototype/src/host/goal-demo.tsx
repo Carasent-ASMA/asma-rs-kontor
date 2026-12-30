@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native-web";
-import { GoalForm, GoalMark, GoalView, goalWord, shownStatus } from "../../../paseo-plugin/client/goal-view";
+import { GoalForm, GoalMark, GoalSurface, GoalReviewCard, GoalView, goalWord, shownStatus } from "../../../paseo-plugin/client/goal-view";
 import type { Goal, GoalAction, GoalDraft } from "../../../paseo-plugin/shared/goal";
 import { GOAL_STATES, goalIn, type GoalState } from "../fixtures/goal";
 import { logHostEvent } from "./event-log";
@@ -41,8 +41,8 @@ export function GoalDemo({ compact }: { compact: boolean }) {
     logHostEvent("goal", "saved");
     setGoal((now) => now ? { ...next(now, now.status, now.now, "You changed the goal."), ...draft } : next({ ...goalIn("start")!, ...draft }, "working", "The lead plans the work and hires the team.", "You started the goal."));
   };
-  const view = goal ? <GoalView goal={goal} colors={colors} onAction={act} onSave={save} />
-    : <GoalForm colors={colors} starts onSave={save} onCancel={() => setOpen(false)} />;
+  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onSave={save} />
+    : <GoalSurface sheet={sheet} colors={colors}><GoalForm colors={colors} starts onSave={save} onCancel={() => setOpen(false)} /></GoalSurface>;
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
   const label = goal ? `${goalWord(goal)} · ${goal.name}` : "Goal";
   const pickState = (next: GoalState) => { setState(next); setGoal(goalIn(next)); setOpen(false); };
@@ -79,10 +79,11 @@ export function GoalDemo({ compact }: { compact: boolean }) {
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, gap: 16, width: "100%", maxWidth: 820, alignSelf: "center" }}>
       <View style={{ alignSelf: "flex-end", maxWidth: "85%", backgroundColor: colors.surface2, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 10 }}>{said("Finish the progress dashboard and put it on my Mac.")}</View>
       {!goal ? said("I can start with the live status. Shall we agree on the goal first?") : goal.status === "start" ? <>{said("I suggest this goal. Tap Start once, and I take it to the release with my team.")}
-        <View testID="goal-card" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>{view}</View></>
+        <View testID="goal-card" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>{view()}</View></>
         : <>{said("The plan is ready. The builder starts with the live status, and an independent tester checks every step.")}
           {goal.status === "working" ? <Text testID="goal-notice" style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{`Automatic Kontor notice, not from a person. The goal is not reached yet: ${goal.result} Continue with the next step.`}</Text> : null}
           {said(goal.suggested ? `I suggest a change to the goal. ${goal.suggested.why}` : goal.now)}</>}
+      {goal?.suggested || goal?.status === "start" ? <GoalReviewCard goal={goal} colors={colors}>{view(true)}</GoalReviewCard> : null}
     </ScrollView>
     <View style={{ gap: 8, padding: 12, width: "100%", maxWidth: 852, alignSelf: "center" }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -105,6 +106,6 @@ export function GoalDemo({ compact }: { compact: boolean }) {
         </View>
       </View>
     </View>
-    {open ? <PluginPopover title="Goal" anchor={chip} onClose={() => setOpen(false)}>{view}</PluginPopover> : null}
+    {open ? <PluginPopover raw title="Goal" anchor={chip} onClose={() => setOpen(false)}>{view(true)}</PluginPopover> : null}
   </View>;
 }
