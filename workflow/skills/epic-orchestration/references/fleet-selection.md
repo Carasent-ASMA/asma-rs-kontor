@@ -1009,6 +1009,19 @@ sends/continuations, other orders holding the checkout, expired terms,
 changed checkout or instruction sources and conflicting orders remain
 effective and are never overridden by publication.
 
+For a reserved standalone correction still in `placing`, check both
+reserved message IDs against the complete native history, queue and
+original owner record. Stop on ambiguity. If the readiness check expired
+before any message was sent, only the same owner can continue the same
+operation with the original files. A local workflow revision alone may
+advance while the job waits. Fleet requires a retained matching snapshot,
+unchanged configuration except the workflow revision, the same watch
+terms and an active current grant. It keeps the prior scope and both
+reserved IDs. It never selects the old snapshot as authority. An expired
+route cannot authorize a send. During readiness the original proposal
+must still be valid when an identical live route is verified. The latter
+must remain valid through the last check. No other limit changes.
+
 Once reserved, even an unsent or interrupted order consumes this
 decision. Reconcile the exact operation. Do not replace its files or
 automatically issue another attempt. If that order expires, keep the
