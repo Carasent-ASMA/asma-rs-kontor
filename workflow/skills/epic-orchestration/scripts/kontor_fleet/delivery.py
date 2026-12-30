@@ -118,7 +118,9 @@ def _read(identity, *, expected=None, envelope=False):
                  and not info.st_mode & 0o077)
         record, _ = guidance._json(folder / (identity + ".json"), private=True)
         terms = record["terms"]
-        _require(record.keys() in ({"terms", "status"}, {"terms", "status", "lifecycle"}) and isinstance(terms, dict))
+        _require(record.keys() in ({"terms", "status"}, {"terms", "status", "lifecycle"},
+                                    {"terms", "status", "lifecycle", "verified_revisions"}) and isinstance(terms, dict))
+        _require(isinstance(record.get("verified_revisions", {}), dict))
         delegated = terms.get("schema") == "kontor/goal@1"
         if delegated:
             if goal_id(terms["project"], terms["epic"]) != identity:

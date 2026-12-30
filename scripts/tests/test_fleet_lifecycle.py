@@ -219,6 +219,79 @@ class LifecycleTests(unittest.TestCase):
             check()
         self.assertEqual(machine.selected(), reclassified)
 
+    def test_new_writer_needs_exact_revision_before_settlement(self):
+        self.adopt()
+        self.case.start()
+        h = self.h
+        goal = self.case.root
+        h.finish(self.case.worker, "Done.")
+        commit = h.commit_file("value", "1")
+        for payload in (dict(checks=["passed"]), dict(revision=h.original_commit), dict(revision="HEAD")):
+            with self.assertRaisesRegex(ValueError, "exact clean writer revision"):
+                h.record(goal, outcome="verified", executor=self.case.worker, evidence=payload)
+        self.assertTrue(h.record(goal, outcome="verified", executor=self.case.worker,
+                                 evidence=dict(revision=commit))[0]["recorded"])
+
+    def test_operator_can_confirm_unlabelled_success_without_rewriting_it(self):
+        self.case.start()
+        h = self.h
+        self.writer = self.case.root
+        h.finish(self.case.worker, "Done.")
+        self.commit = h.commit_file("value", "1")
+        _, digest = h.record(self.writer, outcome="verified", executor=self.case.worker,
+                             evidence=dict(checks=["passed"]))
+        self.receipt = h.root / (self.writer + ".evidence.json")
+        original = self.receipt.read_bytes()
+        self.adopt()
+        with self.assertRaisesRegex(ValueError, "independent_revision_required"):
+            self.propose()
+        report = h.root / "confirmation.json"
+        assignment = json.loads(original)["assignment_id"]
+        facts = dict(assignment_id=assignment, evidence_hash=digest, revision=self.commit,
+                     verifier="f523124b-ea71-4309-a109-923955d718cb", checks=["checked exact export"], outcome="verified")
+        report.write_text(json.dumps(facts))
+        report.chmod(0o600)
+
+        def confirm():
+            return lifecycle.adopt(self.goal.stem, self.extension, verification=("SYN-2", self.receipt, report))
+
+        with self.assertRaisesRegex(ValueError, "operator_required"):
+            confirm()
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID")
+            for change in (dict(evidence_hash="0"*64), dict(revision=h.original_commit),
+                           dict(verifier=self.case.worker), dict(verifier=leases.LEAD), dict(checks=[])):
+                report.write_text(json.dumps(dict(facts, **change)))
+                with self.assertRaises(ValueError):
+                    confirm()
+            report.write_text(json.dumps(facts))
+            self.assertEqual(confirm(), guidance._hash(self.extension))
+            self.assertEqual(confirm(), guidance._hash(self.extension))
+            report.write_text(json.dumps(dict(facts, checks=["other"])))
+            with self.assertRaisesRegex(ValueError, "checkpoint_mismatch"):
+                confirm()
+        self.assertEqual(self.receipt.read_bytes(), original)
+        self.assertEqual(self.propose()["placement"]["commit"], self.commit)
+        self.assertEqual(self.case.charges(), 1)
+
+    def test_prior_fourth_failure_must_be_named_at_adoption(self):
+        self.case.start()
+        self.h.finish(self.case.worker, "Still failing.")
+        _, digest = self.h.record(self.case.root, outcome="failed", executor=self.case.worker)
+        # Model the old fourth-failure marker on an isolated dispatch row.
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.correction_proof',json(?)) WHERE goal=?",
+                       (json.dumps(dict(round=3)), self.case.root))
+        holds = lifecycle.count_holds(self.goal.stem)
+        self.assertEqual(list(holds.values()), [digest])
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID")
+            with self.assertRaisesRegex(ValueError, "unreviewed_count_holds"):
+                lifecycle.adopt(self.goal.stem, self.extension)
+            self.extension["count_holds"] = holds
+            lifecycle.adopt(self.goal.stem, self.extension)
+        self.assertEqual(lifecycle.count_holds(self.goal.stem), holds)
+
     def test_upgrade_retains_pins_stop_and_spend(self):
         self.case.start()
         self.settle(self.case.root, 0)
@@ -354,6 +427,7 @@ class LifecycleTests(unittest.TestCase):
         successor = self.propose()
         self.assertNotEqual(first["assignment"]["goal_id"], successor["assignment"]["goal_id"])
         self.assertEqual(self.propose(), successor)
+        self.assertIn(successor["predecessor"], successor["assignment"]["brief"])
         self.assertEqual(self.case.charges(), 2)
         parked = dict(state, correction_proof=dict(lineage=[1, 2, 3, 4]))
         event = recovery_events._incident(parked, dict(status="active"), ("failed", "evidence"), None)
