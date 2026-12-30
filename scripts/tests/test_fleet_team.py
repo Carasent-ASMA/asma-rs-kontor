@@ -181,6 +181,29 @@ class Team(unittest.TestCase):
         self.assertFalse(self.suite.goal.exists())
         self.assertEqual(self.case.charges(), 1)
 
+    def test_concurrent_publication_cannot_charge_the_same_task_twice(self):
+        history = team.guidance._history
+        before = set(delivery._folder().iterdir())
+        entries = []
+
+        def overlap(*args, **kwargs):
+            if not entries:
+                entries.append("competing")
+                team.publish(
+                    self.watch, dict(self.terms, epic="SYN-50"), authorization="1" * 64
+                )
+            return history(*args, **kwargs)
+
+        with patch.object(team.guidance, "_history", side_effect=overlap):
+            with self.assertRaisesRegex(ValueError, "overlapping_goals"):
+                self.publish()
+        self.assertFalse(self.suite.goal.exists())
+        key = delivery.goal_id(self.terms["project"], "SYN-50")
+        self.assertEqual(
+            set(delivery._folder().iterdir()) - before,
+            {delivery._folder() / (key + ".json")},
+        )
+
     def test_never_shadow_a_narrow_same_epic_order(self):
         task = dict(self.terms["tasks"]["SYN-2"], review_sha256="b" * 64)
         other = dict(self.terms, tasks={"SYN-3": task})

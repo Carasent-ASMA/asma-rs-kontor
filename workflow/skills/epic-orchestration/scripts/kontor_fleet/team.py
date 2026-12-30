@@ -132,20 +132,20 @@ def publish(
         d._require(
             supervision.parent_identity(terms["owner"]) == extension["parent_proof"]
         )
-        # A private narrow migration can precede first dispatch. Do not
-        # shadow one merely because it covers a different task in this epic.
-        for file in d._folder().glob("?" * 64 + ".json"):
-            other = guidance._json(file, private=True)[0]["terms"]
-            d._require(
-                other.get("schema") != "kontor/goal@1"
-                or other["project"] != project
-                or (
-                    other["epic"] != epic
-                    and terms["tasks"].keys().isdisjoint(other["tasks"])
-                ),
-                "overlapping_goals",
-            )
         with guidance._history(project, wait=False) as db:
+            # A private narrow migration can precede first dispatch. Do not
+            # shadow one merely because it covers a different task in this epic.
+            for file in d._folder().glob("?" * 64 + ".json"):
+                other = guidance._json(file, private=True)[0]["terms"]
+                d._require(
+                    other.get("schema") != "kontor/goal@1"
+                    or other["project"] != project
+                    or (
+                        other["epic"] != epic
+                        and terms["tasks"].keys().isdisjoint(other["tasks"])
+                    ),
+                    "overlapping_goals",
+                )
             for name in terms["tasks"]:
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
