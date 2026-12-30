@@ -46,7 +46,7 @@ class _Once(argparse.Action):
 
 def _commands() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply and plan.")
+    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply, goal and plan.")
     parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
@@ -76,14 +76,66 @@ def _commands() -> argparse.ArgumentParser:
     authorize.add_argument("--label", help="Name the authorized watcher job.")
     authorize.add_argument("--standing-sha256", required=True)
     authorize.add_argument("--binding-key", required=True, action="append")
+    goal = commands.add_parser("goal", allow_abbrev=False,
+                               help="The visible goal of a lead chat. The operator approves it with one tap in Kontor.")
+    steps = goal.add_subparsers(dest="step", required=True)
+    find = steps.add_parser("status", help="Lead: show the goal, what it allows and the next step.")
+    for name in ("epic", "task"):
+        find.add_argument("--" + name, action=_Once, help="Also show which approval covers this task.")
+    offer = steps.add_parser("propose", help="Lead: suggest a goal, or a change with only the fields that change. The operator answers in the chat.")
+    offer.add_argument("--name", action=_Once, help="A short name, at most 48 characters.")
+    offer.add_argument("--result", action=_Once, help="What must be true at the end.")
+    offer.add_argument("--merge", action=argparse.BooleanOptionalAction, help="The team may also merge.")
+    offer.add_argument("--release", action=argparse.BooleanOptionalAction, help="The team may also release on this Mac.")
+    offer.epilog = ("A new goal needs --name and --result and has no limit without --runs or --until. For a change give only the "
+                    "fields that change. The current values take an open suggestion back.")
+    bound = offer.add_mutually_exclusive_group()
+    bound.add_argument("--runs", type=int, help="At most this many agent runs.")
+    bound.add_argument("--until", help="End time in UTC, for example 2026-12-31T17:00:00Z.")
+    bound.add_argument("--no-limit", action="store_true", help="Remove the limit.")
+    offer.add_argument("--epic", action=_Once, help="Jira key of the epic, when there is one.")
+    offer.add_argument("--why", action=_Once, help="One sentence for the operator.")
+    say = steps.add_parser("say", help="Lead: tell the operator what happens now.")
+    kinds = say.add_mutually_exclusive_group(required=True)
+    kinds.add_argument("--now", help="What the team does now.")
+    kinds.add_argument("--checking", help="What the independent tester checks now.")
+    kinds.add_argument("--needs", help="The question only the operator can answer.")
+    steps.add_parser(
+        "plan", help="Lead: name the work of the team inside the started goal.",
+        epilog="The guide epic-orchestration/references/fleet-selection.md, section \"Work under the goal of the lead chat\", "
+               "has a complete example of the file. Repeat the command with more tickets when the work grows.",
+    ).add_argument("--order", type=Path, required=True, action=_Once,
+                   help="Private JSON file with epic, project_id and tasks, or with audit for one check of older work.")
+    finish = steps.add_parser("finish", help="Lead: the result is reached.")
+    finish.add_argument("--result", required=True, action=_Once, help="One sentence: what is true now.")
+    finish.add_argument("--check", type=Path, action="append", metavar="RECEIPT",
+                        help="Receipt of an independent QA or audit PASS. Repeat it for each ticket and role. "
+                             "Without it the operator confirms.")
+    tap = steps.add_parser("act", help="Kontor plugin only: save a tap of the operator.")
+    tap.add_argument("--action", dest="tap", required=True, choices=(
+        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done"))
+    tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
+    tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
+    ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")
+    ping.add_argument("--quiet", type=int, default=0, help="Seconds since the lead's last turn ended.")
+    ping.add_argument("--archived", action="store_true")
+    work = steps.add_parser("run", help="Kontor plugin only: carry out the waiting orders of a lead.")
+    for step in (tap, ping, work):
+        step.add_argument("--lead", required=True, action=_Once)
+    roles = commands.add_parser("team", allow_abbrev=False, help="Inspect the original goal’s delegated roles and remaining allocation.")
+    for name in ("epic", "task"):
+        roles.add_argument("--" + name, required=True, action=_Once)
     accept = commands.add_parser("accept", allow_abbrev=False, help="Validate this child's supervised delivery.")
     accept.add_argument("--goal", required=True, action=_Once)
     cycle = commands.add_parser("cycle", allow_abbrev=False, help="Prepare a delegated review without sending.")
     for name in ("epic", "task"):
         cycle.add_argument("--" + name, required=True, action=_Once)
     cycle.add_argument("--role", choices=("QA", "AUD"), required=True, action=_Once)
-    for name in ("brief", "bundle", "evidence"):
+    for name in ("brief", "bundle"):
         cycle.add_argument("--" + name, type=Path, required=True, action=_Once)
+    source = cycle.add_mutually_exclusive_group(required=True)
+    source.add_argument("--evidence", type=Path, action=_Once)
+    source.add_argument("--pending-writer", action=_Once)
     finish = commands.add_parser("result", help="Record independent guidance evidence.")
     finish.add_argument("--result", type=Path, required=True)
     route = commands.add_parser("resolve", help="Select an eligible route without sending.")
@@ -449,18 +501,51 @@ def run(args: argparse.Namespace):
         if args.action == "recover":
             return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
-    if args.action == "accept":
+    if args.action == "goal":
+        from . import lead_goal
+
+        if args.step == "propose":
+            draft = {key: getattr(args, key) for key in ("name", "result", "merge", "release") if getattr(args, key) is not None}
+            if args.runs is not None or args.until or args.no_limit:
+                draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
+            return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
+        if args.step == "say":
+            kind = "working" if args.now else "checking" if args.checking else "needs"
+            return lead_goal.submit("say", dict(kind=kind, text=args.now or args.checking or args.needs))
+        if args.step == "finish":
+            return lead_goal.submit("finish", dict(text=args.result, check=[str(path.resolve()) for path in args.check or []]))
+        if args.step == "plan":
+            return lead_goal.submit("plan", guidance._json(args.order)[0])
+        setting = watcher_setting(config) if machine is not None else None
+        if not setting:
+            raise ValueError("Require a registered project and its selected watcher.")
+        owner = _watch_owner(machine, *setting)
+        if args.step == "status":
+            return lead_goal.status(owner, args.epic, args.task)
+        if args.step == "run":
+            return lead_goal.run(args.lead, owner)
+        if args.step == "remind":
+            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived)
+        return lead_goal.act(args.lead, args.tap, owner, version=args.version,
+                             draft=json.load(sys.stdin) if args.draft else None)
+    if args.action in ("accept", "team"):
         from .delegation import accept
 
         setting = watcher_setting(config) if machine is not None else None
         if not setting:
             raise ValueError("Require a registered project and its selected watcher.")
-        return accept(target.selected() if target else folder, args.goal, _watch_owner(machine, *setting))
+        owner = _watch_owner(machine, *setting)
+        pin = target.selected() if target else folder
+        if args.action == "team":
+            from .team import inspect
+
+            return inspect(pin, args.epic, args.task, owner)
+        return accept(pin, args.goal, owner)
     if args.action == "cycle":
         from .lifecycle import cycle
 
         return cycle(target.selected() if target else folder, args.epic, args.task, args.role,
-                     args.brief, args.bundle, args.evidence)
+                     args.brief, args.bundle, args.evidence, pending_writer=args.pending_writer)
     if args.action == "result":
         if target is None:
             if args.pin:
@@ -670,7 +755,7 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "edit", "plan"):
+    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
         try:
@@ -688,8 +773,12 @@ def main() -> int:
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
         reason = _reason(error)
         held = {"status": "held", "operation": args.action}
-        if args.action in ("apply", "edit"):
+        if args.action in ("apply", "edit", "goal"):
             held["reason"] = reason
+        if args.action == "goal":
+            # A person can read this after a tap.
+            held["action"] = "Kontor Fleet is not ready for goals on this computer: " + reason
+            held.update(getattr(error, "fact", {}))
         print(reason, file=sys.stderr)
         if person:
             return 1

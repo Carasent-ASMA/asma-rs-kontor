@@ -78,6 +78,13 @@ work, use the
 
 ## Seat start and communication
 
+For a full Direct delivery, first agree on
+[the goal of the lead chat](../epic-orchestration/references/fleet-selection.md#work-under-the-goal-of-the-lead-chat).
+The operator's tap on Start is its one approval. Then inspect the roles
+and remaining allocation with the `team` command shown there.
+The authorized coordinator assigns eligible workers within the existing
+goal. Include independent QA and audit without a new operator message
+per worker. Keep prior restrictions, admission and release decisions.
 For an independent check within an approved Direct goal, use
 [supervised delegation](../epic-orchestration/references/fleet-selection.md#receive-a-delegated-verification).
 Keep `offer_new_lsa` for separate topics. An attached worker can start on

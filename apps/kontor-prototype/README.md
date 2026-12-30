@@ -9,6 +9,13 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## Goal of a lead chat
+
+Use `?scenario=goal` for the chip above the message box and the plugin's own
+goal view, `client/goal-view.tsx`, in a synthetic lead chat. The buttons at the
+top change the status. Add `&goal=start`, `&goal=needs` or another status and
+`&open=1` to link one view. No goal reaches a Paseo host.
+
 ## Separate-work card preview
 
 Use `?scenario=separate-work` for a synthetic LSA lead chat carrying the real

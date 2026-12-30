@@ -90,7 +90,7 @@ def _native(attempt, recovery, place):
         proof.get("session") == guidance._sha(recovery["session"])
         and proof.get("prompt") == guidance._sha(attempt["prompt_hash"])
         and proof.get("workspace") == place["workspace_id"]
-        and proof.get("cwd") == place.get("session_cwd", place["cwd"])
+        and proof.get("cwd") == dispatch._session_cwd(place)
         and all(
             proof.get(k) == attempt[k] for k in ("provider", "model", "mode", "effort")
         )
@@ -123,9 +123,8 @@ def accept(pin: Path, goal: str, watcher) -> dict:
         == guidance._hash([place["project_id"], place["workspace_id"]])
     )
     delivery.bind(project, fields, place, binding, request, state, observe=False)
-    if role in delivery.lifecycle.OPERATIONS:
-        dispatch._require_clean_checkout(place)
-    _native(attempt, state["recovery"], place)
+    dispatch._require_clean_checkout(place)
+    _native(attempt, state["recovery"], dispatch._writer_session(place))
     _require(supervision.parent_identity(request["parent"]) == request["parent_proof"])
     _require(
         watcher.registration(pin, binding, Path(request["host"]), retained=True)

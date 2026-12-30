@@ -362,7 +362,7 @@ def retained_work(config_dir, assignment, routes):
     return found
 
 
-def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None) -> dict:
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
     goal, brief = fields.pop("goal_id"), fields.pop("brief")
@@ -476,11 +476,19 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
                 ).fetchone()
                 is not None
             )
+        # Keep the original brief hash. The full sent prompt, including
+        # the receiver check, is independently pinned by the evaluator.
+        order = brief
+        if intake:
+            order += (f"\n\nBefore work, run python -I -B -m kontor_fleet accept --goal={goal} "
+                      "using the trusted project interpreter and assigned config. Start only on "
+                      "accepted for this child, parent, role, task and revision. Hold otherwise. "
+                      "An accepted assignment requires no additional operator message.")
         body = _evaluate(
             {
                 **scope,
                 "goal_id": goal,
-                "brief": brief,
+                "brief": order,
                 "history": history,
                 "trial_pending": trial_pending,
             }
@@ -988,6 +996,11 @@ def record(config_dir: Path, result: Path) -> dict:
     # Inspect the actual independent session outside the write transaction.
     # Only a new positive confirmation requires live identity. A later caller
     # can still obtain a readback of an identical settled result.
+    initial = None
+    if outcome == "verified" and "initial_qa_receipt" in payload:
+        from . import team
+
+        initial = team.witness(config_dir, project, identity)
     live_verifier = delegated = None
     if (outcome == "verified" and "confirmation_review" in payload
             and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
@@ -1027,8 +1040,9 @@ def record(config_dir: Path, result: Path) -> dict:
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
                 if outcome == "verified" and state.get("delivery"):
-                    from . import lifecycle
+                    from . import lifecycle, team
 
+                    team.require_initial(db, state, fields, payload, initial)
                     lifecycle.writer_result(state, payload)
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]

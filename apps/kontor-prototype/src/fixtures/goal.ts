@@ -1,0 +1,29 @@
+import type { Goal, GoalDraft } from "../../../paseo-plugin/shared/goal";
+
+/** Fictional goal states for the goal prototype. Nothing here is read from a host. */
+export type GoalState = "none" | "start" | "working" | "needs" | "change" | "checking" | "paused" | "done" | "stopped";
+export const GOAL_STATES: readonly { id: GoalState; label: string }[] = [
+  { id: "none", label: "No goal" }, { id: "start", label: "Start?" }, { id: "working", label: "Working" }, { id: "needs", label: "Needs you" }, { id: "change", label: "Change" },
+  { id: "checking", label: "Checking" }, { id: "paused", label: "Paused" }, { id: "done", label: "Done" }, { id: "stopped", label: "Stopped" },
+];
+const draft: GoalDraft = {
+  name: "Dashboard release", merge: true, release: true, limit: null,
+  result: "The progress dashboard runs on my Mac and shows the real status of every Kontor team.",
+};
+const day = (date: number, hour: number, minute: number) => new Date(2026, 11, date, hour, minute).toISOString();
+const started = [{ at: day(28, 10, 12), text: "You started the goal." }];
+const changed = [{ at: day(29, 15, 40), text: "You changed the goal." }, ...started];
+const base: Goal = { ...draft, owner: "agt_lead", id: "goal-demo", version: 3, status: "working", now: "The builder fixes the last test finding.", runs: 5, started: day(28, 10, 12), epic: "ASMA-99130",
+  suggested: null, button: null, history: changed };
+export function goalIn(state: GoalState): Goal | null {
+  if (state === "none") return null;
+  if (state === "start") return { ...base, status: "start", now: "The lead suggests this goal. Your tap on Start approves all of its work.", runs: 0, started: null, epic: null, history: [] };
+  if (state === "needs") return { ...base, status: "needs", now: "The same sign-in error came back three times. May the lead use the test account? Answer in the chat.", button: "resume" };
+  if (state === "change") return { ...base, suggested: { why: "The same work also fixes the phone view.",
+    draft: { ...draft, name: "Dashboard on Mac and phone", result: "The progress dashboard runs on my Mac and phone and shows the real status of every Kontor team." } } };
+  if (state === "checking") return { ...base, status: "checking", now: "An independent tester checks the result.", runs: 8 };
+  if (state === "paused") return { ...base, status: "paused", now: "Nothing new starts until you resume.", history: [{ at: day(30, 9, 5), text: "You paused the goal." }, ...changed] };
+  if (state === "done") return { ...base, status: "done", now: "The independent tester confirmed the result.", runs: 9, history: [{ at: day(30, 13, 20), text: "Confirmed and done." }, ...changed] };
+  if (state === "stopped") return { ...base, status: "stopped", now: "You stopped this goal. Nothing new starts.", history: [{ at: day(30, 9, 5), text: "You stopped the goal." }, ...changed] };
+  return base;
+}

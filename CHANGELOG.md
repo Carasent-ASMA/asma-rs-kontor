@@ -7,6 +7,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Each lead chat has one visible goal in a chip above the message box, the same on phone and desktop. One tap on Start approves all of its work. The operator can change, pause or stop it there. The lead can suggest any change, such as a limit or the right to release, and each one waits for a tap. An open goal reminds a quiet lead. Kontor saves the approval of a full Fleet delivery from this goal. The separate "trusted publisher" is gone, and a lead cannot start its own goal or give itself more rights.
+
 ### Changed
 
 - On desktop, Kontor's header keeps Back, the project control, Start or switch and the native status on one row, with the views as larger, underlined tabs below that do not move when another is chosen. The tabs show every view the width has room for, and More holds only the rest.

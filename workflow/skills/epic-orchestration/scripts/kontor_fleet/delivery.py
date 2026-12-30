@@ -68,17 +68,38 @@ _CONDITION = {
 }
 
 
+# These reasons mean that no approved goal covers the work, or that an agent tried to approve it.
+_UNAPPROVED = {"missing_authority", "operator_required", "review_not_delegated"}
+_FIND_APPROVAL = "See who approves it and the next step with: kontor-fleet goal status --epic EPIC --task TASK"
+
+
 class Hold(ValueError):
     def __init__(self, reason, action, *, notify=False, terminal=False):
         condition = "stop" if terminal else _CONDITION.get(reason, "original_authority_verified")
         self.fact = dict(status="terminal" if terminal else "held", reason=reason,
                          owner="placement_owner", condition=condition, action=action, notify=notify)
+        if reason in _UNAPPROVED:
+            # Never report missing authority without saying how to get it.
+            self.fact["next"] = _FIND_APPROVAL
+            action += " " + _FIND_APPROVAL
         super().__init__(f"Delivery {reason}. {action}")
+
+
+_ADVICE = {
+    "epic_fixed": "One goal works in one epic. Finish or stop it before another epic.",
+    "existing_order": "This ticket already has its own orders. Continue them with the ordinary dispatch, or name a new ticket.",
+    "goal_invalid": "Check the order against the documented fields.",
+    "goal_missing": "This chat has no goal yet.",
+    "goal_moved": "The goal changed meanwhile. Look at it again.",
+    "overlapping_goals": "Another approval already covers this work. Continue it with the ordinary dispatch, or name a new ticket.",
+    "task_fixed": "A saved ticket never changes. Repeat it exactly, or name a new ticket.",
+    "outside_goal": "Only a read-only audit in the epic of this goal can be ordered here.",
+}
 
 
 def _require(value, reason="authority_mismatch"):
     if not value:
-        raise Hold(reason, "Verify the original objective, owner and delegated limits.")
+        raise Hold(reason, _ADVICE.get(reason, "Verify the original objective, owner and delegated limits."))
 
 
 _GOAL = {"schema", "project", "project_id", "epic", "owner", "grant", "tasks",
@@ -122,6 +143,19 @@ def _folder():
     return root / "kontor/delivery"
 
 
+def _validate_limits(terms, *, delegated):
+    _require(type(terms["lease_seconds"]) is int and 1 <= terms["lease_seconds"] <= 86400)
+    _require(type(terms["replacement"]) is bool)
+    limits = terms["limits"]
+    if not (delegated and isinstance(limits, dict) and limits.keys() == {"provider_route"}):
+        _require(isinstance(limits, dict) and limits.keys() == {"financial", "compute"})
+        for value in limits.values():
+            _require(isinstance(value, list) and len(value) == 3
+                     and all(type(n) is int and n >= 0 for n in value) and value[2] > 0)
+    if terms["deadline"] is not None:
+        _require(isinstance(terms["deadline"], str) and stamp(_utc(terms["deadline"])) == terms["deadline"])
+
+
 def _read(identity, *, expected=None, envelope=False, publisher_status=None):
     """The path is machine-owned. No supplied path, checkout or command can install it."""
     identity = guidance._sha(identity)
@@ -133,7 +167,9 @@ def _read(identity, *, expected=None, envelope=False, publisher_status=None):
         record, _ = guidance._json(folder / (identity + ".json"), private=True)
         terms = record["terms"]
         _require(record.keys() in ({"terms", "status"}, {"terms", "status", "lifecycle"},
-                                    {"terms", "status", "lifecycle", "verified_revisions"}) and isinstance(terms, dict))
+                                    {"terms", "status", "lifecycle", "verified_revisions"},
+                                    {"terms", "status", "lifecycle", "versions"},
+                                    {"terms", "status", "lifecycle", "verified_revisions", "versions"}) and isinstance(terms, dict))
         _require(isinstance(record.get("verified_revisions", {}), dict))
         delegated = terms.get("schema") == "kontor/goal@1"
         if delegated:
@@ -143,7 +179,7 @@ def _read(identity, *, expected=None, envelope=False, publisher_status=None):
                 task = terms["tasks"][name]
                 _require(goal_id(terms["project"], terms["epic"], name) == identity
                          and "review_sha256" in task and "brief_hash" in task)
-            _require(expected is None or guidance._hash(terms) == expected, "goal_changed")
+            _require(expected is None or expected in _versions(record), "goal_changed")
         else:
             _require(expected is None and guidance._hash(terms) == identity)
         if publisher_status is not None:
@@ -158,16 +194,7 @@ def _read(identity, *, expected=None, envelope=False, publisher_status=None):
             _validate_goal(terms)
         else:
             _require(set(terms) in (_REQUIRED, _REQUIRED | {"fresh_checkpoint"}))
-        _require(type(terms["lease_seconds"]) is int and 1 <= terms["lease_seconds"] <= 86400)
-        _require(type(terms["replacement"]) is bool)
-        limits = terms["limits"]
-        if not (delegated and isinstance(limits, dict) and limits.keys() == {"provider_route"}):
-            _require(isinstance(limits, dict) and limits.keys() == {"financial", "compute"})
-            for value in limits.values():
-                _require(isinstance(value, list) and len(value) == 3
-                         and all(type(n) is int and n >= 0 for n in value) and value[2] > 0)
-        if terms["deadline"] is not None:
-            _require(isinstance(terms["deadline"], str) and stamp(_utc(terms["deadline"])) == terms["deadline"])
+        _validate_limits(terms, delegated=delegated)
         if "lifecycle" in record:
             _require(delegated)
             lifecycle.validate(terms, record["lifecycle"])
@@ -175,6 +202,22 @@ def _read(identity, *, expected=None, envelope=False, publisher_status=None):
     except Hold:
         raise
     except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        raise Hold("missing_authority", "Restore the approved private objective or keep the stop.") from None
+
+
+def _versions(record):
+    """An approved goal can grow. Every order keeps the version it was reserved under."""
+    versions = record.get("versions", [])
+    _require(isinstance(versions, list) and all(
+        isinstance(pair, list) and len(pair) == 2 and all(guidance._sha(key) for key in pair) for pair in versions))
+    return [guidance._hash(record["terms"]), *(terms for terms, _ in versions)]
+
+
+def _raw(identity):
+    """Read the pins of a goal also while it is paused or stopped. This never proves permission."""
+    try:
+        return guidance._json(_folder() / (identity + ".json"), private=True)[0]
+    except guidance.GuidanceError:
         raise Hold("missing_authority", "Restore the approved private objective or keep the stop.") from None
 
 
@@ -196,6 +239,8 @@ def _enrolled(db, project, epic, task):
                 continue
             _require(candidate is None, "overlapping_goals")
             candidate = key
+        if candidate == identity and task in _raw(identity).get("lifecycle", {}).get("before", []):
+            return None, None
     if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         if epic:
             planned = lifecycle.planned_owner(db, project, epic, task)
@@ -209,6 +254,10 @@ def _enrolled(db, project, epic, task):
                AND (json_extract(body,'$.delivery.id') IN (?,?) OR EXISTS (
                     SELECT 1 FROM json_each(body,'$.delivery.tasks') WHERE value=?))
         """, (identity, candidate, task)).fetchall()
+        if len(pins) > 1 and candidate and {pin[0] for pin in pins} == {candidate}:
+            known = _versions(_raw(candidate))
+            _require(all(pin[1] in known for pin in pins), "goal_changed")
+            pins = [(candidate, known[0])]
         if pins:
             _require(len(pins) == 1 and pins[0][0] in (identity, goal_id(project, epic, task), candidate)
                      and candidate in (None, pins[0][0]), "mandate_mismatch")
@@ -216,9 +265,8 @@ def _enrolled(db, project, epic, task):
                 SELECT DISTINCT json_extract(body,'$.delivery.lifecycle') FROM dispatch
                  WHERE json_extract(body,'$.delivery.id')=? AND json_type(body,'$.delivery.lifecycle') IS NOT NULL
             """, (pins[0][0],)).fetchall()
-            if versions:
-                _require(len(versions) == 1, "goal_changed")
-                lifecycle.extension(pins[0][0], expected=guidance._sha(versions[0][0]))
+            for (version,) in versions:
+                lifecycle.extension(pins[0][0], expected=guidance._sha(version))
             return pins[0]
     return candidate, None
 
@@ -268,7 +316,7 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False)
     if role in lifecycle.OPERATIONS:
         if not lifecycle.extension(identity):
             return
-        _require("writer_receipt" in raw and not intent, "review_receipt_required")
+        _require(("writer_receipt" in raw or "pending_writer" in raw) and not intent, "review_receipt_required")
     _require(raw.setdefault("delivery_id", identity) == identity, "mandate_mismatch")
     record = _read(identity, expected=expected, envelope=True)
     terms = record["terms"]
@@ -302,7 +350,8 @@ def fence(db, project, state):
     identity, expected = _enrolled(db, project, attempt.get("writer_epic"), task)
     if identity or "terms_hash" in token:
         _require(identity and token.get("id") == identity and token.get("terms_hash")
-                 and (not expected or token["terms_hash"] == expected), "mandate_mismatch")
+                 and (not expected or token["terms_hash"] == expected
+                      or {expected, token["terms_hash"]} <= set(_versions(_raw(identity)))), "mandate_mismatch")
         if role in lifecycle.OPERATIONS:
             _require(token["review"]["slot"] == state["slot"], "checkout_owner_changed")
             lifecycle.fence(db, identity, task, token["goal"], token["review"])
@@ -359,6 +408,8 @@ def task_terms(place, *, fields=None, db=None, reassessed=None):
     child = dict(terms, **task, task=name, risk="consequential", terms_hash=guidance._hash(terms))
     if extension := record.get("lifecycle"):
         child["lifecycle"] = guidance._hash(extension)
+        if "parent_proof" in extension:
+            child["parent_proof"] = extension["parent_proof"]
         child["planned"] = sorted(extension.get("planned", {}))
     if fields and fields["role"] in lifecycle.OPERATIONS:
         from . import verified_qa
@@ -366,10 +417,16 @@ def task_terms(place, *, fields=None, db=None, reassessed=None):
         role = fields["role"]
         spec = (extension or {}).get("reviewers", {}).get(role)
         _require(spec and verified_qa.bundle_role(place) == role and "correction" not in place
-                 and Path(place["writer_receipt"]).is_absolute(), "review_not_delegated")
+                 and ("pending_writer" in place or Path(place["writer_receipt"]).is_absolute()), "review_not_delegated")
         verified_qa.require_pin(place)
-        review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
-                                  place["writer_receipt"], reassessed=reassessed)
+        if "pending_writer" in place:
+            from . import team
+            _require(role == "QA" and "writer_receipt" not in place and reassessed is None)
+            review = team.pending(db, place["delivery_id"], name, place["pending_writer"], place["commit"])
+            child.update(extension["initial_qa"][name])
+        else:
+            review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
+                                      place["writer_receipt"], reassessed=reassessed)
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
                  and place["commit"] in fields["brief"] and place["expires_at"] == review["ceiling"])
@@ -463,6 +520,8 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
     else:
         terms = task_terms(place)
     _require(terms["grant"] == watch["grant"])
+    if "parent_proof" in terms:
+        _require(watch["parent_proof"] == terms["parent_proof"])
     _binding(terms, project, binding, watch["parent"], place, fields)
     if not prior:
         state["delivery"] = dict(id=identity, goal=goal, ceiling=place["expires_at"],
@@ -476,6 +535,12 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
                  and token.setdefault("verification_scope", scope) == scope)
     if "tasks" in terms:
         token = state["delivery"]
+        if token.get("terms_hash") and [token["terms_hash"], token.get("lifecycle")] != [terms["terms_hash"], terms.get("lifecycle")]:
+            # The goal grew after this order was reserved. Its own task entry never changes.
+            record = _read(identity, expected=token["terms_hash"], envelope=True)
+            _require([token["terms_hash"], token.get("lifecycle")] in record.get("versions", []), "goal_changed")
+            terms = dict(terms, terms_hash=token["terms_hash"], lifecycle=token["lifecycle"],
+                         tasks=token["tasks"], planned=[])
         _require(token.setdefault("terms_hash", terms["terms_hash"]) == terms["terms_hash"], "goal_changed")
         token.update(tasks=sorted(set(terms["tasks"]) | set(terms.get("planned", []))), task=terms["task"])
         for key in ("lifecycle", "review"):
@@ -495,8 +560,13 @@ def _current(project, goal, state):
 
 def check_notice(project, goal, state, request):
     terms = _current(project, goal, state)
-    if "review" in state["delivery"]:
-        token = state["delivery"]
+    token = state["delivery"]
+    if "lifecycle" in token:
+        extension = lifecycle.extension(token["id"], expected=token["lifecycle"])
+        # An order from before a renewed session keeps the enrollment it was reserved with. It is checked below.
+        if "parent_proof" in extension and guidance._hash(extension) == token["lifecycle"]:
+            _require(request["parent_proof"] == extension["parent_proof"])
+    if "review" in token:
         spec = lifecycle.extension(token["id"], expected=token["lifecycle"])["reviewers"][token["review"]["role"]]
         terms = dict(terms, binding=spec["binding"])
     elif "tasks" in terms:

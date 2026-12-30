@@ -13,6 +13,7 @@ import { registerTopicOffer } from "./client/topic-offer";
 import { registerLimitNote } from "./client/limit-switch";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
+import { contributeGoalControl } from "./client/goal-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
 import { readPagesUntilJoined } from "./client/session-pages";
 import { sessionServer, subscribeSessionServer } from "./client/session-server";
@@ -162,6 +163,7 @@ export default function contribute(client: PluginClientContext): () => void {
   };
   offerFooter();
   const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
+  const stopGoalControl = contributeGoalControl(client);
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
@@ -229,6 +231,7 @@ export default function contribute(client: PluginClientContext): () => void {
     installation.hide();
     runCleanup("plan control", stopPlanControl);
     runCleanup("return control", stopReturnControl);
+    runCleanup("goal control", stopGoalControl);
     for (const cleanup of cleanups) {
       runCleanup("contribution", cleanup);
     }

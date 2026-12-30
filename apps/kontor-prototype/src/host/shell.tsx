@@ -17,6 +17,7 @@ import { InstallationServer, useHosts } from "./sdk-client";
 import { Icon, ToastLayer } from "./sdk-react-native";
 import { PluginPopover, SHEET_BELOW_WIDTH } from "./plugin-popover";
 import { SeparateWorkDemo } from "./separate-work-demo";
+import { GoalDemo } from "./goal-demo";
 import { shellColors, themeName } from "./theme";
 import { WORKSPACES } from "../fixtures/sessions";
 import { PLAN_99101, PLAN_99102 } from "../fixtures/sources";
@@ -179,8 +180,8 @@ export function HostShell() {
       <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
         {compact ? null : sidebar}
         <View style={{ flex: 1, minWidth: 0 }}>
-          {hostHeader}
-          <View style={{ flex: 1, minHeight: 0 }}>{body}</View>
+          {scenario.id === "goal" ? <GoalDemo compact={compact} /> : <>{hostHeader}
+          <View style={{ flex: 1, minHeight: 0 }}>{body}</View></>}
         </View>
         {logOpen ? <HostLog onClose={() => setLogOpen(false)} compact={compact} /> : null}
       </View>

@@ -381,7 +381,8 @@ describe("separate work offers", () => {
     expect(result.tools[0].description).toContain("A timer can open a new chat after the host wait time");
     expect(result.tools[0].description).toContain("pass now: true only when the person told this chat to work on its own");
     expect(result.tools[0].description).not.toContain("Never creates a session");
-    expect(prompt).not.toMatch(/Kontor|ADAM|ASMA|DESK •/i);
+    // The goal commands carry the program's name. No other word belongs to one project.
+    expect(prompt.replaceAll("kontor-fleet goal", "")).not.toMatch(/Kontor|ADAM|ASMA|DESK •/i);
   });
 
   it("accepts a 6000 character handoff but not a longer one, and keeps the secret check", async () => {

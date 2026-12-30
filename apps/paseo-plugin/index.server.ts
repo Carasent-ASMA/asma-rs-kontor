@@ -24,6 +24,7 @@ import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
 import { contributeLimitSwitch } from "./server/limit-switch";
 import { contributeFleet } from "./server/fleet";
+import { contributeGoals } from "./server/goals";
 import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -84,6 +85,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
   const stopFleet = contributeFleet(server);
+  const goals = contributeGoals(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   const stopHostMonitor = contributeHostMonitor(server);
@@ -105,5 +107,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); goals.stop(); stopHostMonitor(); stopGoalOperations(); };
 }
