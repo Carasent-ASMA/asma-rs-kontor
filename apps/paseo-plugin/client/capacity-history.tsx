@@ -14,6 +14,8 @@ import { observeTimeline, type Reading } from "./capacity-view";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, pressFeedback, type Colors } from "./page-controls";
 import { chartSvgLayers } from "./tokenomics-charts";
 import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene } from "./capacity-history-chart";
+import { LimitComparison } from "./limit-comparison";
+import { LimitSummary } from "./limit-summary";
 import { percent } from "./provider-view";
 
 type Props = {
@@ -48,6 +50,14 @@ const calendarRange = (from: string, to: string): HistoryRange => ({
   // The exclusive end is local midnight after `to`; use that day's own offset.
   endOffsetMinutes: offsetOf(nextDateKey(to)),
 });
+function precedingRange(range: HistoryRange) {
+  const start = parseLocalDate(range.from)!;
+  const key = (offset: number) => {
+    const date = new Date(start.year, start.month - 1, start.day - offset);
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  };
+  return calendarRange(key(rangeDays(range)), key(1));
+}
 const lastRange = (value: number, unit: HistoryLastUnit): HistoryRange | null => {
   const dates = lastCalendarDates(value, unit, todayKey());
   return dates ? calendarRange(dates.from, dates.to) : null;
@@ -161,13 +171,16 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
 export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels }: Props) {
   const read = useRpc(readTimeline);
   const [range, setRange] = useState<HistoryRange>(() => lastRange(7, "days")!);
+  const [compare, setCompare] = useState(false);
   const [lastValue, setLastValue] = useState("7");
   const [lastUnit, setLastUnit] = useState<HistoryLastUnit>("days");
   const [customOpen, setCustomOpen] = useState(false);
   const [customFrom, setCustomFrom] = useState(range.from);
   const [customTo, setCustomTo] = useState(range.to);
   const [rangeError, setRangeError] = useState<string | null>(null);
-  const [data, setData] = useState<Reading<CapacityHistory>>("loading");
+  const request = JSON.stringify([hostId, revision, range]);
+  const [reading, setReading] = useState<{ request: string; data: Reading<CapacityHistory> } | null>(null);
+  const data = reading?.request === request ? reading.data : "loading";
   const [providerFilter, setProviderFilter] = useState<string[]>([]);
   const [accountFilter, setAccountFilter] = useState<string[]>([]);
   const [chosen, setChosen] = useState<string[]>([]);
@@ -175,8 +188,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
   const [windowFilter, setWindowFilter] = useState<HistoryWindowFilter>("weekly");
 
   useEffect(() => {
-    setData("loading");
-    return observeTimeline({ hostId, agentId: null, range }, read, setData, 10000);
+    setReading(null);
+    return observeTimeline({ hostId, agentId: null, range }, read, data => setReading({ request, data }), 10000);
   }, [hostId, read, revision, range.from, range.to, range.fromOffsetMinutes, range.endOffsetMinutes]);
 
   const value = typeof data === "string" ? null : data;
@@ -289,6 +302,11 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       <Action colors={colors} label="Apply" onPress={applyLast} small />
     </View>
     <View style={wrap}>
+      {([1, 30, 90, 365] as const).map(days => <Action key={days} colors={colors} small label={days === 1 ? "Today" : days + " days"}
+        onPress={() => {
+          const next = lastRange(days, "days");
+          if (next) { setLastUnit("days"); setLastValue(String(days)); setRangeError(null); setCustomOpen(false); setRange(next); }
+        }} />)}
       <Action colors={colors} small label="7 days" onPress={() => applyPreset("7d")} />
       <Action colors={colors} small label="4 weeks" onPress={() => applyPreset("28d")} />
       <Action colors={colors} small label="3 months" onPress={() => applyPreset("3m")} />
@@ -316,6 +334,10 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       loading: "Reading history…", unsupported: "History is unsupported on this host.", timeout: "History read timed out.",
       unavailable: "History is unavailable. The private store may be unreadable.",
     }[data] : ""}</Copy> : <>
+      <LimitSummary data={value} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
+      <Action colors={colors} label="Compare previous period" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} />
+      {compare ? <LimitComparison key={JSON.stringify([hostId, range, revision])} hostId={hostId} range={precedingRange(range)}
+        providers={providerFilter} accounts={accountFilter} colors={colors} /> : null}
       <Copy colors={colors}>{summary}</Copy>
       <View style={{ flexDirection: "column", gap: 8, minWidth: 0, maxWidth: "100%" }}>
         <View style={{ minWidth: 0, maxWidth: "100%" }}>

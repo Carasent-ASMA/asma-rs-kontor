@@ -53,12 +53,12 @@ function Quota({ row, now, colors, inline }: { inline?: boolean; row: CapacityRo
   </View>;
 }
 
-function Switches({ scope, session, colors }: { scope: CapacityScope; session: NonNullable<Props["session"]>; colors: Colors }) {
+function Switches({ scope, session, colors, explicit }: { explicit?: boolean; scope: CapacityScope; session: NonNullable<Props["session"]>; colors: Colors }) {
   const read = useRpc(readSwitches);
   const [history, setHistory] = useState<Reading<AccountHistory>>("loading");
   useEffect(() => observeCapacity(scope, read, setHistory), [scope.hostId, scope.agentId, read]);
   if (typeof history === "string") return <Copy colors={colors} small muted>Switch history · {gap[history]}</Copy>;
-  if (!history.events.length && !history.partial) return null;
+  if (!history.events.length && !history.partial) return explicit ? <Copy colors={colors} small>No switches in the last 100 timeline entries.</Copy> : null;
   return <View style={{ gap: 6 }}>
     <Copy colors={colors}>ZeroSub switches · Last 100 timeline entries</Copy>
     {history.partial ? <Copy colors={colors} small>Some events use an unsupported format.</Copy> : null}
@@ -203,9 +203,31 @@ function AffectedSessions({ entries, colors, select }: {
   </Disclosure>;
 }
 
+function SwitchExplorer({ hostId, directory, colors, onOpen }: {
+  hostId: string; directory: readonly DirectoryEntry[]; colors: Colors; onOpen?: Props["onOpen"];
+}) {
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [limit, setLimit] = useState(8);
+  const candidates = directory.filter(item => !item.catalogCopyAt && !isArchivedSession(item) && freshAvailability(item)?.state !== "missing");
+  const entry = candidates.find(item => item.id === chosen);
+  return <Disclosure colors={colors} label="Switch history by chat">
+    <Copy small colors={colors} muted>Recent switch reasons and recorded continuations on this host, independent of the date range. A continuation alone does not prove a model change or successful work.</Copy>
+    {entry ? <View style={{ gap: 6 }}>
+      <Action label="Choose another chat" onPress={() => setChosen(null)} colors={colors} />
+      <Copy colors={colors}>{entry.title}</Copy>
+      <Switches key={JSON.stringify([hostId, entry.id])} explicit scope={{ hostId, agentId: entry.id }} colors={colors} session={{ entry, entries: directory, onOpen }} />
+    </View> : <>
+      {candidates.slice(0, limit).map(item => <Action key={item.id} label={item.title} accessibilityLabel={"Switch history for " + item.title}
+        colors={colors} onPress={() => setChosen(item.id)} />)}
+      {!candidates.length ? <Copy colors={colors}>No current chats available for inspection.</Copy> : null}
+      {limit < candidates.length ? <Action label="More chats" colors={colors} onPress={() => setLimit(limit + 12)} /> : null}
+    </>}
+  </Disclosure>;
+}
+
 function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Props) {
   const [open, setOpen] = useState(!!initialOpen);
-  const [mode, setMode] = useState<"accounts" | "history" | "usage">("accounts");
+  const [mode, setMode] = useState<"accounts" | "history" | "usage">(initialOpen ? "history" : "accounts");
   const [days, setDays] = useState<Period>(7);
   const [revision, refresh] = useState(0);
   const [, setNow] = useState(Date.now);
@@ -280,7 +302,10 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
         <Action label="History" selected={mode === "history"} onPress={() => setMode("history")} colors={colors} />
         <Action label="OpenCode usage" selected={mode === "usage"} onPress={() => setMode("usage")} colors={colors} />
       </View>
-      {mode === "history" ? <CapacityHistory hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels} /> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+      {mode === "history" ? <>
+        <SwitchExplorer key={hostId} hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} />
+        <CapacityHistory key={hostId} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels} />
+      </> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
         {mode === "accounts" ? <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 310, minWidth: 0, gap: 4 }}>
           <View style={line}>
             <Text style={[heading, nameCell]}>{accounts.length ? "ZeroSub" : "Paseo"}</Text>
