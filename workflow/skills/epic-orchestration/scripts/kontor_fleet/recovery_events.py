@@ -19,7 +19,7 @@ _REASONS = {
     "parked": ("new_evidence_and_owner_authorization", "inspect_parked_episode"),
     "needs_human": ("operator_decision", "keep_episode_parked"),
     "verification": ("independent_result_recorded", "verify_delivered_work"),
-    "review_unconfirmed": ("exact_report_retained", "record_inconclusive_and_recheck"),
+    "review_unconfirmed": ("exact_report_retained", "preserve_report_and_reconcile_outcome"),
     "unconfirmed_input": ("exact_input_observed", "reconcile_reserved_input_without_resend"),
     "provider": ("eligible_route_and_no_pending_move", "reconcile_provider_and_worker"),
     "interrupted": ("effects_and_checkpoint_verified", "resume_if_authorized"),

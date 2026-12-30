@@ -292,7 +292,7 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
         or len(rows) < 4 or rows[0].get("messageId") != attempt["ready_id"]
         or rows[2].get("messageId") != attempt["accepted_id"]
         or rows[-1]["type"] != "assistant_message"
-        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] != "PASS"
+        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] not in ("PASS", "REJECT")
         or continuation.snapshot(place)[0] != watch["checkout"]
     ):
         raise ValueError("Keep the original review pending.")

@@ -150,8 +150,8 @@ class ReviewEnd(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 lifecycle.verify_reply(self.state, self.attempt, {**payload, **change})
 
-    def test_unknown_or_adverse_end_is_held(self):
-        for answer in ("REJECT", "HOLD", "Done"):
+    def test_unknown_or_ambiguous_end_is_held(self):
+        for answer in ("Reject", "HOLD", "Done", "REJECT extra"):
             with self.subTest(answer=answer), self.assertRaises(ValueError):
                 self.read(answer)
         for change in (
@@ -264,7 +264,12 @@ class ReviewEnd(unittest.TestCase):
                 finish(change)
                 self.assertEqual(scan(), "history_unconfirmed")
             finish(verdict="REJECT")
-            self.assertEqual(scan(), "history_unconfirmed")
+            self.assertEqual(scan(True), "history_unconfirmed")
+            self.assertFalse(captured)
+            self.assertEqual(scan(), "review_unconfirmed")
+            adverse = captured.pop()
+            self.assertNotIn("terminal_event_sha256", adverse)
+            self.assertNotIn("terminal_commit_sha256", adverse)
             self.assertFalse(captured)
             finish()
             self.assertEqual(scan(), "review_unconfirmed")
@@ -465,6 +470,15 @@ class ReviewEnd(unittest.TestCase):
             )
 
     def test_owner_records_once_before_independent_successor(self):
+        self.record_end(False)
+
+    def test_adverse_end_requires_intervention_and_blocks_same_review(self):
+        self.record_end(True)
+
+    def record_end(self, adverse):
+        answer = "Report\nREJECT" if adverse else "Report\nPASS"
+        verdict = "unconfirmed_reject" if adverse else "unconfirmed"
+        outcome = "intervention" if adverse else "inconclusive"
         identity = "f" * 64
         review = self.state["delivery"]["review"]
         review.update(
@@ -477,7 +491,7 @@ class ReviewEnd(unittest.TestCase):
         goal = lifecycle.child_id(identity, review)
         self.state["delivery"]["goal"] = self.labels["operation"] = goal
         self.a["seat"]["labels"]["operation"] = goal
-        self.state["review_end"] = self.read()
+        self.state["review_end"] = self.read(answer)
         self.assertEqual(
             recovery_events._incident(
                 self.state, dict(status="active"), None, "review_unconfirmed"
@@ -514,20 +528,60 @@ class ReviewEnd(unittest.TestCase):
             assignment_id=original,
             verifier=PARENT,
             executor=self.attempt["agent_id"],
-            outcome="inconclusive",
+            outcome=outcome,
         )
         payload = dict(
             role="AUD",
             revision=self.place["commit"],
-            verdict="unconfirmed",
-            answer="Report\nPASS",
+            verdict=verdict,
+            answer=answer,
         )
+        if adverse:
+            with guidance._history("test") as db:
+                for change, extra in (
+                    (dict(verifier=WORK), {}),
+                    (dict(outcome="verified"), {}),
+                    (dict(outcome="failed"), {}),
+                    (dict(outcome="inconclusive"), dict(verdict="unconfirmed")),
+                    (dict(outcome="inconclusive"), {}),
+                    ({}, dict(answer="Altered\nREJECT")),
+                    ({}, dict(verdict="reject")),
+                    ({}, dict(verdict="pass")),
+                ):
+                    with (
+                        self.subTest(change=change, extra=extra),
+                        self.assertRaises(ValueError),
+                    ):
+                        guidance._verify_supervised_result(
+                            db, dict(fields, **change), dict(payload, **extra)
+                        )
+                with (
+                    patch.object(guidance, "_review_owner", return_value=WORK),
+                    self.assertRaises(ValueError),
+                ):
+                    guidance._verify_supervised_result(db, fields, payload)
         request.write_text(json.dumps(dict(fields, evidence_path=str(path))))
         path.write_text(json.dumps(dict(fields, evidence=payload)))
         self.assertTrue(guidance.record(self.cli, request)["recorded"])
         self.assertFalse(guidance.record(self.cli, request)["recorded"])
         with guidance._history("test") as db:
             successor = dict(review, predecessor=original)
+            if adverse:
+                self.assertEqual(lifecycle._next(db, identity, review), review)
+                with self.assertRaises(lifecycle.d.Hold):
+                    lifecycle.fence(
+                        db,
+                        identity,
+                        "SYN-1",
+                        lifecycle.child_id(identity, successor),
+                        successor,
+                    )
+                self.assertEqual(
+                    db.execute("select outcome from results").fetchall(),
+                    [("intervention",)],
+                )
+                self.assertFalse((self.cli / "requests").exists())
+                return
             lifecycle.fence(
                 db,
                 identity,

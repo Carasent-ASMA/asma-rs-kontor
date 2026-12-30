@@ -357,7 +357,8 @@ def anchor(db, identity, task, role, commit, path):
 
 def verify_reply(state, attempt, payload):
     """Input acceptance is not a verdict. Bind the result to the retained native answer."""
-    retiring = payload.get("verdict") == "unconfirmed"
+    retirement = {"unconfirmed": "pass", "unconfirmed_reject": "reject"}
+    retiring = payload.get("verdict") in retirement
     proof = dict(state.get("review_end" if retiring else "reply_proof") or {})
     seal = proof.pop("return_readback_sha256", None)
     active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
@@ -370,11 +371,11 @@ def verify_reply(state, attempt, payload):
     if "review_end" in state and not retiring:
         raise guidance.GuidanceError("Unconfirmed review has no verified verdict.")
     if retiring:
-        if (terminals or verdict != "pass"
+        if (terminals or verdict != retirement[payload["verdict"]]
                 or not _ended(state, attempt, state["delivery"]["goal"])):
             raise guidance.GuidanceError("Cannot retire this review.")
         terminals = {"review_end_sha256"}
-        verdict = "unconfirmed"
+        verdict = payload["verdict"]
     if (seal != guidance._hash(proof) or len(terminals) != 1
             or proof.get("scope") != state["scope"] or proof.get("goal_id") != state["delivery"]["goal"]
             or proof.get("assignment_id") != attempt["assignment_id"]
