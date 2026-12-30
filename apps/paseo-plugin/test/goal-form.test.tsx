@@ -14,7 +14,7 @@ const runtime = await vi.hoisted(async () => {
   const createRoot = renderer("react-dom/client").createRoot;
   vi.unstubAllGlobals();
   return { React: renderer("react"), createRoot, JSDOM,
-    goal: null as Goal | null, listeners: new Set<() => void>(), tap: async (_input: { version?: number }): Promise<{ message: string | null }> => ({ message: null }) };
+    goal: null as Goal | null, listeners: new Set<() => void>(), tap: async (_input: { version?: number }): Promise<{ saved: boolean; message: string | null }> => ({ saved: true, message: null }) };
 });
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
 vi.mock("react/jsx-runtime", () => {
@@ -73,16 +73,23 @@ it("keeps the text when the lead suggests a change, and says that Save replaces 
   expect(dom.window.document.body.textContent).toContain("Another result of the lead.");
 });
 
+it("keeps the text when the goal ended and a new one follows", async () => {
+  await show({ ...GOAL, version: 4, status: "done" });
+  await show({ ...GOAL, id: "goal-2", version: 3, status: "start", result: "A new result of the lead." });
+  expect(find("Result").value).toBe(TEXT);
+  expect(moved()).not.toBeNull();
+});
+
 it("keeps the text when Save is refused or not answered, and closes only after it was saved", async () => {
   const versions: unknown[] = [];
-  runtime.tap = async ({ version }) => { versions.push(version); await show(CHANGED); return { message: "The goal changed meanwhile. Look at it again." }; };
+  runtime.tap = async ({ version }) => { versions.push(version); await show(CHANGED); return { saved: false, message: "The goal changed meanwhile. Look at it again." }; };
   await press("Save");
   expect(find("Result").value).toBe(TEXT);
   expect(moved()).not.toBeNull();
   runtime.tap = async () => { throw new Error("no answer"); };
   await press("Save");
   expect(find("Result").value).toBe(TEXT);
-  runtime.tap = async ({ version }) => { versions.push(version); await show({ ...GOAL, version: 5, result: TEXT }); return { message: null }; };
+  runtime.tap = async ({ version }) => { versions.push(version); await show({ ...GOAL, version: 5, result: TEXT }); return { saved: true, message: "Saved. The lead could not be told; it sees the goal with its next step." }; };
   await press("Save");
   expect(find("Result")).toBeNull();
   expect(dom.window.document.body.textContent).toContain(TEXT);

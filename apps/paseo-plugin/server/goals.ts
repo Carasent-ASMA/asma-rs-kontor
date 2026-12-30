@@ -163,14 +163,14 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
   server.handle(goalTap, async ({ agentId, action, version, draft }, { paseo: api }) => {
     paseo = api;
     const agent = await lead(agentId);
-    if (!agent || agent.archivedAt) return { goal: null, message: "Only an open lead chat has a goal." };
+    if (!agent || agent.archivedAt) return { goal: null, saved: false, message: "Only an open lead chat has a goal." };
     const answer = await inTurn(agentId, () => program(["act", "--lead", agentId, "--action", action,
       ...(version === undefined ? [] : ["--version", String(version)]), ...(draft ? ["--draft", "-"] : [])], draft ? JSON.stringify(draft) : ""));
     readGoals(names());
     const goal = goals.find(({ owner }) => owner === agentId) ?? null;
-    if (answer.status !== "saved") return { goal, message: answer.action || answer.reason || MISSING };
+    if (answer.status !== "saved") return { goal, saved: false, message: answer.action || answer.reason || MISSING };
     quietSince.set(agentId, now());
-    return { goal, message: await tell(agentId, answer) ? null : "Saved. The lead could not be told; it sees the goal with its next step." };
+    return { goal, saved: true, message: await tell(agentId, answer) ? null : "Saved. The lead could not be told; it sees the goal with its next step." };
   });
   // A lead only leaves orders during its own turn, so Kontor always has a host by then.
   const stopBefore = server.addHook("agent.turn.before", async (_, { paseo: api }) => { paseo = api; });

@@ -285,7 +285,7 @@ def _used(goal, count):
     if "runs" in limit and count >= limit["runs"]:
         return f"The limit of {_runs(limit['runs'])} is used."
     if "until" in limit and d.now() >= d._utc(limit["until"]):
-        return f"The end date {limit['until']} has passed."
+        return f"The end date {time.strftime('%-d %B %Y, %H:%M %Z', time.localtime(d._utc(limit['until'])))} has passed."
     return None
 
 
@@ -496,11 +496,9 @@ def _finish(root, owner, body, supervisor):
         goal["runs"] = _count(db, goal)
     if doubt:  # Only the operator can overrule an earlier verdict.
         goal.update(status="needs", button="done", version=goal["version"] + 1,
-                    now=f"The lead says: {text} The newest checks passed, but {doubt} did not pass on the same version, "
-                        "or its result was not shown. Is it done?")
+                    now=f"The lead says: {text} The newest checks passed, but {doubt} did not. Is it done?")
         _save(root, goal, goal["now"])
-        return dict(status="needs", action="The operator confirms on the goal. If that earlier check was a PASS, "
-                                           "finish again and add its receipt with --check.")
+        return dict(status="needs", action="The operator confirms on the goal.")
     _set_records(goal, "completed")
     goal.update(status="done", now=text, button=None, suggested=None, version=goal["version"] + 1)
     _save(root, goal, "Done. An independent tester confirmed it.")
@@ -520,19 +518,27 @@ def _unproven(db, state, given):
     facts = lifecycle._receipt(path, attempt["assignment_id"], settled[0], attempt["agent_id"])
     if facts.get("verdict") != "pass":
         return "is not a PASS."
+    if not facts.get("answer"):
+        return "has a receipt without the reviewer's exact last answer."
     lifecycle.verify_reply(state, attempt, facts)
     return None
 
 
-def _overruled(db, state, given):
-    """Did this earlier order give a verdict that nobody shows to be a PASS?"""
-    if not db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'",
-                      (state["attempts"][-1]["assignment_id"],)).fetchone():
-        return False
+def _outcome(db, state):
+    row = db.execute("""SELECT iif(a.assignment_id IS NULL, r.outcome, 'reassessed') FROM results r
+        LEFT JOIN reassessments a USING(assignment_id) WHERE r.assignment_id=?""", (state["attempts"][-1]["assignment_id"],)).fetchone()
+    return row and row[0]
+
+
+def _passed(db, state, given, need, what):
+    """Was this earlier answer a PASS? The lead first shows its receipt. Only a proven answer reaches the operator."""
+    if _outcome(db, state) == "verified":
+        name = state["attempts"][-1]["assignment_id"]
+        need(name in given, f"There is {what}. Add --check with the receipt of assignment {name}.")
     try:
-        return bool(_unproven(db, state, given))
+        return not _unproven(db, state, given)
     except ValueError:
-        return True
+        return False
 
 
 def _answered(db, state):
@@ -543,7 +549,7 @@ def _prove(db, goal, identity, receipts):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
-    the digest proves them. Returns the earlier check that a newer PASS of the same version would hide.
+    the digest proves them. Returns the earlier rejections that the newest checks do not settle.
     """
     def need(value, what):
         if not value:
@@ -576,9 +582,6 @@ def _prove(db, goal, identity, receipts):
                    if state["delivery"]["review"]["writer"] == writer}
         need(reviews, f"Nobody checked the newest builder result of {task}.")
         newest = {order: state["delivery"]["review"]["revision"] for order, state in reviews.values()}
-        earlier += [f"an earlier {state['delivery']['review']['role']} check of {task}" for order, state in orders
-                    if order not in newest and state["delivery"]["review"]["revision"] in newest.values()
-                    and _overruled(db, state, given)]
         for role, (order, state) in reviews.items():
             missing = _unproven(db, state, given)
             need(not missing, f"The newest {role} check of {task} {missing}")
@@ -587,6 +590,11 @@ def _prove(db, goal, identity, receipts):
             # Work that was checked before this goal keeps those checks.
             need(new or order <= mark["order"], f"The wanted result changed after the {role} check of {task} was ordered. "
                  "Order a new one of the same revision with the review command.")
+        for order, state in orders:
+            what = f"an earlier {state['delivery']['review']['role']} check of the same version of {task}"
+            if (order not in newest and state["delivery"]["review"]["revision"] in newest.values()
+                    and _outcome(db, state) in ("verified", "reassessed") and not _passed(db, state, given, need, what)):
+                earlier.append(what)
     need(fresh, "No check is newer than the wanted result.")
     # One-time audits read older work. Each one of this epic counts, also from an earlier goal.
     done = {row[0] for row in db.execute("SELECT audit_goal FROM verification_delegations WHERE accepted_receipt IS NOT NULL")
@@ -594,7 +602,8 @@ def _prove(db, goal, identity, receipts):
     audits, latest = {}, {}
     for order, name, body in db.execute("""SELECT rowid, goal, body FROM dispatch
             WHERE json_extract(body,'$.attempts[#-1].work_key[0]')='AUD' AND json_extract(body,'$.attempts[#-1].writer_epic')=?
-              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL ORDER BY rowid""",
+              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL
+              AND json_type(body,'$.separation_review') IS NULL ORDER BY rowid""",
                                         (goal["epic"],)):
         if name not in done:
             state = json.loads(body)
@@ -612,9 +621,15 @@ def _prove(db, goal, identity, receipts):
         need(not missing, f"The audit of {task} that you planned {missing}")
         need(_counts(mark, order, _answered(db, state)), f"The wanted result changed after the audit of {task} was ordered. Plan a new one.")
     for task, orders in audits.items():
-        order, last = orders[-1]
-        earlier += [f"an earlier audit of {task}" for _, state in orders if _overruled(db, state, given) and
-                    state["attempts"][-1]["placement_commit"] == last["attempts"][-1]["placement_commit"]]
+        passed, what = None, f"an earlier audit of {task}"
+        for _, state in reversed(orders):  # A PASS settles the rejections of older versions, never one of its own version.
+            commit = state["attempts"][-1].get("placement_commit")
+            if not _outcome(db, state) or (passed and commit != passed[0]):
+                continue
+            if _passed(db, state, given, need, what):
+                passed = passed or (commit,)
+            else:
+                earlier.append(what)
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()

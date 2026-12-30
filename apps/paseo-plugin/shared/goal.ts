@@ -40,8 +40,8 @@ export type GoalAction = z.infer<typeof goalAction>;
 export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });
 export const goalTap = defineRpc({ name: "goals.tap",
   input: z.object({ agentId: z.uuid(), action: goalAction, version: z.number().int().optional(), draft: goalDraft.optional() }).strict(),
-  /** The goal after the tap, and a sentence only when something needs the person's attention. */
-  output: z.object({ goal: goalSchema.nullable(), message: z.string().nullable() }) });
+  /** The goal after the tap, whether the tap was saved, and a sentence only when something needs the person's attention. */
+  output: z.object({ goal: goalSchema.nullable(), saved: z.boolean(), message: z.string().nullable() }) });
 
 export const goalCardKind = "kontor-goal";
 export const goalCard = z.object({ goalId: z.string(), version: z.number().int(), name: z.string() }).strict();

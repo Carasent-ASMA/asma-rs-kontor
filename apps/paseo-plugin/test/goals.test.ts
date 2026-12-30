@@ -38,7 +38,7 @@ function setup() {
   const events: Goal[][] = [];
   const follow = () => handlers.get("goals.feed")!({}, { paseo, signal: new AbortController().signal, push: async (event: { goals: Goal[] }) => { events.push(event.goals); } });
   return { root, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, pass: (ms: number) => { clock += ms; },
-    answer: (next: typeof reply) => { reply = next; }, tap: (input: object) => handlers.get("goals.tap")!({ agentId: LEAD, ...input }, { paseo }) as Promise<{ goal: Goal | null; message: string | null }>,
+    answer: (next: typeof reply) => { reply = next; }, tap: (input: object) => handlers.get("goals.tap")!({ agentId: LEAD, ...input }, { paseo }) as Promise<{ goal: Goal | null; saved: boolean; message: string | null }>,
     turn: (part: "before" | "after") => hooks[`agent.turn.${part}`]!({ agent: { id: LEAD } }, { paseo }), args: () => runEdit.mock.calls.map((call) => call[1]) };
 }
 
@@ -62,7 +62,7 @@ describe("contributeGoals", () => {
   it("passes on a tap with the version the person saw, and tells the lead once in its queue", async () => {
     const f = setup();
     f.answer(() => { f.write({ version: 2, status: "working" }); return { status: "saved", notice: "Started.", notice_id: "kontor-goal-1" }; });
-    expect(await f.tap({ action: "start", version: 1 })).toMatchObject({ goal: { status: "working" }, message: null });
+    expect(await f.tap({ action: "start", version: 1 })).toMatchObject({ goal: { status: "working" }, saved: true, message: null });
     expect(f.args()).toEqual([["goal", "act", "--lead", LEAD, "--action", "start", "--version", "1"]]);
     expect(f.sent).toEqual([{ id: LEAD, text: "Started.", options: { activeTurnBehavior: "queue", messageId: "kontor-goal-1" } }]);
     const draft = { name: "New", result: "Something else.", merge: true, release: false, limit: { runs: 3 } };

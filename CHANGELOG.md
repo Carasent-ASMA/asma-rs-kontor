@@ -21,7 +21,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check of the same version that did not pass is told to the operator, who decides. A ticket belongs to one plan.
+- A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check or audit that did not pass and was not corrected is told to the operator, who decides. A ticket belongs to one plan.
 
 - Text that the operator writes on the goal stays when the lead suggests a change meanwhile or when it could not be saved. The card says that the goal changed, so nobody replaces a suggestion unseen.
 
