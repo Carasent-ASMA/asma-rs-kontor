@@ -437,7 +437,9 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
-                 and place["commit"] in fields["brief"] and place["expires_at"] == expiry <= review["ceiling"])
+                 and place["commit"] in fields["brief"]
+                 and (reserved or lifecycle.notice(db, review) in fields["brief"])  # No lead can hide an earlier verdict.
+                 and place["expires_at"] == expiry <= review["ceiling"])
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
                      review=review, routes=spec["routes"])
         return child

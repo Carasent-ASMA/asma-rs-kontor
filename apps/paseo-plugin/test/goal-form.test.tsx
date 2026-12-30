@@ -1,0 +1,90 @@
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Goal } from "../shared/goal";
+
+/** The goal card drawn by the real renderer: text that the person typed is never lost and never saved over an unseen change. */
+const runtime = await vi.hoisted(async () => {
+  const { createRequire } = await import("node:module"), { resolve } = await import("node:path");
+  const renderer = createRequire(resolve(process.env.RENDERER_PACKAGE_JSON ?? "../kontor-prototype/package.json"));
+  const tools = createRequire(resolve(process.env.JSDOM_PACKAGE_JSON ?? "../console/package.json"));
+  const JSDOM = tools("jsdom").JSDOM;
+  // The renderer decides once, while it loads, whether text fields can report typing: it needs a page then.
+  const page = new JSDOM("").window;
+  vi.stubGlobal("window", page); vi.stubGlobal("document", page.document);
+  const createRoot = renderer("react-dom/client").createRoot;
+  vi.unstubAllGlobals();
+  return { React: renderer("react"), createRoot, JSDOM,
+    goal: null as Goal | null, listeners: new Set<() => void>(), tap: async (_input: { version?: number }): Promise<{ message: string | null }> => ({ message: null }) };
+});
+vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
+vi.mock("react/jsx-runtime", () => {
+  const jsx = (type: never, { key, ...props }: Record<string, unknown>, id?: string) => runtime.React.createElement(type, { ...props, key: id ?? key });
+  return { jsx, jsxs: (type: never, { children, ...props }: { children: ReactNode[] }, id?: string) => runtime.React.createElement(type, { ...props, key: id }, ...children), Fragment: runtime.React.Fragment };
+});
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (input: { version?: number }) => runtime.tap(input) }));
+vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null }));
+vi.mock("react-native", () => {
+  const Plain = ({ children, testID }: { children?: ReactNode; testID?: string }) => runtime.React.createElement("div", { id: testID }, children);
+  return { View: Plain, Text: Plain, TextInput: ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
+    runtime.React.createElement("input", { "aria-label": accessibilityLabel, value, onChange: (event: { target: { value: string } }) => onChangeText(event.target.value) }) };
+});
+vi.mock("../client/page-controls", () => {
+  const Button = ({ label, disabled, onPress }: { label: string; disabled?: boolean; onPress(): void }) => runtime.React.createElement("button", { "aria-label": label, disabled, onClick: onPress }, label);
+  const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, children);
+  return { CONTROL_HEIGHT: 32, Action: Button, IconButton: Button, Copy: Plain, Disclosure: Plain };
+});
+vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: () => () => {} }));
+vi.mock("../client/goal-store", () => ({ followGoals: () => () => {}, goalOf: () => null, subscribeGoals: () => () => {},
+  useGoal: () => runtime.React.useSyncExternalStore((listen: () => void) => { runtime.listeners.add(listen); return () => runtime.listeners.delete(listen); }, () => runtime.goal) }));
+
+import { GoalPanel } from "../client/goal-control";
+
+const GOAL: Goal = { owner: "lead", id: "goal-1", version: 3, status: "working", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
+  limit: null, now: "The lead continues.", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
+const CHANGED: Goal = { ...GOAL, version: 4, suggested: { why: "Say it more clearly.", draft: { name: GOAL.name, result: "Another result of the lead.", merge: false, release: false, limit: null } } };
+const TEXT = "The dashboard also runs on the phone.";
+let dom: InstanceType<typeof runtime.JSDOM>, root: { render(node: ReactNode): void; unmount(): void };
+const act = (run: () => unknown) => runtime.React.act(async () => { await run(); });
+const find = (label: string) => dom.window.document.querySelector(`[aria-label="${label}"]`);
+const press = (label: string) => act(() => find(label).click());
+const type = (label: string, text: string) => act(() => {
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(find(label), text);
+  find(label).dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+});
+const show = (goal: Goal) => act(() => { runtime.goal = goal; for (const listen of [...runtime.listeners]) listen(); });
+const moved = () => dom.window.document.getElementById("kontor-goal-moved");
+
+beforeEach(async () => {
+  dom = new runtime.JSDOM("<div id=root></div>");
+  vi.stubGlobal("window", dom.window); vi.stubGlobal("document", dom.window.document); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  runtime.goal = GOAL;
+  root = runtime.createRoot(dom.window.document.getElementById("root"));
+  await act(() => root.render(runtime.React.createElement(GoalPanel, { agentId: "lead", colors: {} as never })));
+  await press("Edit goal"); await type("Result", TEXT);
+});
+afterEach(async () => { await act(() => root.unmount()); vi.unstubAllGlobals(); });
+
+it("keeps the text when the lead suggests a change, and says that Save replaces it", async () => {
+  expect(moved()).toBeNull();
+  await show(CHANGED);
+  expect(find("Result").value).toBe(TEXT);
+  expect(moved()!.textContent).toContain("The goal changed while you were writing");
+  await press("Cancel");
+  expect(dom.window.document.body.textContent).toContain("Another result of the lead.");
+});
+
+it("keeps the text when Save is refused or not answered, and closes only after it was saved", async () => {
+  const versions: unknown[] = [];
+  runtime.tap = async ({ version }) => { versions.push(version); await show(CHANGED); return { message: "The goal changed meanwhile. Look at it again." }; };
+  await press("Save");
+  expect(find("Result").value).toBe(TEXT);
+  expect(moved()).not.toBeNull();
+  runtime.tap = async () => { throw new Error("no answer"); };
+  await press("Save");
+  expect(find("Result").value).toBe(TEXT);
+  runtime.tap = async ({ version }) => { versions.push(version); await show({ ...GOAL, version: 5, result: TEXT }); return { message: null }; };
+  await press("Save");
+  expect(find("Result")).toBeNull();
+  expect(dom.window.document.body.textContent).toContain(TEXT);
+  expect(versions).toEqual([3, 4]);
+});

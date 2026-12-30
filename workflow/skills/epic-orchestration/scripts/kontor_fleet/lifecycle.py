@@ -585,6 +585,18 @@ def fence(db, identity, task, goal, review):
     d._require(_next(db, identity, base, keep=goal) == review, "checkpoint_mismatch")
 
 
+def notice(db, review):
+    """What a reviewer must know about an earlier check of the same revision. Admission demands it in the brief."""
+    before = review.get("predecessor")
+    if not before:
+        return ""
+    if db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'", (before,)).fetchone():
+        return (f"Assignment {before} already gave a verdict on this revision, before the current goal or wanted result. "
+                "That verdict does not count now. Read its findings and check each open one again.")
+    return (f"Reconcile predecessor assignment {before} and its complete findings. "
+            "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
+
+
 def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None):
     """Read-only preparation. The normal dispatcher repeats admission at use."""
     if pending_writer is None:
@@ -624,8 +636,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             """, (pending_writer,)).fetchone()
         else:
             review = anchor(db, identity, task, role, commit, evidence)
-        answered = db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'",
-                              (review.get("predecessor"),)).fetchone()
+        note = notice(db, review)
         vendors = contributors(db, pin, identity, task)
         d._time(review["ceiling"])
         d._budget(db, identity, terms, debit=1)
@@ -643,13 +654,8 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             "Start only on accepted for this child, role, task and revision. "
             "Hold on missing or inconsistent proof. An authenticated assignment needs no "
             f"additional operator message.\n{instructions}")
-    if answered:
-        body += (f"\nThe operator changed the wanted result after assignment {review['predecessor']} gave its verdict on this "
-                 "revision. That verdict does not count for the current wanted result. Read its findings and check "
-                 "each open one again.")
-    elif "predecessor" in review:
-        body += (f"\nReconcile predecessor assignment {review['predecessor']} and its complete findings. "
-                 "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
+    if note:
+        body += "\n" + note
     body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
              "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
     job = dict(goal_id=goal, role=role, risk="consequential",

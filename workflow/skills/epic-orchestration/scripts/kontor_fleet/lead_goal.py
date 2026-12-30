@@ -285,7 +285,7 @@ def _used(goal, count):
     if "runs" in limit and count >= limit["runs"]:
         return f"The limit of {_runs(limit['runs'])} is used."
     if "until" in limit and d.now() >= d._utc(limit["until"]):
-        return "The end date has passed."
+        return f"The end date {limit['until']} has passed."
     return None
 
 
@@ -492,19 +492,58 @@ def _finish(root, owner, body, supervisor):
         _save(root, goal, goal["now"])
         return dict(status="needs", action="The operator confirms on the goal.")
     with d._reader(_project(supervisor), False) as db:
-        _prove(db, goal, d.goal_id(_project(supervisor), goal["epic"] or ""), body["check"])
+        doubt = _prove(db, goal, d.goal_id(_project(supervisor), goal["epic"] or ""), body["check"])
         goal["runs"] = _count(db, goal)
+    if doubt:  # Only the operator can overrule an earlier verdict.
+        goal.update(status="needs", button="done", version=goal["version"] + 1,
+                    now=f"The lead says: {text} The newest checks passed, but {doubt} did not pass on the same version, "
+                        "or its result was not shown. Is it done?")
+        _save(root, goal, goal["now"])
+        return dict(status="needs", action="The operator confirms on the goal. If that earlier check was a PASS, "
+                                           "finish again and add its receipt with --check.")
     _set_records(goal, "completed")
     goal.update(status="done", now=text, button=None, suggested=None, version=goal["version"] + 1)
     _save(root, goal, "Done. An independent tester confirmed it.")
     return dict(status="done")
 
 
+def _unproven(db, state, given):
+    """What is missing for a PASS of this order. Only the reviewer's own sealed answer counts, never a word of the lead."""
+    attempt = state["attempts"][-1]
+    settled = db.execute("""SELECT r.evidence_hash FROM results r LEFT JOIN reassessments a USING(assignment_id)
+        WHERE r.assignment_id=? AND r.outcome='verified' AND a.assignment_id IS NULL""", (attempt["assignment_id"],)).fetchone()
+    if not settled:
+        return "has no confirmed result."
+    path = given.get(attempt["assignment_id"])
+    if not path:
+        return f"is not shown. Add --check with the receipt of assignment {attempt['assignment_id']}."
+    facts = lifecycle._receipt(path, attempt["assignment_id"], settled[0], attempt["agent_id"])
+    if facts.get("verdict") != "pass":
+        return "is not a PASS."
+    lifecycle.verify_reply(state, attempt, facts)
+    return None
+
+
+def _overruled(db, state, given):
+    """Did this earlier order give a verdict that nobody shows to be a PASS?"""
+    if not db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'",
+                      (state["attempts"][-1]["assignment_id"],)).fetchone():
+        return False
+    try:
+        return bool(_unproven(db, state, given))
+    except ValueError:
+        return True
+
+
+def _answered(db, state):
+    return db.execute("SELECT sequence FROM results WHERE assignment_id=?", (state["attempts"][-1]["assignment_id"],)).fetchone()[0]
+
+
 def _prove(db, goal, identity, receipts):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
-    the digest proves them. A word of the lead never counts.
+    the digest proves them. Returns the earlier check that a newer PASS of the same version would hide.
     """
     def need(value, what):
         if not value:
@@ -519,7 +558,7 @@ def _prove(db, goal, identity, receipts):
           AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
                        (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
     need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
-    given, fresh, mark = {}, False, goal["mark"]
+    given, fresh, mark, earlier = {}, False, goal["mark"], []
     for path in receipts:
         try:
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
@@ -530,49 +569,57 @@ def _prove(db, goal, identity, receipts):
             writer = lifecycle._writer(db, identity, task)[0]
         except d.Hold:
             need(False, f"The newest builder result of {task} is missing, open or refuted.")
-        reviews = {state["delivery"]["review"]["role"]: (order, state) for order, state in (
-            (order, json.loads(body)) for order, body in db.execute(
-                """SELECT rowid, body FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
-                    AND json_extract(body,'$.delivery.review.writer')=? ORDER BY rowid""", (identity, writer)))}
+        orders = [(order, json.loads(body)) for order, body in db.execute(
+            """SELECT rowid, body FROM dispatch WHERE json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
+                AND json_type(body,'$.delivery.review') IS NOT NULL ORDER BY rowid""", (identity, task))]
+        reviews = {state["delivery"]["review"]["role"]: (order, state) for order, state in orders
+                   if state["delivery"]["review"]["writer"] == writer}
         need(reviews, f"Nobody checked the newest builder result of {task}.")
+        newest = {order: state["delivery"]["review"]["revision"] for order, state in reviews.values()}
+        earlier += [f"an earlier {state['delivery']['review']['role']} check of {task}" for order, state in orders
+                    if order not in newest and state["delivery"]["review"]["revision"] in newest.values()
+                    and _overruled(db, state, given)]
         for role, (order, state) in reviews.items():
-            attempt = state["attempts"][-1]
-            settled = db.execute("""SELECT r.sequence, r.evidence_hash FROM results r LEFT JOIN reassessments a
-                USING(assignment_id) WHERE r.assignment_id=? AND r.outcome='verified' AND a.assignment_id IS NULL""",
-                                 (attempt["assignment_id"],)).fetchone()
-            need(settled, f"The newest {role} check of {task} has no confirmed result.")
-            path = given.get(attempt["assignment_id"])
-            need(path, f"Add --check with the receipt of the {role} assignment {attempt['assignment_id']} for {task}.")
-            facts = lifecycle._receipt(path, attempt["assignment_id"], settled[1], attempt["agent_id"])
-            need(facts.get("verdict") == "pass", f"The newest {role} check of {task} is not a PASS.")
-            lifecycle.verify_reply(state, attempt, facts)
-            new = _counts(mark, order, settled[0])
+            missing = _unproven(db, state, given)
+            need(not missing, f"The newest {role} check of {task} {missing}")
+            new = _counts(mark, order, _answered(db, state))
             fresh = fresh or new
             # Work that was checked before this goal keeps those checks.
             need(new or order <= mark["order"], f"The wanted result changed after the {role} check of {task} was ordered. "
                  "Order a new one of the same revision with the review command.")
     need(fresh, "No check is newer than the wanted result.")
-    audits = {}
+    # One-time audits read older work. Each one of this epic counts, also from an earlier goal.
+    done = {row[0] for row in db.execute("SELECT audit_goal FROM verification_delegations WHERE accepted_receipt IS NOT NULL")
+            } if "verification_delegations" in _tables(db) else set()  # These answered by confirming another check.
+    audits, latest = {}, {}
+    for order, name, body in db.execute("""SELECT rowid, goal, body FROM dispatch
+            WHERE json_extract(body,'$.attempts[#-1].work_key[0]')='AUD' AND json_extract(body,'$.attempts[#-1].writer_epic')=?
+              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL ORDER BY rowid""",
+                                        (goal["epic"],)):
+        if name not in done:
+            state = json.loads(body)
+            audits.setdefault(state["attempts"][-1]["work_key"][1], []).append((order, state))
     for key in goal["audits"]:  # The newest audit of a ticket replaces its earlier ones.
         raw = _records(goal).get(key)
         need(raw, "The approval of an ordered audit is missing.")
-        audits[raw["terms"]["task"]] = key, raw["terms"]["root_goal"]
-    for task, (key, order) in audits.items():
-        if "verification_delegations" in _tables(db) and db.execute(
-                "SELECT 1 FROM verification_delegations WHERE audit_goal=? AND accepted_receipt IS NOT NULL", (order,)).fetchone():
-            continue  # This audit answered by confirming the result of another check.
-        found = db.execute("""SELECT assignment_id, json_extract(body,'$.attempts[#-1].agent_id'), r.evidence_hash
-            FROM dispatch JOIN results r ON r.assignment_id=json_extract(body,'$.attempts[#-1].assignment_id')
-            LEFT JOIN reassessments a USING(assignment_id) WHERE json_extract(body,'$.delivery.id')=?
-              AND r.outcome='verified' AND a.assignment_id IS NULL ORDER BY dispatch.rowid DESC""", (key,)).fetchone()
-        need(found, f"The audit of {task} that you planned has no confirmed result.")
-        need(found[0] in given, f"Add --check with the receipt of the audit assignment {found[0]} for {task}.")
-        facts = lifecycle._receipt(given[found[0]], found[0], found[2], found[1])
-        need(facts.get("verdict") == "pass", f"The audit of {task} is not a PASS.")
+        latest[raw["terms"]["task"]] = key, raw["terms"]["root_goal"]
+    for task, (key, name) in latest.items():
+        if name in done:
+            continue
+        order, state = next(((order, state) for order, state in reversed(audits.get(task, [])) if state["delivery"]["id"] == key),
+                            (0, None))
+        missing = _unproven(db, state, given) if state else "has no confirmed result."
+        need(not missing, f"The audit of {task} that you planned {missing}")
+        need(_counts(mark, order, _answered(db, state)), f"The wanted result changed after the audit of {task} was ordered. Plan a new one.")
+    for task, orders in audits.items():
+        order, last = orders[-1]
+        earlier += [f"an earlier audit of {task}" for _, state in orders if _overruled(db, state, given) and
+                    state["attempts"][-1]["placement_commit"] == last["attempts"][-1]["placement_commit"]]
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()
     need(not apart, f"A builder also worked on {apart and apart[0]} outside the plan of this goal.")
+    return " and ".join(dict.fromkeys(earlier))
 
 
 def _plan(root, owner, body, supervisor):
@@ -796,7 +843,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
             _save(root, goal, "You resumed the goal.")
             return _told(root, goal, "The operator resumed the goal: " + _describe(goal) + " Continue with the next step.")
         if action == "decline":
-            goal.update(status="stopped", now="Not started. Change it or start it later.")
+            goal.update(status="stopped", version=goal["version"] + 1, now="Not started. Change it or start it later.")
             _save(root, goal, "You did not start the goal.")
             return _told(root, goal, "The operator did not start the suggested goal. Do not begin its work.")
         if action == "pause":

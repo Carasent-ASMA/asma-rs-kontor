@@ -61,7 +61,7 @@ const field = (colors: Colors) => ({ minHeight: CONTROL_HEIGHT, paddingHorizonta
 const PLACES: [string, string][] = [["dev", "Dev"], ["stage", "Stage"], ["production", "Production"], ["this Mac", "This Mac"]];
 const EMPTY: GoalDraft = { name: "", result: "", merge: false, release: false, limit: null };
 /** With `starts`, saving is also the approval: the person sets the goal instead of answering a suggestion. */
-export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, onSave, onCancel }: { goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
+export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, moved = false, onSave, onCancel }: { goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; moved?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
   const [name, setName] = useState(goal.name), [result, setResult] = useState(goal.result);
   const [merge, setMerge] = useState(goal.merge), [place, setPlace] = useState(goal.release || "");
   const places = placesOf(place), release = places.join(", ") || false;
@@ -100,6 +100,7 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, o
           {kind === "until" ? <TextInput accessibilityLabel="End date" value={until} onChangeText={setUntil} style={field(colors)} /> : null}</View>
       </View>
     </Disclosure>
+    {moved ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-moved" style={{ color: colors.statusWarning, fontSize: 13 }}>The goal changed while you were writing. Save replaces that change with your text. Cancel shows the change first.</Text> : null}
     {!name && !result ? null : problem ? <Text accessibilityLiveRegion="polite" style={{ color: colors.statusDanger, fontSize: 13 }}>{problem}</Text>
       : <Copy colors={colors} muted small>{starts ? "Start is your approval for all of this work." : "The lead gets the new goal at once. Finished work stays."}</Copy>}
     <View style={{ flexDirection: "row", gap: 8 }}>
@@ -110,9 +111,11 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, o
 }
 
 /** The whole goal: read it, edit it with the pen, and answer it. The host draws the popover, sheet or card around it. */
-export function GoalView({ goal, colors, busy = false, onSave, onAction }: { goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): unknown; onAction(action: GoalAction): unknown }) {
-  const [editing, setEditing] = useState(false), [stopping, setStopping] = useState(false);
-  if (editing) return <GoalForm goal={goal} colors={colors} busy={busy} onCancel={() => setEditing(false)} onSave={onSave} />;
+export function GoalView({ goal, colors, busy = false, onSave, onAction }: { goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onAction(action: GoalAction): unknown }) {
+  // The version the person started to edit. Their text stays until it is saved or cancelled.
+  const [editing, setEditing] = useState<number | null>(null), [stopping, setStopping] = useState(false);
+  if (editing !== null) return <GoalForm goal={goal} colors={colors} busy={busy} moved={goal.version !== editing} onCancel={() => setEditing(null)}
+    onSave={async (draft) => { if (await onSave(draft)) setEditing(null); }} />;
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
     <Action key={action} small colors={colors} label={label} icon={icon} disabled={busy} {...(main ? { selected: true } : {})} onPress={() => { setStopping(false); return onAction(action); }} />;
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";
@@ -120,7 +123,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction }: { goa
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <GoalMark status={status} colors={colors} />
       <Text style={{ flex: 1, color: STATUS[status].ink(colors), fontSize: 13, fontWeight: "600" }}>{goalWord(goal)}</Text>
-      <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(true); }} />
+      <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(goal.version); }} />
     </View>
     <View style={{ gap: 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 17, lineHeight: 22, fontWeight: "600" }}>{goal.name}</Text>

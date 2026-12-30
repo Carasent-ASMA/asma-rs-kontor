@@ -14,19 +14,22 @@ export const GOAL_CONTROL_ID = "goal";
 export function GoalPanel({ agentId, colors, close }: { agentId: string; colors: Colors; close?(): void }) {
   const goal = useGoal(agentId), tap = useRpc(goalTap);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
-  async function send(action: GoalAction, draft?: GoalDraft) {
-    if (busy) return;
+  /** True when Kontor saved the tap. */
+  async function send(action: GoalAction, draft?: GoalDraft): Promise<boolean> {
+    if (busy) return false;
     setBusy(true);
     setMessage(null);
     try {
       const reply = await tap({ agentId, action, ...(goal ? { version: goal.version } : {}), ...(draft ? { draft } : {}) });
       setMessage(reply.message);
       if (!reply.message && action !== "save") close?.();
+      return !reply.message;
     } catch { setMessage("Kontor did not answer. Look at the goal again before you repeat the tap."); }
     finally { setBusy(false); }
+    return false;
   }
   return <View style={{ gap: 10 }}>
-    {goal ? <GoalView key={goal.id + "/" + goal.version} goal={goal} colors={colors} busy={busy} onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
+    {goal ? <GoalView key={goal.id} goal={goal} colors={colors} busy={busy} onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
       : <><Copy colors={colors} muted small>This chat has no goal yet. Agree on one with the lead, or write a short name and one full sentence here.</Copy>
         <GoalForm colors={colors} starts busy={busy} onSave={(draft) => send("save", draft)} onCancel={() => close?.()} /></>}
     {message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message" style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null}

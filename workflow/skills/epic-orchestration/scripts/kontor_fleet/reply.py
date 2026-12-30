@@ -276,6 +276,7 @@ def watched_resume(state):
 # The checkout is compared separately, so a file written there still holds the review.
 _TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
               WebFetch="fetch", WebSearch="search", ToolSearch="unknown")
+_BACKGROUND = re.compile(r"(?m)^Command (running in background with ID|did not complete within )")
 
 
 def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
@@ -308,6 +309,8 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
     for row in calls:
         if row["name"] not in _TOOLS or row["detail"]["type"] != _TOOLS[row["name"]]:
             raise ValueError("Unknown review activity.")
+        if _BACKGROUND.search(row["detail"].get("output") or ""):
+            raise ValueError("Background review activity.")
         if row["status"] == "completed" and row["error"] is None:
             continue
         error = row["error"]
