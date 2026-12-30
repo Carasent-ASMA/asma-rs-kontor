@@ -99,10 +99,10 @@ describe("compact toolbar helpers", () => {
   });
 
   it("names every active choice for the collapsed summary, and nothing at rest", () => {
-    expect(activeFilterParts({ query: "  ", status: "all", shortcut: null, streams: null, includeArchived: false })).toEqual([]);
-    expect(activeFilterParts({ query: " ASMA-1 ", status: "needs_input", shortcut: "Adam", streams: ["pr review"], includeArchived: true }))
-      .toEqual(["“ASMA-1”", "Questions", "Adam desk", "1 workstream", "Archived history"]);
-    expect(activeFilterParts({ query: "", status: "favorites", shortcut: "Desks", streams: ["a", "b"], includeArchived: false }))
+    expect(activeFilterParts({ query: "  ", status: "all", shortcut: null, streams: null })).toEqual([]);
+    expect(activeFilterParts({ query: " ASMA-1 ", status: "needs_input", shortcut: "Adam", streams: ["pr review"] }))
+      .toEqual(["“ASMA-1”", "Questions", "Adam desk", "1 workstream"]);
+    expect(activeFilterParts({ query: "", status: "favorites", shortcut: "Desks", streams: ["a", "b"] }))
       .toEqual(["★ Favorites", "Durable desks", "2 workstreams"]);
   });
 

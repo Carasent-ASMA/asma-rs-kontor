@@ -602,7 +602,6 @@ describe("SessionsScreen toolbar events", () => {
     patchSessionView("host-a", {
       query: "session-a",
       status: "all",
-      includeArchived: true,
       advancedOpen: true,
       scrollOffset: 0,
       // Compact opens with the slim line only; these cases use the opened toolbar.
@@ -619,7 +618,7 @@ describe("SessionsScreen toolbar events", () => {
     directory.state = { ...(directory.state as object), entries: [
       sessionEntry("refused", { status: "error", requiresAttention: true, attentionReason: "error" }), sessionEntry("idle"),
     ], includeArchived: false };
-    patchSessionView("host-a", { query: "", includeArchived: false });
+    patchSessionView("host-a", { query: "" });
     renderScreen(undefined, compact);
     if (compact) openMobileFilters();
     const chip = findByTestID(harness.current(), "sessions-filter-provider_blocked");
@@ -645,7 +644,7 @@ describe("SessionsScreen toolbar events", () => {
       sessionEntry("current", { status: "error", requiresAttention: true, attentionReason: "error" }),
       sessionEntry("unread", { requiresAttention: true, attentionReason: "finished" }),
     ], includeArchived: false };
-    patchSessionView("host-a", { query: "", includeArchived: false });
+    patchSessionView("host-a", { query: "" });
     renderScreen(undefined, compact);
     if (compact) openMobileFilters();
     expect(findByTestID(harness.current(), "sessions-filter-error").props.count).toMatchObject({ text: "1" });
@@ -666,16 +665,12 @@ describe("SessionsScreen toolbar events", () => {
     expect(body.props.accessibilityLabel).toContain("Native status closed. Earlier error · now closed. Availability unknown");
     expect(body.props.accessibilityLabel).not.toContain("Needs attention");
     expect(walk(row).find((element) => element.type === SessionStateMarker)!.props.state).toBe("closed");
-    // Archived history is disjoint from closed-but-unarchived records, without changing the state choice.
-    if (compact) openMobileFilters();
-    (findByTestID(harness.current(), "sessions-advanced-archived").props.onPress as () => void)(); harness.flush();
+    // Archived is disjoint from closed-but-unarchived records.
+    setStateFilter("archived");
     expect(directory.inputs.at(-1)?.includeArchived).toBe(true);
-    if (compact) closeMobileFilters();
-    expect(sessionRowIds()).toHaveLength(0);
-    if (compact) openMobileFilters();
-    (findByTestID(harness.current(), "sessions-advanced-archived").props.onPress as () => void)(); harness.flush();
-    if (compact) closeMobileFilters();
-    expect(sessionRowIds()).toHaveLength(13);
+    expect(sessionRowIds()).toEqual([]);
+    setStateFilter("all");
+    expect(sessionRowIds()).toHaveLength(15);
     setStateFilter("error");
     expect(sessionRowIds()).toEqual(["current"]);
   });
@@ -710,7 +705,7 @@ describe("SessionsScreen toolbar events", () => {
 
   it.each([true, false])("updates the same row marker through native transitions without changing its accessible name or adding controls, compact=%s", compact => {
     patchSessionView("host-a", { layout: "flat" });
-    patchSessionView("host-a", { query: "", grouping: "flat", status: "all", includeArchived: false });
+    patchSessionView("host-a", { query: "", grouping: "flat", status: "all" });
     renderScreen(undefined, compact);
     const transitions = [
       [sessionEntry("live", { status: "initializing" }), "initializing"],
@@ -746,7 +741,7 @@ describe("SessionsScreen toolbar events", () => {
   it("shows applied filters with the matching count accessible and inventory units/read status subordinate in Filters", () => {
     const header = () => findByTestID(harness.current(), "sessions-layout-bar");
     directory.state = { ...directory.state as object, includeArchived: false };
-    patchSessionView("host-a", { includeArchived: false });
+    patchSessionView("host-a", { });
     renderScreen();
     const search = (query: string) => { (sessionSearch().props.onChangeText as (query: string) => void)(query); harness.flush(); };
     search("Session");
@@ -771,7 +766,7 @@ describe("SessionsScreen toolbar events", () => {
       sessionEntry("ordinary", { status: "idle" }),
       sessionEntry("retired", { status: "idle", archivedAt: "2026-10-18T11:00:00Z" }),
     ], includeArchived: true };
-    patchSessionView("host-a", { query: "ordinary", status: "all", includeArchived: false, membership: "sessions" });
+    patchSessionView("host-a", { query: "ordinary", status: "all" });
     renderScreen();
     const header = findByTestID(harness.current(), "sessions-applied-filters");
     expect(String(header.props.accessibilityLabel)).toContain("1 matching session");
@@ -816,14 +811,12 @@ describe("SessionsScreen toolbar events", () => {
     patchSessionView("host-a", {
       query: "host-a query",
       status: "all",
-      includeArchived: true,
       advancedOpen: false,
       scrollOffset: 0,
     });
     patchSessionView("host-b", {
       query: "host-b query",
       status: "error",
-      includeArchived: false,
       advancedOpen: true,
       scrollOffset: 0,
       ...toolbarOpenPatch(true),
@@ -876,7 +869,7 @@ describe("SessionsScreen toolbar events", () => {
       inventoryComplete,
       includeArchived: false,
     };
-    patchSessionView("host-a", { includeArchived: false });
+    patchSessionView("host-a", { });
     renderScreen();
     const list = findByTestID(harness.current(), "sessions-list");
     const count = JSON.stringify(findByTestID(harness.current(), "sessions-options-count").props.children);
@@ -888,8 +881,8 @@ describe("SessionsScreen toolbar events", () => {
   it("restores context-scoped filters and offsets without mixing them with host defaults", () => {
     directory.state = { ...(directory.state as object), entries: [sessionEntry("session-a", { archivedAt: "2026-10-18T11:00:00Z" }), sessionEntry("other")] };
     patchSessionView("host-a", { query: "host default", scrollOffset: 0 });
-    patchSessionView("host-a:epic-a", { query: "session-a", membership: "archived", scrollOffset: 420, ...toolbarOpenPatch(true) });
-    patchSessionView("host-a:epic-b", { query: "other", includeArchived: false, scrollOffset: 180, ...toolbarOpenPatch(true) });
+    patchSessionView("host-a:epic-a", { query: "session-a", status: "archived", scrollOffset: 420, ...toolbarOpenPatch(true) });
+    patchSessionView("host-a:epic-b", { query: "other", scrollOffset: 180, ...toolbarOpenPatch(true) });
     let viewScope = "host-a:epic-a";
     harness.render(() => SessionsScreen({
       host: { id: "host-a", label: "Host" }, layout: { compact: true, platform: "ios" },
@@ -924,15 +917,13 @@ describe("SessionsScreen toolbar events", () => {
         sessionEntry("other-project", { projectKey: "project-b", labels: { epic: "ASMA-1" } }),
         sessionEntry("other-epic", { projectKey: "project-a", labels: { epic: "ASMA-2" } })],
       pages: 1, lastUpdatedAt: 0, staleReason: "Live updates are unavailable; the inventory may be incomplete." }, refresh: vi.fn(), retry };
-    const onIncludeArchived = vi.fn();
     harness.render(() => SessionsScreen({ host: { id: "host-a", label: "Host" },
       layout: { compact: true, platform: "ios" }, theme: { colors } as PluginTheme, params: {},
-      viewScope: "host-a:linked", directory: supplied, projectId: "project-a", epicKey: "ASMA-1", onIncludeArchived,
+      viewScope: "host-a:linked", directory: supplied, projectId: "project-a", epicKey: "ASMA-1",
     }));
     expandAll();
     expect(sessionRowIds()).toEqual(["match"]);
     expect(directory.inputs.at(-1)?.enabled).toBe(false);
-    expect(onIncludeArchived).toHaveBeenCalledWith(false);
     const list = findByTestID(harness.current(), "sessions-list");
     // Compact says the Filters matching count: one session, qualified because the read is not live and complete.
     expect(walk(harness.current()).some((node) => node.props.testID === "sessions-mobile-count")).toBe(false);
@@ -999,7 +990,6 @@ describe("SessionsScreen toolbar events", () => {
     expect(after).toMatchObject({
       query: saved.query,
       status: saved.status,
-      includeArchived: saved.includeArchived,
       advancedOpen: saved.advancedOpen,
       scrollOffset: 1389 + header,
     });
@@ -2188,7 +2178,7 @@ describe("SessionsScreen toolbar events", () => {
 
   it("marks a catalog-only row as a visible catalog copy", () => {
     directory.state = { ...emptyDirectoryState(), entries: [{ ...sessionEntry("copy"), catalogCopyAt: "2026-10-25T06:14:01Z" }], status: "ready", live: false, source: "catalog", inventoryComplete: true, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", grouping: "flat", status: "all", work: "all", includeArchived: false, task: null, shortcut: null, streams: null, epic: null });
+    patchSessionView("host-a", { query: "", grouping: "flat", status: "all", work: "all", task: null, shortcut: null, streams: null, epic: null });
     renderScreen();
     const row = drawSession("copy");
     expect(textOf(row)).toContain("catalog copy · as of 2026-10-25T06:14:01Z");
@@ -2376,7 +2366,7 @@ describe("SessionsScreen mobile filter page", () => {
     expect([host(findByTestID(tree, "sessions-filter-idle"))["aria-pressed"], host(findByTestID(tree, "sessions-filter-all"))["aria-pressed"]]).toEqual([true, false]);
     // Checkbox ARIA inside the association selector is covered in workstream-selector.test.ts.
     expect([selector().options.map((option) => option.label), selector().selected]).toEqual([["Adapter", "Board"], ["adapter"]]);
-    expect(host(findByTestID(tree, "sessions-advanced-archived"))["aria-checked"]).toBe(false);
+    expect(host(findByTestID(tree, "sessions-filter-archived"))["aria-pressed"]).toBe(false);
     expect(host(walk(tree).find((element) => (element as { type?: unknown }).type === FiltersButton)!)["aria-expanded"]).toBe(true);
 
     patchSessionView("host-a", { status: "all", streams: null, layout: "grouped" });
@@ -2403,27 +2393,28 @@ describe("SessionsScreen mobile filter page", () => {
     expect(readSessionView("host-a").status).toBe("all");
     expect(sessionRowIds().sort()).toEqual(["closed","error","old"]);
   });
-  it("keeps a compact title/context readable with model, Updated time and archived state, without routine prose", () => {
+  it("keeps a compact title/context readable with model and archive time, without routine prose", () => {
     vi.setSystemTime(Date.parse("2026-10-18T13:00:00.000Z"));
     patchSessionView("host-a", { layout: "flat" });
     directory.state = { ...(directory.state as object), entries: [{ ...sessionEntry("0123456789abcdef", {
       title: "A deliberately long session title that would otherwise wrap onto a second line on a phone",
       status: "running", pendingPermissionCount: 1, archivedAt: "2026-10-18T11:00:00.000Z", workspaceName: "RSW • review",
     }), provider: "codex", model: "gpt-6.1-sol", telemetry: { lastUsage: { inputTokens: 100, outputTokens: 20 } } }] };
-    patchSessionView("host-a", { grouping: "flat", membership: "archived", status: "all" });
+    patchSessionView("host-a", { grouping: "flat", status: "archived" });
     renderCompact();
     const leaf = renderSessionLeaf();
     const body = findByTestID(leaf, "session-row-body");
     expect((body.props.style as (state: { pressed: boolean }) => { minHeight: number })({ pressed: false }).minHeight).toBe(44);
-    // The whole title on one line, the place and Updated age on the origin line, the model, and archive state in the note.
+    // The whole title on one line, the place and archive age on the origin line, and the model.
     const title = walk(body).find((element) => element.type === "Text")!;
     expect([textOf(title), title.props.numberOfLines]).toEqual(["A deliberately long session title that would otherwise wrap onto a second line on a phone", 1]);
-    expect(originParts(leaf)).toEqual({ lead: "RSW • review", age: "upd 3h" });
+    expect(originParts(leaf)).toEqual({ lead: "RSW • review", age: "archived 2h" });
+    expect(body.props.accessibilityLabel).toContain("Archive time: ");
     expect(body.props.accessibilityLabel).toContain("Workstream Other work, epic No epic linked, workspace RSW • review");
     expect(textOf(findByTestID(leaf, "session-row-model")).startsWith("S6.1")).toBe(true);
     expect(body.props.accessibilityLabel).toContain("gpt-6.1-sol");
-    // Archive membership is an exception to note; the native runtime behind the derived state is spoken.
-    expect(textOf(findByTestID(leaf, "session-row-note"))).toBe("Archived");
+    // The Archived state says archived, so the row does not repeat it; the native runtime behind the derived state is spoken.
+    expect(testIDs(leaf)).not.toContain("session-row-note");
     expect(body.props.accessibilityLabel).toContain("Native status running. Now running.");
     expect(textOf(leaf)).not.toMatch(/Availability unknown|Retirement|Native running|Not archived/);
     // The row counts only session totals; a last usage report is not one, so the totals read unknown.
@@ -2531,7 +2522,7 @@ describe("SessionsScreen mobile filter page", () => {
     harness.unmount(); harness.reset(); renderScreen(undefined, compact); harness.flush();
     if (compact) openMobileFilters();
     expect(legend().open).toBe(true);
-    expect(readSessionView("host-a")).toMatchObject({ query: before.query, status: before.status, includeArchived: before.includeArchived, legendOpen: true });
+    expect(readSessionView("host-a")).toMatchObject({ query: before.query, status: before.status, legendOpen: true });
     (legend().onToggle as (open: boolean) => void)(false); harness.flush();
     expect(readSessionView("host-a")).toMatchObject({ query: before.query, status: before.status, legendOpen: false });
     if (compact) closeMobileFilters();
@@ -2711,12 +2702,12 @@ describe("SessionsScreen mobile filter page", () => {
     closeMobileFilters();
     expect((walk(harness.current()).find((node) => node.type === MobileQuickToolbar)!.props.counts as Record<string, SessionStateCount>).all!.text).toBe("2");
     expect(groupRows().map((row) => row.group.label).sort()).toEqual(["QA", "SWE"]);
-    expect(readSessionView("host-a")).toMatchObject({ query: "", status: "all", grouping: "role", shortcut: null, includeArchived: false });
+    expect(readSessionView("host-a")).toMatchObject({ query: "", status: "all", grouping: "role", shortcut: null });
   });
 
   it.each(["quick", "full-page", "desktop", "collapsed", "empty"] as const)("clears compound filters from %s within the explicit project/epic and preserves preferences", (entry) => {
     const scope = "host-a:project-a:ASMA-1";
-    const onClearScope = vi.fn(), save = vi.fn(async () => true), refresh = vi.fn(), archive = vi.fn();
+    const onClearScope = vi.fn(), save = vi.fn(async () => true), refresh = vi.fn();
     const values = { ...DEFAULT_ORGANIZATION_SETTINGS, grouping: "flat" as const, favorites: ["match"], expandedGroups: { keep: true } };
     const organization = { state: { status: "ready" as const, values, revision: "r", saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} }, save };
     const supplied = { state: { ...emptyDirectoryState(), status: "ready" as const, entries: [
@@ -2726,10 +2717,10 @@ describe("SessionsScreen mobile filter page", () => {
       sessionEntry("outside-epic", { projectKey: "project-a", labels: { epic: "ASMA-2" } }),
     ], pages: 1, lastUpdatedAt: 0, inventoryComplete: true }, refresh };
     patchSessionView(scope, { query: "no match", status: "favorites", task: { jira: "ASMA-9", kontorId: null, label: "ASMA-9" },
-      shortcut: "Adam", streams: [], includeArchived: true, membership: "archived", grouping: "flat", arranging: true, advancedOpen: true, toolbarOpen: false, scrollOffset: entry === "collapsed" ? 300 : 0, treeOffset: 70 });
+      shortcut: "Adam", streams: [], grouping: "flat", arranging: true, advancedOpen: true, toolbarOpen: false, scrollOffset: entry === "collapsed" ? 300 : 0, treeOffset: 70 });
     const compact = entry === "quick" || entry === "full-page";
     harness.render(() => SessionsScreen({ host: { id: "host-a", label: "Host" }, layout: { compact, platform: "web" }, theme: { colors } as PluginTheme, params: {},
-      directory: supplied, organization, projectId: "project-a", epicKey: "ASMA-1", scopeLabel: "ASMA-1", onClearScope, onIncludeArchived: archive, viewScope: scope }));
+      directory: supplied, organization, projectId: "project-a", epicKey: "ASMA-1", scopeLabel: "ASMA-1", onClearScope, viewScope: scope }));
     expect(sessionRowIds()).toEqual([]);
     let clear: () => void;
     if (entry === "quick") clear = findByTestID(findByTestID(harness.current(), "sessions-list").props.ListHeaderComponent, "sessions-mobile-clear-filters").props.onPress as () => void;
@@ -2746,7 +2737,7 @@ describe("SessionsScreen mobile filter page", () => {
       expect(testIDs(harness.current()).filter((id) => id === "sessions-search")).toHaveLength(1);
       closeMobileFilters();
     }
-    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, shortcut: null, streams: null, includeArchived: false, membership: "sessions",
+    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, shortcut: null, streams: null,
       grouping: "flat", advancedOpen: true, toolbarOpen: false, arranging: true, scrollOffset: 0, peek: null });
     expect(sessionRowIds().sort()).toEqual(["match", "second"]);
     const cleared = readSessionView(scope);
@@ -2755,7 +2746,6 @@ describe("SessionsScreen mobile filter page", () => {
     expect(values.favorites).toEqual(["match"]);
     expect(values.expandedGroups).toEqual({ keep: true });
     expect(save).not.toHaveBeenCalled(); expect(refresh).not.toHaveBeenCalled(); expect(onClearScope).not.toHaveBeenCalled();
-    expect(archive).toHaveBeenLastCalledWith(false);
     expect(directory.inputs.at(-1)?.enabled).toBe(false);
   });
 
@@ -2841,7 +2831,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
   it.each([true, false])("renders unknown session counts when catalog rows carry no labels (compact=%s)", async (compact) => {
     const { source, read, registry } = await import("./plan-workstream-fixtures");
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false };
-    patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, ...toolbarOpenPatch(true) });
+    patchSessionView("host-a", { query: "", advancedOpen: true, ...toolbarOpenPatch(true) });
     renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry });
     if (compact) openMobileFilters();
     expect(choiceFacts("adopus-graphql")).toContain("session count unavailable");
@@ -2853,7 +2843,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
   it.each([true, false])("keeps My work choices when label counts are unavailable (compact=%s)", async (compact) => {
     const { source, read, registry } = await import("./plan-workstream-fixtures");
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, work: "mine", ...toolbarOpenPatch(true) });
+    patchSessionView("host-a", { query: "", advancedOpen: true, work: "mine", ...toolbarOpenPatch(true) });
     renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry });
     if (compact) openMobileFilters();
     expect(selector().options.map((option) => option.key)).toContain("adopus-graphql");
@@ -2862,7 +2852,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
 
   it.each([true, false])("keeps the Filters summary's filtered placement counts unavailable under unknown labels (compact=%s)", (compact) => {
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", status: "all", shortcut: "Adam", advancedOpen: true, includeArchived: false, ...toolbarOpenPatch(true) });
+    patchSessionView("host-a", { query: "", status: "all", shortcut: "Adam", advancedOpen: true, ...toolbarOpenPatch(true) });
     renderScreen(undefined, compact, compact ? "ios" : "web");
     if (compact) openMobileFilters();
     const summary = textOf(findByTestID(harness.current(), "sessions-options-count"));
@@ -2875,7 +2865,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
 
   it.each(["all", "mine"] as const)("shows native placement, not Other work or No epic linked, when labels are unknown in %s work", (work) => {
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", status: "all", work, layout: "grouped", grouping: "hierarchy", includeArchived: false });
+    patchSessionView("host-a", { query: "", status: "all", work, layout: "grouped", grouping: "hierarchy" });
     renderScreen();
     expect(textOf(findByTestID(harness.current(), "sessions-attribution-unavailable"))).toContain("Workstream, epic and role attribution unavailable");
     expect(groupRows().map((row) => `${row.group.kind}:${row.group.label}`)).toEqual(["project:Project"]);
@@ -2885,7 +2875,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
 
   it("keeps Role grouping and accessible row attribution unknown when labels are unavailable", () => {
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { title: "plain task", labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", status: "all", work: "all", layout: "grouped", grouping: "role", includeArchived: false });
+    patchSessionView("host-a", { query: "", status: "all", work: "all", layout: "grouped", grouping: "role" });
     renderScreen();
     expect(textOf(findByTestID(harness.current(), "sessions-attribution-unavailable"))).toContain("Workstream, epic and role attribution unavailable");
     expect(groupRows().map((row) => `${row.group.kind}:${row.group.label}`)).toEqual(["project:Project"]);
@@ -2909,7 +2899,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     { name: "Flat", grouping: "placement", layout: "flat", work: "all" },
   ] as const)("keeps native-only accessible attribution across $name presentation when labels are unavailable", ({ grouping, layout, work }) => {
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { title: "plain task", labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", status: "all", work, layout, grouping, includeArchived: false });
+    patchSessionView("host-a", { query: "", status: "all", work, layout, grouping });
     renderScreen();
     if (layout === "grouped") expandAll();
     const row = listRows().find((candidate) => (candidate.kind === "session" || candidate.kind === "result") && candidate.entry.id === "catalog");
@@ -2932,7 +2922,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     const { source, read, registry } = await import("./plan-workstream-fixtures");
     const entries = [sessionEntry("linked", { labels: { epic: "ASMA-7575" } })];
     directory.state = { ...emptyDirectoryState(), entries, status: "ready", live: true, inventoryComplete: true };
-    patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, streams: [], ...toolbarOpenPatch(true) });
+    patchSessionView("host-a", { query: "", advancedOpen: true, streams: [], ...toolbarOpenPatch(true) });
     const { planWorkstreamMappings } = await import("../client/plan-workstreams");
     const mappings = planWorkstreamMappings([source], { plan: read }, entries, [], {}, {});
     renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry, planMappings: mappings });
@@ -3163,39 +3153,56 @@ describe("My work, explicit order and Reset view on the Sessions screen", () => 
     expect(message()).toBe("My work: every session on this host.");
   });
 
-  it.each([true, false])("keeps archive membership disjoint through state, search, native scope, assignment and order (compact=%s)", (compact) => {
+  it.each([true, false])("makes Archived one more single choice: its own rows and counts through search, scope, assignment and order (compact=%s)", (compact) => {
     const archives = local.map((entry) => ({ ...entry, id: `archive-${entry.id}`, archivedAt: "2026-10-18T11:00:00Z" }));
     writeWorkingAs("host-a", "tracker.example", "account-a");
     patchSessionView("host-a", { grouping: "flat", status: "all", query: "Session", assignment: "me", sort: "title", sortDirection: "desc", advancedOpen: true, ...toolbarOpenPatch(true) });
-    const onIncludeArchived = vi.fn();
+    const supplied = { ...emptyDirectoryState(true), status: "ready" as const, entries: [...local, ...archives], pages: 1, lastUpdatedAt: 0, inventoryComplete: true, live: true, labelsComplete: true };
     harness.render(() => SessionsScreen({ host: { id: "host-a", label: "Host" }, layout: { compact, platform: "web" }, theme: { colors } as PluginTheme,
-      params: {}, projectId: "prj_1", epicKey: "ASMA-100", responsibility: ready(), onIncludeArchived,
-      directory: { state: { ...emptyDirectoryState(), status: "ready" as const, entries: [...local, ...archives], pages: 1, lastUpdatedAt: 0, inventoryComplete: true }, refresh: vi.fn() },
+      params: {}, projectId: "prj_1", epicKey: "ASMA-100", responsibility: ready(),
+      directory: { state: supplied, refresh: vi.fn() },
     }));
+    const chips = () => {
+      if (compact) openMobileFilters();
+      const found = walk(harness.current()).filter((node) => node.type === FilterChip && String(node.props.testID).startsWith("sessions-filter-"));
+      const state = { selected: found.filter((node) => node.props.active).map((node) => node.props.status), counts: Object.fromEntries(found.map((node) => [node.props.status, (node.props.count as SessionStateCount).text])) };
+      if (compact) closeMobileFilters();
+      return state;
+    };
     expect(sessionRowIds()).toEqual(["starting-other", "running-mine"]);
-    if (compact) openMobileFilters();
-    const toggle = findByTestID(harness.current(), "sessions-advanced-archived");
-    expect(toggle.props.label).toBe("Archived history");
-    (toggle.props.onPress as () => void)(); harness.flush();
-    for (const state of ["all", "running", "current", "attention"]) {
-      expect(findByTestID(harness.current(), `sessions-filter-${state}`).props.count).toMatchObject({ text: "…", label: "Reading sessions for this membership" });
-    }
-    if (compact) closeMobileFilters();
+    const all = chips();
+    expect(all.selected).toEqual(["all"]);
+    expect(all.counts.archived).toBe(`2/${all.counts.all!.split("/")[1]}`);
+    setStateFilter("archived");
     expect(sessionRowIds()).toEqual(["archive-starting-other", "archive-running-mine"]);
-    expect(readSessionView("host-a")).toMatchObject({ membership: "archived", status: "all", query: "Session", assignment: "me", grouping: "flat", sort: "title", sortDirection: "desc" });
-    expect(onIncludeArchived).toHaveBeenLastCalledWith(true);
+    // Only the selection moves: every count reads the same, whichever tile is chosen.
+    expect(chips()).toEqual({ selected: ["archived"], counts: all.counts });
+    expect(readSessionView("host-a")).toMatchObject({ status: "archived", query: "Session", assignment: "me", grouping: "flat", sort: "title", sortDirection: "desc" });
     setStateFilter("running");
-    expect(sessionRowIds()).toEqual(["archive-running-mine"]);
-    setStateFilter("idle"); expect(sessionRowIds()).toEqual([]);
-    setStateFilter("attention"); expect(sessionRowIds()).toEqual([]);
-    setStateFilter("current"); expect(sessionRowIds()).toEqual([]);
-    setStateFilter("all");
-    expect(sessionRowIds()).toEqual(["archive-starting-other", "archive-running-mine"]);
-    if (compact) openMobileFilters();
-    (findByTestID(harness.current(), "sessions-advanced-archived").props.onPress as () => void)(); harness.flush();
-    if (compact) closeMobileFilters();
-    expect(sessionRowIds()).toEqual(["starting-other", "running-mine"]);
-    expect(onIncludeArchived).toHaveBeenLastCalledWith(false);
+    expect(sessionRowIds()).toEqual(["running-mine"]);
+    expect(chips().selected).toEqual(["running"]);
+  });
+
+  it("lists the newest archived first, and keeps an explicit sort", () => {
+    const gone = (id: string, day: number, title: string) => sessionEntry(id, { title, archivedAt: `2026-10-${day}T11:00:00Z` });
+    directory.state = { ...(directory.state as object), entries: [gone("older", 11, "B"), gone("newest", 18, "C"), gone("oldest", 10, "A"), sessionEntry("open")], includeArchived: true };
+    patchSessionView("host-a", { layout: "flat", query: "", status: "archived" });
+    renderScreen();
+    expect(sessionRowIds()).toEqual(["newest", "older", "oldest"]);
+    patchSessionView("host-a", { layout: "flat", query: "", status: "archived", sort: "title", sortDirection: "asc" });
+    harness.reset(); renderScreen();
+    expect(sessionRowIds()).toEqual(["oldest", "older", "newest"]);
+  });
+
+  it("says No archived sessions, and names the filters when they hide them", () => {
+    directory.state = { ...(directory.state as object), entries: [sessionEntry("open")], includeArchived: true };
+    patchSessionView("host-a", { layout: "flat", query: "", status: "archived" });
+    renderScreen();
+    const empty = () => findByTestID(harness.current(), "sessions-list").props.ListEmptyComponent as ElementLike;
+    expect(textOf(empty())).toContain("No archived sessions.");
+    (sessionSearch().props.onChangeText as (query: string) => void)("nothing"); harness.flush();
+    expect(textOf(empty())).toContain("No sessions match the current search and filters.");
+    expect(walk(empty()).some((node) => node.props.accessibilityLabel === "Clear filters")).toBe(true);
   });
 
   it("shows every local session in My work with All visibility, whatever the projection or Working as", () => {

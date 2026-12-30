@@ -114,14 +114,13 @@ function HostScreen(props: PluginScreenProps) {
   const [rootSize, setRootSize] = useState({ width: 0, height: 0 });
   const rootRef = useRef<View | null>(null), moreRef = useRef<View | null>(null), tabRef = useRef<View | null>(null), contextRef = useRef<View | null>(null), switchRef = useRef<View | null>(null);
   const [query, setQuery] = useState(() => readRouteView(host.id, route).query);
-  const [includeArchived, setIncludeArchived] = useState(() => readSessionView(sessionScopeKey(host.id, route)).includeArchived);
   // The Teams page is controlled by its view in the navigation store, which does not render by itself.
   const [, setTeamsViewRevision] = useState(0);
   // One shared inventory adapter feeds Sessions, Overview, Search, Activity, Board/Graph links,
   // project/workspace selectors and Start/Switch; no view enumerates native state on its own.
   // Sessions always requests the archive-inclusive inventory for its retention projection; the
-  // Sessions view filters membership itself, and other pages keep the operator's archive choice.
-  const inventory = useSharedInventory({ hostId: host.id, hostStatus, includeArchived: route.tab === "Sessions" || includeArchived });
+  // Sessions view filters membership itself, and other pages read ordinary sessions only.
+  const inventory = useSharedInventory({ hostId: host.id, hostStatus, includeArchived: route.tab === "Sessions" });
   const native = inventory.directory;
   const sourceState = useReadSources(host.id, hostStatus);
   const workCatalog = inventory.catalog;
@@ -307,7 +306,7 @@ function HostScreen(props: PluginScreenProps) {
   useBackShortcut(keyboard.state.status === "ready" ? keyboard.state.values.backShortcut : "off", layout.platform === "web", rootRef, () => !!remote || hostNavigation(host.id).back.length > 0, back);
   const setSearch = (value: string) => { writeRouteView(host.id, route, { query: value, offset: 0 }); setQuery(value); };
   const open = (entry: (typeof entries)[number]) => {
-    const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId: host.id, navigation: props.navigation });
+    const result = openSessionById({ entries: entry.archivedAt === null ? directory.state.entries : [entry], id: entry.id, serverId: host.id, navigation: props.navigation });
     if (!result.ok) toast.error(result.message);
   };
   const openExternalLink = (target: string) => {
@@ -411,7 +410,7 @@ function HostScreen(props: PluginScreenProps) {
     <Text style={{ color: colors.foreground }}>{organization.state.status === "loading" ? "Reading saved project…" : "Saved project unavailable on this host."}</Text>
     <Action colors={colors} label="All sessions" onPress={() => visit({ ...NO_SCOPE })} />
   </View>;
-  else if (route.tab === "Sessions") page = <SubagentScope hostId={host.id} entries={directory.state.entries} live={directory.state.live}><SessionsScreen folder={folder} key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey} onIncludeArchived={setIncludeArchived}
+  else if (route.tab === "Sessions") page = <SubagentScope hostId={host.id} entries={directory.state.entries} live={directory.state.live}><SessionsScreen folder={folder} key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey}
     onNewLead={(source) => { setLeadSource(source); setMenu("switch"); }}
     scopeLabel={folder?.project?.name ?? route.epicKey ?? (route.projectId === null ? null : projectName ?? "Project unavailable")} onClearScope={() => visit({ ...NO_SCOPE })}
     planMappings={planMappings} workstreamRegistry={sourceState.registry} workstreamSources={sourcesInContext} workstreamReads={sourceState.reads} responsibility={responsibility}
@@ -464,7 +463,7 @@ function HostScreen(props: PluginScreenProps) {
     sourceError={sourceState.error} kontord={kontord} query={query} setQuery={setSearch} onSource={(sourceId) => selectSource(sourceId, "Plan")} onOpen={open} onTab={(tab) => visit({ tab, originAgentId: null })}
     onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
     initialProjectLimit={route.tab === "Overview" ? overview().projectLimit : undefined} onProjectLimit={projectLimit => updateOverview({ projectLimit })}
-    onProjectSessions={(projectId) => showView({ status: "all", membership: "sessions", query: "" }, projectId)}
+    onProjectSessions={(projectId) => showView({ status: "all", query: "" }, projectId)}
     scoped={!unscoped} epicScoped={scopedEpic !== null} onGraph={() => visit({ tab: "Graph" })}
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}

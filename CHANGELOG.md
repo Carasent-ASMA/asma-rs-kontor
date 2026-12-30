@@ -17,6 +17,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - All green text in Kontor, with the icons and check marks that belong to it, has one readable color per theme: `#37C87F` in dark and `#00803F` in light. Before, some of it was too dark to read in the dark theme and some had no color there.
 - A session row says how many of its subagents are working, before the background tasks on the same line, with a spinner while any of that work runs. Details has the same count.
 - Tokenomics takes the primary color of the rest of Kontor in place of its own blue. In its charts, QA is now cyan, so it no longer looks like a second green.
+- Archived sessions have their own state tile, last after Favorites, in Sessions, the side panel and Start or switch. It replaces the Archived history switch: it lists archived sessions alone, newest archived first, with the time each was archived, and every other tile leaves them out (ASMA-9925).
 
 ### Fixed
 

@@ -94,6 +94,7 @@ describe("current runtime and retained error history", () => {
     expect(archivedLabel(archived)).toBe("Archived");
     expect(chainState(archived)).toBe("archived");
     expect(chainLabel(archived)).toBe("Archived · Earlier error · now closed");
-    expect(matchesStatus(archived, "earlier_error")).toBe(true);
+    // Archived alone holds an archived session, whatever its earlier state.
+    expect([matchesStatus(archived, "earlier_error"), matchesStatus(archived, "archived"), matchesStatus(closed, "earlier_error"), matchesStatus(closed, "archived")]).toEqual([false, true, true, false]);
   });
 });

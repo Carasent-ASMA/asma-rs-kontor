@@ -2,7 +2,7 @@
 // Supply PREVIEW_ORIGIN, PLAYWRIGHT_MODULE and EVIDENCE_DIR. The fixture must render the Sessions
 // screen with read-only retirement projections (or the real KontorScreen whose only lifecycle call
 // is sessions.lifecycle-review) and at least one ordinary row, one archived conflict and one missing
-// evidence row. It must expose the normal search, Filters and Archived history controls used below,
+// evidence row. It must expose the normal search, Filters and Archived tile used below,
 // and it must not perform or answer preview/execute/reconcile/archive/send/resume actions.
 // No native-device or screen-reader acceptance is claimed.
 const assert = require('node:assert/strict');
@@ -45,22 +45,23 @@ async function retirementDetails(page) {
 }
 
 // The full-screen regression covers archived-empty and project/epic scopes. This browser
-// check keeps the same contract on the desktop surface: a filtered Archived membership must
-// not hide the known archived conflict.
+// check keeps the same contract on the desktop surface: a filtered Archived list must
+// not hide the known archived conflict, which it folds into one line.
 async function checkArchivedConflictRetention(page) {
   const search = page.getByTestId('sessions-search');
   await search.fill('nothing-matches-archived-conflict');
-  const archived = page.getByTestId('sessions-advanced-archived');
+  const archived = page.getByTestId('sessions-filter-archived');
   if (!(await archived.isVisible().catch(() => false))) {
     const toggle = page.getByTestId('sessions-advanced-toggle');
     if (await toggle.isVisible().catch(() => false)) await toggle.click();
   }
-  assert.ok(await archived.isVisible().catch(() => false), 'fixture exposes Archived membership');
+  assert.ok(await archived.isVisible().catch(() => false), 'fixture exposes the Archived tile');
   await archived.click();
+  await page.getByTestId('sessions-retirement-conflicts-toggle').click();
   await conflicts(page).first().waitFor();
   assert.ok(await conflicts(page).count(), 'empty Archived search keeps the known conflict reachable');
   assert.ok(/archived-with-/.test(await conflicts(page).first().innerText()), 'retained conflict names its exact kind');
-  await archived.click();
+  await page.getByTestId('sessions-filter-all').click();
   await search.fill('');
 }
 

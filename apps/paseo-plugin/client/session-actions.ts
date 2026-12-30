@@ -19,7 +19,8 @@ export type OpenSessionResult =
 /** What a composer popover asks the Kontor screen to open; plugin popovers get no session navigation of their own. */
 export type HandOffTarget =
   | { readonly kind: "overview" }
-  | { readonly kind: "session"; readonly agentId: string }
+  /** `archived`: the row itself, since the screen's ordinary directory does not hold it. */
+  | { readonly kind: "session"; readonly agentId: string; readonly archived?: DirectoryEntry }
   | { readonly kind: "created"; readonly outcome: CreateOutcome }
   | { readonly kind: "takeover"; readonly outcome: TakeoverOutcome; readonly onOpened?: (result: OpenSessionResult) => void }
   | ({ readonly kind: "view" } & SwitchView);
@@ -90,7 +91,7 @@ export function openHandOff(input: {
     return { ok: true };
   }
   if (target.kind === "session") {
-    return openSessionById({ entries: input.entries, id: target.agentId, serverId: input.hostId, navigation: input.navigation });
+    return openSessionById({ entries: target.archived ? [target.archived] : input.entries, id: target.agentId, serverId: input.hostId, navigation: input.navigation });
   }
   if (target.kind === "takeover") {
     const result = openTakeoverSuccessor({ outcome: target.outcome, serverId: input.hostId, navigation: input.navigation });

@@ -199,6 +199,12 @@ describe("the words for a session's working subagents", () => {
     expect(workingSubagents(entries, new Map([["p", 1], ["c-3", 0]]))).toEqual(new Map([["p", 3], ["c-3", 0], ["closed", 1]]));
   });
 
+  it("gives an archived session none, though a child of it still runs or an older answer counted it", () => {
+    const archivedAt = "2026-10-18T10:00:00.000Z";
+    const entries = [sessionEntry("a", { archivedAt }), child("c-1", "a", { status: "running" }), sessionEntry("b", { archivedAt }), sessionEntry("p")];
+    expect(workingSubagents(entries, new Map([["b", 2], ["p", 1]]))).toEqual(new Map([["p", 1]]));
+  });
+
   it("puts the subagents first, where a narrow row does not cut them, and mentions working ones only", () => {
     const work = (working: number | undefined, backgroundWork?: DirectoryEntry["backgroundWork"]) => rowWork(sessionEntry("a", { backgroundWork }), working);
     expect(work(1)).toEqual({ label: "1 subagent", spoken: "1 subagent working", running: true });

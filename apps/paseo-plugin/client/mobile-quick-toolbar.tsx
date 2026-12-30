@@ -102,14 +102,14 @@ export function StateToolbar({ testID, stateTestID, colors, status, counts, onSt
   chosenRef?: Ref<View>;
   /** A mouse-only surface narrower than the phone row, such as Paseo's sidebar, may ask for narrower tiles so every state still fits; they keep the control height. */
   tileSize?: number;
-  /** A state this list cannot count, such as Favorites for another server. */
-  omit?: StatusFilter;
+  /** States this list does not offer, such as Favorites and Archived for another server. */
+  omit?: readonly StatusFilter[];
 }) {
   const { fontScale } = useWindowDimensions();
   const [width, setWidth] = useState(0);
   const target = tileSize ?? Math.max(CONTROL_HEIGHT, Math.ceil(36 * fontScale));
   // Until the row is measured, the narrowest supported phone row stands in, so the first frame never overflows.
-  const choices = visibleQuickFilters(width || 296, status, target, GAP).filter((choice) => choice !== omit);
+  const choices = visibleQuickFilters(width || 296, status, target, GAP).filter((choice) => !omit?.includes(choice));
   // ASMA-8851-D3: the tiles ask their container for no more than that phone row holds, so the measured width never props
   // itself up: a shrink-to-fit popover widened by its open grid returns to compact once the grid closes. Wider rows still fill.
   const held = Math.min(choices.length, visibleQuickFilters(296, status, target, GAP).length);
@@ -131,7 +131,7 @@ type ToolbarProps = {
   onStatus(status: StatusFilter): void; onFilters(): void; onChooser(): void;
 };
 
-/** Kontor's compact state toolbar: More opens the nine shortcuts' chooser and Filters the full filter page, which holds the other states. */
+/** Kontor's compact state toolbar: More opens the shortcuts' chooser and Filters the full filter page, which holds the other states. */
 export function MobileQuickToolbar(props: ToolbarProps) {
   const { colors, status, counts } = props;
   const help = useControlHelp("");

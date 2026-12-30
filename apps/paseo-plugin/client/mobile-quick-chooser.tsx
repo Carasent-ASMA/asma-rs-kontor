@@ -11,7 +11,7 @@ import { quickFilterLabel, QUICK_FILTER_ICONS, QUICK_FILTER_MEANINGS } from "./m
 import { ComposerPulse } from "./composer-pulse";
 import { QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 
-/** The same seven choices as desktop, with touch-readable names, counts and a noninteractive legend. */
+/** The same state choices as desktop, with touch-readable names, counts and a noninteractive legend. */
 export function MobileQuickChooser({ root, rootSize, anchor, colors, status, counts, onStatus, onClose }: {
   root: RefObject<View | null>; rootSize: MenuSize; anchor: RefObject<View | null>; colors: Colors;
   status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onClose(): void;

@@ -28,7 +28,7 @@ import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, typ
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { buildOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationRow } from "./session-organization";
-import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
+import { byArchiveTime, byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
 import { heldOrder, type HeldOrder } from "./list-order";
 import { sessionSeparated } from "./organization-order";
 import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
@@ -37,7 +37,7 @@ import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
 import { SessionLayoutControl } from "./session-layout-control";
 import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./session-status-ink";
 import { ageInWords, useClock, type Clock } from "./session-time";
-import { matchesMembership, matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
+import { matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 import { useOrganizationSettings } from "./use-organization-settings";
 import { useSessionDirectory } from "./use-session-directory";
 import { useStartSwitchArchive } from "./start-switch-archive";
@@ -165,8 +165,8 @@ export function switchRows(entries: readonly DirectoryEntry[], query: string, no
 }
 
 /**
- * The switcher's list for one state: Last visited keeps its own order and search; every other state narrows the
- * non-archived sessions in place, Last activity by newest prompt. `total` counts every match, `rows` the shown ones;
+ * The switcher's list for one state: Last visited keeps its own order and search; every other state narrows
+ * the sessions in place, Last activity by newest prompt and Archived by newest archive time. `total` counts every match, `rows` the shown ones;
  * the rest are one Show more away, never silently dropped.
  */
 export function switchList(entries: readonly DirectoryEntry[], status: StatusFilter, query: string, now: number, record: RecentRecord, favorites: readonly string[], all = false): { rows: DirectoryEntry[]; total: number } {
@@ -174,8 +174,8 @@ export function switchList(entries: readonly DirectoryEntry[], status: StatusFil
     const { rows, total } = switchRows(entries, query, now, record, all);
     return { rows: rows.map((row) => row.entry), total };
   }
-  const matched = entries.filter((entry) => matchesMembership(entry, "sessions") && matchesStatus(entry, status, favorites) && matchesQuery(entry, query));
-  const ordered = status === "activity" ? byLastActivity(matched) : matched;
+  const matched = entries.filter((entry) => matchesStatus(entry, status, favorites) && matchesQuery(entry, query));
+  const ordered = status === "activity" ? byLastActivity(matched) : status === "archived" ? byArchiveTime(matched) : matched;
   return { rows: all ? ordered : ordered.slice(0, MATCHES_SHOWN), total: ordered.length };
 }
 
@@ -189,14 +189,17 @@ export function persistenceNote(persistence: RecentState["persistence"]): string
 const COVERAGE = "Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only. Other devices are not included.";
 const stateHelp = (status: StatusFilter, count: SessionStateCount | undefined) => `${quickFilterLabel(status)} · ${count?.label ?? "count unknown"}. ${QUICK_FILTER_MEANINGS[status]}`;
 
+/** States only the original server can tell: its favorites, its provider refusals, and its archive, which Kontor reads there. */
+const NOT_REMOTE: readonly StatusFilter[] = ["favorites", "archived", "provider_blocked"];
+
 /** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter opens the list of every state and keeps its normal look; the name over the search says which is chosen. */
 function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, filterRef, tileSize, remote, otherServer }: {
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; more: boolean;
   onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; filterRef: RefObject<View | null>; tileSize?: number; remote: boolean; otherServer: boolean;
 }) {
   const extra = MORE_STATUS_FILTERS.includes(status) ? status : null;
-  return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? "favorites" : undefined}
-    more={{ ref: filterRef, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
+  return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? NOT_REMOTE : undefined}
+    more={{ ref: filterRef, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state",
       icon: "ListFilter", expanded: more, caption: "Filter", onPress: onMore }}
     trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
       : remote ? { label: "Open Kontor", help: "Open the full Kontor screen." }
@@ -204,17 +207,21 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
 
-/** Filter's popover: every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and archived membership, which only Kontor lists. */
-function MorePanel({ initialFocus, hostId, online, remote, colors, status, counts, onStatus, onSessions, onArchived }: {
+/** Filter's popover: every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and the way to Sessions. */
+function MorePanel({ initialFocus, hostId, online, remote, colors, status, counts, archiveRead, query, scoped, onStatus, onSessions }: {
   /** The chosen state, which takes focus as the popover opens. */
   initialFocus: RefObject<View | null>; hostId: string; online: boolean;
-  /** Another server: only the states its own sessions tell. Favorites, provider refusals and Kontor's Sessions belong to the original server. */
+  /** Another server: only the states its own sessions tell. Favorites, Archived, provider refusals and Kontor's Sessions belong to the original server. */
   remote: boolean;
-  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onSessions(): void; onArchived(): void;
+  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>;
+  /** The list already covers archived sessions, so their count needs no request of its own. */
+  archiveRead: boolean; query: string; scoped: boolean; onStatus(status: StatusFilter): void; onSessions(): void;
 }) {
+  // The host knows only its whole archive, so a chosen project has no count before the read.
+  const totalled = online && !remote && !archiveRead && !scoped;
   const [archived, setArchived] = useState("…");
   useEffect(() => {
-    if (!online || remote) return;
+    if (!totalled) return;
     const controller = new AbortController();
     const { signal } = controller;
     // The host reports totals on the first page. Never walk the archive or change the shared subscription.
@@ -228,18 +235,20 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       setArchived(Number.isSafeInteger(all) && Number.isSafeInteger(active) && active >= 0 && all >= active ? String(all - active) : "—");
     }, () => { if (!signal.aborted) setArchived("—"); });
     return () => controller.abort();
-  }, [hostId, online, remote]);
+  }, [hostId, totalled]);
+  // Before the archive is read a search has no matches to count, only the host's total.
+  const shown = !totalled ? counts : { ...counts, archived: { text: query.trim() ? `—/${archived}` : archived,
+    label: `${archived} archived on this host${query.trim() ? ". The search is applied when Archived is chosen" : ""}` } };
   const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} ref={selected ? initialFocus : undefined} testID={`kontor-switch-more-${key}`}
     label={label} icon={icon} iconNode={iconNode} iconColor={iconColor} help={help} selected={selected} count={count} colors={colors} onPress={onPress} />;
-  const state = (filter: StatusFilter, iconColor?: string) => item(filter, quickFilterLabel(filter), QUICK_FILTER_ICONS[filter], stateHelp(filter, counts[filter]), status === filter, () => onStatus(filter), counts[filter]?.text, iconColor,
+  const state = (filter: StatusFilter, iconColor?: string) => item(filter, quickFilterLabel(filter), QUICK_FILTER_ICONS[filter], stateHelp(filter, shown[filter]), status === filter, () => onStatus(filter), shown[filter]?.text, iconColor,
     filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" /> : undefined);
   const group = { flexDirection: "row", flexWrap: "wrap", gap: 4 } as const;
   return <ScrollView testID="kontor-switch-more-panel" keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ gap: 8, padding: 3 }}>
-    <View role="group" accessibilityLabel="All states" style={group}>{QUICK_STATUS_FILTERS.filter((filter) => !remote || filter !== "favorites").map((filter) => state(filter, sessionStatusInk(filter, colors)))}</View>
+    <View role="group" accessibilityLabel="All states" style={group}>{QUICK_STATUS_FILTERS.filter((filter) => !remote || !NOT_REMOTE.includes(filter)).map((filter) => state(filter, sessionStatusInk(filter, colors)))}</View>
     <View role="group" accessibilityLabel="More states" style={group}>
-      {MORE_STATUS_FILTERS.filter((filter) => !remote || filter !== "provider_blocked").map((filter) => state(filter))}
+      {MORE_STATUS_FILTERS.filter((filter) => !remote || !NOT_REMOTE.includes(filter)).map((filter) => state(filter))}
       {remote ? null : item("sessions", "Open in Sessions", "List", "Open this list in Sessions with the current filter and search.", false, onSessions)}
-      {remote ? null : item("archived", "Archived sessions", "Archive", "Total archived on this host before search. Open the list with the current search.", false, onArchived, online ? archived : "—")}
     </View>
   </ScrollView>;
 }
@@ -275,7 +284,7 @@ type StartSwitchProps = {
   onOpenTakeover?: (outcome: TakeoverOutcome) => OpenSessionResult;
   onOpen: (entry: DirectoryEntry) => void;
   onOverview: () => void;
-  /** Kontor's Sessions with this state, search and membership. */
+  /** Kontor's Sessions with this state and search. */
   onShowView: (view: SwitchView) => void;
   onClose: () => void;
   /** Inside the host's own popover or bottom sheet, which owns dismissal and scrolling; the compact sheet also shows the title. */
@@ -317,7 +326,7 @@ export function popoverBodyHeight(window: number, compact: boolean, line: number
  * state strip, search and layout over this host's sessions, plus New lead as a header action when the host allows it.
  * Rows open only through `onOpen`, so each surface keeps its own single open path and its refusals.
  */
-export function useStartSwitch({ compact, colors, hostId, hostStatus, directory, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0, root, rootSize }: StartSwitchProps) {
+export function useStartSwitch({ compact, colors, hostId, hostStatus, directory: shared, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0, root, rootSize }: StartSwitchProps) {
   const [mode, setMode] = useState<"switch" | "new">(initialSource ? "new" : "switch");
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
@@ -376,14 +385,18 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // installation's projects, favorites, labels, usage and commands belong to its own server.
   const remote = hostMismatch && !pendingHost;
   const preferences = hostMismatch ? DEFAULT_ORGANIZATION_SETTINGS : settings;
+  // Archived is read only while it is chosen here. The host's one directory then holds it for every view, and each keeps its own scope.
+  const archiving = picked === "archived" && !remote;
+  const archiveInventory = useSessionDirectory({ hostId, hostStatus, includeArchived: archiving, enabled: archiving, claimOwner: false });
+  const directory = archiving ? archiveInventory.state : shared;
   // A server that reports no prompt times would open on an empty Last activity, so its list opens on All instead.
-  const promptless = remote && directory.entries.length > 0 && !directory.entries.some((entry) => matchesMembership(entry, "sessions") && matchesStatus(entry, "activity", []));
+  const promptless = remote && directory.entries.length > 0 && !directory.entries.some((entry) => matchesStatus(entry, "activity"));
   // Once such a list is read it stays on All, so a first prompt never swaps the view being read.
   const [opensOnAll, setOpensOnAll] = useState<string | null>(null);
   const promptlessRead = promptless && directory.live;
   useEffect(() => { if (promptlessRead) setOpensOnAll(hostId); }, [promptlessRead, hostId]);
   // A state only the original server can tell, chosen before it went away, must not leave this list empty.
-  const chosenState = remote && (picked === "favorites" || picked === "provider_blocked") ? null : picked;
+  const chosenState = remote && picked !== null && NOT_REMOTE.includes(picked) ? null : picked;
   const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
   const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory);
@@ -440,11 +453,12 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
   const rows = held.ids.map((id) => listedById.get(id)!);
   // Selection and the grouped tree cover every known match, shown or not; the flat list still caps its rows.
-  const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null),
+  const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows,
     [entries, status, query, clock.now, recent.record, preferences.favorites]);
-  const matches = matchedEntries.map((entry) => entry.id);
+  // Archived sessions are never selected.
+  const matches = status === "archived" ? [] : matchedEntries.map((entry) => entry.id);
   const groupedOrder = useRef<HeldOrder | null>(null);
-  const heldGroups = heldOrder(status === "activity" ? groupedOrder.current : null, matches, JSON.stringify([hostId, project?.id, status, query]), clock.now);
+  const heldGroups = heldOrder(status === "activity" ? groupedOrder.current : null, matchedEntries.map((entry) => entry.id), JSON.stringify([hostId, project?.id, status, query]), clock.now);
   useEffect(() => { groupedOrder.current = heldGroups; });
   const heldKey = heldGroups.ids.join("\n");
   const [detailsId, setDetailsId] = useState<string | null>(null);
@@ -475,8 +489,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const archiveSelected = () => {
     if (!archive.disabled && !runFamily) bulkReview.begin();
   };
-  // Grouped, these two keep their own order inside each group, held in Last activity like the flat rows.
-  const chronological = status === "recent" || status === "activity";
+  // Grouped, these keep their own order inside each group, held in Last activity like the flat rows.
+  const chronological = status === "recent" || status === "activity" || status === "archived";
   const layout = presentation.layout;
   const unavailable = remote ? hostStatus === "online" ? "You can open sessions on this server. To start or change them, install or update Kontor there." : "Sessions open again when this server reconnects."
     : !sameHost ? "These project settings belong to a different host. Reconnect before creating a session."
@@ -493,10 +507,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     if (more) { setMore(false); setTimeout(() => focusControl(filter.current), 0); return; }
     creation.current.open = false; onClose();
   };
-  const showView = (membership: SwitchView["membership"] = "sessions", next: StatusFilter = membership === "archived" ? "all" : status, search = query.trim()) =>
-    onShowView({ status: next, query: search, membership, ...(project ? { folderId: project.id } : {}) });
+  const showView = (next: StatusFilter = status, search = query.trim()) =>
+    onShowView({ status: next, query: search, ...(project ? { folderId: project.id } : {}) });
   // Provider blocked is answered by exact-ID refusal reads, which only Kontor's Sessions makes.
-  const choose = (next: StatusFilter) => { if (next === "provider_blocked") { showView("sessions", next); return; } setStatus(next); setMore(false); setRevealed(false);
+  const choose = (next: StatusFilter) => { if (next === "provider_blocked") { showView(next); return; } setStatus(next); setMore(false); setRevealed(false);
     // ASMA-8851-D3: closing the popover takes focus to the chosen state's tile, or to Filter for a state without one.
     if (more) setTimeout(() => focusControl((MORE_STATUS_FILTERS.includes(next) ? filter : chosen).current), 0); };
   const favorite = async (entry: DirectoryEntry) => {
@@ -524,7 +538,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     // A selection started before this server's connection dropped waits, so a remote row always opens.
     const selecting = selection.selecting && !remote;
     const openable = !remote || (hostStatus === "online" && canOpen && isListed?.(entry.id) === true);
-    const dense = <DenseSessionRow key={entry.id} testID={testID} separated={separated} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null} originTime={status === "activity" ? "asked" : undefined}
+    const dense = <DenseSessionRow key={entry.id} testID={testID} separated={separated} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null} originTime={status === "activity" ? "asked" : status === "archived" ? "archived" : undefined}
       current={entry.id === currentId} totals={totals.get(entry.id) ?? null} onSelectStart={entry.archivedAt === null && !remote ? () => select(entry) : undefined} note={openable ? null : "Unavailable"}
       mode={selecting ? { kind: "select", selected: selection.selected.includes(entry.id), unavailable: entry.archivedAt !== null ? "Archived sessions are not selected." : null }
         : { kind: "open", actions: <SessionActionsMenu entry={entry} colors={colors} actions={actionsFor(entry)} /> }}
@@ -597,7 +611,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     : compact || sidebar && !otherServer ? { align: "stretch", width: 0, margin: 8 } : { align: "end", width: 360 };
   const overlay = more && root && rootSize ? <AnchoredMenu dialog testID="kontor-switch-filters" label="All filters" anchor={filter} root={root} rootSize={rootSize} initialFocus={firstFocus}
     placement={placement} colors={colors} onClose={() => setMore(false)}>
-    <MorePanel key={hostId} initialFocus={firstFocus} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} />
+    <MorePanel key={hostId} initialFocus={firstFocus} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts}
+      archiveRead={directory.includeArchived} query={query} scoped={!!project} onStatus={choose} onSessions={() => showView()} />
   </AnchoredMenu> : null;
   // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
   const header = mode === "new" ? null
@@ -615,12 +630,15 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   let empty: string | null = null;
   const backgroundGap = status === "background" ? backgroundUnavailable(archive.directory) : null;
   // An empty list proves nothing until the host was read: loading, connecting and offline are not "no sessions".
-  const unread = status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
-  if (unread) empty = "No sessions have been read from this host yet.";
+  const archiveUnread = status === "archived" && !rows.length && !(directory.includeArchived && directory.inventoryComplete);
+  const unread = archiveUnread || status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
+  if (archiveUnread) empty = directory.error ? "Archived sessions could not be read." : hostStatus !== "online" ? "Archived sessions have not been read from this host yet." : "Reading archived sessions…";
+  else if (unread) empty = "No sessions have been read from this host yet.";
   else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
   else if (!rows.length && !readComplete && status !== "recent") empty = "No match yet. The session list is not complete.";
   else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
   else if (!rows.length && project) empty = "No sessions in this view for " + project.name + ".";
+  else if (!rows.length && status === "archived") empty = "No archived sessions.";
   else if (!rows.length && status !== "recent") empty = `No ${quickFilterLabel(status)} sessions on this host.`;
   else if (!rows.length && recent.record.clearedAt !== null) empty = `Cleared on this device at ${new Date(recent.record.clearedAt).toLocaleTimeString()}. Sessions you open from Kontor after that appear here.`;
   else if (!rows.length) empty = "Sessions you open from Kontor appear here, most recent first.";
@@ -661,7 +679,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {archive.pendingId ? <Text testID="kontor-switch-archiving" role="status" aria-busy accessibilityState={{ busy: true }} accessibilityLiveRegion="polite" style={muted}>
       {`Archiving ${entries.find((entry) => entry.id === archive.pendingId)?.title ?? "the session"}…`}</Text> : null}
     {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
-    {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
+    {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
     {grouped ? grouped.rows.map((item, index) => {
       const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
@@ -671,6 +689,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       </OrganizationRowView>;
     }) : rows.map((entry, index) => row(entry, index < rows.length - 1))}
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
+    {archiving && directory.error ? <Action small label="Retry" accessibilityLabel="Retry reading archived sessions" colors={colors} onPress={() => archiveInventory.retry?.()} /> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
         <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : tree ? groupedCount : `${shownCount} of ${total}`}</Text>
@@ -699,7 +718,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
         const result = onOpenCreated(outcome);
         if (sidebar && result.ok) leaveNew();
         return result;
-      }} onCancel={leaveNew} sources={entries.filter(entry => matchesMembership(entry, "sessions") &&
+      }} onCancel={leaveNew} sources={entries.filter(entry => entry.archivedAt === null &&
         (!project || (!!offered && offered.cwd === entry.cwd && offered.lead.ADHOC === entry.workspaceId)))} opened={opened}
       pickerHeight={popover ? (line) => popoverBodyHeight(window.height, compact, line) : undefined}
       header={<><IconButton label="Back to sessions" icon="ChevronLeft" colors={colors} onPress={leaveNew} />{heading}</>} />
@@ -733,8 +752,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       selection.remove(archived); bulkReview.close(); setRunFamily(false);
     }} /> : null}
   </>;
-  // The rows, the source picker and Details name each session's working subagents.
-  const counted = (content: ReactNode) => <SubagentScope hostId={hostId} entries={directory.entries} live={directory.live}>{content}</SubagentScope>;
+  // The rows, the source picker and Details name each session's working subagents. Archived rows have none, so their list asks for none.
+  const counted = (content: ReactNode) => <SubagentScope hostId={hostId} entries={directory.entries} live={directory.live} enabled={!archiving || mode === "new"}>{content}</SubagentScope>;
   // The outer provider is the conservative fallback for every descendant the per-row gate does not wrap
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
@@ -813,7 +832,7 @@ export type StartSwitchPopoverProps = PluginHostProps & {
 export function StartSwitchPopover(props: StartSwitchPopoverProps) {
   const { host, theme, layout, workspaceId, close, openScreen, screenId } = props;
   const hostStatus = useHosts().find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
-  // Reads the shared directory without setting its Archived choice; the switcher leaves archived sessions out.
+  // Reads the shared directory as it is; the switcher asks for archived sessions itself while Archived is chosen.
   const directory = useSessionDirectory({ hostId: host.id, hostStatus });
   const toast = useToast();
   const viewOpened = useRef(false);
@@ -838,7 +857,7 @@ export function StartSwitchPopover(props: StartSwitchPopoverProps) {
   const report = (failure: string | null) => { if (failure) toast.error(failure); };
   const root = useRef<View | null>(null), [rootSize, setRootSize] = useState<MenuSize>({ width: 0, height: 0 });
   const { header, body, footer, overlay } = useStartSwitch({ root, rootSize, compact: layout.compact, colors: theme.colors, hostId: host.id, hostStatus, directory: directory.state, canOpen: true,
-    onOpen: (entry) => report(handOff({ kind: "session", agentId: entry.id })),
+    onOpen: (entry) => report(handOff({ kind: "session", agentId: entry.id, ...(entry.archivedAt === null ? {} : { archived: entry }) })),
     onOverview: () => report(handOff({ kind: "overview" })),
     onShowView: (view) => report(handOff({ kind: "view", ...view })),
     onOpenTakeover: (outcome) => {

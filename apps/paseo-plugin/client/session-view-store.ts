@@ -32,6 +32,8 @@ export type SessionViewState = SessionFilters & {
   readonly toolbarOpen?: boolean;
   /** Legend disclosure for this local view; never saved to organization settings. */
   readonly legendOpen?: boolean;
+  /** The archived conflicts under the Archived state; closed at rest. */
+  readonly conflictsOpen?: boolean;
   /** Sessions whose task labels equal a Board task's keys exactly; set from Board, cleared like a filter. */
   readonly task?: SessionTaskFilter | null;
   /** Grouped offset kept while Flat shows, restored when Grouped returns. */
@@ -80,7 +82,7 @@ export function isResultMode(view: Pick<SessionViewState, "query" | "status" | "
 /** Count narrowing choices only. Presentation and explicit route context are separate. */
 export function sessionFilterCount(view: SessionViewState): number {
   return [view.query.trim().length > 0, view.status !== "all", !!view.task,
-    view.shortcut != null, view.streams != null, view.epic != null, view.membership === "archived",
+    view.shortcut != null, view.streams != null, view.epic != null,
     workScopeOf(view) !== "all", assignmentOf(view) !== "any"].filter(Boolean).length;
 }
 
@@ -88,7 +90,7 @@ export function sessionFilterCount(view: SessionViewState): number {
 export function clearSessionFilterPatch(view: SessionViewState): Partial<SessionViewState> {
   if (sessionFilterCount(view) === 0) return {};
   return { query: "", status: "all", task: null, shortcut: null, streams: null, epic: null,
-    includeArchived: DEFAULT_SESSION_FILTERS.includeArchived, membership: DEFAULT_SESSION_FILTERS.membership, work: "all", assignment: "any", scrollOffset: 0, peek: null };
+    work: "all", assignment: "any", scrollOffset: 0, peek: null };
 }
 
 /** What a new app session shows: filters cleared, My work, Any assignment, Current order and the saved grouping; Working as stays. */
@@ -100,7 +102,7 @@ export function clearSessionScopePatch(): Partial<SessionViewState> {
   return { shortcut: null, streams: null, epic: null, scrollOffset: 0, peek: null };
 }
 
-const RESULT_KEYS = ["query", "status", "task", "includeArchived", "membership", "shortcut", "streams", "epic", "grouping", "layout", "work", "assignment", "sort", "sortDirection"] as const;
+const RESULT_KEYS = ["query", "status", "task", "shortcut", "streams", "epic", "grouping", "layout", "work", "assignment", "sort", "sortDirection"] as const;
 
 /**
  * The patch to apply for a view change. Entering results keeps the tree offset

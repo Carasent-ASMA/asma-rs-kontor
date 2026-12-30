@@ -138,7 +138,7 @@ describe("compact session status markers", () => {
   it("uses the agreed session icons and keeps history and filter choices distinct", () => {
     expect(QUICK_FILTER_ICONS).toEqual({
       recent: "Clock", activity: "Activity", current: "Activity", all: "LayoutGrid", running: "Play", idle: "Pause", error: "CircleAlert",
-      needs_input: "MessageCircleQuestion", attention: "Bell", favorites: "Star",
+      needs_input: "MessageCircleQuestion", attention: "Bell", favorites: "Star", archived: "Archive",
       initializing: "Loader", closed: "Square", earlier_error: "History", provider_blocked: "Ban", background: "Zap",
     });
   });

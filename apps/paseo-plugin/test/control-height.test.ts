@@ -29,7 +29,6 @@ const OTHER: Record<string, readonly [number, string]> = {
   "search-picker.tsx": [1, "option row"],
   "session-actions-menu.tsx": [1, "menu row"],
   "session-scope-selector.tsx": [1, "option row"],
-  "sessions-screen.tsx": [1, "switch row with its description"],
   "source-lookup.tsx": [1, "source row"],
   "start-switch-sheet.tsx": [2, "device note and session row"],
   "teams-role-cards.tsx": [1, "role card"],
