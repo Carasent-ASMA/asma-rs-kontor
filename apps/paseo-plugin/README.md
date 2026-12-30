@@ -1906,8 +1906,10 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 ## Organization and read-only pages
 
 The plugin body has Overview, Sessions, Plan, Board and More on compact clients.
-Desktop also exposes Graph and Delivery directly. More contains the remaining
-destinations, including Inbox, Search and Settings. The compact context picker
+On desktop the header has two rows: Back, the project control, Start or switch
+and the native status, then the views as one line of tabs. The tabs show as many
+views as fit the width, in the same order, and More holds only the rest; with
+room for all of them there is no More. The compact context picker
 offers All projects, observed native projects, confirmed epic keys and configured
 plans on every main view, including Sessions. Native project identity is separate
 from the selected epic or plan; the selector names both when applicable. Sessions,
@@ -2474,7 +2476,7 @@ failure marks retained data/preferences unavailable or stale and disables editin
 
 ### Fleet page
 
-**More → Fleet** (direct on desktop) reads the registered project's
+**More → Fleet** (direct on a wide desktop) reads the registered project's
 `orchestration/fleet.yml` and lets a person review and apply fleet changes
 without editing the file by hand. The page lists each team and role. A role row
 shows its name and its ordered steps. On a wide screen the steps use their full

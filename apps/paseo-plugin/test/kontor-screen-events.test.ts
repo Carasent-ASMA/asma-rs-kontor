@@ -82,6 +82,7 @@ import { GraphPage } from "../client/graph-page";
 import { historicalPlanProgress } from "../client/page-data";
 import { AnchoredMenu, MenuItem } from "../client/anchored-menu";
 import { DisclosureChevron } from "../client/page-controls";
+import { lastHeaderWidths } from "../client/view-fit";
 import { SessionsScreen } from "../client/sessions-screen";
 import { joinInstallations } from "../client/installations";
 import { selectSessionServer, serverName, ServerChoices, sessionServer } from "../client/session-server";
@@ -106,7 +107,7 @@ function elements(value: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [value, ...elements(value.props.children as ReactNode)];
 }
 let sequence = 0;
-beforeEach(() => { model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; model.workspaceRefs = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
+beforeEach(() => { lastHeaderWidths.current = {}; model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; model.workspaceRefs = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
 /** Renders the header selector as the screen would, so its own semantics and style are visible. */
 function pickerField(picker: ReactElement<Record<string, unknown>>): ReactElement<Record<string, unknown>> {
   return (picker.type as (props: Record<string, unknown>) => ReactElement<Record<string, unknown>>)(picker.props);
@@ -229,7 +230,7 @@ describe("Kontor shell native actions", () => {
     model.sources = [{ id: "long-plan", title, kind: "plan", path: "/configured/long.md", projectId: null, epic: "ASMA-8539", workstream: null, revisionKind: "working copy" }];
     const screen = mount(compact, { tab: "Plan", sourceId: "long-plan", epicKey: "ASMA-8539" });
     const row = screen.elements().find((node) => node.props.testID === "kontor-context-row")!;
-    expect(row.props.style).toMatchObject({ minHeight: 47 });
+    if (compact) expect(row.props.style).toMatchObject({ minHeight: 47 });
     expect(elements(row).some((node) => node.props.accessibilityRole === "header")).toBe(false);
     expect(elements(row).some((node) => node.props.children === screen.props.host.label)).toBe(false);
     expect(screen.picker()!.props).toMatchObject({ label: title, epicKey: "ASMA-8539", expanded: false });
@@ -259,7 +260,7 @@ describe("Kontor shell native actions", () => {
     expect(screen.menu()).toBeUndefined();
     expect(pickerField(screen.picker()!).props["aria-expanded"]).toBe(false);
     expect(elements(pickerField(screen.picker()!)).some((node) => node.props.testID === "kontor-context-epic")).toBe(false);
-    expect(screen.elements().find((node) => node.props.testID === "kontor-context-row")?.props.style).toMatchObject({ minHeight: 47 });
+    if (compact) expect(screen.elements().find((node) => node.props.testID === "kontor-context-row")?.props.style).toMatchObject({ minHeight: 47 });
   });
   it.each([true, false])("does not display an unconfirmed source epic as a Jira key (compact=%s)", (compact) => {
     model.sources = [{ id: "source", title: "Source", kind: "plan", path: "/configured/source.md", projectId: null, epic: "unconfirmed", workstream: null, revisionKind: "working copy" }];
@@ -751,7 +752,7 @@ describe("Kontor shell native actions", () => {
       expect(hostNavigation(screen.props.host.id).route.tab).toBe(tab);
     }
   });
-  it("keeps Graph and Delivery directly accessible on desktop with the remaining pages in an end-aligned More dropdown", () => {
+  it("keeps Graph and Delivery directly accessible on an unmeasured desktop with the remaining pages in an end-aligned More dropdown", () => {
     const screen = mount(false);
     expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery"]);
     expect(screen.action("More").props).toMatchObject({ trailing: { type: DisclosureChevron, props: { open: false } }, expanded: false });
@@ -766,6 +767,119 @@ describe("Kontor shell native actions", () => {
     expect(screen.action("More").props.expanded).toBe(false);
     expect(hostNavigation(screen.props.host.id).route.tab).toBe("Inbox");
     screen.click("More"); screen.click("More"); expect(screen.menu()).toBeUndefined();
+  });
+
+  describe("measured desktop header", () => {
+    type Screen = ReturnType<typeof mount>;
+    const layout = (width: number) => ({ nativeEvent: { layout: { width } } });
+    const row = (screen: Screen) => screen.elements().find((node) => node.props.testID === "kontor-context-row")!;
+    const resize = (screen: Screen, width: number) => { (row(screen).props.onLayout as (event: unknown) => void)(layout(width)); screen.commit(); };
+    /** Reports what the layout would: 50 px views and a 60 px More. */
+    const measure = (screen: Screen, width: number) => {
+      const hidden = screen.elements().find((node) => typeof node.type === "function" && node.type.name === "HeaderMeasure")!;
+      const drawn = elements((hidden.type as (props: Record<string, unknown>) => ReactNode)(hidden.props));
+      // The unseen copy adds no tab and nothing a keyboard or a screen reader reaches.
+      expect(drawn[0]!.props).toMatchObject({ "aria-hidden": true, importantForAccessibility: "no-hide-descendants", pointerEvents: "none", style: { position: "absolute", height: 0 } });
+      expect(drawn.some((node) => node.props.accessibilityRole || node.props.role || node.props.onPress)).toBe(false);
+      const onMeasure = hidden.props.onMeasure as (name: string) => (event: unknown) => void;
+      for (const tab of DESTINATIONS) onMeasure(`view:${tab}`)(layout(50));
+      onMeasure("more")(layout(60));
+      resize(screen, width);
+    };
+    const tabs = (screen: Screen) => screen.elements().filter((node) => node.props.tab === true).map((node) => node.props.label);
+    const more = (screen: Screen) => screen.elements().find((node) => node.props.label === "More");
+
+    it("shows the views that fit in their order and only the rest in More", () => {
+      const screen = mount(false);
+      expect(tabs(screen)).toEqual(DESTINATIONS.slice(0, 6));
+      measure(screen, 620);
+      expect(tabs(screen)).toEqual(DESTINATIONS.slice(0, 10));
+      screen.click("More");
+      expect(moreViews(screen.menu())).toEqual(DESTINATIONS.slice(10));
+      screen.choose("Settings");
+      expect(more(screen)!.props).toMatchObject({ selected: true, accessibilityLabel: "More Kontor views, current: Settings" });
+      expect(screen.elements().filter((node) => node.props.tab === true && node.props.selected === true)).toEqual([]);
+      resize(screen, 460);
+      expect(tabs(screen)).toEqual(DESTINATIONS.slice(0, 7));
+    });
+    it("drops More and closes its open menu for good once every view fits", () => {
+      const screen = mount(false);
+      measure(screen, 620);
+      screen.click("More"); screen.choose("Settings"); screen.click("More");
+      expect(screen.menu()).toBeDefined();
+      resize(screen, 2000);
+      expect(tabs(screen)).toEqual([...DESTINATIONS]);
+      expect(more(screen)).toBeUndefined();
+      expect(screen.menu()).toBeUndefined();
+      expect(screen.elements().find((node) => node.props.tab === true && node.props.selected === true)?.props.label).toBe("Settings");
+      resize(screen, 620);
+      expect(more(screen)!.props).toMatchObject({ expanded: false, selected: true });
+      expect(screen.menu()).toBeUndefined();
+    });
+    it("opens again with the last widths, and ignores the zero width of a hidden page", () => {
+      measure(mount(false), 2000);
+      model.slots = [];
+      const again = mount(false);
+      expect(tabs(again)).toEqual([...DESTINATIONS]);
+      resize(again, 0);
+      expect(tabs(again)).toEqual([...DESTINATIONS]);
+    });
+    it("draws the project controls first and nothing but the tabs under them, at any width", () => {
+      const screen = mount(false, undefined, { params: { tab: "Plan", agentId: "native" } });
+      for (const width of [300, 620, 2000]) {
+        measure(screen, width);
+        const within = (testID: string) => elements(row(screen)).find((node) => node.props.testID === testID)!;
+        const controls = elements(within("kontor-context-group").props.children as ReactNode);
+        const order = [(node: ReactElement<Record<string, unknown>>) => node.props.label === "Back", (node: ReactElement<Record<string, unknown>>) => typeof node.type === "function" && node.type.name === "ContextPicker",
+          (node: ReactElement<Record<string, unknown>>) => node.props.label === "Start or switch", (node: ReactElement<Record<string, unknown>>) => node.type === NativeFreshnessPill, (node: ReactElement<Record<string, unknown>>) => node.props.accessibilityLabel === "Return to conversation"].map((is) => controls.findIndex(is));
+        expect(order).not.toContain(-1);
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+        expect(controls.some((node) => node.props.tab === true || node.props.label === "More")).toBe(false);
+        const labels = elements(within("kontor-views-group").props.children as ReactNode).map((node) => node.props.label).filter(Boolean);
+        expect(labels).toEqual([...tabs(screen), ...(more(screen) ? ["More"] : [])]);
+        const blocks = elements(row(screen)).map((node) => node.props.testID);
+        expect(blocks.indexOf("kontor-context-group")).toBeLessThan(blocks.indexOf("kontor-views-group"));
+      }
+    });
+    it("starts the tabs 16 px in, under a divider as wide as the header", () => {
+      const screen = mount(false);
+      const strip = elements(row(screen)).find((node) => node.props.horizontal === true)!;
+      expect(strip.props.contentContainerStyle).toMatchObject({ paddingLeft: 16 });
+      expect(row(screen).props.style).toMatchObject({ paddingTop: 8, borderBottomWidth: 1 });
+      expect(row(screen).props.style).not.toHaveProperty("paddingHorizontal");
+      // Ten views and More, each half a pixel wider than reported, need 595.5 px after the 16.
+      measure(screen, 612);
+      expect(tabs(screen)).toEqual(DESTINATIONS.slice(0, 10));
+      resize(screen, 611);
+      expect(tabs(screen)).toEqual(DESTINATIONS.slice(0, 9));
+    });
+    it("reserves the measured bold width for every tab and More", () => {
+      const screen = mount(false);
+      measure(screen, 620);
+      expect(screen.elements().filter((node) => node.props.tab === true).map((node) => node.props.width)).toEqual(Array(10).fill(50.5));
+      expect(more(screen)!.props.width).toBe(60.5);
+    });
+    it("shortens Return only on a narrow desktop row, and always speaks it in full", () => {
+      const from = { params: { tab: "Plan", agentId: "native" } }, screen = mount(false, undefined, from);
+      const label = () => screen.elements().find((node) => node.props.accessibilityLabel === "Return to conversation")!.props.label;
+      measure(screen, 559); expect(label()).toBe("Return");
+      resize(screen, 560); expect(label()).toBe("Return to conversation");
+      resize(screen, 559); model.slots = [];
+      const phone = mount(true, undefined, from); phone.commit();
+      expect(phone.action("Return to conversation").props.label).toBe("Return to conversation");
+    });
+    it("gives the desktop row an element of its own, so a window that grows from phone width is measured", () => {
+      const phone = row(mount(true)).key;
+      model.slots = [];
+      expect(row(mount(false)).key).not.toBe(phone);
+    });
+    it("leaves the phone bar at four views and More", () => {
+      lastHeaderWidths.current = Object.fromEntries([["row", 3000], ["more", 60], ...DESTINATIONS.map((tab) => [`view:${tab}`, 50])]);
+      const screen = mount(true);
+      expect(tabs(screen)).toEqual(DESTINATIONS.slice(0, 4));
+      expect(more(screen)).toBeDefined();
+      expect(screen.elements().some((node) => typeof node.type === "function" && node.type.name === "HeaderMeasure")).toBe(false);
+    });
   });
 
   it("opens More and the context picker as their own panels whichever one the shared slot held before", () => {

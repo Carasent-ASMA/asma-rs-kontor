@@ -9,6 +9,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On desktop, Kontor's header keeps Back, the project control, Start or switch and the native status on one row, with the views as larger, underlined tabs below that do not move when another is chosen. The tabs show every view the width has room for, and More holds only the rest.
 - All green text in Kontor, with the icons and check marks that belong to it, has one readable color per theme: `#37C87F` in dark and `#00803F` in light. Before, some of it was too dark to read in the dark theme and some had no color there.
 - Tokenomics takes the primary color of the rest of Kontor in place of its own blue. In its charts, QA is now cyan, so it no longer looks like a second green.
 

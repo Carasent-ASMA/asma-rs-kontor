@@ -20,6 +20,56 @@ const DARK = { foreground: "#fafafa", foregroundMuted: "#A1A5A4", surface0: "#18
 
 beforeEach(() => harness.fresh());
 
+describe("desktop tabs", () => {
+  const blue = { ...DARK, accent: "#9cbfff" };
+  it.each([["dark", DARK, TEXT_PRIMARY.dark], ["light", LIGHT, TEXT_PRIMARY.light], ["Kontor blue", blue, textPrimary(blue)]] as const)("%s: the selected tab and More take one color for label and line, without fill or rounded corners", (_theme, colors, ink) => {
+    expect(textPrimary(colors)).toBe(ink);
+    for (const kind of [{ tab: true }, { trailing: "▾", expanded: false }]) {
+      const look = (selected: boolean, pressed = false) => {
+        harness.fresh();
+        const tree = harness.current.render(() => { let node = <Action label="Plan" colors={colors} onPress={() => {}} selected={selected} {...kind} /> as unknown as Element; while (typeof node.type === "function") node = (node.type as (props: unknown) => Element)(node.props); return node; });
+        const nodes = walk(tree), button = nodes.find((node) => node.type === "Pressable")!;
+        return { box: (button.props.style as (state: object) => Record<string, unknown>)({ pressed }), label: nodes.find((node) => node.type === "Text" && node.props.children === "Plan")!.props.style as Record<string, unknown> };
+      };
+      const on = look(true), off = look(false);
+      expect(on.box).toMatchObject({ borderBottomColor: ink, borderBottomWidth: 3, minHeight: 40, backgroundColor: undefined });
+      expect(on.label).toMatchObject({ color: ink, fontWeight: "600" });
+      expect(off.box).toEqual({ ...on.box, borderBottomColor: "transparent" });
+      expect(off.label).toMatchObject({ color: colors.foregroundMuted, fontWeight: "400" });
+      expect(on.box).not.toHaveProperty("borderRadius");
+      expect(look(true, true).box.backgroundColor).toBe(colors.surface2);
+    }
+  });
+});
+
+describe("desktop tab labels and keys", () => {
+  const draw = (props: object, onPress = () => {}) => {
+    harness.fresh();
+    let node = harness.current.render(() => { let next = <Action label="Plan" colors={DARK} onPress={onPress} {...props} /> as unknown as Element; while (typeof next.type === "function") next = (next.type as (props: unknown) => Element)(next.props); return next; });
+    const nodes = walk(node), button = nodes.find((next) => next.type === "Pressable")!;
+    return { button, box: (button.props.style as (state: object) => Record<string, unknown>)({}), label: nodes.find((next) => next.type === "Text" && next.props.children === "Plan")!.props.style as Record<string, unknown> };
+  };
+  it("are 14/20 on the strip only, and keep the width of the bold label", () => {
+    for (const kind of [{ tab: true }, { trailing: "▾", expanded: false }]) for (const selected of [true, false]) {
+      const { box, label } = draw({ ...kind, selected, width: 80 });
+      expect(label).toMatchObject({ fontSize: 14, lineHeight: 20 });
+      expect(box.minWidth).toBe(80);
+    }
+    expect(draw({ tab: true, stacked: true, selected: true }).label).toMatchObject({ fontSize: 12, lineHeight: 16 });
+    expect(draw({}).label).toMatchObject({ fontSize: 13 });
+  });
+  it("select on Space once, as on Enter", () => {
+    vi.stubGlobal("document", {});
+    const press = vi.fn(), key = { key: " ", preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    const down = draw({ tab: true }, press).button.props.onKeyDown as (event: object) => void;
+    down(key); down({ ...key, repeat: true }); down({ ...key, key: "Enter" });
+    expect(press).toHaveBeenCalledOnce();
+    // A plain button already gets Space from the web.
+    expect(draw({}).button.props).not.toHaveProperty("onKeyDown");
+    vi.unstubAllGlobals();
+  });
+});
+
 describe("secondary outline buttons", () => {
   it("take the chosen green of each green theme, and a readable primary as it is", () => {
     // The one place that repeats the two values.
