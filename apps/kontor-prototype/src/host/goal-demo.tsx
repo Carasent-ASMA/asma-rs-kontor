@@ -21,7 +21,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
   const chip = useRef<HTMLElement | null>(null);
   /** The tap's own history line, on top. */
   const next = (now: Goal, status: Goal["status"], sentence: string, history: string): Goal =>
-    ({ ...now, status, suggested: null, button: null, now: sentence, started: now.started ?? new Date().toISOString(), history: [{ at: new Date().toISOString(), text: history }, ...now.history] });
+    ({ ...now, status, version: now.version + 1, suggested: null, button: null, now: sentence, started: now.started ?? new Date().toISOString(), history: [{ at: new Date().toISOString(), text: history }, ...now.history] });
   const act = (action: GoalAction) => {
     logHostEvent("goal", action);
     setGoal((now) => {
@@ -41,7 +41,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
     logHostEvent("goal", "saved");
     setGoal((now) => now ? { ...next(now, now.status, now.now, "You changed the goal."), ...draft } : next({ ...goalIn("start")!, ...draft }, "working", "The lead plans the work and hires the team.", "You started the goal."));
   };
-  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onSave={save} />
+  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onSave={async (draft) => { save(draft); return true; }} />
     : <GoalSurface sheet={sheet} colors={colors}><GoalForm colors={colors} starts onSave={save} onCancel={() => setOpen(false)} /></GoalSurface>;
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
   const label = goal ? `${goalActionLabel(goal)} · ${goal.name}` : "Goal";

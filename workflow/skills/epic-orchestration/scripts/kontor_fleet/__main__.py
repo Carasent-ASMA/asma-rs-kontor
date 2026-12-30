@@ -83,7 +83,7 @@ def _commands() -> argparse.ArgumentParser:
     find = steps.add_parser("status", help="Lead: show the goal, what it allows and the next step.")
     for name in ("epic", "task"):
         find.add_argument("--" + name, action=_Once, help="Also show which approval covers this task.")
-    offer = steps.add_parser("propose", help="Lead: suggest a goal, or a change with only the fields that change. The operator answers in the chat.")
+    offer = steps.add_parser("propose", help="Lead: suggest a goal or the smallest change needed. The operator decides on the goal card.")
     offer.add_argument("--name", action=_Once, help="A short name, at most 48 characters.")
     offer.add_argument("--result", action=_Once, help="What must be true at the end.")
     offer.add_argument("--merge", action=argparse.BooleanOptionalAction, help="The team may also merge.")
@@ -98,7 +98,7 @@ def _commands() -> argparse.ArgumentParser:
     bound.add_argument("--until", help="End time in UTC, for example 2026-12-31T17:00:00Z.")
     bound.add_argument("--no-limit", action="store_true", help="Remove the limit.")
     offer.add_argument("--epic", action=_Once, help="Jira key of the epic, when there is one.")
-    offer.add_argument("--why", action=_Once, help="One sentence for the operator.")
+    offer.add_argument("--why", action=_Once, help="Explain the blocked step and why the proposed change is enough.")
     say = steps.add_parser("say", help="Lead: tell the operator what happens now.")
     kinds = say.add_mutually_exclusive_group(required=True)
     kinds.add_argument("--now", help="What the team does now.")

@@ -86,6 +86,9 @@ class Hold(ValueError):
 
 
 _ADVICE = {
+    "publisher_busy": "Kontor is updating this goal. Recheck its status and retry the same operation.",
+    "revoked": "The delivery was revoked. Keep it stopped and report the revocation to the operator.",
+    "cancelled": "The delivery was cancelled. Keep it stopped and report the cancellation to the operator.",
     "epic_fixed": "One goal works in one epic. Finish or stop it before another epic.",
     "existing_order": "This ticket already has its own orders. Continue them with the ordinary dispatch, or name a new ticket.",
     "goal_invalid": "Check the order against the documented fields.",
@@ -223,7 +226,8 @@ def _raw(identity):
 
 def _time(ceiling):
     if now() >= _utc(ceiling):
-        raise Hold("hard_deadline", "Stop execution. The delivery deadline has passed.",
+        raise Hold("hard_deadline", f"Stop this order. Its authority ended at {ceiling}. Check the original placement "
+                   "and the goal separately. A goal edit cannot extend this order.",
                    notify=True, terminal=True)
 
 
@@ -375,7 +379,7 @@ def _lineage(db, identity, task, goal, correction):
             raise Hold("existing_lineage", "Reconcile the existing order and continue its recorded history.")
 
 
-def task_terms(place, *, fields=None, db=None, reassessed=None):
+def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
     """Project a task from one immutable goal. Keep its ID for every charge and stop."""
     record = _read(place["delivery_id"], envelope=True)
     terms = record["terms"]
@@ -426,10 +430,16 @@ def task_terms(place, *, fields=None, db=None, reassessed=None):
             child.update(extension["initial_qa"][name])
         else:
             review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
-                                      place["writer_receipt"], reassessed=reassessed)
+                                      place["writer_receipt"], reassessed=reassessed,
+                                      keep=(reserved or {}).get("goal"))
+        from . import lead_goal
+        # The original reservation stays pinned when the owner later edits the goal.
+        expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
-                 and place["commit"] in fields["brief"] and place["expires_at"] == review["ceiling"])
+                 and place["commit"] in fields["brief"]
+                 and (reserved or lifecycle.notice(db, review) in fields["brief"])  # No lead can hide an earlier verdict.
+                 and place["expires_at"] == expiry <= review["ceiling"])
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
                      review=review, routes=spec["routes"])
         return child
@@ -513,7 +523,7 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
         reassessed = guidance._sha(prior["review"]["writer"])
     if fields["role"] in lifecycle.OPERATIONS:
         with _reader(project, False) as db:
-            terms = task_terms(place, fields=fields, db=db, reassessed=reassessed)
+            terms = task_terms(place, fields=fields, db=db, reassessed=reassessed, reserved=prior)
             if target := place.get("verification_of"):
                 from . import delegation
                 delegation._target(db, target, place, watch["parent"], None, watch)
@@ -733,7 +743,7 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             if token := existing.get("delivery"):
                 _require(token["id"] == place.get("delivery_id")
                          and token["scope"] == _scope(fields, place))
-                terms = task_terms(place, fields=fields, db=db)
+                terms = task_terms(place, fields=fields, db=db, reserved=token)
                 parent = os.environ.get("PASEO_AGENT_ID")
                 if not parent and "tasks" in terms:
                     parent = terms["owner"]

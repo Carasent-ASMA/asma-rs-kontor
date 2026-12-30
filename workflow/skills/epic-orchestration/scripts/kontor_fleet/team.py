@@ -136,16 +136,10 @@ def publish(
             # A private narrow migration can precede first dispatch. Do not
             # shadow one merely because it covers a different task in this epic.
             audited = set()
-            for file in d._folder().glob("?" * 64 + ".json"):
-                prior = guidance._json(file, private=True)[0]
-                other = prior["terms"]
-                if other["project"] != project:
-                    continue
-                tasks = set(other["tasks"]) if "tasks" in other else {other["task"]}
+            for other, tasks in _others(project, identity):
                 if takeover and other.get("role") == "AUD" and other["epic"] == epic:
                     audited |= tasks  # A one-time audit reads older work. It is no plan for this epic.
                     continue
-                tasks.update(prior.get("lifecycle", {}).get("planned", {}))
                 d._require(
                     other["epic"] != epic and terms["tasks"].keys().isdisjoint(tasks),
                     "overlapping_goals",
@@ -164,6 +158,17 @@ def publish(
             _new_record(identity, record)
         d._require(d._read(identity, envelope=True) == record, "goal_changed")
     return identity
+
+
+def _others(project, identity):
+    """The terms of every other record of the project, with the tickets it names."""
+    for file in d._folder().glob("?" * 64 + ".json"):
+        if file.stem != identity:
+            prior = guidance._json(file, private=True)[0]
+            terms = prior["terms"]
+            if terms["project"] == project:
+                yield terms, {*(terms["tasks"] if "tasks" in terms else [terms["task"]]),
+                              *prior.get("lifecycle", {}).get("planned", {})}
 
 
 def _ordered(db, epic, tasks):
@@ -219,6 +224,8 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         with guidance._history(grown["project"], wait=False) as db:
             added = tasks.keys() - old["tasks"].keys()
             d._require(not _ordered(db, None, dict.fromkeys(added)), "existing_order")
+            for other, names in _others(grown["project"], identity) if added else ():
+                d._require(added.isdisjoint(names), "existing_order" if other.get("role") == "AUD" else "overlapping_goals")
             for name in added:
                 d._require(d._enrolled(db, grown["project"], grown["epic"], name)[0] == identity, "overlapping_goals")
             lifecycle._replace(identity, record, updated)

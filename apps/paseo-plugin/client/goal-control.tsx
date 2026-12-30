@@ -67,25 +67,28 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
 }
 
 /** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. */
-export function GoalPanel({ agentId, colors, close, sheet }: { sheet?: boolean; agentId: string; colors: Colors; close?(): void }) {
+export function GoalPanel({ agentId, colors, close, sheet, onEditing }: { sheet?: boolean; onEditing?(editing: boolean): void; agentId: string; colors: Colors; close?(): void }) {
   const goal = useGoal(agentId), tap = useRpc(goalTap);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
-  async function send(action: GoalAction, draft?: GoalDraft) {
-    if (busy) return;
+  /** True when Kontor saved the tap. */
+  async function send(action: GoalAction, draft?: GoalDraft): Promise<boolean> {
+    if (busy) return false;
     setBusy(true);
     setMessage(null);
     try {
       const reply = await tap({ agentId, action, ...(goal ? { version: goal.version } : {}), ...(draft ? { draft } : {}) });
       setMessage(reply.message);
       if (!reply.message && action !== "save") close?.();
+      return reply.saved;
     } catch { setMessage("Kontor did not answer. Look at the goal again before you repeat the tap."); }
     finally { setBusy(false); }
+    return false;
   }
   const warning = message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message"
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
-  return goal ? <GoalView key={goal.id + goal.version} goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
+  return goal ? <GoalView goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
     connections={<GoalLinks goal={goal} colors={colors} close={close} />}
-    onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} />
+    onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} onEditing={onEditing} />
     : <GoalSurface sheet={sheet} colors={colors}>
       {warning}
       <Copy colors={colors} muted small>This chat has no goal yet. Agree on one with the lead, or write a short name and one full sentence here.</Copy>
@@ -104,10 +107,12 @@ export const pendingGoal = (goal: Goal | null) => !!goal && (goal.status === "st
 
 /** Bind the review to this exact chat and revision, never to the active chat or an ID found in a message. */
 export function GoalQuestion({ agentId, colors, chat, shortcut }: { agentId: string; colors: Colors; chat?: string; shortcut?: boolean }) {
-  const goal = useGoal(agentId);
-  if (!goal || goal.owner !== agentId || !goalNeedsInput(goal) || (shortcut && !pendingGoal(goal))) return null;
-  return <GoalReviewCard key={JSON.stringify([agentId, goal.id, goal.version])} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
-    <GoalPanel sheet agentId={agentId} colors={colors} />
+  const goal = useGoal(agentId), [writing, setWriting] = useState<string | null>(null);
+  if (!goal || goal.owner !== agentId || (!writing && (!goalNeedsInput(goal) || (shortcut && !pendingGoal(goal))))) return null;
+  // A new version closes the review, but never while the person writes in it.
+  const revision = JSON.stringify([agentId, goal.id, goal.version]);
+  return <GoalReviewCard key={writing ?? revision} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
+    <GoalPanel sheet agentId={agentId} colors={colors} onEditing={(editing) => setWriting(editing ? revision : null)} />
   </GoalReviewCard>;
 }
 
@@ -115,7 +120,7 @@ function PendingGoal({ agentId, theme: { colors } }: FooterProps) {
   const goal = useGoal(agentId);
   if (!goal) return null;
   return <>
-    {goalNeedsInput(goal) ? <GoalQuestion agentId={agentId} colors={colors} /> : null}
+    <GoalQuestion agentId={agentId} colors={colors} />
     <GoalLinks goal={goal} colors={colors} />
   </>;
 }

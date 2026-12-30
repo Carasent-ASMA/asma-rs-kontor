@@ -265,6 +265,8 @@ describe("chat topic naming", () => {
       expect(prompt, name).toContain('goal say --now "Waiting for goal KEY-123');
       expect(prompt, name).toContain("A decision on another goal grants this chat no rights.");
       expect(prompt.split(goal), name).toHaveLength(2);
+      expect(prompt, name).toContain("kontor-fleet goal propose --why");
+      expect(prompt, name).toContain("Wait for the tap before using new rights");
       expect(prompt.indexOf(goal), name).toBeLessThan(prompt.indexOf("Side topics may be discussed here"));
       expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work (a question, or a few minutes without program logic).");
       expect(prompt, name).toContain("Big work (several tickets, a plan or a design decision), or a side discussion that goes deeper or turns into a plan, gets offer_new_lsa once");

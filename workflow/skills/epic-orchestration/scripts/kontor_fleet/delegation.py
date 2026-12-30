@@ -156,6 +156,8 @@ def accept(pin: Path, goal: str, watcher) -> dict:
                 == (qa, seal)
             )
     token = state["delivery"]
+    if before := (token.get("review") or {}).get("predecessor"):
+        extra["predecessor"] = before
     return dict(
         status="accepted",
         goal_id=goal,

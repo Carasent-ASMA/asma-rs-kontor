@@ -90,7 +90,9 @@ For an independent check within an approved Direct goal, use
 Keep `offer_new_lsa` for separate topics. An attached worker can start on
 a validated order without waiting for the operator to repeat it.
 
-The first message carries everything: the exact seat name alone on the first
+For supervised Fleet work the placement probe gets only READY. The worker
+validates the separate native assignment with `kontor-fleet accept`.
+For a manual seat brief, send the exact seat name alone on the first
 line, the [seat card](../seat-cards/SKILL.md) (role, personality, hard rules,
 steps, output format), then facts collected by a script. Fixed text comes first
 and is the same for every seat of the same role, so the provider's prompt cache

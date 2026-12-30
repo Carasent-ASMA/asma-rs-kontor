@@ -272,6 +272,13 @@ def watched_resume(state):
     )
 
 
+# Tools of a reviewer that are over when their result arrives. A subagent, for example, is not in this list.
+# The checkout is compared separately, so a file written there still holds the review.
+_TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
+              WebFetch="fetch", WebSearch="search", ToolSearch="unknown")
+_BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
+
+
 def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
     """Identify a finished peer check for retirement only. Never attest its verdict."""
     watch = state.get("recovery") or {}
@@ -300,15 +307,17 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
     if not calls or len({_id(r["callId"]) for r in calls}) != len(calls):
         raise ValueError("Ambiguous review activity.")
     for row in calls:
-        detail = row["detail"]
-        if row["name"] != "Bash" or detail["type"] != "shell":
+        if row["name"] not in _TOOLS or row["detail"]["type"] != _TOOLS[row["name"]]:
             raise ValueError("Unknown review activity.")
+        if _BACKGROUND.search(row["detail"].get("output") or ""):
+            raise ValueError("Background review activity.")
         if row["status"] == "completed" and row["error"] is None:
             continue
         error = row["error"]
         if (row["status"] != "failed" or error["type"] != "tool_result"
                 or error["is_error"] is not True or error["tool_use_id"] != row["callId"]
-                or not re.match(r"Exit code [12]\n", error["content"])):
+                # Only a command can end in a way that leaves something running.
+                or row["name"] == "Bash" and not re.match(r"Exit code [12]\n", error["content"])):
             raise ValueError("Unresolved review activity.")
     activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
     return proof(state, attempt, place, title, labels, rows,

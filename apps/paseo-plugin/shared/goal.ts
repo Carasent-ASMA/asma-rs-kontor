@@ -2,10 +2,14 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /** The one visible goal of a lead chat. `lead_goal.py` in the kontor-fleet program owns the file and every rule. */
-const WORD = "[0-9A-Za-z\\u00c0-\\u024f_/-]+(\\.[0-9A-Za-z\\u00c0-\\u024f_/-]+)*";
+const WORD = "[0-9A-Za-z\\u00c0-\\u024f][0-9A-Za-z\\u00c0-\\u024f_/'\\u2019-]*(\\.[0-9A-Za-z\\u00c0-\\u024f_/-]+)*";
 const PLACE = new RegExp(`^${WORD}( ${WORD})?( ${WORD})?$`);
+/** The places of one text, written the way Kontor saves them. */
+export const placesOf = (text: string) => text.normalize("NFC").replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "")
+  .split(",").map((part) => part.trim().replace(/\s+/g, " ").replace(/[. ]+$/, "")).filter(Boolean);
 /** Same rule as `_places` in kontor_fleet/lead_goal.py, which decides. The form only warns before the text is lost. */
-export const placesFit = (places: readonly string[]) => places.join(", ").length <= 120 && places.every((place) => PLACE.test(place));
+export const placesFit = (places: readonly string[]) => places.join(", ").length <= 120
+  && places.every((place) => PLACE.test(place) && !/^(none|no|yes|true|false)$/i.test(place));
 
 export const goalDraft = z.object({
   name: z.string().min(1).max(48),
@@ -38,8 +42,8 @@ export type GoalAction = z.infer<typeof goalAction>;
 export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });
 export const goalTap = defineRpc({ name: "goals.tap",
   input: z.object({ agentId: z.uuid(), action: goalAction, version: z.number().int().optional(), draft: goalDraft.optional() }).strict(),
-  /** The goal after the tap, and a sentence only when something needs the person's attention. */
-  output: z.object({ goal: goalSchema.nullable(), message: z.string().nullable() }) });
+  /** The goal after the tap, whether the tap was saved, and a sentence only when something needs the person's attention. */
+  output: z.object({ goal: goalSchema.nullable(), saved: z.boolean(), message: z.string().nullable() }) });
 
 export const goalCardKind = "kontor-goal";
 export const goalCard = z.object({ goalId: z.string(), version: z.number().int(), name: z.string() }).strict();

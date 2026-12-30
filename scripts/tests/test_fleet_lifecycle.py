@@ -112,7 +112,8 @@ class LifecycleTests(unittest.TestCase):
         during()
         self.terminal(job, placement, binding, verdict)
         result, digest = h.record(goal, outcome="verified", executor=reviewer,
-                                  evidence={"revision": self.commit, "verdict": verdict, "role": role, "answer": verdict.upper()})
+                                  evidence={"revision": self.commit, "verdict": verdict, "role": role, "answer": verdict.upper(),
+                                            "order": goal})
         self.assertTrue(result["recorded"])
         h.world.close_worker(reviewer)
         h.world.write()
