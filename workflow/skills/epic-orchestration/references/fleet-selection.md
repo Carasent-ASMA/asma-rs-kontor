@@ -202,7 +202,11 @@ ID and the following fields in `lifecycle`.
 | `reviewers` | Map each delegated role (`QA`, `AUD` or both) to its selected `binding` and `routes`. Each route names the exact `account`, `provider`, `model`, `mode` and `effort`. Use an empty list only under numeric limits allowing selected eligible routes. |
 
 A digest identifies evidence. It cannot authenticate an issuer. Keep
-publication isolated from workers. Serialize publication and stops under
+publication isolated from workers. The publisher operation refuses Paseo
+agent sessions. This check prevents accidental use from a lead session.
+It cannot isolate processes with arbitrary write access as the same OS
+user. Enforce the existing runtime restrictions on writes to delivery
+state. Do not grant agents direct publication access. Serialize publication and stops under
 the same supervision owner lock keyed by project and `publish-<identity>`.
 A planned checkout must be a linked worktree of the same repository.
 Use its registered workspace, original project, lead, route, role, grant
@@ -217,7 +221,9 @@ spent. An independently delegated goal can cover the next check without
 extending that grant. On upgrade use [read-only inspection](#read-only-inspection)
 to verify the workflow pair and pending work before switching readers.
 
-When the writer still holds the checkout, verify a frozen commit in a
+A delegated Fleet review requires a settled writer. For the first QA
+needed to settle that writer, use the independent project procedure
+outside that review order. While the writer holds the checkout, verify a frozen commit in a
 separate clean linked checkout using the project's authorized independent
 procedure. Confirm the same tree, eligible verifier, instructions and
 evidence access. Keep the original reservation until the outcome is
@@ -225,7 +231,7 @@ independently recorded. Never free it by reporting success first. If the
 project has no eligible path to the frozen inputs, repair that capability
 in isolation under the existing grant or hold the check.
 
-After writer settlement, locate the verified writer receipt. Check its
+After writer settlement, use the absolute path of the verified writer receipt. Check its
 `evidence.revision` against the current commit. Generate the verified
 bundle for that revision. Prepare a plain text brief with the required
 first line, goal, constraints, findings to recheck and evidence requested. Omit the final
@@ -240,7 +246,11 @@ kontor-fleet --config-dir "$CONFIG" cycle --epic "$EPIC" --task "$TASK" \
 Use `QA` for a delegated verification. Save the returned `assignment` and
 `placement` privately. With the returned `binding`, run preflight and
 [supervised dispatch](#dispatch-a-new-routine-assignment). Pass all
-contributor vendor exclusions. Check live capacity, watch, effective
+contributor vendor exclusions. Fleet checks each earlier writer model
+against its original policy in the same registered project's retained
+snapshots. Keep that history through policy changes. If evidence is
+missing, restore the verified original snapshot without changing the
+selected route or relaxing exclusions. Check live capacity, watch, effective
 permissions and funding. Preparing inputs grants no permission and
 sends nothing. Observe the same reservation on interruption. A closed
 reviewer with a confirmed reply can still supply evidence. Reconcile
@@ -255,7 +265,11 @@ builder cannot settle that review. Require a retained native reply
 ending in a line with the matching uppercase verdict. A confirmed
 `HOLD` requires outcome `inconclusive` and permits a new cycle on the
 unchanged revision, as does a proven unsent failed reservation. Preserve
-a rejection even when the auditor performed its job correctly. For a
+a rejection even when the auditor performed its job correctly.
+If the exact sealed answer lacks a valid final line, record the original
+answer with verdict `unreadable` and outcome `inconclusive` only. Never
+translate it into a pass, rejection or HOLD. Keep the findings, investigate
+any adverse evidence and obtain a fresh independent decision. For a
 confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
@@ -498,7 +512,12 @@ for each such decision. Authorize one follow-up at a time while those
 conditions and the original limits hold. A count alone requires no new
 human decision. Hold unchanged or inconclusive attempts for evidence.
 Without lifecycle delegation the original two-follow-up bound still
-applies. Respect the existing terminal hold after the fourth rejection.
+applies. Respect the existing terminal hold after the fourth rejection
+until the publisher expressly delegates recovery for the affected scope.
+Before adoption, list parked episodes and unresolved effects. Include
+only tasks covered by the operator decision. Adoption delegates recovery
+of prior count-based holds within that scope. It does not settle them,
+lift an operator stop or remove a decision reserved for the human team.
 
 For a bounded follow-up or an authorized transfer, the original live
 parent includes `recovery_authorization` inside the correction. Set

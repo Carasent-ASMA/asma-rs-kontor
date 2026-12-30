@@ -1,6 +1,8 @@
 """Real linked Git, Fleet CAS, guidance and settlement with the local provider double."""
 import json
 import os
+import shutil
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -31,8 +33,12 @@ class LifecycleTests(unittest.TestCase):
         self.history = []
 
     def adopt(self):
-        for _ in range(2):
-            self.assertEqual(lifecycle.adopt(self.goal.stem, self.extension), guidance._hash(self.extension))
+        with self.assertRaisesRegex(ValueError, "operator_required"):
+            lifecycle.adopt(self.goal.stem, self.extension)
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID")
+            for _ in range(2):
+                self.assertEqual(lifecycle.adopt(self.goal.stem, self.extension), guidance._hash(self.extension))
 
     def settle(self, goal, value):
         h = self.h
@@ -155,17 +161,73 @@ class LifecycleTests(unittest.TestCase):
         self.verify("QA", "pass")
         self.verify("AUD", "pass")
         self.assertEqual(self.case.charges(), 9)
+        self.adopt()  # Replaying an unchanged adoption spends nothing.
         with delivery._snapshot(self.h.project) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM reassessments").fetchone(), (2,))
             self.assertEqual(db.execute("SELECT count(*) FROM results").fetchone(), (9,))
+
+    def test_retained_policy_evidence_survives_selection_change(self):
+        from kontor_fleet.project import Project
+
+        h = self.h
+        config = h.root / "registered"
+        shutil.copytree(h.config, config / "orchestration")
+        machine = Project(config)
+        original = machine.bind()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        self.adopt()
+        proposed = self.propose()
+        job, place = self.files(proposed)
+        fleet = config / "orchestration/fleet.yml"
+        fleet.write_text(fleet.read_text() + "\n# reviewed policy revision\n")
+        current = machine.current(force=True)
+        self.assertNotEqual(original, current)
+
+        def check(receipt=self.receipt):
+            return lifecycle.cycle(current, "SYN-1", "SYN-2", "AUD", h.root / "AUD",
+                                   h.root / ("AUD" + self.commit), receipt)
+
+        with self.assertRaisesRegex(ValueError, "absolute_writer_receipt_required"):
+            check(self.receipt.name)
+        self.assertEqual(check(), proposed)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(lifecycle.contributors(db, current, self.goal.stem, "SYN-2"), {"red"})
+        self.assertEqual(delivery.preflight(current, AUD, job, place)["status"], "ready")
+        with self.assertRaisesRegex(ValueError, "missing_history"):
+            lifecycle.contributors(None, current, self.goal.stem, "SYN-2")
+        self.assertEqual(machine.selected(), current)
+        # The legacy writer has only its pinned guidance scope. A later
+        # attempt records another policy in which the same model has a new vendor.
+        mixed = sqlite3.connect(":memory:")
+        self.addCleanup(mixed.close)
+        with delivery._snapshot(h.project) as db:
+            db.backup(mixed)
+        state = h.state(self.case.root)
+        first, = state["attempts"]
+        first.pop("writer_policy")
+        fleet.write_text(fleet.read_text().replace("vendor: red,", "vendor: orange,"))
+        reclassified = machine.current(force=True)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(lifecycle.contributors(db, reclassified, self.goal.stem, "SYN-2"), {"red", "orange"})
+        state["attempts"].append(dict(first, writer_policy=leases.fixture.sha_file(fleet)))
+        mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(state), self.case.root))
+        self.assertEqual(lifecycle.contributors(mixed, current, self.goal.stem, "SYN-2"), {"red", "orange"})
+        self.assertEqual(machine.selected(), reclassified)
+        original.rename(original.with_name("not-a-snapshot"))
+        with self.assertRaisesRegex(ValueError, "missing_history"):
+            check()
+        self.assertEqual(machine.selected(), reclassified)
 
     def test_upgrade_retains_pins_stop_and_spend(self):
         self.case.start()
         self.settle(self.case.root, 0)
         with self.assertRaisesRegex(ValueError, "review_not_delegated"):
             self.propose()
-        with self.assertRaisesRegex(ValueError, "goal_changed"):
-            lifecycle.adopt(self.goal.stem, dict(self.extension, terms_hash="c"*64))
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID")
+            with self.assertRaisesRegex(ValueError, "goal_changed"):
+                lifecycle.adopt(self.goal.stem, dict(self.extension, terms_hash="c"*64))
         self.adopt()
         self.assertEqual(self.case.charges(), 1)
         proposal = self.propose()
@@ -204,9 +266,11 @@ class LifecycleTests(unittest.TestCase):
         future = h.root / "future"
         self.extension.update(planned={"SYN-3": str(future)}, terms_hash=guidance._hash(terms),
                               repository=lifecycle._repository(h.cwd))
-        with self.assertRaisesRegex(ValueError, "checkout_changed"):
-            lifecycle.adopt(key, dict(self.extension, repository="/wrong"))
-        lifecycle.adopt(key, self.extension)
+        with patch.dict(os.environ):
+            os.environ.pop("PASEO_AGENT_ID")
+            with self.assertRaisesRegex(ValueError, "checkout_changed"):
+                lifecycle.adopt(key, dict(self.extension, repository="/wrong"))
+            lifecycle.adopt(key, self.extension)
         with delivery._snapshot(h.project) as db:
             self.assertEqual(delivery._enrolled(db, h.project, terms["epic"], "SYN-3"),
                              (key, self.extension["terms_hash"]))
@@ -250,6 +314,26 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(self.h.record(goal, outcome="verified", executor=worker, verifier=leases.LEAD,
                                      evidence=payload)[0]["recorded"])
 
+    def test_malformed_review_never_passes_and_can_be_checked_again(self):
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        order = self.propose()
+        job, place = self.files(order)
+        self.h.deliver(job, place, binding=AUD, excluded=("red",))
+        self.h.world.process_requests()
+        goal = order["assignment"]["goal_id"]
+        reviewer = self.h.state(goal)["attempts"][-1]["agent_id"]
+        self.terminal(job, place, AUD, "**reject**")
+        raw = dict(revision=self.commit, role="AUD", answer="**REJECT**")
+        for verdict in ("pass", "reject", "hold"):
+            with self.assertRaises(ValueError):
+                self.h.record(goal, outcome="inconclusive" if verdict == "hold" else "verified",
+                              executor=reviewer, verifier=leases.LEAD, evidence=dict(raw, verdict=verdict))
+        self.h.record(goal, outcome="inconclusive", executor=reviewer, verifier=leases.LEAD,
+                      evidence=dict(raw, verdict="unreadable"))
+        self.assertNotEqual(self.propose()["assignment"]["goal_id"], goal)
+
     def test_confirmed_hold_replaces_reviewer_but_no_counter_approves_spending(self):
         from kontor_fleet import recovery_events
 
@@ -274,6 +358,8 @@ class LifecycleTests(unittest.TestCase):
         parked = dict(state, correction_proof=dict(lineage=[1, 2, 3, 4]))
         event = recovery_events._incident(parked, dict(status="active"), ("failed", "evidence"), None)
         self.assertEqual(event[0], "parked")
+        parked["delivery"].pop("lifecycle")
+        self.assertEqual(recovery_events._incident(parked, dict(status="active"), ("failed", "evidence"), None)[0], "parked")
         with self.assertRaisesRegex(ValueError, "financial_exhausted"):
             with delivery._snapshot(self.h.project) as db:
                 delivery._budget(db, self.goal.stem, self.terms, debit=8)

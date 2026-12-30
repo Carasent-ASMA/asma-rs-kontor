@@ -11,7 +11,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from . import delivery as d, guidance, reconciliation, verified_qa
+from . import delivery as d, direct, guidance, reconciliation, verified_qa
 
 OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
@@ -22,7 +22,6 @@ def validate(terms, extension):
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
-    from . import direct
 
     if "excluded_vendors" in extension:
         d._require(isinstance(extension["excluded_vendors"], list))
@@ -61,6 +60,7 @@ def adopt(identity, lifecycle):
     Validate before atomic replacement. An existing adoption is idempotent.
     The operator retains the prior record and authorization evidence privately.
     """
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     record = d._read(identity, envelope=True)
     from . import supervision
 
@@ -70,6 +70,7 @@ def adopt(identity, lifecycle):
 
 
 def _publish(identity, lifecycle, record):
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     terms = record["terms"]
     validate(terms, lifecycle)
     d._time(terms["deadline"] or d._NO_DEADLINE)
@@ -86,10 +87,10 @@ def _publish(identity, lifecycle, record):
             for name in lifecycle["planned"]:
                 other, _ = d._enrolled(db, terms["project"], terms["epic"], name)
                 d._require(other in (None, identity), "overlapping_goals")
-        d._budget(db, identity, terms, debit=1)
         if "lifecycle" in record:
             d._require(record["lifecycle"] == lifecycle, "goal_changed")
             return digest
+        d._budget(db, identity, terms, debit=1)
         dest = d._folder() / (identity + ".json")
         raw = json.dumps(dict(record, lifecycle=lifecycle), sort_keys=True).encode()
         d._require(len(raw) <= 128 * 1024)
@@ -211,6 +212,10 @@ def verify_reply(state, attempt, payload):
     seal = proof.pop("return_readback_sha256", None)
     active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
     answer = guidance._text(payload.get("answer"))
+    last = answer.strip().splitlines()[-1]
+    # Preserve the complete original answer. An unstructured reply is
+    # never a passing gate or a statement that the reviewer chose HOLD.
+    verdict = last.lower() if last in ("PASS", "REJECT", "HOLD") else "unreadable"
     terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
     if (seal != guidance._hash(proof) or len(terminals) != 1
             or proof.get("scope") != state["scope"] or proof.get("goal_id") != state["delivery"]["goal"]
@@ -218,13 +223,13 @@ def verify_reply(state, attempt, payload):
             or proof.get("reviewer", {}).get("native_id") != attempt["agent_id"]
             or proof.get("input_id") != active["accepted_id"] or proof.get("input_sha256") != active["prompt_hash"]
             or proof.get("result_sha256") != hashlib.sha256(answer.encode()).hexdigest()
-            or answer.strip().splitlines()[-1] != payload["verdict"].upper()):
+            or verdict != payload["verdict"]):
         raise guidance.GuidanceError("Require the exact terminal answer and matching independent verdict.")
     guidance._sha(proof[terminals.pop()])
 
 
 def _next(db, identity, review):
-    """Only proven non-delivery or a confirmed refusal can allocate a successor."""
+    """Only proven non-delivery or a sealed inconclusive reply allows a successor."""
     from .dispatch import _settled_unsent
 
     while True:
@@ -235,8 +240,7 @@ def _next(db, identity, review):
         state = json.loads(row[0])
         prior = _settled_unsent(db, goal, state)
         if not prior:
-            # An independently confirmed refusal to decide is not an adverse
-            # verdict. Only a sealed HOLD result can license a replacement.
+            # A valid rejection cannot be classified as inconclusive.
             attempt = state["attempts"][-1]
             if (not state.get("reply_proof")
                     or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
@@ -248,8 +252,46 @@ def _next(db, identity, review):
         review = dict(review, predecessor=prior["assignment_id"])
 
 
+def _policies(pin):
+    """Only the selected project can supply retained evidence. Never change its selector."""
+    from .project import Project
+
+    yield pin, hashlib.sha256(direct._fleet_bytes(pin)).hexdigest()
+    owner = Project.snapshot_owner(pin)
+    if owner:
+        for path in pin.parent.iterdir():
+            if path == pin:
+                continue
+            try:
+                if owner.retained(path.name) != path:
+                    continue
+                digest = hashlib.sha256(direct._fleet_bytes(path)).hexdigest()
+            except (OSError, ValueError):
+                continue  # An unrelated missing snapshot proves nothing.
+            yield path, digest
+
+
+def _writer_policy(pin, attempt, policy, source, cache):
+    """Recover an exact policy digest or authenticate a legacy writer's entire scope."""
+    if policy in cache:
+        return policy
+    for path, digest in _policies(pin):
+        cache[digest] = path
+        if policy:
+            if digest == policy:
+                return digest
+        else:
+            route = dict(attempt, binding_key=source["binding"], policy_hash=digest)
+            fields = dict(role=source["role"], operation=source["operation"], risk="consequential")
+            if guidance._hash(guidance._scope(path, route, fields)) == attempt["guidance_scope"]:
+                return digest
+    raise d.Hold("missing_history", "Restore the writer's verified Fleet snapshot for this project.")
+
+
 def contributors(db, pin, identity, task):
     """All admitted writer models, including those before a provider switch."""
+    d._require(db is not None, "missing_history")
+    policies = {}
     models = set()
     vendors = set(extension(identity).get("excluded_vendors", []))
     for (body,) in db.execute("""
@@ -261,25 +303,23 @@ def contributors(db, pin, identity, task):
             policy = (attempt.get("writer_policy")
                       or attempt.get("correction", {}).get("labels", {}).get("fleet")
                       or state.get("correction_proof", {}).get("policy_hash"))
+            source = None
             if not policy:
-                # Pre-upgrade initial orders pinned the original guidance scope.
-                from . import direct
-
                 source = d._read(identity)["tasks"][task]
-                policy = hashlib.sha256(direct._fleet_bytes(pin)).hexdigest()
-                route = dict(attempt, binding_key=source["binding"], policy_hash=policy)
-                fields = dict(role=source["role"], operation=source["operation"], risk="consequential")
-                scope = guidance._hash(guidance._scope(pin, route, fields))
-                d._require(attempt.get("guidance_scope") == scope and db.execute(
+                d._require(attempt.get("guidance_scope") and db.execute(
                     "SELECT 1 FROM pins WHERE assignment_id=? AND scope=?",
-                    (attempt["assignment_id"], scope)).fetchone(), "missing_history")
+                    (attempt["assignment_id"], attempt["guidance_scope"])).fetchone(), "missing_history")
+            policy = _writer_policy(pin, attempt, policy, source, policies)
             models.add((policy, attempt["model"]))
         for step in (state.get("recovery") or {}).get("attempts", []):
             if "switch" in step:
                 models.add((policy, step["switch"]["target"]["model"]))
     d._require(models, "missing_history")
+    current = direct._fleet_bytes(pin)
     for policy, model in models:
-        vendors.add(guidance._original_vendor(pin, dict(model=model, policy_hash=policy)))
+        # A changed label must not make the same writer model independent.
+        vendors.update(guidance.model_vendors(current, model))
+        vendors.add(guidance._original_vendor(policies[policy], dict(model=model, policy_hash=policy)))
     return vendors
 
 
@@ -298,6 +338,7 @@ def fence(db, identity, task, goal, review):
 
 def cycle(pin, epic, task, role, brief, bundle, evidence):
     """Read-only preparation. The normal dispatcher repeats admission at use."""
+    d._require(Path(evidence).is_absolute(), "absolute_writer_receipt_required")
     project = guidance._config(pin)[0]
     with d._snapshot(project) as db:
         identity, expected = d._enrolled(db, project, epic, task)
