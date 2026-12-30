@@ -196,7 +196,7 @@ class LeadGoal(unittest.TestCase):
     def test_every_change_of_the_lead_waits_for_a_tap(self):
         self.begin(merge=True, limit=dict(runs=20))
         until, before = delivery.stamp(delivery.now() + 60), {key: self.goal()[key] for key in DRAFT}
-        for change in (dict(name="Synthetic work"), dict(limit=dict(runs=10)), dict(merge=False), dict(release=True), dict(limit=None),
+        for change in (dict(name="Synthetic work"), dict(limit=dict(runs=10)), dict(merge=False), dict(release="stage"), dict(limit=None),
                        dict(limit=dict(until=until)), dict(result="Something quite different.")):
             self.assertEqual(self.change(**change)["status"], "change_waiting", change)
             self.assertEqual({key: self.goal()[key] for key in DRAFT}, before)
@@ -204,9 +204,9 @@ class LeadGoal(unittest.TestCase):
             self.tap("keep")
             self.assertIsNone(self.goal()["suggested"])
         self.change(limit=dict(runs=10))
-        self.change(release=True, why="It must reach the Mac.")
-        self.assertIn("release on this Mac", self.tap("accept")["notice"])
-        self.assertEqual({key: self.goal()[key] for key in DRAFT}, before | dict(limit=dict(runs=10), release=True))
+        self.change(release="dev, stage", why="It must reach the testers.")
+        self.assertIn("release to dev, stage", self.tap("accept")["notice"])
+        self.assertEqual({key: self.goal()[key] for key in DRAFT}, before | dict(limit=dict(runs=10), release="dev, stage"))
         self.change(merge=False)
         self.assertEqual(self.change(merge=True)["status"], "working")  # The lead takes the change back.
         self.assertIsNone(self.goal()["suggested"])
@@ -595,7 +595,7 @@ class LeadGoal(unittest.TestCase):
         self.change(release=True)
         self.assertGreater(self.goal()["version"], shown)
         self.tap("accept")
-        self.assertEqual((self.goal()["status"], self.goal()["release"], self.saved(key)["status"]), ("paused", True, "paused"))
+        self.assertEqual((self.goal()["status"], self.goal()["release"], self.saved(key)["status"]), ("paused", "this Mac", "paused"))
         self.change(merge=True)
         self.tap("stop")
         self.assertIsNone(self.goal()["suggested"])
@@ -660,6 +660,17 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.finish(qa)["reason"], "goal_paused")
         self.tap("resume")
         self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_a_goal_from_before_the_choice_of_a_place_means_this_mac(self):
+        self.begin()
+        path = lead_goal.folder() / (self.lead + ".json")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), release=True)))
+        self.assertIn("release to this Mac", lead_goal.status(self.watch)["next"])
+        self.assertEqual(self.change(release="this Mac")["status"], "working")
+        self.assertEqual(self.change(release="production")["status"], "change_waiting")
+        self.assertEqual(self.goal()["release"], "this Mac")
+        for wrong in ("", 1, None, "x" * 121):
+            self.assertEqual(self.change(release=wrong)["reason"], "goal_invalid")
 
     def test_a_new_goal_starts_without_the_old_rights(self):
         self.begin(merge=True, release=True, limit=dict(runs=9))

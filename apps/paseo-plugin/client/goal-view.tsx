@@ -41,7 +41,7 @@ export function utcOf(text: string, now = Date.now()): string | null {
 }
 function tomorrow() { const date = new Date(); date.setDate(date.getDate() + 1); date.setHours(18, 0, 0, 0); return local(date); }
 
-const may = (goal: Pick<GoalDraft, "merge" | "release">) => ["Build, test and fix", goal.merge ? "merge" : "", goal.release ? "release on this Mac" : ""].filter(Boolean).join(", ");
+const may = (goal: Pick<GoalDraft, "merge" | "release">) => ["Build, test and fix", goal.merge ? "merge" : "", goal.release ? `release to ${goal.release}` : ""].filter(Boolean).join(", ");
 const runsText = (count: number | string) => `${count} agent run${Number(count) === 1 ? "" : "s"}`;
 const limitText = ({ limit }: GoalDraft) => !limit ? "No limit" : "runs" in limit ? `At most ${runsText(limit.runs)}` : `Until ${when(limit.until)}`;
 
@@ -58,11 +58,13 @@ export function changes(from: GoalDraft, to: GoalDraft): { label: string; before
 const field = (colors: Colors) => ({ minHeight: CONTROL_HEIGHT, paddingHorizontal: 10, paddingVertical: 9, borderRadius: 8, borderWidth: 1,
   borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 16, lineHeight: 22 });
 
+const PLACES: [string, string][] = [["dev", "Dev"], ["stage", "Stage"], ["production", "Production"], ["this Mac", "This Mac"]];
 const EMPTY: GoalDraft = { name: "", result: "", merge: false, release: false, limit: null };
 /** With `starts`, saving is also the approval: the person sets the goal instead of answering a suggestion. */
 export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, onSave, onCancel }: { goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
   const [name, setName] = useState(goal.name), [result, setResult] = useState(goal.result);
-  const [merge, setMerge] = useState(goal.merge), [release, setRelease] = useState(goal.release);
+  const [merge, setMerge] = useState(goal.merge), [place, setPlace] = useState(goal.release || "");
+  const places = place.split(",").map((part) => part.trim()).filter(Boolean), release = places.join(", ") || false;
   const [kind, setKind] = useState<"none" | "runs" | "until">(!goal.limit ? "none" : "runs" in goal.limit ? "runs" : "until");
   const [runs, setRuns] = useState(goal.limit && "runs" in goal.limit ? String(goal.limit.runs) : "20");
   const [until, setUntil] = useState(() => goal.limit && "until" in goal.limit ? local(new Date(goal.limit.until)) : tomorrow());
@@ -80,8 +82,13 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, o
         <View style={{ gap: 4 }}>{label("The team may build, test and fix. Also allow:")}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Action small colors={colors} label="Merge" selected={merge} icon={merge ? "Check" : "Plus"} onPress={() => setMerge(!merge)} />
-            <Action small colors={colors} label="Release on this Mac" selected={release} icon={release ? "Check" : "Plus"} onPress={() => setRelease(!release)} />
           </View></View>
+        <View style={{ gap: 4 }}>{label("Release to")}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {PLACES.map(([id, text]) => <Action key={id} small colors={colors} label={text} selected={places.includes(id)} icon={places.includes(id) ? "Check" : "Plus"}
+              onPress={() => setPlace((places.includes(id) ? places.filter((part) => part !== id) : [...places, id]).join(", "))} />)}
+          </View>
+          <TextInput accessibilityLabel="Release to" autoCapitalize="none" placeholder="No release. Or write another place." placeholderTextColor={colors.foregroundMuted} value={place} onChangeText={setPlace} maxLength={80} style={field(colors)} /></View>
         <View style={{ gap: 4 }}>{label("Limit")}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Action small colors={colors} label="No limit" selected={kind === "none"} onPress={() => setKind("none")} />

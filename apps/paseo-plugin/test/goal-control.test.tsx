@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import type { Goal } from "../shared/goal";
+import { goalSchema, type Goal } from "../shared/goal";
 import type { DirectoryEntry, DirectoryState } from "../client/session-directory";
 
 const directory = vi.hoisted(() => ({ listener: null as null | ((state: unknown) => void) }));
@@ -90,8 +90,13 @@ describe("goal chip", () => {
     expect(changes(from, from)).toEqual([]);
     for (const until of ["2028-01-31T17:00:00Z", "2027-01-31T17:00:30Z"])
       expect(changes(from, { ...from, limit: { until } }).map((row) => row.label)).toEqual(["Limit"]);
-    expect(changes(from, { ...from, release: true, limit: { runs: 1 } })).toMatchObject([
-      { label: "Team may", before: "Build, test and fix", after: "Build, test and fix, release on this Mac" }, { label: "Limit", after: "At most 1 agent run" }]);
+    expect(changes(from, { ...from, release: "dev, stage", limit: { runs: 1 } })).toMatchObject([
+      { label: "Team may", before: "Build, test and fix", after: "Build, test and fix, release to dev, stage" }, { label: "Limit", after: "At most 1 agent run" }]);
+  });
+
+  it("keeps the place of a release, and an older goal means this Mac", () => {
+    for (const [saved, shown] of [[true, "this Mac"], [false, false], ["stage", "stage"]]) expect(goalSchema.parse({ ...GOAL, release: saved }).release).toBe(shown);
+    expect(goalSchema.safeParse({ ...GOAL, release: "" }).success).toBe(false);
   });
 
   it("reads an end date in this device's time and refuses past or impossible ones", () => {

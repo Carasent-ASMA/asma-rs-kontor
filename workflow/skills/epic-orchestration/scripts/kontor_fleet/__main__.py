@@ -87,7 +87,10 @@ def _commands() -> argparse.ArgumentParser:
     offer.add_argument("--name", action=_Once, help="A short name, at most 48 characters.")
     offer.add_argument("--result", action=_Once, help="What must be true at the end.")
     offer.add_argument("--merge", action=argparse.BooleanOptionalAction, help="The team may also merge.")
-    offer.add_argument("--release", action=argparse.BooleanOptionalAction, help="The team may also release on this Mac.")
+    places = offer.add_mutually_exclusive_group()
+    places.add_argument("--release", metavar="WHERE", action=_Once,
+                        help="Where the team may also release, in the operator's words: dev, stage, production, \"this Mac\".")
+    places.add_argument("--no-release", dest="release", action="store_const", const=False, help="The team may not release.")
     offer.epilog = ("A new goal needs --name and --result and has no limit without --runs or --until. For a change give only the "
                     "fields that change. The current values take an open suggestion back.")
     bound = offer.add_mutually_exclusive_group()
