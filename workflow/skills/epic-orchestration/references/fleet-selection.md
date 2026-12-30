@@ -1693,7 +1693,7 @@ Reproduce the exact expected failure at the rejected revision and inspect actual
 Use a positive assertion that the exact expected failure was reproduced; never silently swallow failures or treat environment errors, wrong diagnostics or a passing test as confirmation.
 Capture the expected failing command so the command itself exits 0 while preserving the real exit status and observed output.
 Every other command must also exit 0, so guard lookups that may find nothing.
-Record the real exit status and observed evidence, with no secrets.
+Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.
 Return only line two if the failure is confirmed; otherwise report why it is not.
 ```
 
@@ -1738,7 +1738,7 @@ and all stored confirmation identity checks remain enforced.
 The QA tool call itself must exit 0 only when the exact expected failure is
 positively reproduced. A raw failing test command, a failed assertion, a
 passing test, an environment error or a wrong diagnostic does not confirm
-the failure. Fleet strictly refuses any turn containing a failed tool call,
+the failure. Capture the nonzero exit status and diagnostic as shown above. Fleet strictly refuses any turn containing a failed tool call,
 including failed incidental lookups. `cmd; echo "exit=$?"` captures a
 status but is not by itself a positive assertion. Never append `|| true` or
 silently swallow a failure to obtain a sealed reply. If a QA turn is
@@ -1770,7 +1770,13 @@ proof and does not retain ordinary routine reply proofs. Record the QA result
 only after the observed reply, with outcome `verified`, its distinct native
 QA worker as `executor`, and a distinct independent native verifier as
 `verifier` (not the QA worker, the original placement owner or the original
-failed worker). Its evidence must be exactly the challenge digest and the
+failed worker). That verifier must inspect the native command, exit status,
+output and original findings, then submit the first verified QA result from
+their own authorized live Paseo session. The original parent can read back
+that result and submit the separate confirmation. A name supplied by the
+parent is insufficient. No extra rights are granted. Keep QA within the
+earliest original and placement deadline. Reuse an existing sealed result
+for the exact failure, never a second assignment. Its evidence must be exactly the challenge digest and the
 observed reply proof seal:
 
 ```json

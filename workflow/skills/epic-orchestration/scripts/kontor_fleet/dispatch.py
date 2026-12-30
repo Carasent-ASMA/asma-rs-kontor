@@ -2017,7 +2017,7 @@ _CONFIRMATION_QA_DIRECTIVES = (
     "Capture the expected failing command so the command itself exits 0 while "
     "preserving the real exit status and observed output.",
     "Every other command must also exit 0, so guard lookups that may find nothing.",
-    "Record the real exit status and observed evidence, with no secrets.",
+    "Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.",
     "Return only line two if the failure is confirmed; otherwise report why it is not.",
 )
 
@@ -5651,8 +5651,7 @@ def _dispatch(
             "Original assignment changed.",
         )
         if state.get("confirmation_findings") and not observe and state.get("phase") != "accepted":
-            _, digest = guidance._json(Path(place["failure_receipt"]), guidance._MAX_EVIDENCE_BYTES)
-            require(digest == state["confirmation_evidence"], "Original confirmation receipt changed.")
+            _ledger_read(project, lambda db: confirmation.recheck(db, state, goal, place))
         if initial_identity is not None and not observe:
             allow_work = (
                 not strict
@@ -6478,6 +6477,11 @@ def _dispatch(
                             identity == initial_identity,
                             "Checkout or branch changed. Preserve work.",
                         )
+                if explicit_correction or state.get("confirmation_findings"):
+                    check_inputs(strict=True)
+                    if explicit_correction and not bundle_role:
+                        guard()
+                    _deadline(place)
                 if (state.get("correction_proof") or {}).get("standalone_disposition"):
                     check_handoff(path, host, readiness_route)
                     standalone.send_window(state, place["expires_at"])
@@ -7360,10 +7364,7 @@ def _dispatch(
                     lead_subscribed = False
             check_inputs(strict=True)
             history_check = recheck_orders(final=True)
-            if explicit_correction and (
-                "checkpoint_path" in intent
-                or (state.get("correction_proof") or {}).get("standalone_disposition")
-            ):
+            if explicit_correction:
                 # Subscription and timeline readback are external operations.
                 # Reconfirm the attested files, repository and current checkout
                 # after both, before the last ledger and lease fences.

@@ -566,7 +566,7 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
     attempt = (state.get("attempts") or [{}])[-1]
     review = state.get("delivery", {}).get("review")
     key = attempt.get("work_key") or []
-    writer = key[:1] in (["SWE"], ["DEV"]) or attempt.get("writer_epic")
+    writer = key[:1] in (["SWE"], ["DEV"])
     failed_writer = writer and fields["outcome"] == "failed" and not replay
     if not (review or correction or state.get("supervisor_scope") or attempt.get("consequential_writer") or failed_writer):
         return
@@ -985,9 +985,25 @@ def record(config_dir: Path, result: Path) -> dict:
         raise GuidanceError("Evidence does not match the independent result.")
     payload_hash = _hash(payload)
     project, _ = _config(config_dir)
+    # Inspect the actual independent session outside the write transaction.
+    # Only a new positive confirmation requires live identity. A later caller
+    # can still obtain a readback of an identical settled result.
+    live_verifier = None
+    if (outcome == "verified" and "confirmation_review" in payload
+            and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
+        from . import supervision
+
+        try:
+            live_verifier = _sha(supervision.parent_identity(fields["verifier"]))
+        except (OSError, ValueError, RuntimeError):
+            pass
     with _history(project) as db:
         if "original_evidence_hash" in fields:
-            _verify_supervised_result(db, fields, payload)
+            previous = db.execute(
+                "SELECT request_hash, evidence_hash FROM reassessments WHERE assignment_id=?",
+                (identity,),
+            ).fetchone()
+            _verify_supervised_result(db, fields, payload, replay=previous == (_hash(fields), digest))
             return _reassess(db, fields, digest, payload_hash)
         row = db.execute(
             """
@@ -1090,6 +1106,7 @@ def record(config_dir: Path, result: Path) -> dict:
                         state.get("phase") != "accepted"
                         or fields["executor"] != attempt.get("agent_id")
                         or identity != attempt.get("assignment_id")
+                        or not proof.get("reproduction_sha256")
                         or proof.get("result_sha256") != state["confirmation_review"]
                         or not isinstance(seal, str)
                         or _hash(bound) != seal
@@ -1112,6 +1129,8 @@ def record(config_dir: Path, result: Path) -> dict:
                         raise GuidanceError(
                             "Verify the exact observed failure confirmation reply."
                         )
+                    if not live_verifier:
+                        raise GuidanceError("The independent verifier must record this result in their live session.")
                 if "review_supersession" in state:
                     if (
                         state["phase"] != "superseded"

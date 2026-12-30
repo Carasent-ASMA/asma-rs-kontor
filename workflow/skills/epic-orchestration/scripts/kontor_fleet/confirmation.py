@@ -578,28 +578,24 @@ def _original_binding(
     return binding, state, attempt
 
 
-def _deadline(state: dict, attempt: dict) -> datetime | None:
-    proof = (
-        state.get("correction_proof")
-        if isinstance(state.get("correction_proof"), dict)
-        else {}
-    )
-    raw = proof.get("original_expires_at") if isinstance(proof, dict) else None
-    if raw is None:
-        raw = attempt.get("placement_expiry")
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        raise ConfirmationError("The original deadline is invalid.")
+def _deadline(state: dict, attempt: dict) -> datetime:
+    proof = state.get("correction_proof")
+    limits = [attempt.get("placement_expiry")]
+    if proof:
+        limits.append(proof.get("original_expires_at"))
     try:
-        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except ValueError:
-        raise ConfirmationError("The original deadline is invalid.") from None
+        return min(
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            for value in limits
+        )
+    except (TypeError, ValueError, AttributeError):
+        raise ConfirmationError(
+            "The original deadline is missing or invalid."
+        ) from None
 
 
 def _check_deadline(state: dict, attempt: dict) -> None:
-    deadline = _deadline(state, attempt)
-    if deadline is not None and deadline <= datetime.now(timezone.utc):
+    if _deadline(state, attempt) <= datetime.now(timezone.utc):
         raise ConfirmationError("The original failure deadline has expired.")
 
 
@@ -645,28 +641,15 @@ def _brief(binding, receipt):
 
 def check_reviews(db, identity, current=None):
     """No later approval may erase a failed, withdrawn or unresolved review."""
-    for goal, raw in db.execute(
-        "SELECT goal,body FROM dispatch WHERE json_extract(body,'$.confirmation_failure')=?",
-        (identity,),
-    ):
-        if goal == current:
-            continue
-        prior = json.loads(raw)
-        attempts = prior.get("attempts") or [{}]
-        try:
-            previous, _, _ = _result(
-                db, attempts[-1].get("assignment_id"), outcome="verified"
-            )
-            if (
-                previous != goal
-                or not prior.get("confirmation_findings")
-                or not prior.get("reply_proof")
-            ):
-                raise ConfirmationError("Unproven earlier review.")
-        except ConfirmationError:
-            raise ConfirmationError(
-                "Independently reconcile the earlier failure review before confirmation."
-            ) from None
+    # Do not use a verified flag as a substitute for inspecting the exact
+    # native answer. Keep one review per failure, even across goal changes.
+    if db.execute(
+        "SELECT 1 FROM dispatch WHERE json_extract(body,'$.confirmation_failure')=? AND goal IS NOT ? LIMIT 1",
+        (identity, current),
+    ).fetchone():
+        raise ConfirmationError(
+            "Independently reconcile the earlier failure review before confirmation."
+        )
 
 
 def _check_checkout(binding):
@@ -702,6 +685,10 @@ def validate_brief(db, place, failure, evidence, owner, brief, directive):
         cwd=place["cwd"],
     )
     _check_deadline(state, attempt)
+    if _deadline({}, {"placement_expiry": place.get("expires_at")}) > _deadline(
+        state, attempt
+    ):
+        raise ConfirmationError("QA placement exceeds the original failure deadline.")
     check_reviews(db, failure)
     expected = _brief(binding, receipt)
     if directive is not None:
@@ -711,6 +698,26 @@ def validate_brief(db, place, failure, evidence, owner, brief, directive):
             "Require the exact receipt-derived confirmation QA brief and original owner."
         )
     return binding, _digest_text(_findings(receipt))
+
+
+def recheck(db, review, goal, place):
+    failure = review["confirmation_failure"]
+    source, _, digest = _result(db, failure, outcome="failed")
+    original = _state(db, source)
+    if not original or not original.get("attempts"):
+        raise ConfirmationError("Original dispatch is unavailable.")
+    attempt = original["attempts"][-1]
+    _check_deadline(original, attempt)
+    if _deadline({}, {"placement_expiry": place.get("expires_at")}) > _deadline(
+        original, attempt
+    ):
+        raise ConfirmationError("QA placement exceeds the original failure deadline.")
+    check_reviews(db, failure, goal)
+    _, current = guidance._json(
+        Path(place["failure_receipt"]), guidance._MAX_EVIDENCE_BYTES
+    )
+    if current != digest or digest != review["confirmation_evidence"]:
+        raise ConfirmationError("Original confirmation receipt changed.")
 
 
 def _qa_state(
@@ -826,6 +833,7 @@ def _qa_state(
         or not (
             proof.get("terminal_event_sha256") or proof.get("terminal_commit_sha256")
         )
+        or not proof.get("reproduction_sha256")
         or proof.get("result_sha256") != expected
         or proof_seal != seal
     ):
@@ -1112,7 +1120,8 @@ def verify_expected(db: sqlite3.Connection, expected: dict[str, str]) -> dict:
     original = _result(db, binding["assignment_id"], outcome="failed")
     if original != (binding["goal_id"], binding["prompt_hash"], binding["evidence"]):
         raise ConfirmationError("confirmation_unproven")
-    _verify_original_state(db, binding)
+    original_state, original_attempt = _verify_original_state(db, binding)
+    _check_deadline(original_state, original_attempt)
     qa_path = _path_value(
         stored.get("qa_evidence_path"), "QA result receipt path", directory=False
     )

@@ -64,7 +64,7 @@ QA_FIXED_DIRECTIVES = (
     "Capture the expected failing command so the command itself exits 0 while "
     "preserving the real exit status and observed output.",
     "Every other command must also exit 0, so guard lookups that may find nothing.",
-    "Record the real exit status and observed evidence, with no secrets.",
+    "Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.",
     "Return only line two if the failure is confirmed; otherwise report why it is not.",
 )
 QA_INSTRUCTIONS = QA_DATA + "\n" + "\n".join(QA_FIXED_DIRECTIVES)
@@ -326,7 +326,7 @@ class FailureConfirmationTests(unittest.TestCase):
             commit=commit or ctx["rejected"],
             bundle=None,
             digest=None,
-            expires=fixture.utc_after(3200),
+            expires=fixture.utc_after(2000),
         )
         data = json.loads(placement.read_text())
         data["failure_receipt"] = str(ctx["evidence_path"])
@@ -398,7 +398,7 @@ class FailureConfirmationTests(unittest.TestCase):
                     status="completed",
                     exit_code=0,
                     command="run-checked-reproduction",
-                    output="exit=1 expected test failure",
+                    output="exit=1\nexpected test failure",
                 )
             ]
         if tools:
@@ -449,12 +449,16 @@ class FailureConfirmationTests(unittest.TestCase):
             executor=qa["worker"] if executor is None else executor,
             verifier=verifier,
         )
-        recorded, digest = self.host.record(
-            qa["goal"],
-            evidence=evidence,
-            assignment_id=qa["assignment_id"],
-            **fields,
-        )
+        with (
+            patch.dict(os.environ, {"PASEO_AGENT_ID": verifier}),
+            patch.object(d.supervision, "parent_identity", return_value="d" * 64),
+        ):
+            recorded, digest = self.host.record(
+                qa["goal"],
+                evidence=evidence,
+                assignment_id=qa["assignment_id"],
+                **fields,
+            )
         self.assertTrue(recorded["recorded"], recorded)
         qa.update(
             outcome=fields["outcome"],
@@ -1445,6 +1449,8 @@ class FailureConfirmationTests(unittest.TestCase):
             )
         self.assertEqual(self.confirmation_rows(), [])
         self.assert_denied_without_confirmation(ctx, correction)
+        with self.assertRaisesRegex(ValueError, "Independently reconcile"):
+            self.start_qa(ctx, goal="later-positive")
 
     def test_confirmation_binds_verified_qa_and_reaches_original_builder(self):
         ctx = self.legacy_failure_fixture()
@@ -1486,9 +1492,138 @@ class FailureConfirmationTests(unittest.TestCase):
         self.assertEqual(self.results_rows(), before_results)
         self.assertEqual(ctx["evidence_path"].read_bytes(), original_receipt)
 
+    def test_only_live_verifier_can_attest_and_ordinary_qa_can_still_fail(self):
+        ctx = self.legacy_failure_fixture()
+        qa = self.start_qa(ctx)
+        self.seal_qa(qa)
+        proof = self.state(qa["goal"])["reply_proof"]
+        self.assertIn("reproduction_sha256", proof)
+        with self.assertRaisesRegex(ValueError, "live session"):
+            self.host.record(
+                qa["goal"],
+                outcome="verified",
+                executor=qa["worker"],
+                verifier=str(uuid.uuid4()),
+                evidence=dict(
+                    confirmation_review=proof["result_sha256"],
+                    return_readback_sha256=proof["return_readback_sha256"],
+                ),
+            )
+        self.record_qa(qa)
+
+    def test_routine_qa_failure_retains_owner_path(self):
+        h = self.host
+        goal = "ordinary-qa"
+        assignment = h.write_assignment(
+            goal,
+            "QA",
+            "independent-verification",
+            "routine",
+            "QA • SYN-2 • Check module\nVerify the module.",
+        )
+        placement = h.write_placement(
+            goal,
+            commit=h.original_commit,
+            bundle=None,
+            digest=None,
+            expires=fixture.utc_after(1200),
+        )
+        h.deliver(assignment, placement, binding=lead.BINDING_CHECK, excluded=("red",))
+        h.world.process_requests()
+        worker = self.state(goal)["attempts"][-1]["agent_id"]
+        h.finish(worker, "Cannot reproduce")
+        recorded, _ = h.record(
+            goal,
+            outcome="failed",
+            executor=worker,
+            verifier=fixture.LEAD,
+            evidence={"reason": "Cannot reproduce"},
+        )
+        self.assertTrue(recorded["recorded"])
+
+    def test_no_echo_as_reproduction(self):
+        ctx = self.legacy_failure_fixture()
+        qa = self.start_qa(ctx)
+        self.seal_qa(
+            qa,
+            tools=[
+                self.qa_tool(
+                    status="completed",
+                    exit_code=0,
+                    command="printf marker",
+                    output=qa["marker"],
+                )
+            ],
+        )
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+
+    def test_reproduction_requires_same_native_tool_log(self):
+        from copy import deepcopy
+
+        ctx = self.legacy_failure_fixture()
+        qa = self.start_qa(ctx)
+        h = self.host
+        page = h.world.page
+        changed = []
+
+        def opposite(agent, *args, **kwargs):
+            data = deepcopy(page(agent, *args, **kwargs))
+            if data["agentId"] == qa["worker"]:
+                for entry in data["entries"]:
+                    item = entry["item"]
+                    if item.get("callId") == "qa-call":
+                        item["detail"]["output"] = "exit=0\ncorrect"
+                        changed.append(entry["seqStart"])
+            return data
+
+        with patch.object(h.world, "page", side_effect=opposite):
+            self.seal_qa(qa)
+        self.assertTrue(changed)
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+
+    def test_expiry_caps_qa_before_admission(self):
+        ctx = self.legacy_failure_fixture()
+        write = self.host.write_placement
+
+        def later(*args, **kwargs):
+            kwargs["expires"] = fixture.utc_after(6600)
+            return write(*args, **kwargs)
+
+        with (
+            patch.object(self.host, "write_placement", later),
+            self.assertRaisesRegex(ValueError, "exceeds the original"),
+        ):
+            self.start_qa(ctx)
+
+    def test_changed_qa_receipt_during_subscription_prevents_send(self):
+        ctx = self.legacy_failure_fixture()
+        fix = self.build_correction(ctx)
+        qa = self.dispatch_qa(ctx)
+        guidance.record(self.host.root, self.confirmation_request(ctx, qa))
+        self.assertEqual(self.preflight(fix)["status"], "ready")
+
+        def late(*args, **kwargs):
+            qa["evidence_path"].write_text("{}")
+            return True
+
+        def orders():
+            return sum(
+                m["kind"] == "order"
+                for m in self.host.world.agents[ctx["worker"]]["messages"]
+            )
+
+        before = orders()
+        with patch.object(d.follow, "subscribe", late):
+            try:
+                self.host.deliver(fix["assignment"], fix["placement"])
+            except ValueError:
+                pass
+        self.host.world.process_requests()
+        self.assertEqual(qa["evidence_path"].read_text(), "{}")
+        self.assertEqual(orders(), before)
+
     def test_qa_result_requires_independent_verifier(self):
         ctx = self.legacy_failure_fixture()
-        correction = self.build_correction(ctx)
         qa = self.start_qa(ctx, goal="qa-verifier")
         self.seal_qa(qa)
         with self.assertRaisesRegex(ValueError, "independent verifier"):
@@ -1537,6 +1672,12 @@ class FailureConfirmationTests(unittest.TestCase):
         ):
             guidance.record(self.host.root, self_request)
         self.record_qa(qa, outcome="verified")
+        with self.assertRaisesRegex(ValueError, "Independently reconcile"):
+            self.start_qa(ctx, goal="qa-duplicate")
+
+    def test_original_executor_cannot_verify_qa(self):
+        ctx = self.legacy_failure_fixture()
+        correction = self.build_correction(ctx)
         original_verifier = self.start_qa(ctx, goal="qa-original-verifier")
         self.seal_qa(original_verifier)
         with self.assertRaisesRegex(ValueError, "independent verifier"):
@@ -1755,7 +1896,7 @@ class FailureConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observed failure confirmation reply"):
             self.record_qa(qa, outcome="verified", executor=ctx["worker"])
         self.record_qa(qa, outcome="verified")
-        another = self.dispatch_qa(ctx, goal="qa-another")
+        another = qa
         with self.assertRaisesRegex(ValueError, "result|confirmation|outcome"):
             guidance.record(
                 self.host.root,
