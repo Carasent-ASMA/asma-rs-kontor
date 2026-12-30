@@ -15,6 +15,19 @@ export function asmaEnvironment(command: string, env: NodeJS.ProcessEnv = proces
   return { ...env, ...extra, PATH: existing ? `${folder}${delimiter}${existing}` : folder };
 }
 
+/** Minimal inherited environment for installed CLI children that may invoke sibling executables. */
+export function asmaCliEnvironment(command: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    HOME: process.env.HOME ?? "",
+    PATH: process.env.PATH ?? "",
+    PYTHONDONTWRITEBYTECODE: "1",
+    GIT_NO_LAZY_FETCH: "1",
+  };
+  if (process.env.XDG_CONFIG_HOME !== undefined) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
+  if (process.env.XDG_STATE_HOME !== undefined) env.XDG_STATE_HOME = process.env.XDG_STATE_HOME;
+  return asmaEnvironment(command, env, extra);
+}
+
 export type AsmaCommandOptions = {
   env?: NodeJS.ProcessEnv;
   home?: string;

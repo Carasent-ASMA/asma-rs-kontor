@@ -344,7 +344,7 @@ export async function detectPlacement(
         ? "paseo-worktree-root"
         : null;
   return kind
-    ? { event: PLACEMENT_DETECTED_EVENT, kind, workspaceId: workspace.id, projectId: workspace.projectId, projectRootPath: workspace.projectRootPath ?? "", workspaceDirectory: workspace.workspaceDirectory ?? "" }
+    ? { event: PLACEMENT_DETECTED_EVENT, kind, workspaceId: workspace.id, ...(workspace.projectId && { projectId: workspace.projectId }), projectRootPath: workspace.projectRootPath ?? "", workspaceDirectory: workspace.workspaceDirectory ?? "" }
     : null;
 }
 

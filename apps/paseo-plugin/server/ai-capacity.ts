@@ -9,6 +9,8 @@ import { accountRouting, nativeReports, recentSwitches, historyRouting } from ".
 import { createCapacityHistory } from "./capacity-history";
 import { bounded, connected, openLocal, timeout, type Open } from "./capacity-host";
 import { startCapacitySampling } from "./capacity-sampler";
+import { readFleetStatus } from "../shared/ai-capacity";
+import { fleetStatus } from "./fleet-status";
 
 // Do not expose SDK diagnostics. They can include private account data.
 async function scoped<T, S extends CapacityScope>(paseo: PaseoApi, scope: S, ms: number, read: () => Promise<T | null>) {
@@ -40,6 +42,8 @@ export function contributeCapacity(
   history = createCapacityHistory(),
   options: { sampling?: boolean } = {},
 ) {
+  server.handle(readFleetStatus, (scope, { paseo }) =>
+    scoped(paseo, scope, 14000, () => fleetStatus(paseo, scope)));
   server.handle(readCapacity, async (scope, { paseo }) => {
     const { hostId, agentId } = scope;
     const outcome = await scoped(paseo, scope, 16000, async () => {

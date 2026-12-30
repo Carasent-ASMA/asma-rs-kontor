@@ -98,6 +98,18 @@ const adapt = (input: {
 });
 
 describe("the shared native inventory adapter", () => {
+  it("retains unbound native sessions without inventing project membership", () => {
+    const live = sessionEntry("unbound");
+    const workspaces = JSON.parse('[{"id":"unbound","projectId":null,"projectDisplayName":null}]');
+    const result = adapt({
+      direct: { status: "ready", live: true, entries: [live], inventoryComplete: true, lastUpdatedAt: Date.parse(AS_OF) },
+      workspaces: { entries: workspaces },
+    });
+    expect(result.directory.entries).toEqual([live]);
+    expect(result.workspaces.entries).toEqual([]);
+    expect(result.workspaces.partial).toBe(true);
+  });
+
   it("renders catalog rows when direct enumeration fails, with exact native ids", () => {
     const adapted = adapt({ catalog: catalog(native()) });
     expect(adapted.directory.source).toBe("catalog");

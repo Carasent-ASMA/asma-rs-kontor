@@ -258,6 +258,13 @@ function workspace(patch: Partial<PaseoWorkspace> = {}): PaseoWorkspace {
 }
 
 describe("existing workspace resolution", () => {
+  it("holds an unbound workspace before matching a project or Adam desk", () => {
+    for (const projectDisplayName of [null, "Garden", "DESK • ADAM"]) {
+      const entry = Object.assign(workspace(), { projectId: null, projectDisplayName });
+      expect(folderWorkspace([entry], path)).toBeNull();
+    }
+  });
+
   it("prefers the Adam desk's one ADHOC at the selected checkout, independent of list order and root", () => {
     const adam = workspace({ id: "lead", projectId: "desk", projectRootPath: "/fixture/desk", projectCustomName: "DESK • ADAM", title: "ADHOC" });
     const pr = { ...adam, id: "pr-w", projectId: "pr", projectCustomName: "DESK • PR REVIEW" };

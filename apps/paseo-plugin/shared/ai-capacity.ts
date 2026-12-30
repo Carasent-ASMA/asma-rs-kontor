@@ -63,6 +63,21 @@ export const readCapacity = read("capacity.usage", reports);
 export const readRouting = read("capacity.routing", routing);
 export const readSwitches = read("capacity.history", history);
 
+const fleetScope = scope.extend({ agentId: id, projectId: id, workspaceId: id, updatedAt: z.iso.datetime({ offset: true }) });
+export type FleetScope = z.infer<typeof fleetScope>;
+export const fleetObservation = z.object({
+  phase: z.enum(["sending", "accepted", "checking", "resuming"]),
+  reason: z.enum(["capacity", "pool_exhausted", "handoff", "checkpoint", "provider_exit", "transport"]).nullable(),
+  recovery: z.enum(["none", "pending", "switch", "resume"]),
+  revision: z.string().regex(/^[a-f0-9]{64}$/), observedAt: z.iso.datetime(),
+}).strict();
+export type FleetObservation = z.infer<typeof fleetObservation>;
+export const readFleetStatus = defineRpc({ name: "capacity.session-status", input: fleetScope,
+  output: z.discriminatedUnion("status", [
+    fleetScope.extend({ status: z.literal("ok"), data: fleetObservation }),
+    fleetScope.extend({ status: z.enum(["unavailable", "unsupported", "timeout"]) }),
+  ]) });
+
 const host = scope.extend({ agentId: z.null() });
 const period = host.extend({ days: z.union([z.literal(0), z.literal(7), z.literal(30)]) });
 export type Period = z.infer<typeof period>["days"];

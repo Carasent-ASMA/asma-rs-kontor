@@ -1,6 +1,6 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import type { CreateFeature, CreateOptions, CreateOutcome, CreateProvider } from "../shared/session-create";
+import type { CreateFeature, CreateOptions, CreateOutcome, CreateProvider, CreateRequest } from "../shared/session-create";
 import { DEFAULT_ORGANIZATION_SETTINGS, type OrganizationSettings } from "../shared/organization";
 import { UNSUPPORTED, type SummaryRevision } from "../shared/session-navigator";
 
@@ -1137,6 +1137,26 @@ describe("New chat", () => {
     f.props.options = { status: "ready", options: OPTIONS };
     f.render(); await settle(); f.render();
     expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam", quickChat: {} }));
+  });
+
+  it.each(["offered", "held", "saved", "drift"])("keeps the one-tap chat bound to the host proposal (%s)", async scenario => {
+    const saved = { provider: "codex", model: "gpt-6.1-sol", effort: "xhigh" };
+    if (scenario === "saved") model.settings = ready(saved);
+    const pin = "1".repeat(64), chosen = { provider: "claude", model: "opus", effort: "xhigh", modeId: "auto" };
+    const chatFleet = scenario === "held" ? { problem: "Held for verification." } : { ...chosen, pin };
+    if (scenario === "drift") model.rpc["sessions.create"]!.mockImplementationOnce(async (input: CreateRequest) =>
+      ({ requestId: input.requestId, state: "refused", message: "Host changed. Nothing was created." }));
+    const options = { ...OPTIONS, chatFleet };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, options: { status: "ready", options } }));
+    await settle(); f.render(); f.render(); await settle(); f.render();
+    if (scenario === "held" || scenario === "drift") {
+      expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
+      expect(f.tree.flatMap(node => node.props.children)).toContain(scenario === "held" ? "Held for verification." : "Host changed.");
+      expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
+    }
+    if (scenario === "held") expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    else expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(
+      scenario === "saved" ? { ...saved, quickChat: {} } : { ...chosen, quickChat: { fleetPin: pin } }));
   });
 
   it("waits for saved settings, uses the same defaults and opens the verified result once", async () => {

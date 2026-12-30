@@ -241,15 +241,17 @@ function unavailableDirectory(direct: DirectoryState): DirectoryState {
 function directWorkspaces(direct: DirectWorkspaceDirectory): SharedWorkspaceDirectory {
   const partial = direct.error !== null || direct.projectError !== null || direct.readAt === null || direct.projectsReadAt === null;
   return {
-    entries: (direct.entries ?? []).map((workspace) => ({
+    // A native workspace can be unbound. Keep the session inventory
+    // intact, but never invent a project for the project selector.
+    entries: (direct.entries ?? []).flatMap((workspace) => workspace.projectId?.trim() ? [{
       id: workspace.id,
       projectId: workspace.projectId,
       name: workspace.name,
       title: workspace.title ?? null,
       projectCustomName: workspace.projectCustomName ?? null,
-      projectDisplayName: workspace.projectDisplayName,
+      projectDisplayName: workspace.projectDisplayName ?? workspace.projectCustomName ?? "",
       projectRootPath: workspace.projectRootPath ?? "",
-    })),
+    }] : []),
     projects: (direct.projects ?? []).map((project) => ({
       projectId: project.projectId,
       projectDisplayName: project.projectDisplayName,
@@ -261,7 +263,7 @@ function directWorkspaces(direct: DirectWorkspaceDirectory): SharedWorkspaceDire
     projectError: direct.projectError,
     projectsReadAt: direct.projectsReadAt,
     source: "direct",
-    partial,
+    partial: partial || !!direct.entries?.some(workspace => !workspace.projectId?.trim()),
   };
 }
 

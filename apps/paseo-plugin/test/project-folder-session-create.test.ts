@@ -5,7 +5,8 @@ import { join } from "node:path";
 import type { PaseoWorkspace } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chatRoute } from "../server/chat-route";
+import * as proposals from "../server/chat-proposal";
+import { chatRoute, type ChatDefaults } from "../server/chat-route";
 import { contributeChatTitles } from "../server/chat-title";
 import { createPaseoPublicCli } from "../server/paseo-cli";
 import { inspectFolder } from "../server/project-folders";
@@ -47,7 +48,7 @@ const defaults = { provider: "claude", model: "fixture", effort: null };
 const quick = { topic: undefined, autoTopic: true, quickChat: {} } as const;
 const pageInfo = { hasMore: false };
 
-async function fixture(adam = false) {
+async function fixture(adam = false, defaultFor: ChatDefaults = async () => defaults) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "kontor-project-create-")));
   roots.push(root);
   const cwd = join(root, "project"), state = join(root, "state"), summaries = join(root, "summaries");
@@ -89,7 +90,7 @@ async function fixture(adam = false) {
   const readLibrary = vi.fn(async () => library);
   const select = vi.fn(chatRoute);
   const service = createSessionCreateService(client, state, join(root, "create.json"), 5000, jira, summaries,
-    { env: {}, home: root, system: false, stopAt: root }, async () => defaults, select, readLibrary);
+    { env: {}, home: root, system: false, stopAt: root }, defaultFor, select, readLibrary);
   const options = createOptionsSchema.parse(await service.options({ projectId: id }));
   const token = options.catalogProjectId!;
   const request = (patch: Partial<CreateRequest> = {}) => createRequestSchema.parse({ requestId: randomUUID(), role: "LSA",
@@ -425,6 +426,28 @@ describe("project chat routing", () => {
       disabledReason: expect.stringContaining("different Paseo host") });
     expect(s.snapshot).not.toHaveBeenCalled();
     stop();
+  });
+
+  it("offers and dispatches an Adam folder approval through its native project ID", async () => {
+    const s = await fixture(true, async () => null);
+    const approvalFile = join(s.root, "chat-route.json");
+    await writeFile(approvalFile, JSON.stringify({ schemaVersion: 1, projectId: "native",
+      hostFile: join(s.root, "host.yml"), modes: { claude: "safe" } }), { mode: 0o600 });
+    const offer = { provider: "claude", modeId: "safe", model: "fixture", effort: null, pin: "a".repeat(64) };
+    const proposed = { offer, profile: { bindingKey: "lead", chain: "primary", policyHash: "b".repeat(64) },
+      validUntil: Date.now() + 50000 };
+    const proposal = vi.spyOn(proposals, "chatProposal").mockResolvedValue(proposed);
+    try {
+      const options = await s.service.options({ projectId: s.id });
+      expect(options.chatFleet).toEqual(offer);
+      const input = s.request({ topic: undefined, autoTopic: true, quickChat: { fleetPin: offer.pin } });
+      expect(await s.service.create(input)).toMatchObject({ state: "verified", agentId: s.created.id });
+      expect(proposal).toHaveBeenCalled();
+      for (const [approval] of proposal.mock.calls) expect(approval).toMatchObject({ projectId: "native" });
+      const call = s.select.mock.calls.at(-1)!;
+      expect(call[2]).toMatchObject({ projectId: "native", quickChat: { fleetPin: offer.pin } });
+      expect(call[7]).toBe(approvalFile);
+    } finally { proposal.mockRestore(); }
   });
 
   it("does not offer unrelated desks, query Jira or provision a missing workspace", async () => {
