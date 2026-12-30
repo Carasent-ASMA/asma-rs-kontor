@@ -310,7 +310,10 @@ def contributors(db, pin, identity, task):
             if "switch" in step:
                 models.add((policy, step["switch"]["target"]["model"]))
     d._require(models, "missing_history")
+    current = direct._fleet_bytes(pin)
     for policy, model in models:
+        # A changed label must not make the same writer model independent.
+        vendors.update(guidance.model_vendors(current, model))
         vendors.add(guidance._original_vendor(policies[policy], dict(model=model, policy_hash=policy)))
     return vendors
 

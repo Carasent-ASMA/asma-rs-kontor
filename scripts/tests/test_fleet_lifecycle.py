@@ -204,6 +204,8 @@ class LifecycleTests(unittest.TestCase):
         first.pop("writer_policy")
         fleet.write_text(fleet.read_text().replace("vendor: red,", "vendor: orange,"))
         reclassified = machine.current(force=True)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(lifecycle.contributors(db, reclassified, self.goal.stem, "SYN-2"), {"red", "orange"})
         state["attempts"].append(dict(first, writer_policy=leases.fixture.sha_file(fleet)))
         mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(state), self.case.root))
         self.assertEqual(lifecycle.contributors(mixed, current, self.goal.stem, "SYN-2"), {"red", "orange"})

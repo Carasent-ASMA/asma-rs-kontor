@@ -717,11 +717,14 @@ def _original_policy(root, scope):
     return raw
 
 
-def _original_vendor(root, scope):
-    raw = _original_policy(root, scope)
+def model_vendors(raw, model):
     models = direct._mapping(direct._mapping(direct.load_settings(raw)).get("models"))
-    vendors = {direct._name(item.get("vendor")) for item in models.values()
-               if direct._mapping(item).get("id") == scope["model"]}
+    return {direct._name(item.get("vendor")) for item in models.values()
+            if direct._mapping(item).get("id") == model}
+
+
+def _original_vendor(root, scope):
+    vendors = model_vendors(_original_policy(root, scope), scope["model"])
     if len(vendors) != 1:
         raise GuidanceError("Unproven contributor vendor.")
     return vendors.pop()
