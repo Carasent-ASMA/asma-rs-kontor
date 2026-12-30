@@ -1,6 +1,9 @@
 """The portable command uses the selected project's own checkpoint and policy."""
 
+import errno
 import json
+import os
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -405,6 +408,75 @@ def test_selector_io_error_does_not_refuse_a_committed_checkpoint(
         call(project, "SAMPLE-5", "init")["checkpoint"]["bindings"]
         == saved["checkpoint"]["bindings"]
     )
+
+
+@pytest.mark.parametrize("op", ["init", "rebind"])
+def test_real_selector_directory_flush_failure_returns_unconfirmed_checkpoint(
+    pair, monkeypatch, op
+):
+    from kontor_fleet import tracking
+
+    project, _, call = pair
+    args = ()
+    if op == "rebind":
+        call(project, "SAMPLE-4", "init")
+        args = ("--event-id", "admit", "--expected-revision", "0")
+    prior = project.selected()
+    (project.config / "rules/owner.yml").write_text(
+        "schema_version: 1\nprofile_id: future\n"
+    )
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_selector_directory_flush(fd):
+        nonlocal fired
+        if (
+            not fired
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and project.selector.exists()
+            and project.selector.read_text().strip() != str(prior)
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_selector_directory_flush)
+        committed = call(project, "SAMPLE-4", op, *args)
+    assert fired
+    assert committed["ok"] is True
+    assert committed["project_selection"] == "unconfirmed"
+    assert committed["delivery_effects_allowed"] is False
+    saved = call(project, "SAMPLE-4")
+    assert committed["digest"] == saved["digest"]
+    assert "project_selection" not in saved
+    assert project.selected() != prior
+    if op == "rebind":
+        replay = call(project, "SAMPLE-4", op, *args)
+        assert replay["duplicate"] and replay["digest"] == saved["digest"]
+
+
+def test_non_publication_selection_error_is_not_an_unconfirmed_checkpoint(
+    pair, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    project, _, call = pair
+    prior = project.selected()
+    (project.config / "rules/owner.yml").write_text(
+        "schema_version: 1\nprofile_id: future\n"
+    )
+
+    def refuse(*args):
+        raise tracking.SelectionError("selector refused")
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", refuse)
+        response = call(project, "SAMPLE-4", "init", ok=False)
+    assert response["ok"] is False
+    assert response.get("project_selection") != "unconfirmed"
+    assert "selector refused" in response["error"]
+    assert project.selected() == prior
 
 
 def test_failed_init_leaves_the_selected_fleet_untouched(pair, tmp_path):

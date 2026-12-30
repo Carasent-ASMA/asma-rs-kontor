@@ -2,11 +2,13 @@
 
 import contextlib
 import copy
+import errno
 import json
 import os
 import random
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -729,9 +731,290 @@ def test_apply_service_folder_link_is_refused_before_service_effects(
         return original_load(folder, *args, **kwargs)
 
     monkeypatch.setattr(apply, "_load", detect)
-    with pytest.raises(ValueError, match="without links"):
+    with pytest.raises(ValueError, match="--config-dir.*without links"):
         apply.prepare(config)
     assert calls == [config]
+
+
+@pytest.mark.parametrize(
+    "shape", ["relative", "missing-parent", "missing-leaf", "file-leaf", "final-link"]
+)
+def test_service_read_refuses_bad_config_dir_with_setting_name(
+    tmp_path, monkeypatch, shape
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    if shape == "relative":
+        folder = Path("relative/service")
+    elif shape == "missing-parent":
+        folder = root / "missing" / "service"
+    elif shape == "missing-leaf":
+        folder = root / "empty-parent" / "missing"
+        folder.parent.mkdir()
+    elif shape == "file-leaf":
+        folder = root / "a-file"
+        folder.write_text("not a directory")
+    else:
+        real = root / "real-service"
+        real.mkdir()
+        folder = root / "service-link"
+        folder.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _fake_service_report(folder, state)
+    )
+    with pytest.raises(apply.ApplyError) as raised:
+        apply.Service.read(LABEL)
+    assert "--config-dir" in str(raised.value)
+    assert "without links" in str(raised.value)
+
+
+@pytest.mark.parametrize("variant", ["plain", "leaf", "composed", "decomposed", "volume"])
+def test_apply_service_copy_through_linked_parent_is_allowed(
+    tmp_path, monkeypatch, variant
+):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    normal, alias = (
+        (_configured_bare_project(root / "project-root"), None)
+        if variant == "plain"
+        else _legacy_alias(root / "project-root", variant)
+    )
+    if alias is None:
+        alias = normal
+    (normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    Project(normal).bind()
+    service_normal, service_alias = (
+        (_configured_bare_project(root / "service-root"), None)
+        if variant == "plain"
+        else _legacy_alias(root / "service-root", variant)
+    )
+    if service_alias is None:
+        service_alias = service_normal
+    (service_normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    linked_parent = root / "linked-service-parent"
+    linked_parent.symlink_to(service_alias.parent, target_is_directory=True)
+    typed = linked_parent / service_alias.name
+    service_before = {
+        str(p.relative_to(service_normal)): p.read_bytes()
+        for p in service_normal.rglob("*") if p.is_file()
+    }
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: _fake_service_report(typed, state),
+    )
+    monkeypatch.setattr(
+        apply.Service, "realm",
+        lambda self: (_ for _ in ()).throw(AssertionError("service touched")),
+    )
+    original_load = apply._load
+    calls = []
+
+    def detect(folder, *args, **kwargs):
+        calls.append(folder)
+        if len(calls) > 1:
+            raise _StopBeforeServiceAccess
+        return original_load(folder, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_load", detect)
+    with pytest.raises(_StopBeforeServiceAccess):
+        apply.prepare(normal)
+    assert len(calls) == 2
+    assert calls[0].samefile(normal)
+    assert calls[1].samefile(service_normal)
+    assert (service_normal / "host.yml").read_bytes() == service_before["host.yml"]
+
+
+@pytest.mark.parametrize("variant", ["plain", "leaf", "composed", "decomposed", "volume"])
+def test_apply_own_copy_guard_refuses_linked_parent_and_alias(
+    tmp_path, monkeypatch, variant
+):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    if variant == "plain":
+        normal = _configured_bare_project(root / "project-root")
+        alias = normal
+    else:
+        normal, alias = _legacy_alias(root / "project-root", variant)
+    (normal / "host.yml").write_text(yaml.safe_dump({
+        "schema_version": 1, "launchd": {"labels": {"daemon": LABEL}},
+    }))
+    Project(normal).bind()
+    linked_parent = root / "linked-own-parent"
+    linked_parent.symlink_to(alias.parent, target_is_directory=True)
+    service_path = linked_parent / alias.name
+    config_before = {
+        str(p.relative_to(normal)): p.read_bytes()
+        for p in normal.rglob("*") if p.is_file()
+    }
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: _fake_service_report(service_path, state),
+    )
+    monkeypatch.setattr(
+        apply.Service, "realm",
+        lambda self: (_ for _ in ()).throw(AssertionError("service touched")),
+    )
+    original_load = apply._load
+    calls = []
+
+    def detect(folder, *args, **kwargs):
+        calls.append(folder)
+        if len(calls) > 1:
+            raise _StopBeforeServiceAccess
+        return original_load(folder, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_load", detect)
+    with pytest.raises(apply.ApplyError, match="own copy"):
+        apply.prepare(normal)
+    assert calls == [normal]
+    assert (normal / "host.yml").read_bytes() == config_before["host.yml"]
+
+
+def test_apply_linked_parent_service_copy_applies_with_fake_service(
+    kontor, monkeypatch, tmp_path
+):
+    home = tmp_path.resolve()
+    linked = home / "mac-linked-ancestor"
+    linked.symlink_to(home, target_is_directory=True)
+    typed = linked / "service"
+    original_report = kontor.report
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: original_report(target).replace(str(kontor.folder), str(typed)),
+    )
+    before = kontor.project.selected()
+    fleet = kontor.edit()
+    result, _ = change(kontor)
+    assert result["status"] == "applied" and result["roles"] == 1
+    assert kontor.runs(fleet)
+    assert kontor.events == ["activate"]
+    assert kontor.project.selected() != before
+    assert kontor.project.selected().name == result["snapshot"]
+    assert apply.Service.read(LABEL).folder.samefile(kontor.folder)
+
+
+@pytest.mark.parametrize("position", ["service", "project"])
+def test_older_host_job_through_linked_parent_is_refused(
+    kontor, monkeypatch, tmp_path, position
+):
+    kontor.account()
+    host_path = (kontor.folder if position == "service" else kontor.config) / "host.yml"
+    linked_parent = tmp_path.resolve() / f"linked-{position}-parent"
+    linked_parent.symlink_to(host_path.parent, target_is_directory=True)
+    alias_host = linked_parent / host_path.name
+    jobs = [dict(goal_id="old-job", host=str(alias_host))]
+    monkeypatch.setattr(apply, "_open_jobs", lambda project: jobs)
+    monkeypatch.setattr(
+        apply, "_copy",
+        lambda *args: (_ for _ in ()).throw(AssertionError("copied files")),
+    )
+    monkeypatch.setattr(
+        apply, "_activate",
+        lambda *args: (_ for _ in ()).throw(AssertionError("activated fleet")),
+    )
+    config_host = (kontor.config / "host.yml").read_bytes()
+    service_host = (kontor.folder / "host.yml").read_bytes()
+    selected = kontor.project.selected()
+    with pytest.raises(apply.ApplyError, match="old-job$"):
+        change(kontor)
+    assert kontor.events == []
+    assert (kontor.config / "host.yml").read_bytes() == config_host
+    assert (kontor.folder / "host.yml").read_bytes() == service_host
+    assert kontor.project.selected() == selected
+
+
+def test_apply_selector_flush_failure_rolls_back_without_claiming_active(
+    kontor, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    old = kontor.project.selected()
+    kontor.edit()
+    state = kontor.project.state
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_selector_directory_flush(fd):
+        nonlocal fired
+        info = os.fstat(fd)
+        if (
+            not fired
+            and stat.S_ISDIR(info.st_mode)
+            and os.path.samestat(info, state.stat())
+            and kontor.project.selector.exists()
+            and kontor.project.selector.read_text().strip() != str(old)
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_selector_directory_flush)
+        with pytest.raises(apply.ApplyError) as raised:
+            change(kontor)
+    assert fired
+    message = str(raised.value)
+    assert "new selection could not be confirmed" in message
+    assert "new configuration is active" not in message
+    assert "Repeat the binding command" not in message
+    assert "previous fleet is back" in message
+    assert "folder is back" in message
+    assert kontor.runs(kontor.original)
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert kontor.project.selected() == old
+
+
+def test_apply_persistent_selector_flush_failure_does_not_blame_configuration(
+    kontor, monkeypatch
+):
+    from kontor_fleet import tracking
+
+    old = kontor.project.selected()
+    kontor.edit()
+    state = kontor.project.state
+    real_fsync = os.fsync
+    remaining = 2
+
+    def fail_selector_directory_flush(fd):
+        nonlocal remaining
+        info = os.fstat(fd)
+        if (
+            remaining
+            and stat.S_ISDIR(info.st_mode)
+            and os.path.samestat(info, state.stat())
+        ):
+            remaining -= 1
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_selector_directory_flush)
+        with pytest.raises(apply.ApplyError) as raised:
+            change(kontor)
+    assert remaining == 0
+    message = str(raised.value)
+    assert "another mistake" not in message
+    assert "new selection could not be confirmed" in message
+    assert "new configuration is active" not in message
+    assert "Repeat the binding command" not in message
+    assert "previous fleet is back" in message
+    assert "selector" in message and "confirm" in message
+    assert kontor.runs(kontor.original)
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert kontor.project.selected() == old
 
 
 def _host_alias(path: Path, variant: str, root: Path) -> Path:
@@ -1842,7 +2125,7 @@ def test_failed_desk_update_restores_service_and_folder(kontor):
     roles = DESK_ROLES.replace("Calm.", "Calm and careful.")
     (kontor.config / "orchestration/review-desk.yml").write_text(settings)
     (kontor.config / "packs/advisors.yml").write_text(roles)
-    fleet = kontor.edit(LEAD)
+    kontor.edit(LEAD)
     kontor.fault = LEAD
     with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
         change(kontor)
@@ -1865,7 +2148,7 @@ def test_failed_added_desk_file_is_removed_from_both_folders(kontor):
     before = kontor.project.selected()
     (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
     kontor.project.current(force=True)
-    fleet = kontor.edit(LEAD)
+    kontor.edit(LEAD)
     kontor.fault = LEAD
     with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
         change(kontor)

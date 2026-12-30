@@ -11,7 +11,6 @@ import os
 import signal
 import subprocess
 import sys
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -207,6 +206,81 @@ def test_read_is_a_policy_view_without_writes_or_selection_move(kontor, monkeypa
     before = state_of(kontor)
     view = edit.read(kontor.config)
     assert view["active"] is False and state_of(kontor) == before
+
+
+def test_linked_parent_service_copy_supports_read_draft_check_and_apply(
+    kontor, monkeypatch, capsys, tmp_path
+):
+    home = tmp_path.resolve()
+    linked = home / "mac-linked-ancestor"
+    linked.symlink_to(home, target_is_directory=True)
+    typed = linked / "service"
+    original_report = kontor.report
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: original_report(target).replace(str(kontor.folder), str(typed)),
+    )
+    before = state_of(kontor)
+    code, view, err = run_cli(
+        monkeypatch, capsys, "--config-dir", str(kontor.config), "edit"
+    )
+    assert code == 0 and err == "" and view["active"] is True
+    assert view["folder"] == str(kontor.config)
+    assert state_of(kontor) == before and not kontor.events
+
+    payload = draft(kontor, lambda chains, bindings: (
+        chains.__setitem__(
+            "review", [chains["review"][2], chains["review"][0], chains["review"][1]]
+        ),
+        bindings.__setitem__("team/t/verify", "review"),
+    ))
+    code, check, err = run_cli(
+        monkeypatch, capsys, "--config-dir", str(kontor.config),
+        "edit", "--draft", "-", payload=payload,
+    )
+    assert code == 0 and err == "" and check["status"] == "approval_required"
+    assert check["approval"] and check["roles"]["team/t/verify"]["now"]
+    assert state_of(kontor) == before and not kontor.events
+
+    code, applied, err = run_cli(
+        monkeypatch, capsys, "--config-dir", str(kontor.config),
+        "edit", "--draft", "-", "--yes", check["approval"], payload=payload,
+    )
+    assert code == 0 and err == "" and applied["status"] == "applied"
+    raw = kontor.fleet.read_bytes()
+    assert kontor.runs(raw) and kontor.events == ["activate"]
+    assert kontor.project.selected().name == applied["snapshot"]
+
+
+def test_edit_own_copy_via_linked_parent_is_refused(
+    kontor, monkeypatch, capsys, tmp_path
+):
+    home = tmp_path.resolve()
+    linked = home / "linked-parent"
+    linked.symlink_to(home, target_is_directory=True)
+    typed = linked / kontor.config.name
+    original_report = kontor.report
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: original_report(target).replace(str(kontor.folder), str(typed)),
+    )
+    before = state_of(kontor)
+    code, held, err = run_cli(
+        monkeypatch, capsys, "--config-dir", str(kontor.config), "edit"
+    )
+    assert code == 1 and "own copy" in err
+    assert held["status"] == "held" and "own copy" in held["reason"]
+    assert state_of(kontor) == before and not kontor.events
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__(
+        "build", [["sol"]]
+    ))
+    code, held, err = run_cli(
+        monkeypatch, capsys, "--config-dir", str(kontor.config),
+        "edit", "--draft", "-", payload=payload,
+    )
+    assert code == 1 and err == ""
+    assert held["status"] == "held" and "own copy" in held["reason"]
+    assert state_of(kontor) == before and not kontor.events
 
 
 def test_round2_point3_free_models_follow_domain_suffix_and_id_suffix(tmp_path, monkeypatch):

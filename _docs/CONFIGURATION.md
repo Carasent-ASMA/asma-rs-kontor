@@ -62,11 +62,16 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   computer under `<state>/kontor/projects/<project-identity>/source.json`
   (state root `XDG_STATE_HOME` or `$HOME/.local/state`). Both environment
   roots must be absolute; a missing, empty or relative `HOME` is refused.
-  An explicit `XDG_STATE_HOME` must already name an existing directory. A
-  missing explicit state root is refused by path without creating it, and an
-  explicitly named folder is not treated as a one-off fallback. With
-  `XDG_STATE_HOME` unset, `bind` may create the default home state directory;
-  read-only selection never creates it. Explicit paths resolve a relative
+  The workflow program and Python registration reader require an explicit
+  `XDG_STATE_HOME` to already name an existing readable directory: they refuse
+  a missing, non-directory or unreadable explicit state root by path without
+  creating it, and an explicitly named folder is not treated as a one-off
+  fallback. The Rust `kontor` reader refuses a relative `XDG_STATE_HOME`;
+  when it resolves a registration, a missing or non-directory explicit state
+  root reports no registered project rather than a missing path. With
+  `XDG_STATE_HOME` unset, `bind` may
+  create the default home state directory; read-only selection never creates
+  it. Explicit paths resolve a relative
   value once against the invocation folder
   and expand only a leading `~` or `~/...` component against an absolute
   `HOME`; leading `.` components normalize first, so `./~name` is refused and
@@ -105,18 +110,31 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   prompts once for the folder in a terminal when none is selected or
   registered. Local rebind validates first, then publishes the new folder and
   selected snapshot together. Repeating the bind completes an interrupted
-  selector update. After the selector replaces the old pointer, a failed
-  directory flush reports that the new configuration is active; repeating the
-  command writes and flushes the selector again instead of skipping the
-  matching pointer. Rebinding moves an existing project. It never transfers
+  selector update. After a bind replaces the selector, a failed directory
+  flush reports that the new configuration is active and asks to repeat the
+  binding command; other commands report that the selector could not be
+  confirmed rather than naming the binding command. A repeated bind, sync or
+  tracked refresh skips replacing an unchanged valid selector but still opens
+  and flushes its folder, so it also succeeds when that folder is read-only.
+  For a changed selector, replacement failure remains a failure. A selector is
+  reused only when it points to the same physical retained pin across
+  equivalent state-root spellings, preserving the stored selector spelling; a
+  selector naming another root, altered or malformed content or a link is
+  refused. Applying an edit that fails after selector publication rolls back
+  the fleet and distinguishes an unconfirmed selector flush from an invalid
+  configuration folder. A committed Direct owner checkpoint whose post-commit
+  selector flush fails still returns its saved receipt with
+  `project_selection: unconfirmed` and `delivery_effects_allowed: false`.
+  Rebinding moves an existing project. It never transfers
   ownership of a folder to a different project. After a change to the key
   or resource roots, keep separate projects in separate workspaces.
   A second folder inside a conflicted workspace does not remove the conflict.
   Case, Unicode and volume aliases of the same directory have one owner. The
   stored state-root spelling continues to name selectors, pins and grants;
-  snapshot ownership, state exclusion and CLI/watcher path comparisons compare
-  physical folders across equivalent case, Unicode and supported macOS
-  data-volume spellings while still rejecting links and true separate copies.
+  snapshot ownership, state exclusion, selector ownership and CLI/watcher path
+  comparisons compare physical folders across equivalent case, Unicode and
+  supported macOS data-volume spellings while still rejecting links and true
+  separate copies.
   The direct workflow CLI treats a verified case, Unicode or supported macOS
   data-volume spelling of a registered folder as that project's own folder and
   uses its machine selection without following a final link.
@@ -3860,6 +3878,18 @@ The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the
 registered private folders by the one rule (deepest workspace match when
 several contain the current folder; otherwise it refuses and names the
 choices). With none registered, it names `kontor fleet bind`.
+
+Both `apply` and the Fleet page (`edit` read, draft check and draft apply) read
+the service job's own `--config-dir` from its launchd job. That path must be an
+absolute existing directory whose final folder is real and not a link, but its
+ancestor folders may pass through a machine alias or link, including the Mac
+layout where a linked home ancestor reaches a separate service copy. The
+service folder must remain a true separate copy: it is refused when it resolves
+to the project's own folder through a linked parent or an equivalent case,
+Unicode or supported macOS data-volume spelling, and a final folder link is
+always refused. A service path error names the job's `--config-dir` setting and
+does not print host paths. Older jobs that still name `host.yml` through a link
+or equivalent spelling also block apply until they finish.
 
 ### Reading and checking a fleet from the Fleet page
 

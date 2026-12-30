@@ -25,6 +25,73 @@ class SelectionPublished(SelectionError):
     """The new selector was published, but flushing its folder failed."""
 
 
+_SELECTION_UNFLUSHED = (
+    "The selector could not be confirmed on disk: its folder could not be flushed. "
+    "Run the same command again to retry."
+)
+
+
+def _selector_target(text: str) -> Path | None:
+    """Accept only an absolute, lexical, unlinked existing path spelling."""
+    if not text or "\x00" in text or "\n" in text or "\r" in text:
+        return None
+    candidate = Path(text)
+    if (
+        not candidate.is_absolute()
+        or str(candidate) != text
+        or ".." in candidate.parts
+        or "." in candidate.parts
+    ):
+        return None
+    try:
+        if candidate.resolve(strict=True) != candidate:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return candidate
+
+
+def _same_selector(left: Path, right: Path) -> bool:
+    """Compare selector paths by physical identity, across equivalent spellings."""
+    try:
+        return left == right or left.samefile(right)
+    except OSError:
+        return False
+
+
+def _selection_under(path: Path, root: Path) -> Path | None:
+    """Normalize a valid selector path under root without changing stored spelling."""
+    candidate = _selector_target(str(path))
+    if candidate is None:
+        return None
+    if candidate.parent != root and not _same_selector(candidate.parent, root):
+        return None
+    return root / candidate.name
+
+
+def _stored_selection(target: Path) -> Path | None:
+    """Return the valid unchanged physical target stored in a selector file."""
+    try:
+        info = target.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            return None
+        raw = target.read_bytes()
+    except OSError:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        return None
+    if not text.endswith("\n") or "\n" in text[:-1] or "\r" in text:
+        return None
+    return _selector_target(text[:-1])
+
+
 class FetchError(SelectionError):
     """An upstream refresh could not be confirmed."""
 
@@ -48,27 +115,28 @@ def write_selection(target: Path, path: Path) -> None:
     """Persist one already validated absolute explicit selection durably."""
 
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-        temporary = Path(staging) / target.name
-        with open(temporary, "w", encoding="utf-8") as output:
-            output.write(f"{path}\n")
-            output.flush()
-            temporary.chmod(0o600)
-            os.fsync(output.fileno())
-        os.replace(temporary, target)
-        if os.name == "posix":
+    existing = _stored_selection(target)
+    requested = _selector_target(str(path)) if path.is_absolute() else None
+    if existing is None or requested is None or not _same_selector(existing, requested):
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            temporary = Path(staging) / target.name
+            with open(temporary, "w", encoding="utf-8") as output:
+                output.write(f"{path}\n")
+                output.flush()
+                temporary.chmod(0o600)
+                os.fsync(output.fileno())
+            os.replace(temporary, target)
+    if os.name == "posix":
+        try:
+            directory = os.open(
+                target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
             try:
-                directory = os.open(
-                    target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                )
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            except OSError as exc:
-                raise SelectionPublished(
-                    "The new configuration is active. Repeat the binding command to finish the selector update."
-                ) from exc
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            raise SelectionPublished(_SELECTION_UNFLUSHED) from exc
 
 
 _MAX_AGE = 300
@@ -322,8 +390,8 @@ class Tracker:
         profile = self.bound_profile(root)
         if profile.get("consumer") != str(config_dir.resolve()):
             return config_dir
-        saved = Path(self.selector.read_text().strip())
-        if saved.parent != root:
+        saved = _selection_under(Path(self.selector.read_text().strip()), root)
+        if saved is None:
             raise SelectionError("enrolled consumer lost upstream selection")
         selected = self.refresh(saved)
         if self.project_key(selected) != self.project_key(config_dir):
@@ -359,13 +427,16 @@ class Tracker:
         """Only automatic selections follow upstream. A local selection stays local."""
         root = self._root()
         if selected.parent != root:
-            return selected
+            normalized = _selection_under(selected, root)
+            if normalized is None:
+                return selected
+            selected = normalized
         if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", selected.name):
             raise SelectionError("invalid upstream snapshot name")
         self._check_root(root)
         with selection_lock(self.selector):
-            saved = Path(self.selector.read_text().strip())
-            if saved.parent != root or not re.fullmatch(
+            saved = _selection_under(Path(self.selector.read_text().strip()), root)
+            if saved is None or not re.fullmatch(
                 r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved.name
             ):
                 raise SelectionError("machine selection changed")
@@ -399,9 +470,12 @@ class Tracker:
             "policy_hash": hashlib.sha256(fleet.read_bytes()).hexdigest(),
             "source": "saved" if automatic else "override",
         }
-        if automatic and selected.parent == self._root():
-            profile = self.bound_profile(self._root())
-            if Path(self.selector.read_text().strip()) != selected:
+        root = self._root()
+        selected_under = _selection_under(selected, root)
+        if automatic and selected_under is not None:
+            profile = self.bound_profile(root)
+            saved = _selection_under(Path(self.selector.read_text().strip()), root)
+            if saved is None or not _same_selector(saved, selected_under):
                 raise SelectionError("selection advanced during handoff")
             result.update(
                 source="origin/" + self.branch,
@@ -422,6 +496,8 @@ class Tracker:
         profile = self.bound_profile(root)
         repo, revision = Path(profile["repo"]), profile["revision"]
         selector = self.selector.lstat()
+        selected_under = _selection_under(selected, root)
+        saved = _selection_under(Path(self.selector.read_text().strip()), root)
         # A read may keep an old snapshot after a fetch failure. A fresh
         # operation must meet the normal automatic selection age limit.
         if (
@@ -429,17 +505,19 @@ class Tracker:
             or not stat.S_ISREG(selector.st_mode)
             or selector.st_uid != os.getuid()
             or selector.st_mode & 0o077
-            or selected.parent != root
-            or self.selector.read_text().strip() != str(selected)
+            or selected_under is None
+            or saved is None
+            or not _same_selector(saved, selected_under)
             or profile.get("branch") != self.branch
             or profile.get("config_path", "config") != self.config_path
             or not repo.is_absolute()
             or repo.resolve(strict=True) != repo
             or _origin(repo) != profile["origin"]
             or self._tip(repo) != revision
-            or selected.name != self.tree(repo, revision)
+            or selected_under.name != self.tree(repo, revision)
         ):
             raise SelectionError("Expected the current published project snapshot.")
+        selected = selected_under
         self.verify_snapshot(selected, _blobs(repo, selected.name), profile["project"])
         if verify_project is not None:
             verify_project(repo, revision)
@@ -447,6 +525,7 @@ class Tracker:
         # selection after that work, evaluating its freshness last.
         self._check_root(root)
         latest = self.selector.lstat()
+        latest_saved = _selection_under(Path(self.selector.read_text().strip()), root)
         if (
             self.bound_profile(root) != profile
             or _origin(repo) != profile["origin"]
@@ -454,7 +533,8 @@ class Tracker:
             or not os.path.samestat(latest, selector)
             or latest.st_mode != selector.st_mode
             or latest.st_uid != selector.st_uid
-            or self.selector.read_text().strip() != str(selected)
+            or latest_saved is None
+            or not _same_selector(latest_saved, selected)
             or not 0 <= time.time() - float(profile["checked"]) < _MAX_AGE
         ):
             raise SelectionError("Published selection changed during verification.")
@@ -468,8 +548,15 @@ class Tracker:
         root = self._root()
         self._check_root(root)
         with selection_lock(self.selector):
-            if selected.parent != root or Path(self.selector.read_text().strip()) != selected:
+            selected_under = _selection_under(selected, root)
+            saved = _selection_under(Path(self.selector.read_text().strip()), root)
+            if (
+                selected_under is None
+                or saved is None
+                or not _same_selector(saved, selected_under)
+            ):
                 raise SelectionError("upstream selection changed before release")
+            selected = selected_under
             profile = self.bound_profile(root)
             targets = [Path(p) for p in json.loads(profile.get("targets", "[]"))]
             if not targets:

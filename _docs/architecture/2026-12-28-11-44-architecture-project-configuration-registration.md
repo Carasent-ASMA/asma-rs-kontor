@@ -45,12 +45,30 @@ an ancestor directory. The named configuration folder itself must be real. A
 typed case, Unicode or supported macOS data-volume spelling of a registered
 folder is verified against its on-disk spelling and counts as the project's own
 folder in the workflow program; a final directory link is never followed.
+The service job's `--config-dir` read by `apply` and the Fleet page follows the
+same rule: ancestors may be machine aliases or links, the final folder must be
+a real separate copy, and a path diagnostic names `--config-dir` without host
+paths. The project's own folder is refused through any alias, linked parent or
+final link; older jobs naming `host.yml` through a linked parent still block.
 The stored state-root spelling still names selectors, pinned history and
 existing grants. Snapshot ownership, state exclusion during bind and rebind,
-and CLI and watcher snapshot comparisons compare physical folders across
-equivalent state-root and snapshot spellings, so a physical snapshot remains
-recognised as its owner's without rewriting stored paths or accepting links or
-true separate copies.
+selector ownership and CLI and watcher snapshot comparisons compare physical
+folders across equivalent state-root and snapshot spellings, so a physical
+snapshot remains recognised as its owner's without rewriting stored paths or
+accepting links or true separate copies. A selector is reused only when it is a
+valid unchanged physical target for the retained pin; the stored spelling is
+preserved, and another root, altered or malformed content or a link is refused.
+Selector replacements are atomic and flushed with their parent; an unchanged
+selector skips replacement but still flushes the parent, which also works on a
+read-only selector folder, while a changed selector still requires a successful
+replacement. A binding reports the exact active-bind wording when the selector
+folder flush fails after publication; other commands report an unconfirmed
+selector without naming the binding command, `apply` rolls back with wording
+that distinguishes the flush failure from an invalid folder, and a committed
+Direct owner checkpoint returns its saved receipt with
+`project_selection=unconfirmed` and `delivery_effects_allowed=false` for a
+post-publication selector flush failure while genuine selection errors remain
+failures.
 
 ### Registration record
 
@@ -62,11 +80,16 @@ Each project has one private record at:
 
 `<state-root>` is `XDG_STATE_HOME` or `$HOME/.local/state`, matching the
 existing project state root. Both must be absolute; a missing, empty or
-relative `HOME` is refused. An explicit `XDG_STATE_HOME` must already name an
-existing directory: a missing explicit root is refused by path, never created,
-and does not turn an explicitly chosen folder into a one-off fallback. With
-`XDG_STATE_HOME` unset, bind may create the default home state location while
-read-only selection never creates it. The directory name under `projects/` must
+relative `HOME` is refused. The workflow program and Python registration reader
+require an explicit `XDG_STATE_HOME` to already name an existing readable
+directory: a missing, non-directory or unreadable explicit root is refused by
+path, never created, and does not turn an explicitly chosen folder into a
+one-off fallback. The Rust `kontor` reader refuses a relative `XDG_STATE_HOME`
+and, when resolving a registration, reports a missing or non-directory explicit
+root as no registered project rather than naming a missing path. With
+`XDG_STATE_HOME` unset, bind may create
+the default home state location while read-only selection never creates it.
+The directory name under `projects/` must
 equal the record's `project` identity. A record copied under another directory is held
 unavailable by both readers without blocking an unrelated project. Schema
 version 1 carries:
@@ -126,11 +149,16 @@ selector and removes that field. A repeat bind or sync completes an interrupted
 update under the selection lock. A tracked bind whose record replacement is
 durable or whose selector publication already advanced reports the new
 configuration active without rolling back that publication; repeating the bind
-completes it. A directory flush failure after a selector replacement reports
-that the new configuration is active; repeating bind, sync or a tracked refresh
-rewrites and flushes the selector instead of skipping it because its text
-already matches. Record and selector writes are atomic and flushed, including
-their parent directory where supported. Inspection never repairs state.
+completes it. A directory flush failure after selector publication uses the
+exact active-bind wording for bind paths; sync, dispatch, apply and other
+commands do not claim that the binding command must be repeated. Apply rolls
+back on the failed update and reports that the selector could not be confirmed
+separately from an invalid configuration folder; `_undo` distinguishes those
+two outcomes. Repeating bind, sync or a tracked refresh skips replacing an
+unchanged valid selector but still opens and flushes its folder, even when the
+folder is read-only; a changed selector replacement failure remains a failure.
+Record and selector writes are atomic and flushed, including their parent
+directory where supported. Inspection never repairs state.
 
 A local watcher grant's `origin` hashes only the stable binding fields:
 `config_dir`, `project`, `source` and optional `shared_fleet`. It ignores

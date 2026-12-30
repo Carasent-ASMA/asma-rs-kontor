@@ -1368,6 +1368,7 @@ def test_selector_write_fsyncs_content_and_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
     project = Project(configure(tmp_path / "one/configs", "ONE").resolve())
     pin = project.bind()
+    fresh = project.selector.with_name("fresh-selected")
     real_fsync = os.fsync
     calls = []
 
@@ -1377,9 +1378,289 @@ def test_selector_write_fsyncs_content_and_directory(tmp_path, monkeypatch):
 
     with monkeypatch.context() as local:
         local.setattr(tracking.os, "fsync", fsync)
-        tracking.write_selection(project.selector, pin)
+        tracking.write_selection(fresh, pin)
     assert calls == ([True, False] if os.name == "posix" else [True])
-    assert project.selector.read_text() == f"{pin}\n"
+    assert fresh.read_text() == f"{pin}\n"
+
+
+def test_unchanged_selector_skips_replace_but_flushes_directory(tmp_path, monkeypatch):
+    from kontor_fleet import tracking
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one/configs", "ONE").resolve())
+    pin = project.bind()
+    before = project.selector.stat()
+    real_fsync = os.fsync
+    calls = []
+
+    def fsync(fd):
+        calls.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fsync)
+        tracking.write_selection(project.selector, pin)
+    after = project.selector.stat()
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+    assert calls == ([False] if os.name == "posix" else [])
+
+
+@pytest.mark.parametrize(
+    "shape", ["other-root", "altered", "trailing-space", "permissions", "hardlink", "symlink"]
+)
+def test_write_selection_replaces_invalid_selector_and_flushes_parent(
+    tmp_path, monkeypatch, shape
+):
+    from kontor_fleet import tracking
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "Work/config", "ONE").resolve())
+    pin = project.bind()
+    target = project.selector
+    if shape == "other-root":
+        other = root / "Other/history" / pin.name
+        other.parent.mkdir(parents=True)
+        shutil.copytree(pin, other)
+        target.write_bytes(f"{other}\n".encode())
+        target.chmod(0o600)
+    elif shape == "altered":
+        target.write_bytes(f"{pin}\n# altered\n".encode())
+        target.chmod(0o600)
+    elif shape == "trailing-space":
+        target.write_bytes(f"{pin} \n".encode())
+        target.chmod(0o600)
+    elif shape == "permissions":
+        target.chmod(0o644)
+    elif shape == "hardlink":
+        os.link(target, state / "selector-hardlink")
+    else:
+        real = state / "selector-target"
+        target.rename(real)
+        target.symlink_to(real)
+    before = target.lstat()
+    real_fsync = os.fsync
+    calls = []
+
+    def fsync(fd):
+        calls.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fsync)
+        tracking.write_selection(target, pin)
+    assert not target.is_symlink()
+    info = target.lstat()
+    assert stat.S_ISREG(info.st_mode)
+    assert info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+    assert target.read_text() == f"{pin}\n"
+    assert (info.st_ino, info.st_mtime_ns) != (before.st_ino, before.st_mtime_ns)
+    assert calls == ([True, False] if os.name == "posix" else [True])
+    assert project.selected() == pin
+
+
+def test_unchanged_selector_retries_directory_flush(tmp_path, monkeypatch):
+    from kontor_fleet import tracking
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one/configs", "ONE").resolve())
+    pin = project.bind()
+    before = project.selector.stat()
+    real_fsync = os.fsync
+
+    def fail_directory_flush(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_directory_flush)
+        with pytest.raises(tracking.SelectionPublished) as raised:
+            project.current(force=True)
+    assert "Repeat the binding command" not in str(raised.value)
+    assert "selector" in str(raised.value) and "confirm" in str(raised.value)
+    assert (before.st_ino, before.st_mtime_ns) == (
+        project.selector.stat().st_ino, project.selector.stat().st_mtime_ns
+    )
+    calls = []
+
+    def spy_fsync(fd):
+        calls.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", spy_fsync)
+        assert project.current(force=True) == pin
+    assert calls == ([False] if os.name == "posix" else [])
+
+
+def test_read_only_selector_folder_supports_unchanged_selection_and_sync(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "one/configs", "ONE").resolve()
+    project = Project(config)
+    pin = project.bind()
+    before = project.selector.stat()
+    project.state.chmod(0o500)
+    try:
+        assert project.selected() == pin
+        assert project.current(force=True) == pin
+        monkeypatch.setattr(
+            sys, "argv", ["kontor_fleet", "--config-dir", str(config), "show", "--sync"]
+        )
+        assert main() == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["snapshot"] == pin.name
+    finally:
+        project.state.chmod(0o700)
+    after = project.selector.stat()
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+def test_tracked_selector_accepts_equivalent_state_root_spelling(
+    tmp_path, monkeypatch, capsys, variant
+):
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    if alias == normal:
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    upstream = root / "upstream"
+    configure(upstream / "config", "ONE")
+    _git(upstream, "init", "-q", "-b", "master")
+    _git(upstream, "add", "config")
+    _git(upstream, "commit", "-qm", "first")
+    repo = root / "checkout"
+    _git(root, "clone", "-q", str(upstream), str(repo))
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    config = repo / "config"
+    project = Project(config)
+    pin = project.bind(repo=repo)
+    selector_before = project.selector.read_bytes()
+    assert selector_before == f"{pin}\n".encode()
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias))
+    aliased = Project(config)
+    assert aliased.selector.samefile(project.selector)
+    assert aliased.selected().samefile(pin)
+    assert aliased.current(force=True).samefile(pin)
+    assert project.selector.read_bytes() == selector_before
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", str(config), "show"])
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out)["snapshot"] == pin.name
+    monkeypatch.setattr(
+        sys, "argv", ["kontor_fleet", "--config-dir", str(config), "show", "--sync"]
+    )
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out)["snapshot"] == pin.name
+    assert project.selector.read_bytes() == selector_before
+
+
+def test_changed_selector_write_failure_is_not_treated_as_unchanged(tmp_path, monkeypatch):
+    from kontor_fleet import tracking
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one/configs", "ONE").resolve())
+    pin = project.bind()
+    original = project.selector.read_bytes()
+    (project.config / "marker.yml").write_text("marker: second\n")
+    project.state.chmod(0o500)
+    try:
+        with pytest.raises(OSError) as raised:
+            project.current(force=True)
+        assert not isinstance(raised.value, tracking.SelectionPublished)
+        assert project.selector.read_bytes() == original
+    finally:
+        project.state.chmod(0o700)
+    latest = project.current(force=True)
+    assert latest != pin and project.selector.read_text().strip() == str(latest)
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+@pytest.mark.parametrize("bind_alias", [False, True])
+def test_selector_accepts_equivalent_state_root_spelling_and_preserves_content(
+    tmp_path, monkeypatch, capsys, variant, bind_alias
+):
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    if alias == normal:
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    bind_root = alias if bind_alias else normal
+    other_root = normal if bind_alias else alias
+    monkeypatch.setenv("XDG_STATE_HOME", str(bind_root))
+    config = configure(root / "Work/config", "ONE").resolve()
+    project = Project(config)
+    pin = project.bind()
+    selector_before = project.selector.read_bytes()
+    assert selector_before == f"{pin}\n".encode()
+    other_pin = other_root / pin.relative_to(bind_root)
+    if not other_pin.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    monkeypatch.setenv("XDG_STATE_HOME", str(other_root))
+    aliased = Project(config)
+    assert aliased.selector.samefile(project.selector)
+    assert aliased.selected().samefile(pin)
+    assert aliased.current(force=True).samefile(pin)
+    assert project.selector.read_bytes() == selector_before
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", str(config), "show"])
+    assert main() == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["snapshot"] == pin.name
+    monkeypatch.setattr(
+        sys, "argv", ["kontor_fleet", "--config-dir", str(config), "show", "--sync"]
+    )
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out)["snapshot"] == pin.name
+    assert project.selector.read_bytes() == selector_before
+
+
+def test_selector_rejects_other_roots_altered_content_and_linked_paths(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "Work/config", "ONE").resolve())
+    pin = project.bind()
+    other = root / "Other/kontor/projects" / project.identity / "history" / pin.name
+    other.parent.mkdir(parents=True)
+    shutil.copytree(pin, other)
+    project.selector.write_bytes(f"{other}\n".encode())
+    project.selector.chmod(0o600)
+    with pytest.raises(SelectionError, match="Invalid snapshot selector"):
+        project.selected()
+    project.selector.write_bytes(f"{pin}\n# altered\n".encode())
+    project.selector.chmod(0o600)
+    with pytest.raises(SelectionError):
+        project.selected()
+    project.selector.write_bytes(f"{pin} \n".encode())
+    project.selector.chmod(0o600)
+    with pytest.raises(SelectionError):
+        project.selected()
+    link_parent = root / "link-parent"
+    link_parent.mkdir()
+    link = link_parent / pin.name
+    link.symlink_to(pin, target_is_directory=True)
+    project.selector.write_bytes(f"{link}\n".encode())
+    project.selector.chmod(0o600)
+    with pytest.raises(SelectionError, match="Invalid snapshot selector"):
+        project.selected()
+    target = project.state / "other"
+    project.selector.rename(target)
+    target.write_bytes(f"{pin}\n".encode())
+    target.chmod(0o600)
+    project.selector.symlink_to(target)
+    with pytest.raises(SelectionError):
+        project.selected()
+    with pytest.raises(SelectionError):
+        project.current(force=True)
+    assert project.selector.is_symlink()
 
 
 def test_record_directory_flush_failure_reports_active_binding(tmp_path, monkeypatch):
@@ -1665,6 +1946,61 @@ def test_missing_explicit_state_root_is_named_and_never_created(
     assert not missing.exists()
 
 
+@pytest.mark.parametrize("shape", ["not-directory", "unreadable", "traverse-only"])
+@pytest.mark.parametrize("who", ["one-off", "registered"])
+def test_explicit_state_root_shape_names_path(
+    tmp_path, monkeypatch, capsys, shape, who
+):
+    from kontor_fleet.__main__ import _target
+    from kontor_fleet.project import _state_root
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    config = configure(root / "Work/config", "ONE").resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.delenv("KONTOR_CONFIG_DIR", raising=False)
+    if who == "registered":
+        Project(config).bind()
+    if shape == "not-directory":
+        target = root / "state-file"
+        target.write_text("not a directory")
+    else:
+        target = state
+    monkeypatch.setenv("XDG_STATE_HOME", str(target))
+    mode = {"unreadable": 0, "traverse-only": 0o100}.get(shape)
+    expected = (
+        "Project state root is not a directory:"
+        if shape == "not-directory"
+        else "Project state root cannot be read:"
+    )
+    try:
+        if mode is not None:
+            state.chmod(mode)
+        with pytest.raises(SelectionError, match=expected) as raised:
+            _state_root()
+        assert str(target) in str(raised.value)
+        with pytest.raises(SelectionError, match=expected) as raised:
+            Project(config, create_state=False)
+        assert str(target) in str(raised.value)
+        monkeypatch.setattr(
+            sys, "argv", ["kontor_fleet", "--config-dir", str(config), "show"]
+        )
+        assert main() == 1
+        captured = capsys.readouterr()
+        assert json.loads(captured.out)["status"] == "held"
+        assert expected in captured.err and str(target) in captured.err
+        assert "Traceback" not in captured.err
+    finally:
+        if mode is not None:
+            state.chmod(0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    if who == "one-off":
+        assert _target(config) == (None, False, config)
+    else:
+        assert _target(config)[0] is not None
+
+
 def test_default_state_root_is_created_on_bind_when_xdg_is_unset(
     tmp_path, monkeypatch
 ):
@@ -1768,8 +2104,13 @@ def test_selector_directory_flush_failure_on_repeat_and_sync_is_active_and_retri
         assert main() == 1
     assert fired
     captured = capsys.readouterr()
-    assert "is active" in captured.err
     assert json.loads(captured.out)["status"] == "held"
+    if operation == "repeat":
+        assert "is active" in captured.err
+        assert "Repeat the binding command" in captured.err
+    else:
+        assert "selector" in captured.err and "confirm" in captured.err
+        assert "Repeat the binding command" not in captured.err
     current = project.selected()
     assert current != old and project.selector.read_text().strip() == str(current)
 
@@ -1784,7 +2125,7 @@ def test_selector_directory_flush_failure_on_repeat_and_sync_is_active_and_retri
         local.setattr(tracking.os, "fsync", spy_fsync)
         assert main() == 0
     capsys.readouterr()
-    assert True in calls and (False in calls if os.name == "posix" else True)
+    assert calls == ([True] if os.name == "posix" else [])
     assert project.selected() == current
     assert project.selector.read_text().strip() == str(current)
 
@@ -1808,10 +2149,11 @@ def test_write_selection_directory_flush_failure_raises_selection_published(
 
     with monkeypatch.context() as local:
         local.setattr(tracking.os, "fsync", fail_directory_flush)
-        with pytest.raises(tracking.SelectionPublished, match="is active") as raised:
+        with pytest.raises(tracking.SelectionPublished) as raised:
             tracking.write_selection(selector, pin)
     assert fired
-    assert "is active" in str(raised.value)
+    assert "selector" in str(raised.value) and "confirm" in str(raised.value)
+    assert "Repeat the binding command" not in str(raised.value)
     assert selector.read_text() == f"{pin}\n"
 
 
@@ -1941,9 +2283,10 @@ def test_pending_publication_selector_flush_is_active_and_retries_once(
 
     with monkeypatch.context() as local:
         local.setattr(tracking.os, "fsync", fail_directory_flush)
-        with pytest.raises(SelectionError, match="active.*bind"):
+        with pytest.raises(tracking.SelectionPublished) as raised:
             project.current(force=True)
     assert fired
+    assert "Repeat the binding command" not in str(raised.value)
     assert "pending_snapshot" in json.loads(project.record.read_text())
     assert project.selected() == committed
     assert project.selector.read_text().strip() == str(committed)
@@ -1963,7 +2306,11 @@ def test_pending_publication_selector_flush_is_active_and_retries_once(
         local.setattr(tracking.os, "fsync", spy_fsync)
         assert project.current(force=True) == committed
     assert writes == [committed]
-    assert True in calls and (False in calls if os.name == "posix" else True)
+    if os.name == "posix":
+        assert calls[0] is True and calls.count(False) == 1
+        assert calls.count(True) >= 1
+    else:
+        assert calls == [False]
     assert "pending_snapshot" not in json.loads(project.record.read_text())
     assert project.selector.read_text().strip() == str(committed)
 
@@ -2001,8 +2348,9 @@ def test_pending_publication_record_flush_failure_is_reported_active(
 
     with monkeypatch.context() as local:
         local.setattr(registration.os, "fsync", fail_record_directory_flush)
-        with pytest.raises(SelectionError, match="active.*bind"):
+        with pytest.raises(SelectionError, match="active.*selector") as raised:
             project.current(force=True)
+    assert "Repeat the binding command" not in str(raised.value)
     assert "pending_snapshot" not in json.loads(project.record.read_text())
     assert project.selected() == committed
     assert project.selector.read_text().strip() == str(committed)

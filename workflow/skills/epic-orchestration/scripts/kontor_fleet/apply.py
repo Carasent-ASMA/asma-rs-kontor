@@ -68,6 +68,25 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _service_folder(folder: Path) -> Path:
+    """Resolve machine aliases in the parent, keeping the named folder a real leaf."""
+    if not folder.is_absolute():
+        raise ApplyError(
+            "The service --config-dir must name an absolute directory path without links."
+        )
+    if folder.name in ("", ".", ".."):
+        raise ApplyError(
+            "The service --config-dir must name an existing absolute directory without links."
+        )
+    try:
+        parent = folder.parent.resolve(strict=True)
+        return physical_folder(parent / folder.name)
+    except (OSError, ValueError, RuntimeError):
+        raise ApplyError(
+            "The service --config-dir must name an existing absolute directory without links."
+        ) from None
+
+
 @dataclass(frozen=True)
 class Service:
     """The running local Kontor job, read from launchd and never from a guess."""
@@ -98,7 +117,7 @@ class Service:
             target,
             daemon[0].with_name("kontor"),
             Path(option("--state-root")).resolve(strict=True),
-            physical_folder(Path(option("--config-dir"))),
+            _service_folder(Path(option("--config-dir"))),
             f"http://127.0.0.1:{int(option('--port'))}",
         )
 
@@ -822,21 +841,27 @@ def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
         elif now != old:
             later.append(str(name))
     broken = False
+    published = False
     try:
         plan.project.current(force=True, _locked=locked)
         now = _read_local(plan.project.config, None)
         later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
                   if name not in managed and now.get(name) != plan.folder.get(name)]
+    except tracking.SelectionPublished:
+        published = True
     except Exception:  # Kontor is back, so a later mistake in the folder is only reported.
         broken = True
     text = ["The previous fleet is back in Kontor."]
     if later:
         text.append("These files changed again during the update and stay as they are now: "
                     f"{', '.join(later)}. New work follows them.")
-    if broken:
+    if published:
+        text.append("The configuration folder has been restored, but its project selector "
+                    "could not be confirmed on disk. Run the same command again to retry.")
+    elif broken:
         text.append("The configuration folder has another mistake and cannot be selected. "
                     "Correct it and run again.")
-    if not later and not broken:
+    if not later and not broken and not published:
         text.append("The configuration folder is back too.")
     return " ".join([*text, f"Your edits are in {aside}"])
 
@@ -876,15 +901,20 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             pin = plan.project.current(force=True, _locked=locked)
             _require(pin.name == plan.snapshot, "The files changed during the update.")
         except BaseException as reason:
+            reason_text = (
+                "The new selection could not be confirmed on disk."
+                if isinstance(reason, tracking.SelectionPublished)
+                else _reason(reason)
+            )
             try:
                 with _ignore_stops():
                     outcome = _undo(plan, restarted=restarted, locked=locked)
             except BaseException as failure:
                 raise ApplyError(
-                    f"{_reason(reason)} The previous fleet could NOT be restored: "
+                    f"{reason_text} The previous fleet could NOT be restored: "
                     f"{_reason(failure)} Run the same command again to see what is active."
                 ) from None
-            raise ApplyError(f"{_reason(reason)} {outcome}") from None
+            raise ApplyError(f"{reason_text} {outcome}") from None
     return dict(status="applied", snapshot=pin.name, policy_hash=_sha(plan.files[_FLEET]),
                 roles=len(plan.roles), restarted=plan.restart)
 

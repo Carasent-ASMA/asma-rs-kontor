@@ -534,6 +534,74 @@ def test_approved_lead_stays_watched_after_a_fleet_change(lead):
             assert register(first, role) is None
 
 
+def test_live_leadership_check_uses_physical_identity_for_aliased_pin(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    roster = json.dumps(
+        {"value": {"seats": [{"role_slot_id": "owner", "role": {"role_code": "DEV"}}]}}
+    ).encode()
+    roster_hash = hashlib.sha256(roster).hexdigest()
+    binding = f"leadership/{roster_hash}/owner"
+    config = configure(root / "Work/config", "LEAD")
+    fleet = config / "orchestration/fleet.yml"
+    policy = yaml.safe_load(fleet.read_bytes())
+    chain = next(iter(policy["bindings"].values()))
+    policy["bindings"] = {binding: chain}
+    fleet.write_text(yaml.safe_dump(policy))
+    (config / "orchestration/tooling.yml").write_text(yaml.safe_dump({
+        "direct_delivery": {
+            "recovery_scope": "fleet",
+            "activation_realm": "demo",
+            "slot_roles": {"owner": "DEV"},
+            "modes": {"codex": "auto-review", "claude": "auto"},
+        }
+    }))
+    project = Project(config)
+    pin = project.bind()
+    realm = state / "kontor/demo"
+    (realm / "core-team-history").mkdir(parents=True, mode=0o700)
+    (realm / f"core-team-history/{roster_hash}.json").write_bytes(roster)
+    activation = realm / "fleet-activation.json"
+    activation.write_text(json.dumps({
+        "schema_version": 2,
+        "policy_hash": hashlib.sha256(fleet.read_bytes()).hexdigest(),
+        "core_team_revision_hash": roster_hash,
+    }))
+    proof = root / "proof"
+    proof.mkdir(mode=0o700)
+    digest, owner = "a" * 64, "b" * 64
+    job = watcher.Watcher(
+        project,
+        lambda: watcher.Standing(proof, digest, owner),
+        schema=watcher._SCHEMA,
+    )
+    grant = dict(
+        job._source(pin, retained=False),
+        schema=watcher._SCHEMA,
+        status="active",
+        standing_sha256=digest,
+        owner=owner,
+        bindings=[binding],
+        generation="c" * 32,
+        local_snapshot=pin.name,
+    )
+    amendment = proof / "DIRECT-SUPERVISION.json"
+    amendment.write_text(json.dumps(grant, indent=2, sort_keys=True) + "\n")
+    amendment.chmod(0o600)
+    token = hashlib.sha256(amendment.read_bytes()).hexdigest()
+    alias = pin.parent.with_name("HISTORY") / pin.name
+    if alias == pin or not alias.exists() or not alias.samefile(pin):
+        pytest.skip("filesystem does not expose the case alias")
+    assert job.registration(pin, binding) == token
+    assert job.registration(alias, binding) == token
+    activation.write_text("{}")
+    assert job.registration(alias, binding) is None
+
+
 def test_lead_needs_the_active_roster_and_the_approved_scope(lead):
     token = lead.authorize()
     register, first = lead.job.registration, lead.pin

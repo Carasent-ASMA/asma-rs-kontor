@@ -113,6 +113,10 @@ _RETIRED = (
 _ACTIVE_BIND = (
     "The new configuration is active. Repeat the binding command to finish the selector update."
 )
+_ACTIVE_SELECTION = (
+    "The new configuration is active, but the selector update did not complete. "
+    "Run the same command again to finish it."
+)
 
 
 def _recovery(records: list[Path]) -> str:
@@ -190,13 +194,27 @@ def _state_root() -> Path:
         root = Path(xdg)
         if not root.is_absolute():
             raise SelectionError("XDG_STATE_HOME must be an absolute path.")
-        if not root.exists():
-            raise SelectionError(f"Project state root is missing: {root}")
+    else:
+        home = os.environ.get("HOME")
+        if not home or not Path(home).is_absolute():
+            raise SelectionError("HOME must be an absolute path.")
+        root = Path(home) / ".local/state"
+    try:
+        info = root.stat()
+    except FileNotFoundError:
+        if xdg:
+            raise SelectionError(f"Project state root is missing: {root}") from None
         return root
-    home = os.environ.get("HOME")
-    if not home or not Path(home).is_absolute():
-        raise SelectionError("HOME must be an absolute path.")
-    return Path(home) / ".local/state"
+    except OSError:
+        raise SelectionError(f"Project state root cannot be read: {root}") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise SelectionError(f"Project state root is not a directory: {root}")
+    try:
+        descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.close(descriptor)
+    except OSError:
+        raise SelectionError(f"Project state root cannot be read: {root}") from None
+    return root
 
 
 def _catalog_name(project: dict) -> str | None:
@@ -606,7 +624,10 @@ class Project:
                     )
             created = not os.path.lexists(self.record)
             if not repo:
-                return self._bind_local(source, created, rebind)
+                try:
+                    return self._bind_local(source, created, rebind)
+                except tracking.SelectionPublished as exc:
+                    raise SelectionError(_ACTIVE_BIND) from exc
             previous_bytes = None
             if not created:
                 existing = self._raw_profile()
@@ -646,7 +667,8 @@ class Project:
                     tracker = self.tracker()
                     if not tracker.selector.exists():
                         return tracker.follow(repo, self.config)
-                return self.current(force=True)
+                    return self.current(force=True, _from_bind=True)
+                return self.current(force=True, _from_bind=True)
             except tracking.SelectionPublished as exc:
                 raise SelectionError(_ACTIVE_BIND) from exc
             except (OSError, ValueError):
@@ -710,7 +732,9 @@ class Project:
                         except SelectionError:
                             unchanged = False
                         if unchanged:
-                            return self.current(force=True, _locked=True)
+                            return self.current(
+                                force=True, _locked=True, _from_bind=True
+                            )
             if os.path.lexists(self.selector):
                 _regular(self.selector)
             pin = self._local_pin(source)
@@ -744,7 +768,7 @@ class Project:
 
     def current(
         self, *, force: bool = False, before_select: Callable[[Path], None] | None = None,
-        _locked: bool = False,
+        _locked: bool = False, _from_bind: bool = False,
     ) -> Path:
         """Admit the request under the selector lock, before publishing its selection."""
         if before_select is not None and not force:
@@ -754,10 +778,21 @@ class Project:
             tracker = self.tracker(before_select=before_select)
             if self.selector.is_symlink() or not self.selector.is_file():
                 raise SelectionError("Missing tracked selector.")
-            saved = Path(self.selector.read_text().strip())
-            if saved.parent != tracker._root():
+            try:
+                text = _regular(self.selector).decode("utf-8")
+            except UnicodeError:
+                raise SelectionError("Invalid tracked selector.") from None
+            if not text.endswith("\n") or "\n" in text[:-1] or "\r" in text:
                 raise SelectionError("Invalid tracked selector.")
-            return tracker.refresh(saved, force=force)
+            saved = tracking._selector_target(text[:-1])
+            normalized = (
+                tracking._selection_under(saved, tracker._root())
+                if saved is not None
+                else None
+            )
+            if normalized is None:
+                raise SelectionError("Invalid tracked selector.")
+            return tracker.refresh(normalized, force=force)
         if source["source"] != "local":
             raise SelectionError("Unknown configuration source.")
         lock = contextlib.nullcontext() if _locked else tracking.selection_lock(self.selector)
@@ -769,8 +804,14 @@ class Project:
                 committed = self._retained(source["pending_snapshot"], source)
                 try:
                     self._finish_publication(source, committed)
+                except tracking.SelectionPublished as exc:
+                    if _from_bind:
+                        raise SelectionError(_ACTIVE_BIND) from exc
+                    raise
                 except (OSError, ValueError) as exc:
-                    raise SelectionError(_ACTIVE_BIND) from exc
+                    raise SelectionError(
+                        _ACTIVE_BIND if _from_bind else _ACTIVE_SELECTION
+                    ) from exc
                 source = registration.binding(source)
             pin = self._local_pin(source)
             if before_select is not None:
@@ -778,7 +819,12 @@ class Project:
             if committed is None or pin != committed:
                 if os.path.lexists(self.selector):
                     _regular(self.selector)
-                tracking.write_selection(self.selector, pin)
+                try:
+                    tracking.write_selection(self.selector, pin)
+                except tracking.SelectionPublished as exc:
+                    if _from_bind:
+                        raise SelectionError(_ACTIVE_BIND) from exc
+                    raise
             return pin
 
     def _local_pin(self, source: dict) -> Path:
@@ -819,11 +865,19 @@ class Project:
             ) from None
         if info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise SelectionError("Unsafe project selector.")
-        raw = _regular(self.selector).decode("utf-8").removesuffix("\n")
+        text = _regular(self.selector).decode("utf-8")
+        if not text.endswith("\n") or "\n" in text[:-1] or "\r" in text:
+            raise SelectionError("Invalid snapshot selector.")
+        raw = text[:-1]
         pin = self._retained(Path(raw).name, source)
+        candidate = tracking._selector_target(raw)
         if self._profile() != source:
             raise SelectionError("Binding changed during inspection.")
-        if raw != str(pin):
+        if (
+            candidate is None
+            or candidate.name != pin.name
+            or not tracking._same_selector(candidate, pin)
+        ):
             raise SelectionError("Invalid snapshot selector.")
         return pin
 

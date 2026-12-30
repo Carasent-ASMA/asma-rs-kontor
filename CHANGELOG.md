@@ -31,34 +31,55 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   upgraded bind, reconcile pending supervised work with the matching old worker
   and save the record, selector, runtime, installed job definition and existing
   amendment for rollback; the contract documents old-reader limits, matching
-  origins, fresh standing directories and new-job qualification. An explicit
-  `XDG_STATE_HOME` must already name an existing directory: a missing explicit
-  state root is refused by path without creating it and without treating an
-  explicitly named project folder as a one-off fallback, while an unset
-  `XDG_STATE_HOME` keeps the default home state-root behavior. Snapshot
-  ownership, state exclusion during bind/rebind, CLI and watcher snapshot
-  comparisons and the `apply` own-copy and older-job guards compare physical
-  folders across equivalent case, Unicode and supported macOS data-volume
-  spellings while preserving stored selector, pinned-history and grant spelling
-  and rejecting links and true separate copies (ASMA-9860). `kontor config
-  resolve` exposes the verified selection as read-only versioned JSON for
-  non-Rust consumers.
+  origins, fresh standing directories and new-job qualification. The workflow
+  program and Python registration reader require an explicit `XDG_STATE_HOME` to
+  already name an existing readable directory: a missing, non-directory or
+  unreadable explicit state root is refused by path without creating it and
+  without treating an explicitly named project folder as a one-off fallback,
+  while an unset `XDG_STATE_HOME` keeps the default home state-root behavior;
+  the Rust `kontor` reader refuses a relative value and reports a missing or
+  non-directory explicit root as no registered project when resolving a
+  registration. Snapshot ownership,
+  state exclusion during bind/rebind, selector ownership, CLI and watcher
+  snapshot comparisons and the `apply` own-copy and older-job guards compare
+  physical folders across equivalent case, Unicode and supported macOS
+  data-volume spellings while preserving stored selector, pinned-history and
+  grant spelling and rejecting links and true separate copies. The service
+  job's `--config-dir` read by `apply` and the Fleet page may traverse a machine
+  alias or link in an ancestor folder while requiring a real separate final
+  folder; path diagnostics name `--config-dir`, final folder links and the
+  project's own folder through any alias or linked parent are refused, and
+  older jobs naming `host.yml` through a linked parent still block (ASMA-9860).
+  `kontor config resolve` exposes the verified selection as read-only versioned
+  JSON for non-Rust consumers.
 
 ### Fixed
 
 - Fleet registration diagnostics name the unreadable record path without
   suggesting `--config-dir` when `bind` must read every record, name the record
   path for invalid record content while direct mapping validation stays
-  pathless, report an already-active new binding when the post-replace
-  directory flush fails, report a published selector whose directory flush
-  failed as active, and rewrite and flush the selector on a repeated command
-  even when its text already matches. A tracked bind whose record replacement
-  or selector publication already committed reports active without rolling
-  back durable state. Python and Rust readers agree on rejecting NUL and lone
-  surrogates and on `./~` expansion, and an explicit local bind can drop an
-  invalid migration note while still validating every other field. The
-  alias-watcher legacy-spelling test now exercises a real composed/decomposed
-  pair (ASMA-9860).
+  pathless, and report an already-active new binding when the post-replace
+  directory flush fails. A failed selector directory flush after publication
+  reports the new configuration active with the exact binding-command advice
+  only on bind paths; sync, apply and other commands report that the selector
+  could not be confirmed, and apply rollback distinguishes an unconfirmed
+  selector flush from an invalid configuration folder. A committed Direct
+  owner checkpoint whose post-publication selector flush fails returns its
+  saved receipt with `project_selection=unconfirmed` and
+  `delivery_effects_allowed=false` without treating genuine selection errors as
+  committed. Repeating bind, sync or a tracked refresh skips replacing a valid
+  unchanged physical selector but still flushes its folder, works on a
+  read-only selector folder, preserves stored selector spelling across
+  equivalent state-root spellings, rejects selectors naming another root,
+  altered or malformed content or a link, and keeps changed-selector write
+  failures as failures. A tracked bind whose record replacement or selector
+  publication already committed reports active without rolling back durable
+  state. Python and Rust readers agree on rejecting NUL and lone surrogates and
+  on `./~` expansion, and an explicit local bind can drop an invalid migration
+  note while still validating every other field. The alias-watcher
+  legacy-spelling test now exercises a real composed/decomposed pair, and a
+  shipped test protects the watcher live-leadership physical comparison
+  (ASMA-9860).
 
 ## [0.4.1] - 2026-12-27
 

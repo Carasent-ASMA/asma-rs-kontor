@@ -212,9 +212,11 @@ def test_tracked_selection_directory_flush_failure_is_active_and_repeat_reflushe
 
     with monkeypatch.context() as local:
         local.setattr(tracking.os, "fsync", fail_directory_flush)
-        with pytest.raises(tracking.SelectionPublished, match="is active"):
+        with pytest.raises(tracking.SelectionPublished) as raised:
             tracker.refresh(pin, force=True)
     assert fired
+    assert "selector" in str(raised.value) and "confirm" in str(raised.value)
+    assert "Repeat the binding command" not in str(raised.value)
     latest = Path(tracker.selector.read_text().strip())
     assert latest != pin
     calls = []
@@ -226,7 +228,7 @@ def test_tracked_selection_directory_flush_failure_is_active_and_repeat_reflushe
     with monkeypatch.context() as local:
         local.setattr(tracking.os, "fsync", spy_fsync)
         assert tracker.refresh(latest, force=True) == latest
-    assert True in calls and (False in calls if os.name == "posix" else True)
+    assert calls == ([True] if os.name == "posix" else [])
 
 
 def test_tracked_watcher_git_origin_compares_snapshot_paths_physically(world):
