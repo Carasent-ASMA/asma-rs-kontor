@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import type { Goal, GoalAction, GoalDraft } from "../shared/goal";
+import { placesFit, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, IconButton, type Colors } from "./page-controls";
 
 /** Each status has its own shape as well as its colour. */
@@ -69,7 +69,8 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, o
   const [runs, setRuns] = useState(goal.limit && "runs" in goal.limit ? String(goal.limit.runs) : "20");
   const [until, setUntil] = useState(() => goal.limit && "until" in goal.limit ? local(new Date(goal.limit.until)) : tomorrow());
   const problem = name.trim().length < 3 || result.trim().length < 10 ? "Write a short name and one full sentence for the result." : kind === "runs" && !/^[1-9]\d{0,2}$/.test(runs) ? "Write a number from 1 to 999."
-    : kind === "until" && !utcOf(until) ? "Write a future time like 2026-12-31 18:00." : "";
+    : kind === "until" && !utcOf(until) ? "Write a future time like 2026-12-31 18:00."
+    : !placesFit(places) ? "Name each place to release with one to three plain words and a comma between places." : "";
   const save = () => onSave({ name: name.trim(), result: result.trim(), merge, release, limit: kind === "runs" ? { runs: Number(runs) } : kind === "until" ? { until: utcOf(until)! } : null });
   const label = (text: string) => <Copy colors={colors} muted small>{text}</Copy>;
   return <View testID="kontor-goal-form" style={{ gap: 12 }}>

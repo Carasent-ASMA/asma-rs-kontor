@@ -259,7 +259,8 @@ dispatch it as usual.
 
 `--release` names every place where the team may release, in the words of
 the operator, for example `dev`, `stage`, `production` or `this Mac`. Ask
-when the place is unclear. It allows a release there and nowhere else.
+when the place is unclear. Use one to three plain words for each place
+and commas between them. It allows a release there and nowhere else.
 Another place is a change of the goal and waits for a tap. The release
 steps, checks and approvals of the project still apply.
 

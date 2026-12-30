@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { goalSchema, type Goal } from "../shared/goal";
+import { goalSchema, placesFit, type Goal } from "../shared/goal";
 import type { DirectoryEntry, DirectoryState } from "../client/session-directory";
 
 const directory = vi.hoisted(() => ({ listener: null as null | ((state: unknown) => void) }));
@@ -97,6 +97,8 @@ describe("goal chip", () => {
   it("keeps the place of a release, and an older goal means this Mac", () => {
     for (const [saved, shown] of [[true, "this Mac"], [false, false], ["stage", "stage"]]) expect(goalSchema.parse({ ...GOAL, release: saved }).release).toBe(shown);
     expect(goalSchema.safeParse({ ...GOAL, release: "" }).success).toBe(false);
+    for (const places of [[], ["dev", "this Mac"], ["app.example.no", "miljø 2"]]) expect(placesFit(places)).toBe(true);
+    for (const places of [["dev · No limit"], ["dev. No limit"], ["dev\u200b"], ["one two three four"], Array(40).fill("ab")]) expect(placesFit(places)).toBe(false);
   });
 
   it("reads an end date in this device's time and refuses past or impossible ones", () => {
