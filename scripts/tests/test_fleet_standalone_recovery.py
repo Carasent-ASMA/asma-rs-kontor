@@ -772,6 +772,16 @@ class StandaloneRecoveryTests(unittest.TestCase):
         self.assertEqual(len(orders()), before)
         self.assertNotEqual(self.h.state(case["goals"][-1]).get("phase"), "accepted")
 
+    def test_immutable_prior_findings(self):
+        prior = self._copy_placement(
+            "changed-history.json",
+            lambda data: data["correction"]["rejection_history"][0].update(
+                findings="Different previous findings."
+            ),
+        )
+        with self.assertRaisesRegex(delivery.Hold, "history proof changed"):
+            self._publish(place=prior)
+
     def test_same_goal_and_one_use(self):
         case = self.template
         self._publish()

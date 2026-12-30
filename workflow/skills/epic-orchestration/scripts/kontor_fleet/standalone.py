@@ -748,6 +748,11 @@ def _ledger_check(
             and proof.get("failed_goal_id") == history[index - 1]["goal_id"]
             and proof.get("evidence") == history[index - 1]["evidence"]
             and proof.get("rejected_commit") == history[index - 1]["rejected_commit"]
+            and proof.get("history")
+            in (
+                dispatch._history_digest(history[:index]),
+                guidance._hash(history[:index]),
+            )
             and proof.get("lineage")
             == [
                 [item["assignment_id"], item["goal_id"], item["evidence"]]
