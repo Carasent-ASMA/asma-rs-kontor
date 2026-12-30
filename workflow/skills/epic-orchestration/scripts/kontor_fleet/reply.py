@@ -272,6 +272,47 @@ def watched_resume(state):
     )
 
 
+def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
+    """Identify a finished peer check for retirement only. Never attest its verdict."""
+    watch = state.get("recovery") or {}
+    delivery = state.get("delivery") or {}
+    review = delivery.get("review") or {}
+    original = attempt.get("parent_input") or {}
+    if (
+        not delivery.get("lifecycle") or review.get("role") not in ("QA", "AUD")
+        or review.get("revision") != place["commit"] or delivery["goal"] != labels["operation"]
+        or state["phase"] != "accepted" or state["attempts"] != [attempt]
+        or state.get("parent_delivery") is not True or state.get("watch_rechecks") is not True
+        or not watch.get("watch") or watch["watch"] != state.get("watch_intent")
+        or watch["attempts"] or not original.get("owner")
+        or original.get("id") != attempt.get("accepted_id") or attempt["provider"] != "claude"
+        or any(k in state for k in ("review_required", "review_binding", "separation_review",
+                                    "initiator", "checkpoint_proof", "reply_proof"))
+        or "reuse" in attempt or (attempt.get("correction") or {}).get("explicit")
+        or len(rows) < 4 or rows[0].get("messageId") != attempt["ready_id"]
+        or rows[2].get("messageId") != attempt["accepted_id"]
+        or rows[-1]["type"] != "assistant_message"
+        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] != "PASS"
+        or continuation.snapshot(place)[0] != watch["checkout"]
+    ):
+        raise ValueError("Keep the original review pending.")
+    calls = [r for r in rows[3:] if r["type"] == "tool_call"]
+    if not calls or len({_id(r["callId"]) for r in calls}) != len(calls):
+        raise ValueError("Ambiguous review activity.")
+    for row in calls:
+        detail = row["detail"]
+        if row["name"] != "Bash" or detail["type"] != "shell":
+            raise ValueError("Unknown review activity.")
+        if row["status"] == "completed" and row["error"] is None:
+            continue
+        error = row["error"]
+        if (row["status"] != "failed" or error["type"] != "tool_result"
+                or error["is_error"] is not True or error["tool_use_id"] != row["callId"]
+                or not re.match(r"Exit code [12]\n", error["content"])):
+            raise ValueError("Unresolved review activity.")
+    return proof(state, attempt, place, title, labels, rows, end_trace=continuation.pool_hash(calls), closed=closed)
+
+
 def proof(
     state,
     attempt,
@@ -289,6 +330,7 @@ def proof(
     following=None,
     window=None,
     closed=False,
+    end_trace=None,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -393,7 +435,11 @@ def proof(
         operation["intermediate"] = trace
     if review_probe is not None:
         operation["through"] = saved["through"]
-    if not terminal and (not saved or "terminal_commit_sha256" in saved):
+    if end_trace is not None:
+        if terminal or previous or saved or len(inputs) != 2 or review_probe:
+            raise ValueError("A review end cannot supply completion evidence.")
+        operation["reviewEnd"] = guidance._sha(end_trace)
+    elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")
         expected = active["prompt_hash"]
@@ -437,7 +483,7 @@ def proof(
         if (
             previous
             or terminal is not None
-            or "commit" not in operation
+            or ("commit" not in operation and end_trace is None)
             or "checkpoint_proof" in state
             or recovery["watch"] != state.get("watch_intent")
             or len(inputs) != 2
@@ -477,7 +523,11 @@ def proof(
     ):
         raise ValueError("Different continuation turn.")
     footer = guidance._sha(data["footer"])
-    if "commit" in operation:
+    if end_trace is not None:
+        if data.get("reviewEnd") != end_trace:
+            raise ValueError("Review activity changed.")
+        source = {"review_end_sha256": end_trace}
+    elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
         if saved is not None and (
             saved.get("terminal_commit_sha256") != source["terminal_commit_sha256"]

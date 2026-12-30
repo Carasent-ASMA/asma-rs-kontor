@@ -1417,11 +1417,12 @@ try {
           !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
             !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
-    // A closed snapshot may only confirm the original durable tail. Keep
+    // Closed replies require a durable tail for verdicts. A separate
+    // end marker can only support inconclusive retirement. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
     if (closed && (prefix || following || later || inputs.length!==2 ||
-        !operation.commit || operation.commit!==operation.inputs[1][1] ||
+        (!operation.reviewEnd && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
         !Array.isArray(queue.items))) throw Error();
     const settled=a=>closed ?
       a.status==="closed" && a.attentionReason==="finished" && !a.providerUnavailable &&
@@ -1444,7 +1445,16 @@ try {
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
     // A live foreground reply can contain a previously failed shell check.
     // Verify the exact CLI tool sequence and never pair overlapping attempts.
-    const {rechecked,intermediate}=operation;
+    const {rechecked,reviewEnd}=operation;
+    const intermediate=operation.intermediate ?? reviewEnd;
+    if (reviewEnd) {
+      if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
+          agent.provider!=="claude" || input.messageId!==parent.id ||
+          input.clientMessageId!=null || tail.turnCompletionSha256!=null) throw Error();
+      // Only the absence of a verdict is recoverable from peer history.
+      evidence.reviewEnd=reviewEnd;
+      if (closed) evidence.attentionReason=agent.attentionReason;
+    }
     if (rechecked || intermediate) {
       const calls=segment.filter(e=>e.item.type==="tool_call");
       if (operation.reviewId || operation.commit || operation.through || operation.following) throw Error();
@@ -1452,21 +1462,28 @@ try {
         // A parallel call finishing later does not prove that execution
         // continued after a failed lookup. Require a subsequent start.
         const failed=calls.filter(e=>e.item.status==="failed");
-        if (!parent || parent.id!==input.messageId || rechecked || !failed.length ||
+        if (!parent || parent.id!==input.messageId || rechecked || (!reviewEnd && !failed.length) ||
             pluginHash(calls.map(e=>e.item))!==intermediate ||
             calls.some(e=>e.sourceSeqRanges.some((r,j,ranges)=>j && r.startSeq<=ranges[j-1].endSeq)) ||
             !failed.every(f=>f.seqEnd<calls.at(-1).seqStart)) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
+    // A completed context compaction is bookkeeping inside this turn.
+    // Validate both markers like every other row, including their ranges.
     const spans=[];
+    let compacting=false;
     for (const e of segment) {
+      if (e.item.type==="compaction") {
+        if (e.item.status!==(compacting?"completed":"loading")) throw Error();
+        compacting=!compacting;
+      } else if (compacting) throw Error();
       const item=e.item, ranges=e.sourceSeqRanges;
       if (e.rejected || e.turnId!==accepted.turnId || e.provider!==agent.provider ||
           !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
           !ranges?.length || ranges[0].startSeq!==e.seqStart || ranges.at(-1).endSeq!==e.seqEnd ||
           (e!==tail && e.seqEnd>=tail.seqStart) ||
           (e!==accepted && e.seqStart<=accepted.seqEnd) ||
-          (e!==accepted && !["assistant_message","reasoning","tool_call","todo"].includes(item.type)) ||
+          (e!==accepted && !["assistant_message","reasoning","tool_call","todo","compaction"].includes(item.type)) ||
           (item.type==="tool_call" && item.status!=="completed" &&
             !((rechecked || intermediate) && item.status==="failed")))
         throw Error();

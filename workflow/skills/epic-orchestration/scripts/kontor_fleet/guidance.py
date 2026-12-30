@@ -550,6 +550,11 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
     return {}
 
 
+def _review_owner() -> str | None:
+    """Only the original live lead may acknowledge a review without a verdict."""
+    return os.environ.get("PASEO_AGENT_ID")
+
+
 def _verify_supervised_result(db, fields, payload):
     """A supervised worker may never attest to its own work under an alias."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
@@ -577,8 +582,10 @@ def _verify_supervised_result(db, fields, payload):
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.
         if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
-                or payload.get("verdict") not in ("pass", "reject", "hold", "unreadable")
-                or (fields["outcome"] == "inconclusive") != (payload["verdict"] in ("hold", "unreadable"))
+                or payload.get("verdict") not in ("pass", "reject", "hold", "unreadable", "unconfirmed")
+                or (payload["verdict"] == "unconfirmed" and (not owner or verifier != owner or owner != _review_owner()))
+                or (fields["outcome"] == "inconclusive") != (
+                    payload["verdict"] in ("hold", "unreadable", "unconfirmed"))
                 or (fields["outcome"] != "verified" and payload["verdict"] == "pass")
                 or fields["executor"] in (review["builder"], owner) or not attempt.get("accepted_id")):
             raise GuidanceError("Require the independent review role, revision and matching terminal verdict.")

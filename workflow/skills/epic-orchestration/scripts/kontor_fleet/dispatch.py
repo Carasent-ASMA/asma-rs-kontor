@@ -4051,7 +4051,7 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descen
 
 
 def _closed_reply(
-    project, fields, place, state, labels, check, info, rows, *, sealed=False, read_result=None
+    project, fields, place, state, labels, check, info, rows, *, sealed=False, read_result=None, allow_end=False
 ):
     """Read one registered original exchange. Never persist acceptance on its own."""
     recovery = state.get("recovery") or {}
@@ -4094,6 +4094,11 @@ def _closed_reply(
         )
     request = reply._registration(project, fields["goal_id"], watch)
     guidance._sha(request.get("grant"))
+    if (allow_end and not sealed and not saved and (state.get("delivery") or {}).get("review")
+            and attempt.get("parent_input")):
+        # Parent messages have no committed client input. A separately
+        # witnessed end can only retire the reservation without a verdict.
+        return reply.review_end(state, attempt, place, title, labels, rows, closed=True)
     proof = reply.proof(
         state,
         attempt,
@@ -4236,6 +4241,9 @@ def _supervise(
     while True:
         if not observe and "initiator" in state:
             authorize()
+        if "review_end" in state:
+            # This is an owner reconciliation obligation, never a usable answer.
+            return dict(state, status="review_unconfirmed")
         if info.get("Status") == "closed":
             # Closed is never an idle seat, a trigger or a live event source.
             try:
@@ -4243,12 +4251,17 @@ def _supervise(
                     terminal is None and (not observe or "reply_proof" in state),
                     "Only the registered observer may recover a missing proof.",
                 )
-                proof = _closed_reply(project, fields, place, state, labels, check, info, rows)
+                proof = _closed_reply(
+                    project, fields, place, state, labels, check, info, rows,
+                    allow_end=parent_watched and not observe,
+                )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 held = dict(state, status="history_unconfirmed")
                 held.pop("reply_proof", None)
                 return held
             retain(proof)
+            if "review_end_sha256" in proof:
+                return dict(state, status="review_unconfirmed")
             return dict(
                 state,
                 status="reply_observed",
@@ -4339,6 +4352,7 @@ def _supervise(
                 pool = continuation.pool_hash(rows[-1])
                 receipt.update(status="interrupted")
         if receipt["status"] == "reply_candidate":
+            requested = True
             try:
                 requested = continuation.checkpoint(fields, rows[-1])
                 proof = reply.proof(
@@ -4364,6 +4378,18 @@ def _supervise(
                         "Checkpoint changed.",
                     )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                # Never convert a missing event into a verdict. A registered
+                # observer can retain a separate end marker for the owner.
+                if (parent_watched and not observe and not terminal and not checkpoint and not requested
+                        and (state.get("delivery") or {}).get("review")
+                        and info.get("Status") == "idle" and info["placement_unchanged"]):
+                    try:
+                        end = reply.review_end(state, attempt, place, title, labels, rows)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        pass
+                    else:
+                        retain(end)
+                        return dict(state, status="review_unconfirmed")
                 return {**receipt, "status": "history_unconfirmed"}
             if requested:
                 receipt.update(status="checkpoint")
@@ -5877,7 +5903,14 @@ def _dispatch(
             _check_reservation(db, goal, slot, state)
             _check_watch(db, goal, watch)
             sealed = dict(state, revision=state["revision"] + 1)
-            if checkpoint is None:
+            if "review_end_sha256" in proof:
+                require(
+                    state["phase"] == "accepted" and checkpoint is None
+                    and (state.get("delivery") or {}).get("review") and "review_end" not in state,
+                    "Changed independent review.",
+                )
+                sealed["review_end"] = proof
+            elif checkpoint is None:
                 sealed["reply_proof"] = proof
             else:
                 require(state["phase"] == "accepted", "Missing checkpoint input.")
