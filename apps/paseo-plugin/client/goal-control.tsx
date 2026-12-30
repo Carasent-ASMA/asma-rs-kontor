@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginButtonContentProps, type PluginButtonIconProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
 import { goalCard, goalCardKind, goalTap, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
@@ -70,15 +70,25 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
 export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: boolean; onHold?(held: boolean): void; agentId: string; colors: Colors; close?(): void }) {
   const goal = useGoal(agentId), tap = useRpc(goalTap);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
+  // The version the person read here. A goal that changed meanwhile needs a second look before a tap approves it.
+  const read = useRef<number | undefined>(undefined);
+  read.current ??= goal?.version;
   /** True when Kontor saved the tap. */
   async function send(action: GoalAction, draft?: GoalDraft): Promise<boolean> {
     if (busy) return false;
+    if (goal && read.current !== goal.version && !["save", "pause", "stop"].includes(action)) {
+      read.current = goal.version;
+      onHold?.(true);
+      setMessage("The goal changed while you had it open. Read it again before you tap.");
+      return false;
+    }
     setBusy(true);
     setMessage(null);
     onHold?.(true);
     try {
       const reply = await tap({ agentId, action, ...(goal ? { version: goal.version } : {}), ...(draft ? { draft } : {}) });
       setMessage(reply.message);
+      if (reply.goal) read.current = reply.goal.version;
       if (!reply.message) { onHold?.(false); if (action !== "save") close?.(); }
       return reply.saved;
     } catch { setMessage("Kontor did not answer. Look at the goal again before you repeat the tap."); }

@@ -21,9 +21,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check or audit that did not pass and was not corrected is told to the operator, who decides. An audit that answered must be recorded first, and one refusal names every missing receipt. A ticket belongs to one plan.
+- A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check or audit that did not pass and was not corrected is told to the operator, who decides. An audit that answered must be recorded first, and one refusal names every missing receipt of an earlier check. A ticket belongs to one plan.
 
-- Text that the operator writes on the goal stays when the lead suggests a change meanwhile or when it could not be saved. The card says that the goal changed, so nobody replaces a suggestion unseen. The review in the chat stays open until the reason of a refused tap was read.
+- Text that the operator writes on the goal stays when the lead suggests a change meanwhile or when it could not be saved. The card says that the goal changed, so nobody replaces a suggestion unseen. The review in the chat stays open until the reason of a refused tap was read. When the goal changed while it was open, the first tap only asks to read it again.
 
 - A finished review that also used reading, writing or search tools can be settled after its observer missed the end. Before, only shell commands were accepted. Subagents, background commands and other tools stay held, and a changed checkout still holds the review.
 

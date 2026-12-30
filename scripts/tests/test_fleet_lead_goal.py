@@ -1010,6 +1010,20 @@ class LeadGoal(unittest.TestCase):
         self.suite.settle(self.case.root, 0)
         return self.checked("QA"), self.real_audit(1, verdict, **record)
 
+    def test_an_unrecorded_audit_of_an_older_version_holds_nothing(self):
+        qa, old = self.audited("reject")
+        new = self.real_audit(2, "pass", fixed=True)
+        self.ledger("DELETE FROM results WHERE assignment_id=?", old)  # As if it ran in another room and nobody recorded it.
+        self.assertEqual(self.finish(qa, new)["status"], "done")
+
+    def test_an_earlier_check_that_failed_without_an_answer_is_no_rejection(self):
+        self.built()
+        old = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        new = self.checked("QA")
+        self.ledger("UPDATE results SET outcome='failed' WHERE assignment_id=?", old)
+        self.assertEqual(self.finish(new)["status"], "done")
+
     def test_a_rejected_audit_counts_when_it_was_recorded_as_failed(self):
         qa, _ = self.audited("reject", outcome="failed")
         self.assertEqual(self.finish(qa, self.real_audit(2, "pass"))["status"], "needs")
@@ -1053,6 +1067,10 @@ class LeadGoal(unittest.TestCase):
         action = self.finish(self.checked("QA"))["action"]
         self.assertIn("an earlier QA check of the same version of SYN-2 (assignment ", action)
         self.assertIn("an earlier audit of SYN-7 (assignment ", action)
+
+    def ledger(self, change, receipt):
+        with contextlib.closing(sqlite3.connect(guidance._state_file(self.h.project))) as db, db:
+            self.assertEqual(db.execute(change, (json.loads(receipt.read_text())["assignment_id"],)).rowcount, 1)
 
     def refute(self, goal):
         with guidance._history(self.h.project) as db:
