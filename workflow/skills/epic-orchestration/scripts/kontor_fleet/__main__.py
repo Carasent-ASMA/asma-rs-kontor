@@ -776,8 +776,9 @@ def main() -> int:
         if args.action in ("apply", "edit", "goal"):
             held["reason"] = reason
         if args.action == "goal":
-            # A person can read this after a tap.
-            held["action"] = "Kontor Fleet is not ready for goals on this computer: " + reason
+            # A person can read this after a tap. A step of the lead fails here only for its own input.
+            held["action"] = ("Check the command and its file: " if args.step in ("propose", "say", "plan", "finish")
+                              else "Kontor Fleet is not ready for goals on this computer: ") + reason
             held.update(getattr(error, "fact", {}))
         print(reason, file=sys.stderr)
         if person:

@@ -40,6 +40,11 @@ class LifecycleTests(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(lifecycle.adopt(self.goal.stem, self.extension), guidance._hash(self.extension))
 
+    def test_an_open_order_continues_after_adoption(self):
+        self.case.start()
+        self.adopt()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+
     def settle(self, goal, value):
         h = self.h
         worker = self.case.worker

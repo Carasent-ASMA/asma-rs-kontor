@@ -41,7 +41,8 @@ UNLIMITED = [1_000_000, 0, 1]
 LEASE = 300
 NOTICE = "Automatic Kontor notice, not from a person. "
 COMMAND = "kontor-fleet goal "
-RESTORE = "Open Paseo on any device, or on this Mac run: paseo plugin reload kontor. Then repeat the same command."
+RESTORE = ("Kontor may have just restarted. Repeat the same command in two minutes. If it still fails, open Paseo on any device "
+           "or run on this Mac: paseo plugin reload kontor.")
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _RETRY = {"ledger_busy", "ledger_unavailable", "publisher_busy"}
@@ -93,7 +94,7 @@ def _peek(path):
 
 
 def _write(path, value):
-    raw = json.dumps(value, sort_keys=True, allow_nan=False).encode()
+    raw = json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False).encode()
     d._require(len(raw) <= 128 * 1024)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".", delete=False) as out:
         out.write(raw)
@@ -381,7 +382,7 @@ def _say(root, owner, body, supervisor):
     if goal["status"] == "paused":
         raise _hold("goal_paused", "Wait until the operator taps Resume.", human=True)
     goal.update(status=body["kind"], now=_line(body["text"], 300), button=None)
-    _save(root, goal, goal["now"] if body["kind"] != "working" else None)
+    _save(root, goal, "The lead: " + goal["now"] if body["kind"] != "working" else None)
     return dict(status=goal["status"])
 
 
@@ -417,13 +418,18 @@ def _prove(db, goal, identity, receipts):
 
     record = _records(goal).get(identity)
     need(record and {"dispatch", "pins", "results"} <= _tables(db), "This goal has no planned work with a check.")
+    early = db.execute("""SELECT json_extract(body,'$.attempts[#-1].work_key[1]') FROM dispatch
+        WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
+          AND json_extract(body,'$.attempts[#-1].work_key[1]') IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
+                       (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
+    need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
     given = {}
     for path in receipts:
         try:
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
         except (KeyError, TypeError, ValueError, OSError):
             need(False, f"--check takes the receipt file that settled the review, not {str(path)[:200]}.")
-    newest = 0
     for task in {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}:
         try:
             writer = lifecycle._writer(db, identity, task)[0]
@@ -444,8 +450,8 @@ def _prove(db, goal, identity, receipts):
             facts = lifecycle._receipt(path, attempt["assignment_id"], settled[1], attempt["agent_id"])
             need(facts.get("verdict") == "pass", f"The newest {role} check of {task} is not a PASS.")
             lifecycle.verify_reply(state, attempt, facts)
-            newest = max(newest, settled[0])
-    need(newest > goal["mark"]["result"], "The goal changed after these checks.")
+            need(settled[0] > goal["mark"]["result"], f"The wanted result changed after the {role} check of {task}. "
+                 "Check the ticket again.")
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()

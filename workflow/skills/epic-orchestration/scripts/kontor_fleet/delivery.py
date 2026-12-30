@@ -535,10 +535,13 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
                  and token.setdefault("verification_scope", scope) == scope)
     if "tasks" in terms:
         token = state["delivery"]
-        if token.get("terms_hash") and [token["terms_hash"], token.get("lifecycle")] != [terms["terms_hash"], terms.get("lifecycle")]:
+        # An order from before its record got a lifecycle has none. That alone is no change.
+        if token.get("terms_hash") and (token["terms_hash"] != terms["terms_hash"]
+                                        or "lifecycle" in token and token["lifecycle"] != terms.get("lifecycle")):
             # The goal grew after this order was reserved. Its own task entry never changes.
             record = _read(identity, expected=token["terms_hash"], envelope=True)
-            _require([token["terms_hash"], token.get("lifecycle")] in record.get("versions", []), "goal_changed")
+            _require("lifecycle" in token
+                     and [token["terms_hash"], token["lifecycle"]] in record.get("versions", []), "goal_changed")
             terms = dict(terms, terms_hash=token["terms_hash"], lifecycle=token["lifecycle"],
                          tasks=token["tasks"], planned=[])
         _require(token.setdefault("terms_hash", terms["terms_hash"]) == terms["terms_hash"], "goal_changed")
