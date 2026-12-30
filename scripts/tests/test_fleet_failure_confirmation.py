@@ -1541,6 +1541,56 @@ class FailureConfirmationTests(unittest.TestCase):
         )
         self.assertTrue(recorded["recorded"])
 
+    def test_prior_cli_result_without_live_verifier_never_qualifies(self):
+        ctx = self.legacy_failure_fixture()
+        qa = self.start_qa(ctx)
+        self.seal_qa(qa)
+        state = self.state(qa["goal"])
+        worker = qa["worker"]
+        verifier = str(uuid.uuid4())
+        payload = dict(
+            confirmation_review=state["confirmation_review"],
+            return_readback_sha256=state["reply_proof"]["return_readback_sha256"],
+        )
+        path, digest, _ = self.insert_legacy_result(
+            qa["goal"],
+            assignment_id=qa["assignment_id"],
+            outcome="verified",
+            executor=worker,
+            verifier=verifier,
+            evidence=payload,
+        )
+        qa.update(evidence_hash=digest, evidence_path=path)
+        replay = self.host.root / "earlier-result.json"
+        replay.write_text(
+            json.dumps(
+                dict(
+                    assignment_id=qa["assignment_id"],
+                    outcome="verified",
+                    executor=worker,
+                    verifier=verifier,
+                    evidence_path=str(path),
+                )
+            )
+        )
+        self.assertFalse(guidance.record(self.host.root, replay)["recorded"])
+        with self.assertRaisesRegex(ValueError, "live verifier evidence"):
+            guidance.record(self.host.root, self.confirmation_request(ctx, qa))
+        self.assertEqual(self.confirmation_rows(), [])
+
+    def test_changed_verifier_binding_invalidates_preflight(self):
+        ctx = self.legacy_failure_fixture()
+        fix = self.build_correction(ctx)
+        qa = self.dispatch_qa(ctx)
+        guidance.record(self.host.root, self.confirmation_request(ctx, qa))
+        self.assertEqual(self.preflight(fix)["status"], "ready")
+        with guidance._history(self.project) as db:
+            db.execute(
+                "UPDATE failure_confirmation_verifiers SET session_hash=? WHERE assignment_id=?",
+                ("1" * 64, qa["assignment_id"]),
+            )
+        self.assertEqual(self.preflight(fix)["reason"], "confirmation_unproven")
+
     def test_no_echo_as_reproduction(self):
         ctx = self.legacy_failure_fixture()
         qa = self.start_qa(ctx)
@@ -2255,6 +2305,7 @@ class FailureConfirmationTests(unittest.TestCase):
         with (
             patch.object(d, "datetime", Future),
             patch.object(reconciliation, "datetime", Future),
+            patch.object(confirmation, "datetime", Future),
         ):
             preview = self.preflight(correction)
             self.assertEqual(preview["status"], "terminal", preview)

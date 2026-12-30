@@ -1131,6 +1131,7 @@ def record(config_dir: Path, result: Path) -> dict:
                         )
                     if not live_verifier:
                         raise GuidanceError("The independent verifier must record this result in their live session.")
+                    confirmation.retain_verifier(db, live_verifier, identity, verifier, digest, payload)
                 if "review_supersession" in state:
                     if (
                         state["phase"] != "superseded"

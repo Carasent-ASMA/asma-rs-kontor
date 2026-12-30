@@ -1773,7 +1773,10 @@ QA worker as `executor`, and a distinct independent native verifier as
 failed worker). That verifier must inspect the native command, exit status,
 output and original findings, then submit the first verified QA result from
 their own authorized live Paseo session. The original parent can read back
-that result and submit the separate confirmation. A name supplied by the
+that result and submit the separate confirmation. Fleet saves a digest of
+the live verifier session and its binding to this exact receipt in the
+first result transaction. A result recorded with an older CLI lacks that
+evidence. Replaying it cannot supply the missing proof. A name supplied by the
 parent is insufficient. No extra rights are granted. Keep QA within the
 earliest original and placement deadline. Reuse an existing sealed result
 for the exact failure, never a second assignment. Its evidence must be exactly the challenge digest and the

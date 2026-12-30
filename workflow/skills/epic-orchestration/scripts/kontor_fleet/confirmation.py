@@ -92,6 +92,10 @@ class ConfirmationError(ValueError):
     """A confirmation or its independent QA provenance is not verified."""
 
 
+class ExpiredConfirmation(ConfirmationError):
+    """No new placement is valid past the original ceiling."""
+
+
 class MissingConfirmation(ConfirmationError):
     """No confirmation has been appended for this failed assignment."""
 
@@ -596,7 +600,7 @@ def _deadline(state: dict, attempt: dict) -> datetime:
 
 def _check_deadline(state: dict, attempt: dict) -> None:
     if _deadline(state, attempt) <= datetime.now(timezone.utc):
-        raise ConfirmationError("The original failure deadline has expired.")
+        raise ExpiredConfirmation("The original failure deadline has expired.")
 
 
 def _findings(receipt):
@@ -720,6 +724,41 @@ def recheck(db, review, goal, place):
         raise ConfirmationError("Original confirmation receipt changed.")
 
 
+def _witness(session, identity, verifier, digest, payload):
+    return guidance._hash(
+        ["confirmation-verifier-v1", session, identity, verifier, digest, payload]
+    )
+
+
+def retain_verifier(db, session, identity, verifier, digest, payload):
+    # Called only while inserting a first verified result. The existing
+    # transaction rolls this back if that result cannot be recorded.
+    if not db.in_transaction:
+        raise ConfirmationError("A verifier must be retained with the first QA result.")
+    db.execute("""CREATE TABLE IF NOT EXISTS failure_confirmation_verifiers (
+        assignment_id TEXT PRIMARY KEY, session_hash TEXT NOT NULL, witness TEXT NOT NULL)""")
+    db.execute(
+        "INSERT INTO failure_confirmation_verifiers VALUES (?,?,?)",
+        (identity, session, _witness(session, identity, verifier, digest, payload)),
+    )
+
+
+def _require_verifier(db, identity, verifier, digest, payload):
+    # A prior version could accept the same payload without verifying a
+    # native session. Do not backfill a missing witness, even on replay.
+    missing = "Missing or changed live verifier evidence for this QA result."
+    if "failure_confirmation_verifiers" not in _tables(db):
+        raise ConfirmationError(missing)
+    row = db.execute(
+        "SELECT session_hash, witness FROM failure_confirmation_verifiers WHERE assignment_id=?",
+        (identity,),
+    ).fetchone()
+    if not row or row[1] != _witness(
+        _digest(row[0], missing), identity, verifier, digest, payload
+    ):
+        raise ConfirmationError(missing)
+
+
 def _qa_state(
     db: sqlite3.Connection,
     binding: dict[str, str],
@@ -840,6 +879,7 @@ def _qa_state(
         raise ConfirmationError(
             "QA confirmation requires a sealed reply bound to this failure."
         )
+    _require_verifier(db, qa_assignment_id, qa_verifier, qa_evidence, payload)
     return qa_executor, qa_verifier
 
 
