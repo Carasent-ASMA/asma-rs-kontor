@@ -9,6 +9,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A trusted operator can authorize one correction for a parked standalone ticket after checking the same worker, rejection chain, current supervision and remaining limits. Settled reviews and retired watches no longer prevent an eligible recovery.
+
 - Fleet can request a fresh independent check when the parent received a completed review but the observer missed its completion event. Finished peer sessions can be reconciled after closure and a complete context compaction. The original lead must preserve the report and record an inconclusive result. The report grants no approval.
 
 ## [0.4.1] - 2026-12-27

@@ -24,7 +24,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, delivery, direct, follow, guidance, legacy, notice, reply, supervision, verified_qa
+from . import continuation, delivery, direct, follow, guidance, legacy, notice, reply, standalone, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -427,9 +427,9 @@ def _swe_bundle_metadata(place: dict, digest: str, *, resume: bool) -> dict[str,
     )
 
 
-def _instruction_scope(place):
+def _instruction_scope(place, *, resume=False):
     """A new module revision may not silently replace the approved instructions."""
-    meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=False)
+    meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=resume)
     return guidance._hash([meta.get(key) for key in (
         "Workspace", "Workspace-Commit", "Workspace-Guidance-Digest",
         "Module-Guidance-Digest", "Layout", "Manifest-SHA256",
@@ -742,6 +742,7 @@ def _correction_validate(
     policy_hash: str,
     route: dict | None = None,
     mode: str | None = None,
+    disposition_record: dict | None = None,
 ) -> dict:
     """Validate one explicit, idempotent correction intent against trusted inputs."""
     required = _CORRECTION_ROOT
@@ -913,8 +914,10 @@ def _correction_validate(
             reason="Delegated fallback after verified unavailability."))
     authorization = intent.get("recovery_authorization")
     extension = delivery.lifecycle.extension(place["delivery_id"]) if round_number >= 2 and "delivery_id" in place else None
+    standalone_ticket = standalone.is_standalone(place)
     if round_number >= 4 and not extension:
-        raise DispatchError("Recovery exhausted. Keep this episode parked for human disposition.")
+        if not standalone_ticket:
+            raise DispatchError("Recovery exhausted. Keep this episode parked for human disposition.")
     if round_number >= 2 and not authorization:
         raise DispatchError("Repeated rejection parked. Reconcile the original episode before bounded recovery.")
     if authorization is not None:
@@ -927,13 +930,36 @@ def _correction_validate(
         target = authorization["worker"]
         if target != "auto":
             _uuid4(target, "Missing recovery worker.")
+        if standalone_ticket and round_number >= 4:
+            require(target == agent_id,
+                    "Standalone recovery must keep the original engineer.")
         require(target != owner, "Recovery worker must be independent of its parent.")
-    if extension:
+    if extension or (standalone_ticket and round_number >= 4):
         require(len({item["evidence"] for item in normalized_history}) == round_number,
                 "Repeated recovery needs fresh independent evidence.")
     ids = [item["assignment_id"] for item in normalized_history]
     if len(set(ids)) != len(ids):
         raise DispatchError("Rejection history repeats an assignment.")
+    standalone_disposition = None
+    if standalone_ticket and round_number >= 4:
+        project, _ = guidance._config(path)
+        record = disposition_record
+        if record is None:
+            record, _, _ = standalone.lookup(project, failed_assignment)
+        standalone_disposition = standalone.verify(
+            record,
+            project=project,
+            fields=fields,
+            place=place,
+            intent=intent,
+            history=normalized_history,
+            binding=binding,
+            policy_hash=policy_hash,
+            owner=owner,
+            path=Path(path),
+            route=route,
+            mode=mode,
+        )
     if route is not None:
         for key in ("account", "provider", "model", "effort"):
             if route.get(key) != intent[key]:
@@ -942,7 +968,7 @@ def _correction_validate(
             raise DispatchError("Correction original permission mode changed.")
         if route.get("policy_hash") != policy_hash:
             raise DispatchError("Correction policy changed.")
-    return {
+    validated = {
         "intent": intent,
         "id": ident,
         "failed_goal_id": failed_goal,
@@ -970,6 +996,9 @@ def _correction_validate(
         "original_expires_at": intent["original_expires_at"],
         "remaining_budget": intent.get("remaining_budget"),
     }
+    if standalone_disposition is not None:
+        validated["standalone_disposition"] = standalone_disposition
+    return validated
 
 
 def _ledger_read(project: str, reader):
@@ -1474,6 +1503,9 @@ def _authorize_recovery(place, validated, proof, seat, fields, owner, retry, res
     proof["authorization_sha256"] = guidance._hash(decision)
     if "delivery_id" in place and delivery.lifecycle.extension(place["delivery_id"]):
         proof["strategy_sha256"] = guidance._hash(" ".join(decision["reason"].casefold().split()))
+    elif validated.get("standalone_disposition"):
+        proof["strategy_sha256"] = guidance._hash(" ".join(decision["reason"].casefold().split()))
+        proof["standalone_disposition"] = validated["standalone_disposition"]
     target = _target(validated)
     if target == validated["agent_id"]:
         return proof, seat
@@ -2335,11 +2367,27 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         lineage = _lineage(validated["history"])
         decision = validated["intent"].get("recovery_authorization")
         if decision:
-            strategy = guidance._hash(" ".join(decision["reason"].casefold().split()))
-            for _, goal, _ in lineage:
+            reason_text = " ".join(decision["reason"].casefold().split())
+            strategy = guidance._hash(reason_text)
+            for index, (_, goal, _) in enumerate(lineage):
                 earlier = orders.get(goal, {}).get("correction_proof") or {}
-                require(earlier.get("strategy_sha256") != strategy,
-                        "Diagnose the new evidence and change the recovery strategy.")
+                if "strategy_sha256" in earlier:
+                    require(earlier.get("strategy_sha256") != strategy,
+                            "Diagnose the new evidence and change the recovery strategy.")
+                elif validated.get("standalone_disposition"):
+                    entry = validated["history"][index] if index < len(validated["history"]) else {}
+                    findings = entry.get("findings")
+                    items = [findings] if isinstance(findings, str) else (
+                        findings if isinstance(findings, list) else []
+                    )
+                    require(
+                        all(
+                            not isinstance(item, str)
+                            or " ".join(item.casefold().split()) != reason_text
+                            for item in items
+                        ),
+                        "Diagnose the new evidence and change the recovery strategy.",
+                    )
         for index in reversed(range(len(lineage))):
             entry = lineage[index]
             expected_failures.setdefault(custodian, []).insert(0, entry)
@@ -2656,6 +2704,8 @@ def _dispatch_predecessor(
     }
     if prior and "checkpoint" in prior:
         proof["checkpoint"] = prior["checkpoint"]
+    if validated.get("standalone_disposition"):
+        proof["standalone_disposition"] = validated["standalone_disposition"]
     del info, retry, watch
     return proof, seat
 
@@ -2961,6 +3011,8 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
     # Never queue a validated continuation behind another writer. On contention
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
+        if phase == "placing":
+            standalone.fence(db, goal, state, project=project, watch=enrollment or watch)
         if phase == "placing" and pins:
             delivery.fence(db, project, state)
             _writer_admission(db, goal, state)
@@ -6931,7 +6983,7 @@ def _dispatch(
             )
         require(_policy(path, binding, role) == settings, "Permission settings changed.")
         _deadline(place)
-        attempt["send_expiry"] = place["expires_at"]
+        attempt["send_expiry"] = standalone.send_window(state, place["expires_at"])
         attempt["ready_id"] = rows[0]["messageId"]
         readiness = dict(ready_id=attempt["ready_id"], history=guidance._hash(rows))
         attempt.pop("unissued", None)
@@ -7075,7 +7127,10 @@ def _dispatch(
                     lead_subscribed = False
             check_inputs(strict=True)
             history_check = recheck_orders(final=True)
-            if explicit_correction and "checkpoint_path" in intent:
+            if explicit_correction and (
+                "checkpoint_path" in intent
+                or (state.get("correction_proof") or {}).get("standalone_disposition")
+            ):
                 # Subscription and timeline readback are external operations.
                 # Reconfirm the attested files, repository and current checkout
                 # after both, before the last ledger and lease fences.
@@ -7099,6 +7154,7 @@ def _dispatch(
                 _SLOW_CHECKS_EXPIRED,
             )
             delivery.check(state, release=True)
+            standalone.send_window(state, attempt["send_expiry"])
             issued = True
 
         def checked_release():

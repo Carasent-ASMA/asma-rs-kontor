@@ -564,6 +564,9 @@ effect. Require coverage of the entire goal, including episodes that
 have yet to reach a fourth rejection. Adoption delegates recovery
 of prior count-based holds within that scope. It does not settle them,
 lift an operator stop or remove a decision reserved for the human team.
+A standalone ticket has no epic goal or delivery record to adopt. Its
+fourth and later rejection hold uses the separate trusted operator
+disposition below and never creates an epic or delivery ID.
 
 For a bounded follow-up or an authorized transfer, the original live
 parent includes `recovery_authorization` inside the correction. Set
@@ -863,6 +866,154 @@ For a standalone ticket confirmed by the placement owner, supply
 project and its only `TSW • <task> • <ticket_topic>` for that ticket.
 Keep the task label and omit the epic label. A configured project pin
 still applies. This placement cannot authorize an epic review.
+
+#### Recover a parked standalone ticket
+
+A standalone ticket with `ticket_topic`, no `epic` and no `delivery_id`
+cannot use an epic goal or lifecycle adoption. After four effective
+failures, including an adverse reassessment of a verified correction,
+its next explicit correction stays held until one trusted operator
+disposition is published for that parked episode. The disposition is
+narrowly scoped to the original project, workspace, task, checkout,
+original owner, original engineer, baseline, rejected commit, complete
+effective rejection chain and original ceilings. It authorizes one new
+goal on the same original engineer. It does not permit `"worker": "auto"`,
+a transfer, an epic, a delivery record, a review, a release or any other
+ticket. Existing independent QA, audit, release, stop and reconciliation
+gates remain unchanged.
+
+The operator verifies the original assignment, owner, grant, checkout,
+failed receipt, adverse reassessment, every failed goal and evidence
+digest, original expiry and remaining budget independently before
+publishing. Publish outside Paseo agent sessions with
+`kontor_fleet.standalone.publish(pin, assignment, placement, decision, watch_grant=registration)`.
+The operation refuses when `PASEO_AGENT_ID` is set, under the same
+publisher owner lock pattern as goal publication. The private file is
+`$XDG_STATE_HOME/kontor/delivery/standalone-<identity>.json` (default
+state root `~/.local/state`), where `<identity>` is the canonical digest
+of `["kontor/standalone-recovery@1", project, failed_assignment_id]`.
+Use a private 0700 directory and one owner-only 0600 single-link regular
+file. Publication writes a temporary file and atomically links it,
+never replacing an existing record. Workers and leads must not publish
+or edit this record, and must not be granted write access to delivery
+state.
+
+Supply the following five decision fields.
+
+| Field | Value |
+| --- | --- |
+| `authorization` | Lowercase SHA-256 of the independently authenticated operator decision evidence. A digest identifies evidence. It does not authenticate an issuer. |
+| `prior_authorizations` | Original recovery_authorization objects in round order starting with round two and ending with the rejected attempt. Each must match its recorded digest. |
+| `approach` | Nonempty diagnosis and repair approach. It must differ from every earlier recorded strategy or findings text for this episode, and must match the correction's `recovery_authorization.reason` after case and whitespace normalization. |
+| `verification_plan` | Nonempty description of how the repair will be tested and checked independently. |
+| `expires_at` | Exact UTC `YYYY-MM-DDTHH:MM:SSZ` no later than the original placement ceiling. A shorter term is allowed. It cannot extend the original expiry or budget. |
+
+Use the current selected snapshot and the installed supervisor's
+registration function. The base implementation grants nothing. Run
+the same call with `dry_run=True` first. Check the returned digest
+against the independently inspected decision and exact assignment.
+Run without dry_run once as the trusted operator. Verify the same
+digest on readback. Keep the private files in place for supervision.
+The placement expiry must fit inside the last failed placement's
+expiry as well as the original and remaining budget. For reliable
+supervision align the decision with the placement expiry. An earlier
+decision expiry will also stop subsequent supervised recovery.
+
+Supply the approved approach and verification plan verbatim in the
+brief before the verified writer directive. Changes to the assignment
+or surviving historical watch are refused. Settled watches may have
+been retired. In that case accepted parent inputs and their recorded
+watch commitments, effective results and the rejection proofs remain
+required. Keep the original route and policy. Missing baseline, task,
+prior decision or watch proof, ambiguous provider history and changed
+policy remain held for independently verified evidence. A settled
+verified reader in the same workspace is allowed. An unsettled
+assignment still blocks admission. Strict clean checkout applies
+before sending. The same admitted writer can resume only with
+matching checkout custody, instructions and history.
+
+The correction assignment, placement and intent must be
+prepared before publication for the new goal, with the complete
+`rejection_history` (including the final adverse reassessment where it
+applies), fresh unique evidence digest, unchanged original route,
+binding, policy, role, operation and risk, `original_commit` at the
+baseline and `rejected_commit` at the clean rejected head. Publication
+rechecks the original ledger chain, effective results, reassessment,
+independent verifier, original scope, checkout, current policy and
+supervision binding. It refuses a missing, stale, mismatched or invalid
+placement and never repairs the ledger.
+
+Read back the exact record and digest with
+`kontor_fleet.standalone.read(pin, failed_assignment_id)`; the
+result contains `identity`, `digest` and the immutable `record`. Keep the
+returned digest with the decision. Repeating the identical publication
+is idempotent and returns the same digest; changed terms for the same
+episode are a conflict and do not replace the record. An unchanged
+replay of the same correction and goal also keeps the original
+reservation, message IDs and disposition.
+
+For the lead, use the same `fleet dispatch` path as any other supervised
+correction. Keep the same original engineer as both `agent_id` and the
+non-`auto` `recovery_authorization.worker`, set `owner` to the original
+live parent, `evidence` to the final failed receipt digest, `goal` to the
+new goal and `reason` to the approved approach text. Use a new goal ID,
+supply the full rejection chain and fresh evidence, keep `recovery_authorization` on the
+correction, and omit `delivery_id` and `epic`. The placement uses
+`ticket_topic`, the exact `DESK • TICKETS` project and
+`TSW • <task> • <ticket_topic>` workspace, a clean checkout at the
+rejected revision and an expiry within the original ceiling. Check
+read-only first:
+
+```sh
+kontor fleet resolve --preflight --binding-key KEY --host-file HOST \
+  --assignment assignment.json --placement placement.json
+```
+
+Then dispatch with the original files and `--supervise` as usual:
+
+```sh
+{{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
+  --assignment assignment.json --placement placement.json --supervise
+```
+
+When the standalone ticket is small side work, add `--side-work` so the
+start does not change the calling chat's ticket key. Keep the same files,
+goal, intent ID and reserved message IDs on retry.
+
+A preflight or dispatch may hold for `standalone_disposition_required`,
+`standalone_disposition_invalid`, `standalone_disposition_conflict`,
+`standalone_disposition_mismatch`, `standalone_disposition_expired`,
+`standalone_disposition_used`, `standalone_stale_authority`,
+`standalone_pending_effects`, `standalone_paused`,
+`standalone_checkout_changed`, `standalone_ambiguous_state`,
+`standalone_not_parked` `standalone_required`, `standalone_mismatch`,
+`missing_history`, `hard_deadline`, `publisher_busy` or
+`operator_required`. Reconcile the reason
+without editing the disposition or ledger. Ordinary pauses, review
+pauses, withdrawn or stopped watch grants, changed parent ownership,
+changed policy or policy hash, stale supervision bindings, pending
+sends/continuations, other orders holding the checkout, expired terms,
+changed checkout or instruction sources and conflicting orders remain
+effective and are never overridden by publication.
+
+Once reserved, even an unsent or interrupted order consumes this
+decision. Reconcile the exact operation. Do not replace its files or
+automatically issue another attempt. If that order expires, keep the
+episode parked for operator reconciliation.
+
+The disposition is one-use for one goal. Its digest is persisted in the
+new order's correction proof in the same reservation transaction as
+placing the goal, and any other goal attempting to use the same digest
+is refused, including after an interrupted dispatch. Revoke only an
+unused disposition before admission with
+`kontor_fleet.standalone.revoke(pin, failed_assignment_id)`,
+which removes the file and syncs the private directory. Once any order
+has recorded the digest, revocation refuses with
+`standalone_disposition_used`; retain the file, order and ledger and
+use the ordinary stop, pause or owner reconciliation controls instead.
+After expiry or revocation, a fresh operator decision is required for a
+later attempt; never extend or edit the old record. A missing file
+after admission cannot release its work.
 
 For an ordinary watched task that needs untracked instruction adapters,
 first verify the installed project checker, all generated entries and their

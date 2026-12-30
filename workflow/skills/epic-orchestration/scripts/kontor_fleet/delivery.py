@@ -51,6 +51,20 @@ _CONDITION = {
     "checkout_changed": "pinned_revision_verified",
     "transfer_not_delegated": "original_worker_eligible",
     "invalid_placement": "valid_placement",
+    "standalone_disposition_required": "trusted_operator_disposition",
+    "standalone_disposition_invalid": "trusted_operator_disposition",
+    "standalone_disposition_conflict": "single_immutable_disposition",
+    "standalone_disposition_mismatch": "original_standalone_episode_verified",
+    "standalone_disposition_expired": "fresh_authorized_terms",
+    "standalone_disposition_used": "original_authority_verified",
+    "standalone_stale_authority": "current_authority_verified",
+    "standalone_pending_effects": "original_effect_reconciled",
+    "standalone_paused": "original_authority_verified",
+    "standalone_checkout_changed": "pinned_revision_verified",
+    "standalone_ambiguous_state": "original_authority_verified",
+    "standalone_mismatch": "original_standalone_episode_verified",
+    "standalone_required": "standalone_ticket_placement",
+    "standalone_not_parked": "parked_standalone_episode",
 }
 
 
@@ -658,6 +672,17 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
                 if (scope["assignment_id"] != intent["failed_assignment_id"]
                         or intent["binding_key"] != binding or any(intent[k] != fields[k] for k in _ORDER)):
                     raise Hold("authority_mismatch", "Restore the exact original assignment route and policy.")
+        standalone_required = (
+            place.get("ticket_topic") is not None and "epic" not in place
+            and "delivery_id" not in place and type(intent.get("round")) is int
+            and intent["round"] >= 4
+        )
+        if standalone_required:
+            from . import standalone
+            standalone.preflight(
+                project, db, config_dir=config_dir, binding=binding, fields=fields,
+                place=place, intent=intent,
+            )
         decision = reconciliation.inspect(db, place, fresh_checkpoint=terms.get("fresh_checkpoint"))
         if decision:
             if decision["reason"] == "bounded_continuation_required":
@@ -676,13 +701,16 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
                         decision.update(history_to_reconcile=sorted(pending - {identity}),
                                         history_action="verify_native_orders_or_restore_original_work_indexes")
             return decision
-        if "checkpoint_path" in intent or "tasks" in terms:
+        if "checkpoint_path" in intent or "tasks" in terms or standalone_required:
             try:
                 dispatch._correction_validate(
                     intent, fields=fields, place=place, path=config_dir, binding=binding,
-                    owner=terms["owner"], bundle_role=dispatch._verified_bundle_role(place),
+                    owner=terms["owner"] if terms else intent.get("prior_owner"),
+                    bundle_role=dispatch._verified_bundle_role(place),
                     policy_hash=hashlib.sha256(direct._fleet_bytes(config_dir)).hexdigest())
             except ValueError as error:
+                if isinstance(error, Hold):
+                    raise
                 raise Hold("invalid_placement", str(error)) from None
     _time(place["expires_at"])
     root = Path(place["cwd"])
