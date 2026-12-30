@@ -4,9 +4,9 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { readTimeline, type AccountRouting, type CapacityReports } from "../shared/ai-capacity";
 import {
-  accountBlockEstimates, customHistoryRange, defaultHistorySeries, lastCalendarDates, limitEpisodes,
+  customHistoryRange, defaultHistorySeries, lastCalendarDates, limitEpisodes,
   matchesWindowFilter, observationCoveredMs, observationSpans, parseLocalDate, parseWholeCount,
-  presetCalendarDates, REAL_WAIT_UNAVAILABLE, recurringUse,
+  presetCalendarDates, recurringUse,
   type CapacityHistory, type HistoryLastUnit, type HistoryPreset, type HistoryPoint,
   type HistoryRange, type HistorySeries, type HistoryWindowFilter,
 } from "../shared/capacity-history";
@@ -14,11 +14,14 @@ import { observeTimeline, type Reading } from "./capacity-view";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, pressFeedback, type Colors } from "./page-controls";
 import { chartSvgLayers } from "./tokenomics-charts";
 import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene } from "./capacity-history-chart";
+import { elapsedHistory, historyWindow } from "./account-limits";
+import { primaryInk } from "./session-status-ink";
 import { LimitComparison } from "./limit-comparison";
 import { LimitSummary } from "./limit-summary";
 import { percent } from "./provider-view";
 
 type Props = {
+  portfolio?: boolean;
   hostId: string;
   colors: Colors;
   reports: Reading<CapacityReports>;
@@ -50,7 +53,12 @@ const calendarRange = (from: string, to: string): HistoryRange => ({
   // The exclusive end is local midnight after `to`; use that day's own offset.
   endOffsetMinutes: offsetOf(nextDateKey(to)),
 });
-function precedingRange(range: HistoryRange) {
+const dayAt = (ms: number) => {
+  const date = new Date(ms);
+  return [date.getFullYear(), pad(date.getMonth()+1), pad(date.getDate())].join("-");
+};
+const rollingDay = (end: number) => calendarRange(dayAt(end - 86400000), dayAt(end - 1));
+export function precedingRange(range: HistoryRange) {
   const start = parseLocalDate(range.from)!;
   const key = (offset: number) => {
     const date = new Date(start.year, start.month - 1, start.day - offset);
@@ -168,11 +176,23 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
   </View>;
 }
 
-export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels }: Props) {
+export function CapacityHistory({ hostId, colors, reports, routing, revision, accountLabels, portfolio }: Props) {
   const read = useRpc(readTimeline);
-  const [range, setRange] = useState<HistoryRange>(() => lastRange(7, "days")!);
+  const [range, selectRange] = useState<HistoryRange>(() => lastRange(portfolio ? 30 : 7, "days")!);
+  const [dayEnd, setDayEnd] = useState<number | null>(null);
+  const setRange = (next: HistoryRange) => { setDayEnd(null); selectRange(next); };
+  const [readRevision, setReadRevision] = useState(revision);
+  useEffect(() => {
+    if (readRevision === revision) return;
+    setReadRevision(revision);
+    if (dayEnd !== null) {
+      const end = Date.now();
+      setDayEnd(end);
+      selectRange(rollingDay(end));
+    }
+  }, [revision, readRevision, dayEnd]);
   const [compare, setCompare] = useState(false);
-  const [lastValue, setLastValue] = useState("7");
+  const [lastValue, setLastValue] = useState(portfolio ? "30" : "7");
   const [lastUnit, setLastUnit] = useState<HistoryLastUnit>("days");
   const [customOpen, setCustomOpen] = useState(false);
   const [customFrom, setCustomFrom] = useState(range.from);
@@ -192,7 +212,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     return observeTimeline({ hostId, agentId: null, range }, read, data => setReading({ request, data }), 10000);
   }, [hostId, read, revision, range.from, range.to, range.fromOffsetMinutes, range.endOffsetMinutes]);
 
-  const value = typeof data === "string" ? null : data;
+  const value = useMemo(() => typeof data === "string" ? null :
+    dayEnd ? historyWindow(data, dayEnd - 86400000, dayEnd) : elapsedHistory(data, Date.now()), [data, dayEnd]);
   const liveRows = [
     ...(typeof reports === "string" ? [] : reports.rows),
     ...(typeof routing === "string" ? [] : routing.rows),
@@ -253,7 +274,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     const next = { from: customFrom.trim(), to: customTo.trim(), fromOffsetMinutes: offsetOf(customFrom.trim()), endOffsetMinutes: offsetOf(nextDateKey(customTo.trim())) };
     const span = customHistoryRange(next);
     if (!span) { setRangeError("Use real dates in YYYY-MM-DD order, within 400 days."); return; }
-    setRangeError(null); setRange(next);
+    setRangeError(null); setCustomOpen(false); setRange(next);
   };
   const openCustom = () => {
     setCustomFrom(range.from); setCustomTo(range.to); setCustomOpen(true); setRangeError(null);
@@ -272,7 +293,6 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     const item = active.find(series => series.key === episode.seriesKey);
     return item ? accountName(item) : `${episode.provider} · ${shortTag(episode.accountTag)}`;
   };
-  const blocks = value ? accountBlockEstimates(value.limits).filter(item => active.some(series => series.accountKey === item.accountKey)) : [];
   const recurring = active.map(item => ({ item, result: recurringUse(item, Date.now(), { from, to }, value?.sampleIntervalMs) }));
   const summary = value ? [
     `${active.length} of ${candidates.length} series`,
@@ -288,7 +308,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
   const field = { color: colors.foreground, minHeight: CONTROL_HEIGHT, borderWidth: 1, borderColor: colors.border, borderRadius: 6, paddingHorizontal: 8, fontSize: 13 } as const;
   const wrap = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 } as const;
 
-  return <View testID="capacity-history" style={{ minWidth: 0, gap: 8, paddingTop: 4, flexShrink: 0 }}>
+  const controls = <>
     <View style={wrap}>
       <Text style={heading}>History</Text>
       <Copy small muted colors={colors}>{rangeLabel(range)} · {rangeDays(range)} days</Copy>
@@ -319,6 +339,36 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
         <Action key={key} colors={colors} small label={label} selected={windowFilter === key}
           onPress={() => { setWindowFilter(key); setTouched(false); setChosen([]); }} />)}
     </View>
+  </>;
+  return <View testID="capacity-history" style={{ minWidth: 0, gap: 8, paddingTop: 4, flexShrink: 0 }}>
+    {portfolio ? <>
+      <View style={{ ...wrap, gap: 2, borderRadius: 10, backgroundColor: colors.surface1 }}>
+        {[1,7,30,90,365,0].map(days => {
+          const label = days === 1 ? "24h" : days === 365 ? "1Y" : days ? days + "D" : "Custom";
+          const selected = days === 0 ? customOpen : !customOpen && (days === 1 ? !!dayEnd :
+            !dayEnd && rangeDays(range) === days && range.to === todayKey());
+          return <Pressable key={days} accessibilityRole="button" accessibilityLabel={label}
+            accessibilityState={{ selected }} aria-pressed={selected}
+            style={({ pressed }) => ({ flexGrow: 1, minHeight: CONTROL_HEIGHT, paddingVertical: 14, minWidth: days ? 41 : 58,
+              justifyContent: "center", alignItems: "center", borderRadius: 9,
+              backgroundColor: selected || pressed ? colors.surface2 : colors.surface1 })}
+            onPress={() => {
+              if (!days) { if (customOpen) setCustomOpen(false); else openCustom(); return; }
+              setRangeError(null); setCustomOpen(false);
+              if (days === 1) {
+                const end = Date.now();
+                setDayEnd(end); selectRange(rollingDay(end));
+              } else { setLastUnit("days"); setLastValue(String(days)); setRange(lastRange(days, "days")!); }
+            }}>
+            <Text style={{ fontSize: 13, fontWeight: "600", color: selected ? primaryInk(colors) : colors.foregroundMuted }}>{label}</Text>
+          </Pressable>;
+        })}
+      </View>
+      <View style={{ ...wrap, justifyContent: "space-between" }}>
+        <Copy small colors={colors} muted>{dayEnd ? "24h to " + new Date(dayEnd).toLocaleTimeString() : rangeLabel(range)} · local</Copy>
+        <Action small colors={colors} accessibilityLabel="Compare previous period" label="vs prior" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} />
+      </View>
+    </> : controls}
     {customOpen ? <View style={{ gap: 6, padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }}>
       <Copy small colors={colors}>Inclusive local calendar days.</Copy>
       <View style={wrap}>
@@ -333,11 +383,12 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     {value === null ? <Copy colors={colors}>{typeof data === "string" ? {
       loading: "Reading history…", unsupported: "History is unsupported on this host.", timeout: "History read timed out.",
       unavailable: "History is unavailable. The private store may be unreadable.",
-    }[data] : ""}</Copy> : <>
+    }[data] : "No elapsed time in this period."}</Copy> : <>
       <LimitSummary data={value} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
-      <Action colors={colors} label="Compare previous period" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} />
-      {compare ? <LimitComparison key={JSON.stringify([hostId, range, revision])} hostId={hostId} range={precedingRange(range)}
+      {!portfolio ? <Action colors={colors} label="Compare previous period" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} /> : null}
+      {compare ? <LimitComparison key={JSON.stringify([hostId, range, revision, dayEnd])} hostId={hostId} dayEnd={dayEnd ? dayEnd - 86400000 : null} range={dayEnd ? rollingDay(dayEnd - 86400000) : precedingRange(range)}
         providers={providerFilter} accounts={accountFilter} colors={colors} /> : null}
+      {portfolio ? <Disclosure colors={colors} label="More periods and quota windows">{controls}</Disclosure> : null}
       <Copy colors={colors}>{summary}</Copy>
       <View style={{ flexDirection: "column", gap: 8, minWidth: 0, maxWidth: "100%" }}>
         <View style={{ minWidth: 0, maxWidth: "100%" }}>
@@ -380,14 +431,6 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
           <Copy small colors={colors}>{new Date(episode.start).toLocaleString()} → {episode.end ? new Date(episode.end).toLocaleString() : "unknown"} · {episode.state === "reset" ? "to reset" : episode.state === "recovered" ? "recovered while observed" : "end unknown"}</Copy>
         </View>) : <Copy colors={colors}>No observed at-limit episode in this range.</Copy>}
         <Copy small muted colors={colors}>Repeated samples inside one reset cycle count once.</Copy>
-      </Disclosure>
-      <Disclosure colors={colors} label={`Account block estimates · ${blocks.length}`}>
-        {blocks.length ? blocks.map((block, index) => <Copy key={`${block.accountKey}-${index}`} colors={colors} small>
-          {accountKeyName(block.accountKey)} · limited observed {new Date(block.observedAt).toLocaleString()}
-          {block.until ? ` · until ${new Date(block.until).toLocaleString()}` : " · until unknown"}
-          {block.endedAt ? ` · ready observed ${new Date(block.endedAt).toLocaleString()}` : ""}
-        </Copy>) : <Copy colors={colors}>No account block estimate in this range.</Copy>}
-        <Copy colors={colors} small>{REAL_WAIT_UNAVAILABLE}</Copy>
       </Disclosure>
       <Disclosure colors={colors} label="Recurring use">
         {recurring.map(({ item, result }) => <View key={item.key} style={{ paddingVertical: 4 }}>

@@ -10,8 +10,8 @@ const at = (minutes: number) => iso(Date.now() + minutes * 60_000);
 function historyFixture(input: CapacityHistoryInput, mode: string | null): (CapacityHistoryInput & { status: "ok"; data: CapacityHistory }) | (CapacityHistoryInput & { status: "unavailable" | "timeout" | "unsupported" }) {
   if (mode === "unavailable" || mode === "timeout" || mode === "unsupported") return { ...input, status: mode };
   const now = Date.now();
-  const from = Date.parse(`${input.range.from}T00:00:00.000Z`);
-  const to = Date.parse(`${input.range.to}T00:00:00.000Z`) + 86400000;
+  const from = Date.parse(`${input.range.from}T00:00:00.000Z`) + input.range.fromOffsetMinutes * 60000;
+  const to = Date.parse(`${input.range.to}T00:00:00.000Z`) + 86400000 + input.range.endOffsetMinutes * 60000;
   const visibleFrom = Math.max(from, now - 30 * 86400000);
   const visibleTo = Math.min(to, now);
   const empty = mode === "empty";
@@ -23,7 +23,11 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
         if (skip?.(time)) continue;
         const used = Math.max(0, Math.min(100, usedAt(time)));
         const reset = window === "5 hours" ? Math.ceil((time + 1) / 18000000) * 18000000 : Math.ceil((time + 1) / 604800000) * 604800000;
-        points.push({ at: iso(time), collectedAt: iso(time + 60000), used, reset: iso(reset), quality: "observed" });
+        // Earlier synthetic samples represent continuous ten-minute readings retained as peaks.
+        const previous = points.at(-1);
+        const observedFrom = previous && time - Date.parse(previous.at) > 600000 && time - Date.parse(previous.at) <= 7200000 &&
+          Date.parse(previous.at) < now - 7 * 86400000 ? previous.at : null;
+        points.push({ at: iso(time), observedFrom, collectedAt: iso(time + 60000), used, reset: iso(reset), quality: "observed" });
       }
       if (key === "window_claude_c_weekly_opus") points.push({ at: iso(now - 4 * 86400000), collectedAt: iso(now - 4 * 86400000 + 60000), used: null, reset: null, quality: "cached" });
     }
@@ -37,16 +41,31 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
     report("window_codex_b_weekly", "account_codex_b", "Codex", "bb000002", "Weekly", weekly(6, 4)),
     report("window_claude_c_weekly_opus", "account_claude_c", "Claude", "cc000003", "Weekly · Opus", weekly(46, 12),
       time => time > now - 2 * 86400000 && time < now - 1.75 * 86400000),
+    report("route_codex_a_weekly", "route_codex_a", "Codex", "ee000005", "Weekly", weekly(55, 12)),
+    report("route_codex_b_weekly", "route_codex_b", "Codex", "ff000006", "Weekly", weekly(8, 4)),
     report("window_claude_d_five", "account_claude_d", "Claude", "dd000004", "5 hours", fiveHour(37)),
     report("window_claude_d_weekly", "account_claude_d", "Claude", "dd000004", "Weekly", weekly(42, 5)),
   ];
-  const coverage: HistoryCoverage[] = empty ? [] : [
+  const coverage: HistoryCoverage[] = empty || visibleFrom >= visibleTo ? [] : [
     { from: iso(Math.max(from, now - 30 * 86400000)), to: iso(Math.min(to, now)), source: "paseo", status: "ok" },
     { from: iso(Math.max(from, now - 30 * 86400000)), to: iso(Math.min(to, now)), source: "zerosub", status: "ok" },
   ];
-  const limits: HistoryLimit[] = empty ? [] : [{
-    accountKey: "account_codex_a", at: iso(now - 86400000), until: iso(now - 86400000 + 7200000), state: "limited",
-  }];
+  const limits: HistoryLimit[] = [];
+  function block(accountKey: string, start: number, end?: number) {
+    if (empty) return;
+    for (const [offset, state] of [[start, "limited"], [end, "ready"]] as const) {
+      if (offset === undefined) continue;
+      const stamp = now + offset * 60000;
+      if (stamp >= from && stamp < to) limits.push({ accountKey, at: iso(stamp), until: null, state });
+    }
+  }
+  block("account_claude_c", -7800, -7580);
+  block("account_claude_d", -7690, -7520);
+  block("account_claude_c", -490, -300);
+  block("route_codex_b", -360, -250);
+  block("route_codex_a", -31);
+  if (mode === "partial") block("route_codex_b", -250);
+  limits.sort((a, b) => a.at.localeCompare(b.at));
   return {
     ...input, status: "ok",
     data: {
@@ -68,8 +87,8 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
   };
   const others: CapacityRow[] = [
     { ...report, key: "account_codex_b", label: "Codex · Report 2", windows: [{ key: "window_codex_b_weekly", label: "Weekly", left: 0, reset: at(250) }] },
-    { ...report, key: "account_claude_c", label: "Claude · Report 3", asOf: at(-90), windows: [{ key: "window_claude_c_weekly_opus", label: "Weekly · Opus", left: 19, reset: null }] },
-    { ...report, key: "account_claude_d", label: "Claude · Report 5", windows: [{ key: "window_claude_d_five", label: "5 hours", left: 8, reset: at(60) }, { key: "window_claude_d_weekly", label: "Weekly", left: 42, reset: at(800) }] },
+    { ...report, key: "report_claude_c", label: "Claude · Report 3", asOf: at(-90), windows: [{ key: "window_claude_c_weekly_opus", label: "Weekly · Opus", left: 19, reset: null }] },
+    { ...report, key: "report_claude_d", label: "Claude · Report 5", windows: [{ key: "window_claude_d_five", label: "5 hours", left: 8, reset: at(60) }, { key: "window_claude_d_weekly", label: "Weekly", left: 42, reset: at(800) }] },
     { ...report, key: null, label: "Z.ai Coding Plan · Report 6", windows: [], balances: [{ unit: "credits", remaining: 126, reset: null }] },
     { ...report, key: null, label: "Cursor · Report 4", manual: true, windows: [], asOf: null, status: "not_fetched" },
   ];
@@ -116,10 +135,11 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
   }
   if (method === "capacity.routing") {
     if (mode === "unsupported" || mode === "timeout") return { ...input, status: mode };
-    const rows: CapacityRow[] = mode !== "empty" && (linked || !agentId) ? [{ ...report, label: "Codex · Account A", status: "limited", until: at(21) }] : [];
+    const rows: CapacityRow[] = mode !== "empty" && (linked || !agentId) ? [{ ...report, key: "route_codex_a", label: "Codex · Account A", status: "limited", until: at(21) }] : [];
     if (!agentId && mode !== "empty") rows.push(
-      { ...report, key: "account_codex_b", label: "Codex · Account B", status: "ready", windows: [{ key: "window_codex_b_weekly", label: "Weekly", left: 85, reset: at(125) }, { key: "window_codex_a_weekly", label: "Weekly", left: 54, reset: at(1800) }] },
+      { ...report, key: "route_codex_b", label: "Codex · Account B", status: "ready", windows: [{ key: "window_codex_b_weekly", label: "Weekly", left: 85, reset: at(125) }, { key: "window_codex_a_weekly", label: "Weekly", left: 54, reset: at(1800) }] },
       { ...report, key: "account_claude_c", label: "Claude · Account C", status: "ready" },
+      { ...report, key: "account_claude_d", label: "Claude · Account D", status: "ready" },
     );
     return { ...input, status: "ok", data: { rows, observedAt: at(-1),
       routes: (mode === "many" ? [2, 3, 4, 5, 6, 7, 8] : [8]).map(i => ({ agentId: "agt_model_report_" + i, account: "Codex · Account A" })),

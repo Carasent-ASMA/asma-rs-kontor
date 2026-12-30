@@ -274,7 +274,13 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   const note = summary(reports, now);
   const heading = { color: colors.foreground, fontWeight: "600", fontSize: 15 } as const;
   const legend = { fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, textAlign: "right" } as const;
-  return <View testID="ai-capacity" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, paddingHorizontal: 10, gap: 4 }}>
+  const historyPanel = mode === "history" && open ? <>
+    <CapacityHistory key={hostId} portfolio={initialOpen} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels} />
+    <SwitchExplorer key={hostId + "-switches"} hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} />
+  </> : null;
+  return <View style={{ gap: 10 }}>
+    {initialOpen ? historyPanel : null}
+    <View testID="ai-capacity" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, paddingHorizontal: 10, gap: 4 }}>
     <View style={line}>
       <Pressable accessibilityRole="button" accessibilityLabel={"AI capacity · Host-wide · " + note} accessibilityState={{ expanded: open }}
         aria-expanded={open} onPress={() => setOpen(!open)} style={({ pressed }) => ({ ...pressFeedback(colors, pressed), ...line, minHeight: 48, flex: 1 })}>
@@ -302,10 +308,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
         <Action label="History" selected={mode === "history"} onPress={() => setMode("history")} colors={colors} />
         <Action label="OpenCode usage" selected={mode === "usage"} onPress={() => setMode("usage")} colors={colors} />
       </View>
-      {mode === "history" ? <>
-        <SwitchExplorer key={hostId} hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} />
-        <CapacityHistory key={hostId} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels} />
-      </> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+      {mode === "history" ? (initialOpen ? null : historyPanel) : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
         {mode === "accounts" ? <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 310, minWidth: 0, gap: 4 }}>
           <View style={line}>
             <Text style={[heading, nameCell]}>{accounts.length ? "ZeroSub" : "Paseo"}</Text>
@@ -332,5 +335,6 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
       <Capacity hostId={hostId} online colors={colors} session={{ entry, entries: directory, onOpen }} />
       <SessionUsageLines entry={entry} colors={colors} stale={false} />
     </OperationSheet> : null}
+    </View>
   </View>;
 }

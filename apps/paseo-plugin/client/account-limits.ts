@@ -14,12 +14,22 @@ export function accountLimits(data: CapacityHistory, providers: readonly string[
     rows.push(series);
     grouped.set(series.accountKey, rows);
   }
+  const unresolved = new Set(accounts.filter(key => !grouped.has(key)));
   const limits = data.limits.filter(x => Date.parse(x.at) >= start && Date.parse(x.at) < end);
   for (const row of limits) if (!grouped.has(row.accountKey)) grouped.set(row.accountKey, []);
+  if (!(start < end)) grouped.clear();
   const rows = [...grouped].flatMap(([key, series]) => {
     if (accounts.length && !accounts.includes(key)) return [];
     const names = new Set(series.map(s => s.provider));
-    if (providers.length && (names.size !== 1 || !providers.includes(series[0]!.provider))) return [];
+    if (providers.length) {
+      if (names.size !== 1) {
+        // The row could belong to this selection. Never give its limits to
+        // a provider or claim the remaining accounts exhausted together.
+        if (!names.size || providers.some(name => names.has(name))) unresolved.add(key);
+        return [];
+      }
+      if (!providers.includes(series[0]!.provider)) return [];
+    }
     const transitions = limits.filter(x => x.accountKey === key);
     const unique = new Map<number, string>();
     for (const row of transitions) {
@@ -53,8 +63,8 @@ export function accountLimits(data: CapacityHistory, providers: readonly string[
     active += edge.d;
     prev = edge.at;
   }
-  const partial = !rows.length || rows.some(row => row.partial);
-  return { start, end, rows, partial, elapsedMs, overlapMs: !partial && rows.length > 1 ? together : null,
+  const partial = unresolved.size > 0 || !rows.length || rows.some(row => row.partial);
+  return { start, end, rows, partial, unattributed: unresolved.size, elapsedMs, overlapMs: !partial && rows.length > 1 ? together : null,
     count: rows.reduce((n,r) => n + r.blocks.length, 0), accountMs: rows.reduce((n,r) => n + r.limitedMs, 0) };
 }
 
@@ -63,4 +73,29 @@ export function formatObservedTime(ms: number, partial: boolean) {
   const mins = Math.floor(ms / 60000);
   const label = mins >= 60 ? Math.floor(mins / 60) + "h " + mins % 60 + "m" : mins ? mins + "m" : "<1m";
   return partial ? label + " observed" : label;
+}
+
+/** Request whole local calendar days. Clip all readings and transitions to
+ * exactly the same half-open interval, including across a daylight change. */
+export function historyWindow(data: CapacityHistory, start: number, end: number): CapacityHistory {
+  const inside = ({ at }: { at: string }) => Date.parse(at) >= start && Date.parse(at) < end;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  return {
+    ...data, from: iso(start), to: iso(end),
+    partial: data.partial || Date.parse(data.from) > start || Date.parse(data.to) < end,
+    series: data.series.map(row => ({ ...row, points: row.points.filter(inside) })),
+    limits: data.limits.filter(inside),
+    coverage: data.coverage.flatMap(row => {
+      const a = Math.max(start, Date.parse(row.from)), b = Math.min(end, Date.parse(row.to));
+      return a < b ? [{ ...row, from: iso(a), to: iso(b) }] : [];
+    }),
+  };
+}
+
+/** A local calendar selection includes the end of today. Future time is
+ * outside the evidence window, never missing observation time. */
+export function elapsedHistory(data: CapacityHistory, now: number) {
+  const from = Date.parse(data.from);
+  if (from >= now) return null;
+  return Date.parse(data.to) > now ? historyWindow(data, from, now) : data;
 }
