@@ -208,6 +208,18 @@ try {
     await context.close();
   }
   {
+    const { context, page } = await open(1440, "dark", "archived-sessions");
+    const newest = page.getByTestId("sessions-row-agt_archived_route"), ordinary = page.getByTestId("sessions-row-agt_swe_99105");
+    await newest.waitFor();
+    assert.equal(await ordinary.count(), 0, "Archived lists archived sessions alone");
+    await page.getByTestId("sessions-filter-all").click();
+    await ordinary.waitFor();
+    assert.equal(await newest.count(), 0, "Every other tile leaves them out");
+    assert.equal(await page.getByTestId("sessions-filter-archived").getAttribute("aria-pressed"), "false", "Tiles are a single choice");
+    results.push({ archived: "one more state tile" });
+    await context.close();
+  }
+  {
     const { context, page } = await open(390, "dark", "session-recovery");
     await rowAction(page, "agt_recovery_parent", "select");
     await page.getByTestId("sessions-row-agt_recovery_child").getByTestId("session-row-body").click();

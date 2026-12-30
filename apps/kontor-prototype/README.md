@@ -263,6 +263,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 | `integrated-offline` | Combined review: stale |
 | `native-desks` | Native desk grouping |
 | `status-lifecycle` | Status and retained history |
+| `archived-sessions` | Sessions with the Archived tile chosen: 12 archived sessions in two projects, one with an archived conflict |
 | `model-usage` | Models and token reports |
 | `model-usage-roles` | Models: Roles |
 | `model-usage-offline` | Models: host offline |

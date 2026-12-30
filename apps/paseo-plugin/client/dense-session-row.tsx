@@ -79,7 +79,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   entry: DirectoryEntry; colors: Colors; clock: Clock;
   /** This device's Last visited time for the session; null when it has none. */
   opened: number | null;
-  /** The time the origin line shows; a list sorted by the last prompt shows `asked`. Absent is `upd` from metadata. */
+  /** The time the origin line shows; a list sorted by the last prompt shows `asked`, the Archived state `archived`. Absent is `upd` from metadata. */
   originTime?: OriginTime;
   /** The session this surface was opened from. */
   current?: boolean;
@@ -105,13 +105,14 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const model = rowModel(entry);
   const tokens = tokenTotals(totals);
   const recordedChild = recordedChildUsageCompact(totals);
-  const times = rowTimes(entry, opened, clock);
+  const archivedAt = originTime === "archived" ? parseTime(entry.archivedAt) : null;
+  const times = `${archivedAt === null ? "" : `Archive time: ${exactTime(archivedAt, clock.zone)}. `}${rowTimes(entry, opened, clock)}`;
   const catalogCopy = entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null;
   const work = rowWork(entry, useWorkingSubagents(entry.id));
   const noteLine = (words: string | null) => [words, note, catalogCopy].filter(Boolean).join(" · ") || null;
   const visibleNote = noteLine(work.label);
   // The time keeps its own room at the end of the origin line, so a long origin shortens before it.
-  const originAge = origin.length && /^(asked|upd) /.test(origin.at(-1)!) ? origin.at(-1)! : null;
+  const originAge = origin.length && (originTime === "archived" ? /^(archived|upd) / : /^(asked|upd) /).test(origin.at(-1)!) ? origin.at(-1)! : null;
   const originLead = [...(finished ? [stateLabel] : []), ...(originAge ? origin.slice(0, -1) : origin)].join(" · ");
   const openedAge = current ? "now" : compactAge(opened, clock.now);
   const stateHelp = useControlHelp(`${stateLabel}. ${times}.`);

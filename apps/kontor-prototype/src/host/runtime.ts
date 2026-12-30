@@ -14,6 +14,7 @@ import { limitSwitchSettingsSchema, type LimitSwitchSettings } from "../../../pa
 import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSessions, roleSessions, scrollSessions, timeSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
+import { archivedSessions } from "../fixtures/archived";
 import { recoverySessions } from "../fixtures/recovery";
 import { subagentAnswer, subagentSessions } from "../fixtures/subagents";
 import { fixtureLifecycle } from "./session-lifecycle";
@@ -67,7 +68,7 @@ if (scenario.inventory === "captured") {
   // A reload resets the simulated Last visited order, like every other fixture.
   try { globalThis.localStorage?.setItem(recentStorageKey(HOST_ID), JSON.stringify({ clearedAt: null, visits: captured?.visits ?? [] })); } catch { /* storage refused: Last visited starts empty */ }
 }
-const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, integration: integrationSessions, recovery: recoverySessions, subagents: subagentSessions,
+const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, archived: archivedSessions, integration: integrationSessions, recovery: recoverySessions, subagents: subagentSessions,
   captured: (): FixtureSession[] => captured?.sessions ?? [], "separate-work": separateWorkSessions }[scenario.inventory];
 for (const value of inventory()) sessions.set(value.agent.id, value);
 

@@ -14,7 +14,7 @@ export type Scenario = {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
-  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured" | "separate-work" | "subagents";
+  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "archived" | "integration" | "recovery" | "captured" | "separate-work" | "subagents";
   readonly sources: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
@@ -28,7 +28,7 @@ export type Scenario = {
     readonly agentId?: string;
     readonly sourceId?: string;
     readonly query?: string;
-    readonly status?: "error" | "needs_input" | "running" | "attention" | "earlier_error";
+    readonly status?: "error" | "needs_input" | "running" | "attention" | "earlier_error" | "archived";
     /** Grouping chosen in this Sessions view (kept in memory, not saved). */
     readonly grouping?: SessionGrouping;
     /** A Kontor screen param the first screen opens with, such as the start-or-switch sheet. */
@@ -81,6 +81,7 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "integrated-offline", title: "Combined review: stale", summary: "The combined fictional host goes offline after 3 seconds; timestamps and reports remain explicitly last-known.", inventory: "integration", sources: true, start: { grouping: "flat" }, hostOfflineAfterMs: 3000 },
   { id: "native-desks", title: "Native desk grouping", summary: "Fictional desks: unlabelled members, explicit other workstream, same-named projects, empty workspace and zero-workspace desk.", inventory: "desks", sources: false, settings: { layout: "grouped" } },
   { id: "status-lifecycle", title: "Status and retained history", summary: "13 fictional closed/unarchived earlier errors, including ten absent from the active workspace list; one current error, one explicitly archived and one finished notice.", inventory: "lifecycle", sources: true, start: { status: "earlier_error" } },
+  { id: "archived-sessions", title: "Archived sessions", summary: "Sessions with the Archived tile chosen: 12 fictional archived sessions in two projects, newest archived first, with one long title and one archived while it waits for an answer. Every other tile leaves them out.", inventory: "archived", sources: true, start: { tab: "Sessions", status: "archived" } },
   { id: "recorded-child-usage", title: "Recorded child usage", summary: "Synthetic partial child response usage with large compact counts, exact Details and unknown lifetime cumulative.", inventory: "usage", sources: true, syntheticTotals: "recorded-child", start: { query: "Model report" } },
   { id: "model-usage", title: "Models and token reports", summary: "Fictional reports: selected and observed models, opaque routes, missing and zero counts, cache, huge counts, context-only and long IDs. No consumed session total is available.", inventory: "usage", sources: true, start: { query: "Model report" } },
   { id: "model-usage-roles", title: "Models: Roles", summary: "The same fictional reports in Role groups; use each row's Details for source, exact model and exact token counts.", inventory: "usage", sources: true, settings: { layout: "grouped", grouping: "role", expandedGroups: { "roles/role:QA": true, "roles/role:SWE": true } } },

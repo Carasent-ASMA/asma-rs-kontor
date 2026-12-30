@@ -122,6 +122,8 @@ export function fixtureLifecycle(get: () => FixtureSession[], update: (id: strin
       if (!unresolvedArchive(row)) locked.delete(agentId);
       logHostEvent("simulated.lifecycle", `${agentId}: ${row.outcome}`); return structuredClone(row);
     }
+    // No fictional session was promoted: an empty, readable list.
+    if (method === "sessions.promotion-list") return [];
     throw new Error(`Unsupported fixture lifecycle RPC ${method}`);
   };
 }

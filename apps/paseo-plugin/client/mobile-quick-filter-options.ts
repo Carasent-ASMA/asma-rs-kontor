@@ -3,7 +3,7 @@ import { QUICK_STATUS_FILTERS, statusFilterLabel, type StatusFilter } from "./se
 /** Shapes carry the meaning even when status colours cannot be distinguished. */
 export const QUICK_FILTER_ICONS: Record<StatusFilter, string> = {
   recent: "Clock", activity: "Activity", current: "Activity", all: "LayoutGrid", running: "Play", idle: "Pause", error: "CircleAlert",
-  needs_input: "MessageCircleQuestion", attention: "Bell", favorites: "Star",
+  needs_input: "MessageCircleQuestion", attention: "Bell", favorites: "Star", archived: "Archive",
   initializing: "Loader", closed: "Square", earlier_error: "History", provider_blocked: "Ban", background: "Zap",
 };
 
@@ -11,13 +11,14 @@ export const QUICK_FILTER_MEANINGS: Record<StatusFilter, string> = {
   recent: "Sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible, on this host and device, most recent first, whatever their state. It keeps the last 500. Other devices are not included.",
   activity: "Sessions with a recorded prompt or running turn, newest first. Renames, metadata updates and Mark as unread never count; Paseo records no time for a turn's end.",
   current: "Native-state visibility: running, starting, idle and input-waiting sessions. Provider history is not verified. All includes closed and error sessions; unknown availability stays visible.",
-  all: "All sessions in the current search and scope.",
+  all: "All sessions in the current search and scope, without archived ones.",
   running: "Sessions currently running.",
   idle: "Sessions currently idle.",
   error: "Sessions currently in error. Earlier errors are separate.",
   needs_input: "Sessions waiting for input or permission.",
   attention: "Sessions currently marked for attention by Paseo, including finished notices. May overlap another state.",
   favorites: "Sessions you have starred in this host.",
+  archived: "Only archived sessions, most recently archived first. Every other state leaves them out.",
   initializing: "Sessions currently starting.",
   closed: "Closed sessions in the current scope.",
   earlier_error: "Sessions with a retained error that are no longer in error.",

@@ -173,8 +173,7 @@ describe("mobile Filters & view matching count", () => {
   });
 
   it("shows Reading, never 0, while the Archived read has not replaced the ordinary one", () => {
-    mount(); open(); press("sessions-filter-all");
-    press("sessions-advanced-archived");
+    mount(); open(); press("sessions-filter-archived");
     expect(header()).toEqual({ text: "…", label: "Reading matching sessions" });
     fake.state = ready({ includeArchived: true });
     expectCount(["alpha-archived"]);
@@ -280,14 +279,14 @@ describe("state ratios and applied-filter readback", () => {
     for (const status of [...QUICK_STATUS_FILTERS, ...MORE_STATUS_FILTERS]) expect(counts()[status]).toBeDefined();
   });
 
-  it("isolates the same IDs in another host and keeps archive transitions unknown until a matching read", () => {
+  it("isolates the same IDs in another host and keeps the Archived count unknown until a matching read", () => {
     patchSessionView("host-a", { query: "alpha" }); mount(); expect(counts().all!.text).toBe("2/5");
     harness.unmount();
     fake.state = ready({ entries: [sessionEntry("alpha-idle", { title: "Other host session" })] });
     mount({ host: { id: "host-b", label: "Other fixture host" } });
     expect(counts().all!.text).toBe("…"); // Host B has no online host summary in this fixture.
     expect(counts().all!.label).toContain("1 sessions"); expect(counts().all!.label).not.toContain("of 5");
-    open(); press("sessions-advanced-archived"); back();
-    expect(counts().all!.text).toBe("…"); expect(counts().all!.label).toContain("Reading");
+    open(); press("sessions-filter-archived"); back();
+    expect(counts().archived).toEqual({ text: "—", label: "Count unavailable: this read does not cover archived sessions" });
   });
 });

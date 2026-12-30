@@ -18,6 +18,8 @@ const model = vi.hoisted(() => ({
   hosts: [] as { serverId: string; label: string; status: string }[],
   toast: { error: vi.fn(), show: vi.fn() },
   directory: null as unknown as DirectoryState,
+  /** What a mount that asks for archived sessions reads; the shared directory when null. */
+  archive: null as DirectoryState | null, retry: vi.fn(),
   directoryArgs: [] as object[],
   settings: null as unknown as { status: string; values?: object; revision?: string; save: ReturnType<typeof vi.fn> },
   copyText: vi.fn(async (_text: string) => {}),
@@ -61,7 +63,7 @@ vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string })
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon", ScrollView: "ScrollView", useToast: () => model.toast,
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }), copyText: (text: string) => model.copyText(text) }));
 vi.mock("../client/mobile-filters", () => ({ focusControl: model.focusControl }));
-vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: (args: object) => { model.directoryArgs.push(args); return { state: model.directory, refresh: () => {} }; } }));
+vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: (args: { includeArchived?: boolean }) => { model.directoryArgs.push(args); return { state: args.includeArchived && model.archive || model.directory, refresh: () => {}, retry: model.retry }; } }));
 
 import { SessionPulseContext } from "../client/session-state-marker";
 import { createAvailability, popoverBodyHeight, StartSwitchPopover, StartSwitchSheet, switchList, switchRows, useStartSwitch } from "../client/start-switch-sheet";
@@ -69,6 +71,7 @@ import { SelectionBar } from "../client/session-selection";
 import { TAKEOVER_EFFECTS } from "../client/session-takeover";
 import { NewLsaForm } from "../client/new-lsa-form";
 import { DenseSessionRow } from "../client/dense-session-row";
+import { SubagentScope } from "../client/session-subagents";
 import { OrganizationRowView } from "../client/organization-row";
 vi.mock("../client/session-operations", async original => {
   const actual = await original<typeof import("../client/session-operations")>();
@@ -83,7 +86,7 @@ import { SwipeToArchive } from "../client/swipe-archive";
 import { configureRecentStorage, recentRows, recordVisit, readRecent } from "../client/recent-sessions";
 import { QUICK_FILTER_MEANINGS } from "../client/mobile-quick-filter-options";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
-import { matchesMembership, matchesQuery, matchesStatus } from "../client/session-view";
+import { matchesQuery, matchesStatus } from "../client/session-view";
 import { Action, IconButton } from "../client/page-controls";
 import { ProjectChip, ProjectPanel } from "../client/project-panel";
 import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
@@ -176,7 +179,7 @@ beforeEach(async () => {
   model.platform = "web";
   model.hosts = [{ serverId: "host-a", label: "Host A", status: "online" }];
   model.toast = { error: vi.fn(), show: vi.fn() };
-  model.directoryArgs = [];
+  model.directoryArgs = []; model.directory = directory([]); model.archive = null; model.retry.mockClear();
   model.settings = { status: "ready", values: DEFAULT_ORGANIZATION_SETTINGS, revision: "rev-1", save: vi.fn(async () => true) };
   model.copyText = vi.fn(async () => {});
   withdrawHandOff();
@@ -828,7 +831,7 @@ describe("Start or switch sheet", () => {
     expect(archiveItem(s).props["aria-disabled"]).toBe(true); expect(rowIds(s.tree)).toContain("agent-a");
     expect(text(s.tree)).not.toContain("Archived LSA"); expect(text(s.tree)).toContain("archive result unknown");
     press(action(s.tree, "Open Sessions to review archive"));
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "all", query: "", membership: "sessions" }); expect(rpc.execute).toHaveBeenCalledTimes(1);
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "all", query: "" }); expect(rpc.execute).toHaveBeenCalledTimes(1);
   });
   it("Archive keeps a lost reply visible and requires review before another send", async () => {
     const rpc = archiveFixture(vi.fn(async () => { throw new Error("Reply lost"); })), s = sheet();
@@ -858,11 +861,11 @@ describe("Start or switch sheet", () => {
     expect(s.props.directory.entries[0]!.archivedAt).toBeNull();
   });
 
-  const STATES = ["recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "favorites"];
+  const STATES = ["recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "favorites", "archived"];
   const tiles = (s: ReturnType<typeof sheet>) => within(s.tree, "kontor-switch-states").filter((node) => String(node.props.testID).startsWith("kontor-switch-state-"));
   const ids = (s: ReturnType<typeof sheet>) => tiles(s).map((node) => String(node.props.testID).slice("kontor-switch-state-".length));
 
-  it.each([[296, 4], [366, 6], [524, 9], [600, 9]] as const)("fits whole 40pt state tiles in a %ipx row, with More and Kontor pinned after them", (width, shown) => {
+  it.each([[296, 4], [366, 6], [524, 10], [600, 10]] as const)("fits whole 40pt state tiles in a %ipx row, with More and Kontor pinned after them", (width, shown) => {
     const s = sheet();
     measure(s, width);
     const strip = stateRow(s.tree), [states, more, kontor] = strip.props.children as Element[];
@@ -884,7 +887,7 @@ describe("Start or switch sheet", () => {
     measure(s, 600);
     expect(tiles(s).map((node) => [String(node.props.label).split(",")[0], node.props.icon, node.props.selected])).toEqual([
       ["Last visited", "Clock", true], ["Last activity", "Activity", false], ["Running", "Play", false], ["Questions", "MessageCircleQuestion", false], ["Errors", "CircleAlert", false],
-      ["All", "LayoutGrid", false], ["Idle", "Pause", false], ["Attention", "Bell", false], ["Favorites", "Star", false]]);
+      ["All", "LayoutGrid", false], ["Idle", "Pause", false], ["Attention", "Bell", false], ["Favorites", "Star", false], ["Archived", "Archive", false]]);
   });
 
   it.each([["the sheet", {}], ["the sidebar", { sidebar: true }]])("names the chosen state between the state tiles and the search in %s, in the session names' own style", (_name, props) => {
@@ -1055,11 +1058,11 @@ describe("Start or switch sheet", () => {
     search(s, " billing ");
     choose(s, "kontor-switch-more");
     press(byTestId(s.tree, "kontor-switch-more-sessions"));
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "running", query: "billing", membership: "sessions" });
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "running", query: "billing" });
     expect(s.onOpen).not.toHaveBeenCalled();
   });
 
-  it("reads only the host totals when Filter opens and keeps the archive search separate", async () => {
+  it("reads only the host totals when Filter opens, and claims no archived matches for a search before the read", async () => {
     model.list.mockImplementation(async ({ filter }) => ({ pageInfo: { totalCount: filter.includeArchived ? 7877 : 723, hasMore: true } }));
     const s = sheet();
     expect(model.list).not.toHaveBeenCalled();
@@ -1069,14 +1072,14 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     expect(count()).toBe("7154");
     search(s, "route");
-    expect(count()).toBe("7154");
+    expect(count()).toBe("—/7154");
     expect(model.list).toHaveBeenCalledTimes(2);
     for (const [request] of model.list.mock.calls) {
       expect(request.page).toEqual({ limit: 1 });
       expect(request.subscribe).toBeUndefined();
     }
-    press(byTestId(s.tree, "kontor-switch-more-archived"));
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "all", query: "route", membership: "archived" });
+    // Nothing asked for the archive itself.
+    expect(model.directoryArgs.some((args) => (args as { includeArchived?: boolean }).includeArchived)).toBe(false);
   });
 
   it.each([[0, 0, "0"], [9, 10, "—"], [undefined, 3, "—"], [3, null, "—"]])("handles archive totals %s and %s", async (all, active, expected) => {
@@ -1087,14 +1090,16 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-more-archived")?.props.count).toBe(expected);
   });
 
-  it("keeps the archive action available offline without asking for totals", () => {
+  it("offers Archived offline without asking for totals, and says it was not read", () => {
     const s = sheet({ hostStatus: "offline" });
     choose(s, "kontor-switch-more");
     expect(model.list).not.toHaveBeenCalled();
     expect(byTestId(s.tree, "kontor-switch-more-archived")?.props.count).toBe("—");
+    choose(s, "kontor-switch-more-archived");
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("Archived sessions have not been read from this host yet.");
   });
 
-  it("opens More with the other states and archived sessions; Archived hands Kontor the search in archived membership", () => {
+  it("opens Filter with Archived last in the main group, after Favorites", () => {
     const s = sheet();
     expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
     // ASMA-8851-D2: the tile that opens every state is Filter, by sight and by name; Kontor's top-bar More stays an overflow menu.
@@ -1102,12 +1107,75 @@ describe("Start or switch sheet", () => {
     choose(s, "kontor-switch-more");
     expect(byTestId(s.tree, "kontor-switch-more")?.props.expanded).toBe(true);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label)).toEqual(["Last visited", "Last activity", "Running", "Questions",
-      "Errors", "All", "Idle", "Attention", "Favorites", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Open in Sessions", "Archived sessions"]);
+      "Errors", "All", "Idle", "Attention", "Favorites", "Archived", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Open in Sessions"]);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.role === "group").map((node) => node.props.accessibilityLabel)).toEqual(["All states", "More states"]);
     expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true, icon: "Clock" });
+    expect(byTestId(s.tree, "kontor-switch-more-archived")?.props).toMatchObject({ selected: false, icon: "Archive" });
+  });
+
+  const gone = (id: string, day: number, patch: Parameters<typeof sessionEntry>[1] = {}) => sessionEntry(id, { title: `Route ${id}`, archivedAt: `2026-10-${day}T11:00:00Z`, ...patch });
+  const archiveRead = () => ({ ...complete([sessionEntry("open", { title: "Route open" }), gone("older", 11), gone("newest", 18), gone("billing", 15, { title: "Billing" })]), includeArchived: true });
+  const lastAsk = () => model.directoryArgs.at(-1) as { includeArchived?: boolean; enabled?: boolean };
+
+  it("filters Archived in place, newest archived first, and closes the popover as every state does", () => {
+    const s = sheet({ directory: complete([sessionEntry("open", { title: "Route open" })]) });
+    model.archive = archiveRead();
+    // Archived rows show no working subagents, so their list asks for none.
+    const counts = () => s.tree.find((node) => node.type === SubagentScope)?.props.enabled;
+    expect(lastAsk()).toMatchObject({ includeArchived: false, enabled: false });
+    expect(counts()).toBe(true);
+    choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-archived");
+    expect(counts()).toBe(false);
+    expect(s.onShowView).not.toHaveBeenCalled();
+    expect(byTestId(s.tree, "kontor-switch-filters")).toBeUndefined();
+    expect(lastAsk()).toMatchObject({ hostId: "host-a", includeArchived: true, enabled: true, claimOwner: false });
+    expect(rowIds(s.tree)).toEqual(["newest", "billing", "older"]);
+    expect(s.tree.filter((node) => node.type === DenseSessionRow).map((node) => node.props.originTime)).toEqual(["archived", "archived", "archived"]);
+    expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Archived sessions");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("3 of 3");
+    search(s, "route");
+    expect(rowIds(s.tree)).toEqual(["newest", "older"]);
+    choose(s, "kontor-switch-more");
+    expect(byTestId(s.tree, "kontor-switch-more-archived")?.props).toMatchObject({ selected: true, count: "2/3" });
+    expect(byTestId(s.tree, "kontor-switch-more-all")?.props).toMatchObject({ selected: false, count: "1/1" });
+    // The list's own read answers the count: no totals request.
+    expect(model.list.mock.calls.length).toBeLessThanOrEqual(2);
+    // Another state leaves Archived, its read included.
+    choose(s, "kontor-switch-more-all");
+    expect(rowIds(s.tree)).toEqual(["open"]);
+    expect(lastAsk()).toMatchObject({ includeArchived: false, enabled: false });
+  });
+
+  it("opens Sessions with Archived chosen and the search kept", () => {
+    const s = sheet();
+    model.archive = archiveRead();
+    choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-archived");
     search(s, " route ");
-    press(byTestId(s.tree, "kontor-switch-more-archived"));
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "all", query: "route", membership: "archived" });
+    choose(s, "kontor-switch-more");
+    press(byTestId(s.tree, "kontor-switch-more-sessions"));
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "archived", query: "route" });
+  });
+
+  it("shows Reading until the archive is read, and an error with Retry when it fails; never No archived sessions", () => {
+    const s = sheet({ directory: complete([sessionEntry("open")]) });
+    const empty = () => byTestId(s.tree, "kontor-switch-empty")?.props.children;
+    // The shared read is still the ordinary one, then the wider one is on its way.
+    choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-archived");
+    expect(empty()).toBe("Reading archived sessions…");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("Total unavailable");
+    model.archive = { ...directory([sessionEntry("open")], false), status: "loading", includeArchived: true, inventoryComplete: false };
+    s.render();
+    expect(empty()).toBe("Reading archived sessions…");
+    expect(action(s.tree, "Retry")).toBeUndefined();
+    model.archive = { ...model.archive, status: "error", error: "The host did not answer." };
+    s.render();
+    expect(empty()).toBe("Archived sessions could not be read.");
+    press(action(s.tree, "Retry"));
+    expect(model.retry).toHaveBeenCalledOnce();
+    model.archive = { ...complete([sessionEntry("open")]), includeArchived: true };
+    s.render();
+    expect(empty()).toBe("No archived sessions.");
+    expect(action(s.tree, "Retry")).toBeUndefined();
   });
 
   it("opens every filter in a popover over the list, and its first dismissal closes only that popover", async () => {
@@ -1143,7 +1211,7 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-more")!.props).not.toHaveProperty("selected");
     expect(rowIds(s.tree)).toEqual(["done"]);
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-provider_blocked");
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "provider_blocked", query: "", membership: "sessions" });
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "provider_blocked", query: "" });
     expect(byTestId(s.tree, "kontor-switch-more")?.props.label).toBe("Filter: Closed");
     expect(rowIds(s.tree)).toEqual(["done"]);
   });
@@ -1705,7 +1773,7 @@ describe("Start or switch sheet", () => {
     expect(model.settings.save).not.toHaveBeenCalled();
   });
 
-  it.each(["sessions", "archived", "provider_blocked"])("retains the saved folder ID for the %s handoff", async action => {
+  it.each(["activity", "archived", "provider_blocked"] as const)("retains the saved folder ID as Sessions opens from %s", async status => {
     const project = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" };
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS,
       projectLibrary: { hostId: "host-a", selected: project.id, projects: [project], roots: [], ignored: [] } };
@@ -1713,11 +1781,10 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     search(s, "  rose  ");
     choose(s, "kontor-switch-more");
-    press(byTestId(s.tree, "kontor-switch-more-" + action));
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({
-      folderId: project.id, query: "rose", membership: action === "archived" ? "archived" : "sessions",
-      status: action === "archived" ? "all" : action === "provider_blocked" ? "provider_blocked" : "activity",
-    });
+    // Provider blocked is evidence that only Sessions reads, so it opens there at once.
+    if (status === "archived") { choose(s, "kontor-switch-more-archived"); choose(s, "kontor-switch-more"); }
+    press(byTestId(s.tree, "kontor-switch-more-" + (status === "provider_blocked" ? status : "sessions")));
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ folderId: project.id, query: "rose", status });
   });
 
   it.each([true, false])("revokes an open folder archive review on workspace departure (sidebar %s)", async sidebar => {
@@ -2263,9 +2330,9 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-state-recent")?.props.count).toMatchObject({ numerator: String(listed.total) });
     choose(s, "kontor-switch-more");
     press(byTestId(s.tree, "kontor-switch-more-sessions"));
-    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "recent", query: "route", membership: "sessions" });
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "recent", query: "route" });
     const view = s.onShowView.mock.calls[0]![0] as SwitchView;
-    const kontor = entries.filter((entry) => matchesMembership(entry, view.membership) && matchesStatus(entry, view.status, [], recentIds) && matchesQuery(entry, view.query));
+    const kontor = entries.filter((entry) => matchesStatus(entry, view.status, [], recentIds) && matchesQuery(entry, view.query));
     expect(kontor.map((entry) => entry.id).sort()).toEqual(listed.rows.map((entry) => entry.id).sort());
   });
 
@@ -2548,6 +2615,19 @@ describe("Start or switch popover from the composer pill", () => {
     pop();
     expect(model.directoryArgs[0]).toEqual({ hostId: "host-a", hostStatus: "online" });
     expect(model.directoryArgs[0]).not.toHaveProperty("includeArchived");
+    expect(model.directoryArgs.some((args) => (args as { includeArchived?: boolean }).includeArchived)).toBe(false);
+  });
+
+  it("hands Kontor the archived session itself, which its ordinary list does not hold", () => {
+    const p = pop({ complete: true }), old = sessionEntry("old", { title: "Route old", archivedAt: "2026-10-18T11:00:00Z" });
+    model.archive = { ...complete([old]), includeArchived: true };
+    press(byTestId(p.tree, "kontor-switch-more")); p.render();
+    press(byTestId(p.tree, "kontor-switch-more-archived")); p.render();
+    expect(p.openScreen).not.toHaveBeenCalled();
+    press(p.tree.find((node) => node.type === DenseSessionRow));
+    const nav = navigation();
+    expect(openHandOff({ hostId: "host-a", key: handedKey(p), entries: [], navigation: nav })).toEqual({ ok: true });
+    expect(nav.openAgent).toHaveBeenCalledOnce();
   });
 
   it("filters a state in place, then hands its view to Kontor once per open despite repeated taps", () => {
@@ -2559,9 +2639,8 @@ describe("Start or switch popover from the composer pill", () => {
     press(byTestId(p.tree, "kontor-switch-more")); p.render();
     const sessions = byTestId(p.tree, "kontor-switch-more-sessions")!.props.onPress as () => void;
     sessions(); sessions();
-    press(byTestId(p.tree, "kontor-switch-more-archived"));
     expect(p.openScreen).toHaveBeenCalledTimes(1); expect(p.close).toHaveBeenCalledTimes(1);
-    expect(takeHandOff("host-a", handedKey(p))).toEqual({ kind: "view", status: "running", query: "route", membership: "sessions" });
+    expect(takeHandOff("host-a", handedKey(p))).toEqual({ kind: "view", status: "running", query: "route" });
     expect(readRecent("host-a").record.visits).toHaveLength(1);
   });
 

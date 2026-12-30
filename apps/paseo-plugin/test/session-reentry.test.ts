@@ -153,11 +153,95 @@ function kontor(hostId = "host-a", hostStatus: HostStatus = "online", includeArc
   return render(() => useSessionDirectory({ hostId, hostStatus, includeArchived }));
 }
 
+/** One mount with hooks of its own, so several can share the host's directory. */
+function mount(includeArchived?: boolean, hostStatus: HostStatus = "online") {
+  const own: typeof react.slots = [], input = { includeArchived, hostStatus };
+  const draw = (patch: Partial<typeof input> = {}) => {
+    Object.assign(input, patch);
+    const outer = react.slots; react.slots = own;
+    try { return render(() => useSessionDirectory({ hostId: "host-a", ...input })).state; } finally { react.slots = outer; }
+  };
+  draw();
+  return { draw, unmount: () => { for (const s of own) s.cleanup?.(); own.length = 0; } };
+}
+
 beforeEach(async () => {
   unmount(); react.hosts.clear(); react.dispositions = vi.fn(async () => ({}));
   await disposeRetainedDirectories(); forgetWorkspaceDirectories();
 });
 afterEach(() => { unmount(); vi.useRealTimers(); });
+
+describe("views that ask for different archive scopes on one directory", () => {
+  const rows = () => [agent("open"), agent("gone", "2026-10-18T11:00:00.000Z")];
+  const ids = (state: DirectoryState) => state.entries.map((entry) => entry.id).sort();
+  const archiveReads = (host: ReturnType<typeof fakeHost>) => host.calls.filter((call) => call.filter?.includeArchived).length;
+
+  it.each(["ordinary first", "archived first"])("keeps both scopes, %s, until the last ask is gone", async (order) => {
+    const host = fakeHost("host-a", rows());
+    const views = order === "ordinary first" ? [mount(false), mount(true)] as const : [mount(true), mount(false)] as const;
+    const [ordinary, archived] = order === "ordinary first" ? views : [views[1], views[0]];
+    // The composer reads the shared directory as it is.
+    const composer = mount();
+    await settle();
+    expect(archived.draw()).toMatchObject({ includeArchived: true, inventoryComplete: true });
+    expect(ids(archived.draw())).toEqual(["gone", "open"]);
+    expect(ordinary.draw()).toMatchObject({ includeArchived: false, inventoryComplete: true });
+    expect(ids(ordinary.draw())).toEqual(["open"]);
+    expect(ids(composer.draw())).toEqual(["gone", "open"]);
+
+    // Closing the ordinary view, or opening it again, takes nothing from the one that asks.
+    ordinary.unmount(); await settle();
+    expect(ids(archived.draw())).toEqual(["gone", "open"]);
+    const again = mount(false); await settle();
+    expect(ids(archived.draw())).toEqual(["gone", "open"]);
+    expect(ids(again.draw())).toEqual(["open"]);
+
+    // A second ask holds the scope after the first is gone; the last one returns the directory to ordinary sessions.
+    const second = mount(true); await settle();
+    archived.unmount(); await settle();
+    expect(ids(second.draw())).toEqual(["gone", "open"]);
+    second.draw({ includeArchived: false }); await settle();
+    expect(composer.draw().includeArchived).toBe(false);
+    expect(ids(composer.draw())).toEqual(["open"]);
+    expect(composer.draw()).toMatchObject({ live: true, inventoryComplete: true });
+    const reads = archiveReads(host);
+    // The archive just read is kept, so choosing it again asks the host for nothing.
+    second.draw({ includeArchived: true }); await settle();
+    expect(ids(second.draw())).toEqual(["gone", "open"]);
+    expect(archiveReads(host)).toBe(reads);
+    for (const view of [second, again, composer]) view.unmount();
+  });
+
+  it("never reads the archive before a view asks for it", async () => {
+    const host = fakeHost("host-a", rows());
+    startHostDirectory("host-a");
+    const view = mount(false), composer = mount(); await settle();
+    expect(archiveReads(host)).toBe(0);
+    view.draw({ includeArchived: true }); await settle();
+    expect(archiveReads(host)).toBeGreaterThan(0);
+    expect(ids(view.draw())).toEqual(["gone", "open"]);
+    view.unmount(); composer.unmount();
+  });
+
+  it("keeps the last rows while the host is away, and applies the scope as it returns", async () => {
+    fakeHost("host-a", rows());
+    const view = mount(false); await settle();
+    view.draw({ hostStatus: "offline" }); await settle();
+    view.draw({ includeArchived: true }); await settle();
+    // Not covered yet, and nothing lost: the view says so instead of claiming an empty archive.
+    expect(view.draw()).toMatchObject({ includeArchived: false });
+    expect(ids(view.draw())).toEqual(["open"]);
+    view.draw({ hostStatus: "online" }); await settle();
+    expect(view.draw()).toMatchObject({ includeArchived: true, inventoryComplete: true });
+    expect(ids(view.draw())).toEqual(["gone", "open"]);
+    view.draw({ hostStatus: "offline" }); await settle();
+    view.draw({ includeArchived: false }); await settle();
+    expect(ids(view.draw())).toEqual(["open"]);
+    view.draw({ hostStatus: "online" }); await settle();
+    expect(view.draw()).toMatchObject({ includeArchived: false, live: true, inventoryComplete: true });
+    view.unmount();
+  });
+});
 
 describe("returning to Kontor reuses the host's live session directory", () => {
   it("derives repeated composer state counts from the retained snapshot with zero extra inventory requests or subscriptions", async () => {

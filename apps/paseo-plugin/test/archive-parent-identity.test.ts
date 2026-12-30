@@ -38,7 +38,7 @@ describe("returned sessions with unnamed parent workspaces", () => {
     expect(row.workspaceId).toBe("wks_archived");
     expect(workspaceLabel(row)).toBe("Workspace wks_archived");
     expect(matchesMembership(row, "archived")).toBe(true);
-    expect(matchesMembership(row, "sessions")).toBe(false);
+    expect(matchesMembership(row, "all")).toBe(false);
     expect(hasSessionAttention(row)).toBe(false);
   });
 
@@ -51,7 +51,7 @@ describe("returned sessions with unnamed parent workspaces", () => {
       agentId: row.id, revision: row.updatedAt, checkedAt: new Date().toISOString(),
       state: "readable" as const, reason: "Native metadata only", providerHistory: "unverified" as const,
     } };
-    expect(matchesMembership(observed, "sessions")).toBe(true);
+    expect(matchesMembership(observed, "all")).toBe(true);
     expect(matchesMembership(observed, "archived")).toBe(false);
     expect(hasSessionAttention(observed)).toBe(true);
     expect(hasSessionAttention({ ...observed, availability: { ...observed.availability, state: "unknown", reason: "Read failed" } })).toBe(true);

@@ -13,9 +13,9 @@ describe("Current overlay and the Recent default", () => {
     expect(clearSessionFilterPatch({...view,status:"all"})).toEqual({});
   });
   it("Clear preserves presentation while Reset restores the default visibility", () => {
-    const view={...readSessionView("clear-reset"),query:"find",status:"attention" as const,shortcut:"desk",streams:[],task:{jira:"ASMA-8541",kontorId:null,label:"task"},includeArchived:true,grouping:"role" as const,advancedOpen:true};
+    const view={...readSessionView("clear-reset"),query:"find",status:"attention" as const,shortcut:"desk",streams:[],task:{jira:"ASMA-8541",kontorId:null,label:"task"},grouping:"role" as const,advancedOpen:true};
     const cleared={...view,...clearSessionFilterPatch(view)};
-    expect(cleared).toMatchObject({query:"",status:"all",shortcut:null,streams:null,task:null,includeArchived:false,grouping:"role",advancedOpen:true});
+    expect(cleared).toMatchObject({query:"",status:"all",shortcut:null,streams:null,task:null,grouping:"role",advancedOpen:true});
     expect(sessionFilterCount(cleared)).toBe(0);
     expect(resetSessionView("clear-reset").status).toBe("current");
   });
@@ -29,10 +29,10 @@ describe("Current overlay and the Recent default", () => {
   ] as const)("Clear widens %s/%s to All/All work/Any assignment, preserves presentation and viewing identity, and is idempotent", (work, assignment) => {
     writeWorkingAs("host-a", "tracker.example", "viewer");
     const view = { ...readSessionView("host-a"), work, assignment, query: "find", status: "attention" as const, shortcut: "desk", streams: [],
-      task: { jira: "ASMA-7", kontorId: null, label: "ASMA-7" }, includeArchived: true, grouping: "role" as const,
+      task: { jira: "ASMA-7", kontorId: null, label: "ASMA-7" }, grouping: "role" as const,
       sort: "title" as const, sortDirection: "desc" as const };
     const cleared = { ...view, ...sessionViewTransition(view, clearSessionFilterPatch(view)) };
-    expect(cleared).toMatchObject({ work: "all", assignment: "any", status: "all", query: "", shortcut: null, streams: null, task: null, includeArchived: false,
+    expect(cleared).toMatchObject({ work: "all", assignment: "any", status: "all", query: "", shortcut: null, streams: null, task: null,
       grouping: "role", sort: "title", sortDirection: "desc" });
     expect(sessionFilterCount(cleared)).toBe(0);
     expect(clearSessionFilterPatch(cleared)).toEqual({});
@@ -49,9 +49,9 @@ describe("Current overlay and the Recent default", () => {
   });
   it("Reset clears compound narrowing while retaining the same Recent/My work defaults", () => {
     const view = { ...readSessionView("host-a"), work: "mine" as const, assignment: "person:account-b" as const, status: "error" as const, query: "find",
-      shortcut: "desk", streams: [], task: { jira: "ASMA-7", kontorId: null, label: "ASMA-7" }, includeArchived: true };
+      shortcut: "desk", streams: [], task: { jira: "ASMA-7", kontorId: null, label: "ASMA-7" } };
     expect({ ...view, ...resetSessionViewPatch(view) }).toMatchObject({ status: "recent", work: "mine", assignment: "any", query: "", shortcut: null,
-      streams: null, task: null, includeArchived: false, sort: undefined, grouping: undefined });
+      streams: null, task: null, sort: undefined, grouping: undefined });
   });
   it("defaults to Recent while preserving explicit Current, All and Attention", () => {
     expect(DEFAULT_SESSION_FILTERS.status).toBe("recent");expect(MORE_STATUS_FILTERS).toContain("current");expect(QUICK_STATUS_FILTERS).toEqual(expect.arrayContaining(["all","attention"]));

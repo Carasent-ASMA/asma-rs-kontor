@@ -1052,8 +1052,8 @@ reconcile any late workspace with the operator before trying another start.
   The default scope is every non-archived session, including
   closed, idle, error, running and initializing sessions, unlabelled or ad-hoc
   work and both Kontor orchestration surfaces. Workspace or project membership
-  is never an enrollment filter. An advanced option includes archived sessions;
-  archived (`archivedAt`) stays visually separate from the native `closed`
+  is never an enrollment filter. **Archived**, one of the state tiles, lists
+  archived sessions alone; archived (`archivedAt`) stays visually separate from the native `closed`
   state.
 - **Live native truth.** Initializing, running, idle, error and closed come
   from the host. Attention is a separate signal with its reason (`finished`,
@@ -1061,8 +1061,7 @@ reconcile any late workspace with the operator before trying another start.
   follow the current native `error` status. A retained error notice after the
   session starts, recovers or closes is shown as **Earlier error · now …**;
   it does not inflate Error or Attention. **More → Earlier errors** finds these
-  sessions; **Include archived sessions** also brings archived records into that
-  search. Closed sessions with no `archivedAt` remain in the default inventory,
+  sessions. Closed sessions with no `archivedAt` remain in the default inventory,
   including those in archived workspaces. Other unread attention signals keep
   their native meaning. A subscription streams
   native `agent_update` upserts and removals. If the initial observation
@@ -1108,7 +1107,8 @@ reconcile any late workspace with the operator before trying another start.
   only: for a closed one Paseo would first load the whole history. It asks at
   once for a changed set of sessions and otherwise about every 5 seconds, while
   a live list is open in a foreground app. A session it gets no answer for
-  shows no count, and Details says **Not reported**. The count changes no
+  shows no count, and Details says **Not reported**; an archived session never
+  shows one, and the side panel's Archived list asks for none. The count changes no
   state, filter, order or action. Reduce Motion, or a list that is not live,
   stops or hides the spinner.
 - **Reconnect reconciliation.** A dropped host marks the visible rows stale and
@@ -1156,8 +1156,8 @@ reconcile any late workspace with the operator before trying another start.
   is present while its exact read is pending shows **Reading…**, distinctly from
   an unavailable source. Sessions demands no exact source read.
 - **Compact rows.** Phone rows keep the human title, concise context, canonical
-  state icon, model and last-update time. Archived membership and actionable
-  warnings stay visible. Routine retirement/availability explanations, exact
+  state icon, model and last-update time; under **Archived**, the archive time
+  (**archived 3d**). Actionable warnings stay visible. Routine retirement/availability explanations, exact
   model IDs and token reports remain in Details. The existing In tree action
   is a 40 px icon button; opening and archive controls keep
   their separate targets and exact-session behavior. Wide rows keep their layout
@@ -1178,7 +1178,7 @@ reconcile any late workspace with the operator before trying another start.
   40 px control in the work line at the top of the list. The compact header has
   no summary row: one count row beside **Grouped view** says the matching
   count the Filters header says, followed only by what no visible control says
-  (the context, search, Task, Archived history, Group and sort).
+  (the context, search, Task, Group and sort).
 - **Open the existing session.** Each row shows its native agent ID and opens
   by that ID through the host's navigation API. Duplicate titles never select
   by name. Missing sessions, hosts that refuse plugin navigation and host
@@ -1227,10 +1227,10 @@ reconcile any late workspace with the operator before trying another start.
   the controls open; reduce motion skips the short reveal fade. Wide layouts
   keep the existing full header without an extra persistent row; stale/error
   truth remains visible in the slim row when collapsed.
-- **Archived placement limit.** The advanced archived option asks the host for
+- **Archived placement limit.** The **Archived** tile asks the host for
   archived agents. The host directory can omit an archived session when its
   workspace/project placement cannot be resolved. That is a host scope limit,
-  not a client filter; the option still keeps `archivedAt` distinct from native
+  not a client filter; the tile still keeps `archivedAt` distinct from native
   `closed` whenever the host returns the row.
 
 The screen is a React Native plugin screen. It does not replace Paseo's native
@@ -1292,9 +1292,11 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   its count, then **More** and **Kontor** (Building2). Hold or hover a state for
   what it counts. Counts follow this host's non-archived sessions and the search;
   partial, stale or unavailable reads show updating or unknown counts. **More**
-  lists All, Current, Idle, Favorites, Attention, Starting, Closed, Earlier
-  errors, Background tasks and Provider blocked with their counts, plus **Archived sessions**,
-  which Kontor lists. Provider blocked needs exact refusal evidence, so unchecked
+  lists every state with its count, Archived after Favorites. **Archived** is a
+  single choice like the others: it lists archived sessions alone, newest
+  archived first, and every other state leaves them out. The host's archive is
+  read only while Archived is chosen; the list says it is reading, or that the
+  read failed with **Retry**, never that there are none. Provider blocked needs exact refusal evidence, so unchecked
   errors are never counted blocked or reported as a verified zero; the switcher
   never probes providers and opens that state in Kontor, which reads the
   evidence. Choosing any other state filters the list here; search narrows it.
@@ -1312,10 +1314,11 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   state and search into Sessions. The list follows the project's current folders
   and linked workspaces. A missing shortcut or a host mismatch leaves the list
   unavailable. **All sessions** clears the folder scope without replacing the
-  host-wide filters. **Archived sessions**
-  shows the host total before search. Opening Filter reads the difference
+  host-wide filters. Before its read, **Archived**
+  shows the host total. Opening Filter reads the difference
   between two first-page totals, with and without archived sessions. It shows
-  **…** while reading and **—** if unavailable. Selecting it keeps the saved project and search.
+  **…** while reading and **—** if unavailable, for a search not yet applied to
+  the archive and for a chosen project, whose archived sessions the host does not total.
 - **Grouped view.** Sessions show as one plain list. One **Grouped view** toggle
   (ListTree) beside the search shows Kontor's own organization tree with its
   groups opened; a second press returns to the plain list. It uses the saved
@@ -1324,8 +1327,8 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
 - **Session rows.** Each row has 4 px above and below its content. A line in the
   groups' separator style stands between it and the next session; a top-level
   group draws its own line, so the last session above it has none.
-- **All filters.** **Filter** opens every state, **Open in Sessions** and
-  **Archived sessions** in a popover over the list, which does not move. A choice,
+- **All filters.** **Filter** opens every state and **Open in Sessions**
+  in a popover over the list, which does not move. A choice,
   Escape or a press outside closes it. **Filter** and **Kontor** look the same
   open, closed and pressed.
 - **Rows.** The open session has a 2px primary bar over its left edge, a fill and
@@ -1967,10 +1970,10 @@ On mobile, the fixed Filters & view header shows how many sessions match every
 active filter, beside the heading, while its controls scroll. The number is the
 final matching session set, so layout, grouping, sort and collapsed groups never
 change it. Inventory totals sit below the filters with their host context and
-archive membership. Workspace/folder group totals are labelled as groups, since
+say when they count archived sessions. Workspace/folder group totals are labelled as groups, since
 working directories without native workspaces also form groups; the tree can
 retain empty native workspaces. The matching count is exact only from a ready,
-live and complete read of the chosen Sessions or Archived history; a partial or stale read is marked, and a read in
+live and complete read of the chosen state's sessions, ordinary or archived; a partial or stale read is marked, and a read in
 progress, a failed first read or an assignment that cannot be evaluated shows
 **…**, **—** or **Not evaluated**, never 0.
 Search, state, task, assignment and association filters apply in both layouts,
@@ -3269,7 +3272,7 @@ archive scope, session count and pages read).
    unavailable.
 2. Type in the search field to match the full session title, workspace,
    project, cwd or recognized epic/workstream/PR/ticket labels. Use the state
-   chips and **Filters** for native state, attention and archived sessions.
+   tiles for native state, attention and archived sessions, and **Filters** for the rest.
 3. Select a row to open that exact native session. In 0.11.4 the host reaches
    the workspace route with `dismissTo`/`POP_TO`, so return with the **← Kontor**
    composer pill, the persistent sidebar entry, the global **Open Kontor**
@@ -3632,7 +3635,7 @@ Command Center item remain available. Composer pill order and overflow are
 Paseo-owned and are not promised. The plugin does not control the standard
 top-left Back button.
 
-The archived option follows the host directory. An archived session can be
+The Archived tile follows the host directory. An archived session can be
 absent when its workspace or project placement no longer resolves; the client
 does not invent a row or a workspace. When the host returns an archived row,
 `archivedAt` is shown separately from the native `closed` status. The default

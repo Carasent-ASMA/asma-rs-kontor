@@ -52,7 +52,7 @@ describe("explicit epic context selection", () => {
     const chosen = { projectId: "project", epicKey: "ASMA-8539", sourceId: source.id, sourceRevision: "revision-a", originAgentId: "agent" };
     const route = navigate(host, { tab: "Sessions", ...chosen });
     const key = sessionScopeKey(host, route);
-    patchSessionView(key, { query: "retained", status: "error", includeArchived: true, scrollOffset: 180 });
+    patchSessionView(key, { query: "retained", status: "error", scrollOffset: 180 });
     for (const tab of DESTINATIONS) {
       const next = navigate(host, { tab, ...tabScope(host, tab) });
       expect(next).toEqual({ tab, ...chosen });
@@ -63,9 +63,9 @@ describe("explicit epic context selection", () => {
     expect(hostNavigation(host).route.sourceRevision).toBeNull();
     expect(goBack(host)).toEqual(beforeClear);
     expect(readRouteView(host)).toEqual({ query: "page query", offset: 240 });
-    expect(readSessionView(key)).toMatchObject({ query: "retained", status: "error", includeArchived: true, scrollOffset: 180 });
+    expect(readSessionView(key)).toMatchObject({ query: "retained", status: "error", scrollOffset: 180 });
     expect(hostNavigation(other).route).toEqual(INITIAL_ROUTE);
-    expect(readSessionView(sessionScopeKey(other, route))).toMatchObject({ query: "", includeArchived: false });
+    expect(readSessionView(sessionScopeKey(other, route))).toMatchObject({ query: "" });
   });
   it("ASMA-9126: a fresh host opens on Overview with an empty scope and no history", () => {
     expect(hostNavigation("fresh-overview-host")).toMatchObject({ route: { tab: "Overview", projectId: null, epicKey: null, sourceId: null, originAgentId: null, sourceRevision: null }, back: [] });
@@ -74,11 +74,11 @@ describe("explicit epic context selection", () => {
     const host = "same-epic-header";
     const first = navigate(host, { tab: "Sessions", projectId: "project", epicKey: "ASMA-8539", sourceId: "one", sourceRevision: "one-a" });
     const key = sessionScopeKey(host, first);
-    patchSessionView(key, { query: "same rows", status: "running", includeArchived: true, scrollOffset: 160 });
+    patchSessionView(key, { query: "same rows", status: "running", scrollOffset: 160 });
     writeRouteView(host, first, { query: "first source page", offset: 75 });
     const second = navigate(host, { sourceId: "two", sourceRevision: "two-a" });
     expect(sessionScopeKey(host, second)).toBe(key);
-    expect(readSessionView(key)).toMatchObject({ query: "same rows", status: "running", includeArchived: true, scrollOffset: 160 });
+    expect(readSessionView(key)).toMatchObject({ query: "same rows", status: "running", scrollOffset: 160 });
     expect(readRouteView(host, second)).toEqual({ query: "", offset: 0 });
     expect(contextHeading(second, [], {}, null, "Project")).toMatchObject({ title: "Source unavailable", plan: null });
     const revised = refreshSourceRevision(host, "two-b");

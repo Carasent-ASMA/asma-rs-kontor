@@ -15,13 +15,14 @@ export function subagentCandidates(entries: readonly DirectoryEntry[]): string[]
 
 /**
  * Paseo's own subagent track: the subagents the provider runs, and the child sessions started from this one. Paseo
- * reports only the first; the children are ordinary sessions of the directory.
+ * reports only the first; the children are ordinary sessions of the directory. An archived session shows none.
  */
 export function workingSubagents(entries: readonly DirectoryEntry[], provider: SubagentCounts): SubagentCounts {
   const working = new Map(provider);
   for (const child of entries) {
     if (child.parentAgentId && child.archivedAt === null && isSessionRunning(child)) working.set(child.parentAgentId, (working.get(child.parentAgentId) ?? 0) + 1);
   }
+  for (const { id, archivedAt } of entries) if (archivedAt !== null) working.delete(id);
   return working;
 }
 

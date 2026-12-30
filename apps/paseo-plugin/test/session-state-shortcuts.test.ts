@@ -27,7 +27,7 @@ describe("Start/switch status counts and destination identity", () => {
     const counts = startSwitchCounts(state, "Live", { reads });
     const expected: Partial<Record<StatusFilter, string[]>> = { running: ["running", "question"], needs_input: ["question", "blocked"], provider_blocked: ["blocked"], error: ["blocked", "error"] };
     for (const status of Object.keys(expected) as StatusFilter[]) {
-      const destination = { ...VIEW, ...switchViewPatch(VIEW, { status, query: "", membership: "sessions" }) };
+      const destination = { ...VIEW, ...switchViewPatch(VIEW, { status, query: "" }) };
       const rows = status === "provider_blocked" ? providerBlockedView({ state, includeArchived: false, candidates: entries, reads, freshness: "Live", blocked: null }).sessions
         : filterDirectoryEntries(entries, destination);
       expect(rows.map(entry => entry.id)).toEqual(expected[status]);
@@ -75,15 +75,25 @@ describe("Start/switch status counts and destination identity", () => {
     expect(counts.favorites).toMatchObject({ text: "0/1" });
   });
 
-  it("hands over exactly the switcher's state, search and membership, clearing other refinements and keeping presentation", () => {
-    const view: SessionViewState = { ...VIEW, status: "recent", query: "old search", membership: "archived", includeArchived: true,
+  it("counts Archived only over a read that covers it, and never adds archived sessions to another state", () => {
+    const ordinary = { ...state, entries: entries.filter((entry) => entry.archivedAt === null), includeArchived: false };
+    const narrow = startSwitchCounts(ordinary, "Live", { reads }), wide = startSwitchCounts(state, "Live", { reads });
+    expect(narrow.archived).toMatchObject({ text: "—", label: "Count unavailable: this read does not cover archived sessions" });
+    expect(wide.archived.text).toBe("1");
+    expect({ ...wide, archived: null }).toEqual({ ...narrow, archived: null });
+    expect(startSwitchCounts(state, "Live", { query: "question" }).archived.text).toBe("0/1");
+    expect(startSwitchCounts({ ...state, status: "loading", inventoryComplete: false }, "Reading").archived.text).toBe("…");
+  });
+
+  it("hands over exactly the switcher's state and search, clearing other refinements and keeping presentation", () => {
+    const view: SessionViewState = { ...VIEW, status: "recent", query: "old search",
       task: { jira: "ASMA-1", kontorId: null, label: "Task" }, epic: { kind: "known", key: "ASMA-2" }, streams: ["other"], shortcut: "other",
       assignment: "me", layout: "grouped", grouping: "role", sort: "title", sortDirection: "asc", peek: { sessionId: "old", resultsOffset: 8 } };
-    const patch = switchViewPatch(view, { status: "needs_input", query: "fix", membership: "sessions" });
-    expect({ ...view, ...patch }).toMatchObject({ status: "needs_input", query: "fix", membership: "sessions", includeArchived: false, work: "mine",
+    const patch = switchViewPatch(view, { status: "needs_input", query: "fix" });
+    expect({ ...view, ...patch }).toMatchObject({ status: "needs_input", query: "fix", work: "mine",
       task: null, epic: null, streams: null, shortcut: null, assignment: "any", peek: null, layout: "grouped", grouping: "role", sort: "title", sortDirection: "asc" });
     for (const key of ["layout", "grouping", "sort"]) expect(patch).not.toHaveProperty(key);
     expect(view.query).toBe("old search");
-    expect(switchViewPatch(VIEW, { status: "all", query: "x", membership: "archived" })).toMatchObject({ status: "all", query: "x", membership: "archived", includeArchived: true });
+    expect(switchViewPatch(VIEW, { status: "archived", query: "x" })).toMatchObject({ status: "archived", query: "x" });
   });
 });

@@ -1138,14 +1138,14 @@ describe("Start or switch entry", () => {
     const host = screen.props.host.id;
     const target = { ...hostNavigation(host).route, ...NO_SCOPE, tab: "Sessions" as const, projectId };
     const scope = sessionScopeKey(host, target);
-    patchSessionView(scope, { query: "old", status: "running", includeArchived: true, membership: "archived",
+    patchSessionView(scope, { query: "old", status: "archived",
       task: { jira: "ASMA-2", kontorId: null, label: "Other" }, layout: "flat" });
     const page = screen.elements().find(node => node.type === ReadOnlyPage)!;
     (page.props.onProjectSessions as (id: string) => void)(projectId);
     screen.render();
     expect(hostNavigation(host).route).toEqual(target);
     expect(screen.elements().find(node => node.type === SessionsScreen)!.props.viewScope).toBe(scope);
-    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, membership: "sessions", includeArchived: false, layout: "flat" });
+    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, layout: "flat" });
     expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
   });
 
@@ -1154,17 +1154,17 @@ describe("Start or switch entry", () => {
     model.entries.push(sessionEntry("archived-match", { title: "Route review archived", archivedAt: "2026-10-22" }), sessionEntry("other", { title: "Unrelated" }));
     const screen = mount(compact, { tab: "Board", projectId: "prj-unrelated", epicKey: "ASMA-1", sourceId: "unrelated-plan", sourceRevision: "old", originAgentId: "unrelated-origin" });
     const scope = sessionScopeKey(screen.props.host.id, { ...hostNavigation(screen.props.host.id).route, ...NO_SCOPE, tab: "Sessions" });
-    patchSessionView(scope, { query: "old query", status: "favorites", task: { jira: "ASMA-2", kontorId: null, label: "Unrelated task" },
-      shortcut: "desk-unrelated", streams: ["unrelated-workstream"], epic: { kind: "known", key: "ASMA-2" }, work: "mine", assignment: "me", membership: "archived", includeArchived: true,
+    patchSessionView(scope, { query: "old query", status: "archived", task: { jira: "ASMA-2", kontorId: null, label: "Unrelated task" },
+      shortcut: "desk-unrelated", streams: ["unrelated-workstream"], epic: { kind: "known", key: "ASMA-2" }, work: "mine", assignment: "me",
       layout: "flat", grouping: "role", sort: "title", sortDirection: "desc", advancedOpen: true, toolbarOpen: true, legendOpen: true, scrollOffset: 123, peek: { sessionId: "other", resultsOffset: 10 } });
     const promised = switchList(model.entries, "error", "route review", Date.now(), { clearedAt: null, visits: [] }, []);
     expect(promised.total).toBe(12);
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    showView(screen, { status: "error", query: "route review", membership: "sessions" });
+    showView(screen, { status: "error", query: "route review" });
     const route = hostNavigation(screen.props.host.id).route;
     expect(route).toMatchObject({ tab: "Sessions", ...NO_SCOPE });
     const view = readSessionView(sessionScopeKey(screen.props.host.id, route));
-    expect(view).toMatchObject({ query: "route review", task: null, status: "error", shortcut: null, streams: null, epic: null, work: "mine", assignment: "any", membership: "sessions", includeArchived: false, scrollOffset: 0, peek: null });
+    expect(view).toMatchObject({ query: "route review", task: null, status: "error", shortcut: null, streams: null, epic: null, work: "mine", assignment: "any", scrollOffset: 0, peek: null });
     expect(view).toMatchObject({ layout: "flat", grouping: "role", sort: "title", sortDirection: "desc", advancedOpen: true, toolbarOpen: true, legendOpen: true });
     const matches = filterDirectoryEntries(model.entries, view);
     expect(matches.map((entry) => entry.id)).toEqual(promised.rows.map((entry) => entry.id));
@@ -1175,17 +1175,17 @@ describe("Start or switch entry", () => {
   it.each([true, false])("resets inventory history even when the destination has no narrowing filters (compact=%s)", (compact) => {
     const screen = mount(compact, { tab: "Overview" });
     const scope = sessionScopeKey(screen.props.host.id, { ...hostNavigation(screen.props.host.id).route, ...NO_SCOPE, tab: "Sessions" });
-    patchSessionView(scope, { query: "", status: "all", work: "all", assignment: "any", membership: "sessions", includeArchived: true });
+    patchSessionView(scope, { query: "", status: "all", work: "all", assignment: "any" });
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    showView(screen, { status: "all", query: "route review", membership: "sessions" });
-    expect(readSessionView(scope)).toMatchObject({ query: "route review", status: "all", membership: "sessions", includeArchived: false });
+    showView(screen, { status: "all", query: "route review" });
+    expect(readSessionView(scope)).toMatchObject({ query: "route review", status: "all" });
   });
 
   it.each([true, false])("remounts an already-open unscoped Sessions page to read the replacement view (compact=%s)", (compact) => {
     const screen = mount(compact, { tab: "Sessions", ...NO_SCOPE });
     const previous = screen.elements().find((node) => node.type === SessionsScreen)!;
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    showView(screen, { status: "running", query: "route review", membership: "sessions" });
+    showView(screen, { status: "running", query: "route review" });
     const next = screen.elements().find((node) => node.type === SessionsScreen)!;
     expect(next.key).not.toBe(previous.key);
     expect(next.props.viewScope).toBe(previous.props.viewScope);
@@ -1213,18 +1213,18 @@ describe("composer popover hand-off", () => {
   beforeEach(() => { withdrawHandOff(); host = `pop-${++sequence}`; });
 
   it.each<SwitchView>([
-    { status: "running", query: "", membership: "sessions" },
-    { status: "activity", query: "route review", membership: "sessions" },
-    { status: "all", query: "route", membership: "archived" },
-  ])("opens $status in $membership once in this host's all-project Sessions, clearing stale refinements only", ({ status, query, membership }) => {
+    { status: "running", query: "" },
+    { status: "activity", query: "route review" },
+    { status: "archived", query: "route" },
+  ])("opens $status once in this host's all-project Sessions, clearing stale refinements only", ({ status, query }) => {
     navigate(host, { tab: "Sessions", ...NO_SCOPE });
     const scope = sessionScopeKey(host, hostNavigation(host).route);
-    patchSessionView(scope, { status: "recent", query: "old search", membership: "archived", includeArchived: true, streams: ["old"], assignment: "me",
+    patchSessionView(scope, { status: "recent", query: "old search", streams: ["old"], assignment: "me",
       layout: "flat", grouping: "role", sort: "title", sortDirection: "asc" });
-    const key = handOffOpen(host, { kind: "view", status, query, membership });
+    const key = handOffOpen(host, { kind: "view", status, query });
     const screen = arrive(host, key, { tab: "Board", projectId: "other-project", epicKey: "ASMA-1" });
     expect(hostNavigation(host).route).toMatchObject({ tab: "Sessions", ...NO_SCOPE });
-    expect(readSessionView(scope)).toMatchObject({ status, query, membership, includeArchived: membership === "archived", streams: null, assignment: "any", work: "mine",
+    expect(readSessionView(scope)).toMatchObject({ status, query, streams: null, assignment: "any", work: "mine",
       layout: "flat", grouping: "role", sort: "title", sortDirection: "asc" });
     expect(screen.elements().find(node => node.type === SessionsScreen)?.props.viewScope).toBe(scope);
     expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
@@ -1250,7 +1250,7 @@ describe("composer popover hand-off", () => {
     ];
     const all = sessionScopeKey(host, navigate(host, { tab: "Sessions", ...NO_SCOPE }));
     patchSessionView(all, { query: "untouched" });
-    const key = handOffOpen(host, { kind: "view", status: "idle", query: "Garden", membership: "sessions", folderId: folder.id });
+    const key = handOffOpen(host, { kind: "view", status: "idle", query: "Garden", folderId: folder.id });
     const screen = arrive(host, key, { tab: "Sessions", ...NO_SCOPE });
     const sessions = () => screen.elements().find(node => node.type === SessionsScreen);
     const displayed = () => {
@@ -1264,7 +1264,7 @@ describe("composer popover hand-off", () => {
     expect(scope).not.toBe(all);
     expect(scope).not.toBe(sessionScopeKey(host, { ...route, folderId: nested.id }));
     expect(readSessionView(all).query).toBe("untouched");
-    expect(readSessionView(scope)).toMatchObject({ status: "idle", query: "Garden", membership: "sessions" });
+    expect(readSessionView(scope)).toMatchObject({ status: "idle", query: "Garden" });
     expect(sessions()!.props).toMatchObject({ viewScope: scope, scopeLabel: "Garden" });
     expect(screen.picker()?.props.label).toBe("Garden");
     expect(displayed()).toEqual(["direct", "external"]);
@@ -1327,7 +1327,7 @@ describe("composer popover hand-off", () => {
     const fabricated = mount(false, { tab: "Overview" }, { hostId: "main", params: { target: "not-a-request", handoffHost: "test" } });
     fabricated.commit();
     expect(model.toastError).not.toHaveBeenCalled();
-    const key = handOffOpen("test", { kind: "view", status: "running", query: "", membership: "sessions" });
+    const key = handOffOpen("test", { kind: "view", status: "running", query: "" });
     model.slots = [];
     const screen = mount(false, { tab: "Overview" }, { hostId: "main", params: { target: key, handoffHost: "test" } });
     try {
@@ -1374,7 +1374,7 @@ describe("composer popover hand-off", () => {
     const initial = { tab: "Sessions" as const, ...NO_SCOPE };
     navigate(host, initial);
     const scope = sessionScopeKey(host, hostNavigation(host).route);
-    patchSessionView(scope, { query: "kept", membership: "archived", includeArchived: true, scrollOffset: 80 });
+    patchSessionView(scope, { query: "kept", status: "archived", scrollOffset: 80 });
     const before = readSessionView(scope);
     const screen = arrive(host, handOffOpen(host, { kind: "session", agentId: "native" }), initial);
     expect(screen.props.navigation!.openAgent).toHaveBeenCalledOnce();
@@ -1414,7 +1414,7 @@ describe("Kontor project picker server selection", () => {
       expect(screen.elements().some(node => node.props.serverId === "other")).toBe(true);
       screen.props.params = kind === "Plan" ? { tab: "Plan", sourceId: "example" }
         : kind === "switch" ? { sheet: "switch", at: "1" }
-        : { target: handOffOpen(hostId, kind === "overview" ? { kind } : { kind: "view", status: "running", query: "", membership: "sessions" }) };
+        : { target: handOffOpen(hostId, kind === "overview" ? { kind } : { kind: "view", status: "running", query: "" }) };
       screen.render(); screen.commit(); screen.render();
       expect(screen.elements().some(node => node.props.serverId === "other")).toBe(false);
     } finally { selectSessionServer(undefined); }

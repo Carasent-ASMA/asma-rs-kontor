@@ -115,10 +115,8 @@ describe("session search and filters", () => {
     const filters = {
       ...DEFAULT_SESSION_FILTERS,
       status: "running" as const,
-      includeArchived: true,
-      membership: "archived" as const,
     };
-    expect(activeFilterCount(filters)).toBe(2);
+    expect(activeFilterCount(filters)).toBe(1);
     expect(hasActiveView(filters)).toBe(true);
     expect(hasActiveView({ ...DEFAULT_SESSION_FILTERS, query: "  " })).toBe(true);
     expect(hasActiveView({ ...DEFAULT_SESSION_FILTERS, status: "all", query: "  " })).toBe(false);
@@ -238,22 +236,20 @@ describe("explicit archive membership", () => {
     sessionEntry("archived-idle", { archivedAt, requiresAttention: true, attentionReason: "finished" })];
 
   it.each([
-    ["all", ["running", "idle-unread", "closed-readable"], ["archived-running", "archived-idle"]],
-    ["current", ["running", "idle-unread"], []],
-    ["running", ["running"], ["archived-running"]],
-    ["idle", ["idle-unread"], ["archived-idle"]],
-    ["closed", ["closed-readable"], []],
-    ["attention", ["idle-unread"], []],
-  ] as const)("composes %s with disjoint ordinary and archived sets", (status, ordinary, archived) => {
-    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status }).map((row) => row.id)).toEqual(ordinary);
-    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status, membership: "archived" }).map((row) => row.id)).toEqual(archived);
+    ["all", ["running", "idle-unread", "closed-readable"]],
+    ["current", ["running", "idle-unread"]],
+    ["running", ["running"]],
+    ["idle", ["idle-unread"]],
+    ["closed", ["closed-readable"]],
+    ["attention", ["idle-unread"]],
+    ["archived", ["archived-running", "archived-idle"]],
+  ] as const)("derives membership from the state: %s", (status, ids) => {
+    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status }).map((row) => row.id)).toEqual(ids);
   });
 
-  it("treats includeArchived as query scope only, while search and favorites stay within the selected membership", () => {
-    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "all", includeArchived: true }).map((row) => row.id)).toEqual(["running", "idle-unread", "closed-readable"]);
-    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "all", query: "archived", membership: "archived" }).map((row) => row.id)).toEqual(["archived-running", "archived-idle"]);
+  it("keeps search and favorites within the membership of the state", () => {
+    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "archived", query: "archived-idle" }).map((row) => row.id)).toEqual(["archived-idle"]);
     expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "favorites" }, ["running", "archived-running"]).map((row) => row.id)).toEqual(["running"]);
-    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "favorites", membership: "archived" }, ["running", "archived-running"]).map((row) => row.id)).toEqual(["archived-running"]);
   });
 
   it("requires authoritative archive metadata or fresh exact-ID readable evidence, preserving unknown and closed rows", () => {
@@ -266,7 +262,7 @@ describe("explicit archive membership", () => {
       for (const availability of [{ ...evidence, agentId: "different-id" }, { ...evidence, revision: "different-revision" },
         { ...evidence, state: "unknown" as const, reason: "401/timeout; archive is not known" }, { ...evidence, checkedAt: "2026-10-22T08:00:00Z" }]) {
         expect(matchesMembership({ ...ordinary, availability }, "archived")).toBe(false);
-        expect(matchesMembership({ ...ordinary, availability })).toBe(true);
+        expect(matchesMembership({ ...ordinary, availability }, "all")).toBe(true);
       }
       vi.advanceTimersByTime(60_001);
       expect(matchesMembership({ ...ordinary, availability: evidence }, "archived")).toBe(false);
@@ -290,8 +286,9 @@ describe("archived conflicts stay addressable and separate", () => {
   it("uses native membership, native status and native turn presence", () => {
     expect(isArchivedSession(rows[1]!)).toBe(true);
     expect(matchesMembership(rows[1]!, "archived")).toBe(true);
-    expect(matchesMembership(rows[1]!, "sessions")).toBe(false);
-    expect(matchesStatus(rows[1]!, "running")).toBe(true);
+    expect(matchesMembership(rows[1]!, "running")).toBe(false);
+    expect(matchesStatus(rows[1]!, "running")).toBe(false);
+    expect(matchesStatus(rows[1]!, "archived")).toBe(true);
     expect(archivedLabel(rows[1]!)).toBe("Archived");
     expect(isArchivedConflict(rows[0]!)).toBe(false);
     expect(isArchivedConflict(rows[5]!)).toBe(false);
@@ -309,10 +306,10 @@ describe("archived conflicts stay addressable and separate", () => {
   });
 
   it("evaluates the full raw inventory before membership, search and status filters", () => {
-    const filtered = filterDirectoryEntriesWithArchivedConflicts(rows, { ...DEFAULT_SESSION_FILTERS, status: "all", membership: "sessions", query: "live" });
+    const filtered = filterDirectoryEntriesWithArchivedConflicts(rows, { ...DEFAULT_SESSION_FILTERS, status: "all", query: "live" });
     expect(filtered.map((entry) => entry.id)).toEqual(["live", "archived-running", "archived-turn", "archived-turn-without-start", "archived-permission"]);
-    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "all", membership: "sessions", query: "live" }).map((entry) => entry.id)).toEqual(["live"]);
-    const filteredEmpty = filterDirectoryEntriesWithArchivedConflicts(rows, { ...DEFAULT_SESSION_FILTERS, status: "closed", membership: "archived", query: "nothing-matches-this" });
+    expect(filterDirectoryEntries(rows, { ...DEFAULT_SESSION_FILTERS, status: "all", query: "live" }).map((entry) => entry.id)).toEqual(["live"]);
+    const filteredEmpty = filterDirectoryEntriesWithArchivedConflicts(rows, { ...DEFAULT_SESSION_FILTERS, status: "archived", query: "nothing-matches-this" });
     expect(filteredEmpty.map((entry) => entry.id)).toEqual(["archived-running", "archived-turn", "archived-turn-without-start", "archived-permission"]);
   });
 });

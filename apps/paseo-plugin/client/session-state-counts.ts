@@ -56,7 +56,7 @@ export function unsettledCount({ state, includeArchived, freshness, blocked }: C
 
 /**
  * Both sides count canonical session IDs with the same state predicate. The caller supplies one
- * host/membership/route universe and its refinements, BEFORE the selected state or presentation.
+ * host/route universe, ordinary and archived, and its refinements, BEFORE the selected state or presentation.
  * An incomplete/retained read is not a total; expose its observed counts in help, never as a live ratio.
  */
 export function sessionStateCounts(input: CountRead & {
@@ -73,11 +73,12 @@ export function sessionStateCounts(input: CountRead & {
   return Object.fromEntries([...QUICK_STATUS_FILTERS, ...MORE_STATUS_FILTERS].map((status) => {
     if (restrictedUnknown) return [status, { text: "—", label: "Count unavailable: shared catalog rows carry no session labels for this filter" }];
     if (status === "provider_blocked") return [status, input.providerBlocked];
+    if (status === "archived" && !input.state.includeArchived) return [status, { text: "—", label: "Count unavailable: this read does not cover archived sessions" }];
     if (status === "background" && backgroundGap !== null) return [status, { text: "—", label: `Count unavailable: ${backgroundGap}` }];
     const count = (entries: readonly DirectoryEntry[]) => new Set(entries.filter((entry) => matchesStatus(entry, status, favorites, recent)).map((entry) => entry.id)).size;
     const matched = count(candidates), total = count(universe);
     const numerator = compactSessionCount(matched), denominator = compactSessionCount(total);
-    const result = unsettledCount(input, refined ? `${matched} of ${total} sessions` : `${total} sessions`)
+    const result = unsettledCount({ ...input, includeArchived: status === "archived" }, refined ? `${matched} of ${total} sessions` : `${total} sessions`)
       ?? (refined ? { text: `${numerator}/${denominator}`, numerator, denominator,
         label: `${matched} of ${total} sessions after refinements, in this host's current project and archive scope` }
         : { text: compactSessionCount(total), label: `${total} sessions in this host's current project and archive scope` });

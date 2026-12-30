@@ -140,7 +140,7 @@ const openRowDetails = (id: string) => {
 };
 const press = (testID: string) => { const found = byTestID(testID)[0]!; (found.props.onPress as () => void)(); harness.flush(); };
 
-beforeEach(() => { clearSessionViews(); patchSessionView("host-a", { query: "", status: "all", membership: "sessions", includeArchived: false, layout: "flat", grouping: "flat", advancedOpen: true, toolbarOpen: true }); fake.state = ready(); fake.inputs = []; fake.hostStatus = "online"; });
+beforeEach(() => { clearSessionViews(); patchSessionView("host-a", { query: "", status: "all", layout: "flat", grouping: "flat", advancedOpen: true, toolbarOpen: true }); fake.state = ready(); fake.inputs = []; fake.hostStatus = "online"; });
 afterEach(() => harness.unmount());
 
 
@@ -203,11 +203,15 @@ describe("Sessions retirement integration", () => {
     expect(text).toContain("archived-with-active-execution");
   });
 
-  it("keeps the archived conflict reachable when the Archived search is empty", () => {
-    patchSessionView("host-a", { query: "nothing-matches", membership: "archived", includeArchived: true, status: "all" });
+  it("folds the archived conflicts into one line under Archived, still reachable when its search is empty", () => {
+    patchSessionView("host-a", { query: "nothing-matches", status: "archived" });
     mount();
     expect(list().props.data).toHaveLength(0);
-    expect(byTestID("sessions-retirement-conflicts")).toHaveLength(1);
+    const line = () => byTestID("sessions-retirement-conflicts-toggle")[0]!;
+    expect(line().props).toMatchObject({ accessibilityLabel: "1 archived conflict", "aria-expanded": false });
+    expect(byTestID("sessions-retirement-conflict-retired")).toHaveLength(0);
+    (line().props.onPress as () => void)(); harness.flush();
+    expect(line().props["aria-expanded"]).toBe(true);
     const conflict = byTestID("sessions-retirement-conflict-retired")[0]!;
     expect(textOf(conflict)).toContain("retired · native running");
     const details = all().find((element) => element.type === SessionDetailsButton && element.props.title === "retired")!;
@@ -245,7 +249,7 @@ describe("Sessions retirement integration", () => {
 
   it("counts ordinary matches from the archive-inclusive read and says excluding archived", () => {
     fake.state = ready([sessionEntry("ordinary"), sessionEntry("retired", { status: "idle", archivedAt: "2026-10-18T11:00:00Z" })]);
-    patchSessionView("host-a", { query: "ordinary", status: "all", membership: "sessions", includeArchived: false });
+    patchSessionView("host-a", { query: "ordinary", status: "all" });
     mount();
     const header = byTestID("sessions-applied-filters")[0]!;
     expect(String(header.props.accessibilityLabel)).toContain("1 matching session");

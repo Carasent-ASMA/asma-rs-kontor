@@ -21,7 +21,7 @@ function statusColor(status: StatusFilter | null, colors: Colors): string {
     case "error": return colors.statusDanger;
     case "needs_input": return colors.statusWarning;
     case "attention": return colors.statusSuccess;
-    case "all": case "favorites": return colors.foreground;
+    case "all": case "favorites": case "archived": return colors.foreground;
     default: return colors.foregroundMuted;
   }
 }
