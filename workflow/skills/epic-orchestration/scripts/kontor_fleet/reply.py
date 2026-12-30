@@ -310,7 +310,9 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
                 or error["is_error"] is not True or error["tool_use_id"] != row["callId"]
                 or not re.match(r"Exit code [12]\n", error["content"])):
             raise ValueError("Unresolved review activity.")
-    return proof(state, attempt, place, title, labels, rows, end_trace=continuation.pool_hash(calls), closed=closed)
+    activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
+    return proof(state, attempt, place, title, labels, rows,
+                 end_trace=continuation.pool_hash(activity), closed=closed)
 
 
 def proof(

@@ -1450,7 +1450,8 @@ try {
     if (reviewEnd) {
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
           agent.provider!=="claude" || input.messageId!==parent.id ||
-          input.clientMessageId!=null || tail.turnCompletionSha256!=null) throw Error();
+          input.clientMessageId!=null || segment.some(e=>e.turnCompletionSha256!=null) ||
+          tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Only the absence of a verdict is recoverable from peer history.
       evidence.reviewEnd=reviewEnd;
       if (closed) evidence.attentionReason=agent.attentionReason;
@@ -1462,19 +1463,23 @@ try {
         // A parallel call finishing later does not prove that execution
         // continued after a failed lookup. Require a subsequent start.
         const failed=calls.filter(e=>e.item.status==="failed");
+        const activity=reviewEnd ? segment.filter(e=>["tool_call","compaction"].includes(e.item.type)) : calls;
         if (!parent || parent.id!==input.messageId || rechecked || (!reviewEnd && !failed.length) ||
-            pluginHash(calls.map(e=>e.item))!==intermediate ||
+            pluginHash(activity.map(e=>e.item))!==intermediate ||
             calls.some(e=>e.sourceSeqRanges.some((r,j,ranges)=>j && r.startSeq<=ranges[j-1].endSeq)) ||
             !failed.every(f=>f.seqEnd<calls.at(-1).seqStart)) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
-    // A completed context compaction is bookkeeping inside this turn.
-    // Validate both markers like every other row, including their ranges.
+    // Only a non-verdict may include compaction. Bind both markers to
+    // CLI activity above. Sorting spans alone cannot prove marker order.
     const spans=[];
-    let compacting=false;
+    let compacting=false, markerEnd=accepted.seqEnd;
     for (const e of segment) {
       if (e.item.type==="compaction") {
-        if (e.item.status!==(compacting?"completed":"loading")) throw Error();
+        if (!reviewEnd || e.item.status!==(compacting?"completed":"loading") ||
+            e.sourceSeqRanges?.length!==1 || e.seqStart!==e.seqEnd ||
+            e.seqStart<=markerEnd || (compacting && e.seqStart!==markerEnd+1)) throw Error();
+        markerEnd=e.seqEnd;
         compacting=!compacting;
       } else if (compacting) throw Error();
       const item=e.item, ranges=e.sourceSeqRanges;

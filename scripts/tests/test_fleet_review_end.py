@@ -17,6 +17,31 @@ from kontor_fleet import (
 from test_fleet_intermediate_tools import PARENT, PROBE, WORK, failure, success
 
 
+def reverse_markers(doc):
+    loading, completed = [
+        r for r in doc["page"]["entries"] if r["item"]["type"] == "compaction"
+    ]
+    for key in ("seqStart", "seqEnd", "sourceSeqRanges"):
+        loading[key], completed[key] = completed[key], loading[key]
+
+
+def test_live_event_cannot_validate_reversed_compaction():
+    host = native.NativeReply()
+    try:
+        host.setUp()
+        host.write(
+            dict(type="compaction", status="loading"),
+            dict(type="compaction", status="completed"),
+            native.READ,
+            native.answer("PASS"),
+            alter=reverse_markers,
+        )
+        assert host.finish()["status"] == "history_unconfirmed"
+        host.assert_unresolved()
+    finally:
+        host.doCleanups()
+
+
 class ReviewEnd(unittest.TestCase):
     def setUp(self):
         self.cli = native.fake_cli(self)
@@ -134,6 +159,8 @@ class ReviewEnd(unittest.TestCase):
             lambda doc: doc["page"].update(gap=True),
             lambda doc: doc["page"]["entries"][-1].update(turnId="other"),
             lambda doc: doc["page"]["entries"][-1].pop("turnMetrics"),
+            lambda doc: doc["page"]["entries"][-1].update(turnMetrics=[None]),
+            lambda doc: doc["page"]["entries"][3].update(turnCompletionSha256="a" * 64),
             lambda doc: doc["page"]["entries"][3]["item"].update(callId="different"),
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -250,7 +277,7 @@ class ReviewEnd(unittest.TestCase):
             self.assertFalse((self.cli / "requests").exists())
 
     def test_native_compaction_keeps_the_turn_and_complete_sequence(self):
-        def read(*statuses, change=lambda doc: None):
+        def read(*statuses, change=lambda doc: None, cli=lambda rows: None):
             native.NativeReply.write(
                 self,
                 failure(),
@@ -263,11 +290,18 @@ class ReviewEnd(unittest.TestCase):
                 dispatch._parent_input(r, PARENT) if reply.peer(r) else r
                 for r in self.a["rows"]
             ]
+            cli(rows)
             return reply.review_end(
                 self.state, self.attempt, self.place, self.title, self.labels, rows
             )
 
         self.assertIn("review_end_sha256", read("loading", "completed"))
+        with self.assertRaises(ValueError):
+            read(
+                "loading", "completed", cli=lambda rows: rows[5].update(status="failed")
+            )
+        with self.assertRaises(ValueError):
+            read("loading", "completed", cli=lambda rows: rows.pop(5))
         for statuses in (
             ("loading",),
             ("failed",),
@@ -278,6 +312,7 @@ class ReviewEnd(unittest.TestCase):
             with self.subTest(statuses=statuses), self.assertRaises(ValueError):
                 read(*statuses)
         for change in (
+            reverse_markers,
             lambda doc: doc["page"]["entries"][4].update(turnId="other"),
             lambda doc: doc["page"]["entries"][5].update(seqStart=10),
             lambda doc: doc["page"]["entries"][4].update(rejected=True),
