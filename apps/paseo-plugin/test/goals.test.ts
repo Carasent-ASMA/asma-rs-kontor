@@ -176,7 +176,25 @@ describe("contributeGoals", () => {
     expect(await quiet()).toBe(0);
   });
 
-  it("asks nothing for a goal that waits for the person, and stops one whose chat is archived", async () => {
+  it("acknowledges a dependency notice only after Paseo accepts its stable ID", async () => {
+    const f = setup();
+    f.write({ status: "checking" });
+    f.follow();
+    await f.goals.look();
+    f.answer({ notice: "Inspect the reply.", notice_id: "same-id", acknowledge: true });
+    const ref = f.paseo.agents.ref;
+    vi.spyOn(f.paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id), send: async () => { throw new Error("temporarily offline"); },
+    }));
+    await f.goals.remind();
+    expect(f.args()).toHaveLength(1);
+    vi.restoreAllMocks();
+    await f.goals.remind();
+    expect(f.sent).toHaveLength(1);
+    expect(f.args().at(-1)).toEqual(["goal", "remind", "--lead", LEAD, "--received", "same-id"]);
+  });
+
+  it("refreshes a question without a reminder, and stops one whose chat is archived", async () => {
     const f = setup();
     f.follow();
     for (const status of ["start", "needs", "paused", "done", "stopped"] as const) {
@@ -184,7 +202,8 @@ describe("contributeGoals", () => {
       await f.goals.look();
       await f.goals.remind();
     }
-    expect(f.runEdit).not.toHaveBeenCalled();
+    expect(f.args()).toEqual([["goal", "remind", "--lead", LEAD]]);
+    expect(f.sent).toEqual([]);
     f.lead.archivedAt = "2026-12-30T10:00:00Z";
     for (const status of ["needs", "paused"] as const) {
       f.write({ status });
@@ -192,6 +211,6 @@ describe("contributeGoals", () => {
       await f.goals.remind();
       expect(f.args().splice(-1)).toEqual([["goal", "remind", "--lead", LEAD, "--archived"]]);
     }
-    expect(f.runEdit).toHaveBeenCalledTimes(2);
+    expect(f.runEdit).toHaveBeenCalledTimes(3);
   });
 });

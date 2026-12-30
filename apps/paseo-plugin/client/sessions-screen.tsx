@@ -105,6 +105,8 @@ import {
   type ScrollAccumulator,
   type ToolbarVisibility,
 } from "./toolbar-visibility";
+import { GoalQuestion } from "./goal-control";
+import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { DEFAULT_ORGANIZATION_SETTINGS, type OrganizationSettings } from "../shared/organization";
 import type { useOrganizationSettings } from "./use-organization-settings";
@@ -1490,7 +1492,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   liveDirectory.current = rawState.status === "ready" && rawState.live && rawState.inventoryComplete === true;
   const availability = useSessionAvailability(host.id, rawState.entries, hostOnline && rawState.status === "ready" && view.status === "attention");
   // Keep the complete host inventory for lifecycle, child and archive preflight.
-  const inFolder = useMemo(() => folder ? availability.entries.filter(folder.includes) : availability.entries, [folder, availability.entries]);
+  const visibleEntries = useGoalRows(availability.entries, hostOnline, rawState.live && rawState.inventoryComplete === true);
+  const inFolder = useMemo(() => folder ? visibleEntries.filter(folder.includes) : visibleEntries, [folder, visibleEntries]);
   const state = useMemo(() => ({ ...rawState, entries: inFolder.filter((entry) => matchesMembership(entry, view.status)) }), [rawState, inFolder, view.status]);
   const lifecycleChanged = (rows: Parameters<Parameters<typeof useSessionLifecycle>[1]>[0]) => {
     // The settled rows' own dispositions hide or update them at once; only a directory without a complete live
@@ -3042,6 +3045,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       <DenseSessionRow testID={`sessions-row-${id}`} entry={entry} colors={colors} clock={rowClock} opened={opened.get(id) ?? null} originTime={includeArchived ? "archived" : undefined} highlighted={highlighted} totals={rowTotals.get(id) ?? null}
         note={note} spokenDetail={[extras.spoken, retirementLabel, highlighted ? "Shown from search results" : null].filter(Boolean).join(". ")}
         mode={mode} onPress={() => openOrSelect(entry)} onSelectStart={active ? () => selectForArchive(entry) : undefined} />
+      {view.status === "needs_input" && mode.kind === "open" && entry.goal?.question ?
+        <GoalQuestion agentId={id} colors={colors} chat={entry.title} /> : null}
       {archiveFeedbackShown(feedback) || refreshable || (projection && compactRetirementNotice(projection)) ? <View style={{ paddingLeft: 40, gap: 2 }}>
         {/* A row still listed keeps its unresolved archive's state after the batch that sent it is gone. */}
         <ArchiveRowFeedback row={feedback} colors={colors} />

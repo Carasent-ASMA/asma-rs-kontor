@@ -22,10 +22,16 @@ vi.mock("react/jsx-runtime", () => {
   return { jsx, jsxs: (type: never, { children, ...props }: { children: ReactNode[] }, id?: string) => runtime.React.createElement(type, { ...props, key: id }, ...children), Fragment: runtime.React.Fragment };
 });
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (input: { version?: number }) => runtime.tap(input) }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null }));
+vi.mock("@getpaseo/plugin/client/react-native", () => {
+  const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, children);
+  return { Icon: () => null, ScrollView: Plain, Modal: Object.assign(({ children, onOpenChange }: { children?: ReactNode; onOpenChange(open: boolean): void }) =>
+    runtime.React.createElement("section", null, runtime.React.createElement("button", { "aria-label": "Close sheet", onClick: () => onOpenChange(false) }), children), { Content: Plain }) };
+});
 vi.mock("react-native", () => {
   const Plain = ({ children, testID }: { children?: ReactNode; testID?: string }) => runtime.React.createElement("div", { id: testID }, children);
-  return { View: Plain, Text: Plain, TextInput: ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
+  return { View: Plain, Text: Plain, useWindowDimensions: () => ({ width: 390, height: 800 }),
+    Pressable: ({ accessibilityLabel, children, onPress }: { accessibilityLabel: string; children?: ReactNode; onPress(): void }) =>
+      runtime.React.createElement("button", { "aria-label": accessibilityLabel, onClick: onPress }, children), TextInput: ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
     runtime.React.createElement("input", { "aria-label": accessibilityLabel, value, onChange: (event: { target: { value: string } }) => onChangeText(event.target.value) }) };
 });
 vi.mock("../client/page-controls", () => {
@@ -34,10 +40,10 @@ vi.mock("../client/page-controls", () => {
   return { CONTROL_HEIGHT: 32, Action: Button, IconButton: Button, Copy: Plain, Disclosure: Plain };
 });
 vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: () => () => {} }));
-vi.mock("../client/goal-store", () => ({ followGoals: () => () => {}, goalOf: () => null, subscribeGoals: () => () => {},
+vi.mock("../client/goal-store", () => ({ followGoals: () => () => {}, goalOf: () => null, subscribeGoals: () => () => {}, useGoalMap: () => new Map(),
   useGoal: () => runtime.React.useSyncExternalStore((listen: () => void) => { runtime.listeners.add(listen); return () => runtime.listeners.delete(listen); }, () => runtime.goal) }));
 
-import { GoalPanel } from "../client/goal-control";
+import { GoalPanel, GoalQuestion } from "../client/goal-control";
 
 const GOAL: Goal = { owner: "lead", id: "goal-1", version: 3, status: "working", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
   limit: null, now: "The lead continues.", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
@@ -94,4 +100,19 @@ it("keeps the text when Save is refused or not answered, and closes only after i
   expect(find("Result")).toBeNull();
   expect(dom.window.document.body.textContent).toContain(TEXT);
   expect(versions).toEqual([3, 4]);
+});
+
+it("keeps the review sheet open while the person writes in it, and lets it follow the goal afterwards", async () => {
+  const review = "Review goal change · Dashboard";
+  await show(CHANGED);
+  await act(() => root.render(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never })));
+  await press(review);
+  await show({ ...CHANGED, version: 5 }); // Without typed text a new version closes the review.
+  expect(find("Close sheet")).toBeNull();
+  await press(review); await press("Edit goal"); await type("Result", TEXT);
+  await show({ ...GOAL, version: 6 });
+  expect(find("Result").value).toBe(TEXT);
+  expect(moved()).not.toBeNull();
+  await press("Close sheet");
+  expect(dom.window.document.body.textContent).toBe("");
 });

@@ -10,15 +10,16 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 32, Action: "Action", Copy: "Copy", Disclosure: "Disclosure", IconButton: "IconButton" }));
 vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: (listener: (state: unknown) => void) => { directory.listener = listener; return () => { directory.listener = null; }; } }));
 
-import { contributeGoalControl, goalChip, hasGoal } from "../client/goal-control";
-import { changes, utcOf, when } from "../client/goal-view";
+import { contributeGoalControl, goalChip, hasGoal, pendingGoal } from "../client/goal-control";
+import { relatedLead } from "../client/goal-status";
+import { changes, reviewPrompt, utcOf, when } from "../client/goal-view";
 
 const GOAL: Goal = { owner: "lead", id: "goal-1", version: 1, status: "working", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
   limit: null, now: "", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
 const entry = (id: string, patch: Partial<DirectoryEntry> = {}) => ({ id, labels: { role: "LSA" }, parentAgentId: null, archivedAt: null, workspaceId: "wks", ...patch }) as DirectoryEntry;
 const state = (entries: DirectoryEntry[], complete = true) => ({ entries, status: "ready", inventoryComplete: complete }) as unknown as DirectoryState;
 
-function setup() {
+function setup(removeFooter?: () => void) {
   const chips = new Map<string, { button: { label: string; title: string }; removed: boolean }>();
   let feed!: (event: { goals: Goal[] }) => void;
   const closed: { onClosed?: () => void } = {};
@@ -28,6 +29,7 @@ function setup() {
       chips.set(agentId, chip);
       return { update: (patch: object) => Object.assign(chip.button, patch), remove: () => { chip.removed = true; chips.delete(agentId); } };
     }),
+    addChatFooterItem: removeFooter ? vi.fn(() => removeFooter) : undefined,
     addTimelineRenderer: vi.fn(() => () => {}),
     subscribe: vi.fn((_contract: unknown, _input: unknown, onEvent: typeof feed, options: typeof closed) => { feed = onEvent; Object.assign(closed, options); return { ready: Promise.resolve(), release: async () => {} }; }),
   };
@@ -38,11 +40,59 @@ function setup() {
 describe("goal chip", () => {
   beforeEach(() => { vi.useRealTimers(); });
 
+  it("links only an unambiguous, open local lead and prefers a recorded wait owner", () => {
+    const report = { ...GOAL, now: "Waiting for the TEST-12 lead’s repairs TEST-21 and TEST-22." };
+    const a = entry("a", { title: "LSA • TEST-12 • Release" });
+    const b = entry("b", { labels: { role: "LSA", ticket: "TEST-12" } });
+    expect(relatedLead(report, [a])).toBe(a);
+    expect(relatedLead(report, [b])).toBe(b);
+    expect(relatedLead(report, [a, b])).toBeNull();
+    expect(relatedLead({ ...report, waiting: { owner: "b", epic: "TEST-12", task: "TEST-21", role: "QA" } }, [a, b])).toBe(b);
+    expect(relatedLead({ ...report, now: "In the TEST-12 chat, open the proposal." }, [a])).toBe(a);
+    for (const patch of [{ id: "lead" }, { parentAgentId: "parent" }, { archivedAt: "then" }, { catalogCopyAt: "then" }, { title: "LSA • TEST-123 • Release" }])
+      expect(relatedLead(report, [{ ...a, ...patch }])).toBeNull();
+    expect(relatedLead({ ...GOAL, now: "Try TEST-12 or a link in a message." }, [a])).toBeNull();
+  });
+
+  it("labels a reported dependency without losing an actual decision", () => {
+    const dependency = { ...GOAL, now: "Waiting for goal TEST-12 to finish." };
+    expect(goalChip(dependency).label).toBe("Waiting on TEST-12 · Dashboard");
+    expect(goalChip({ ...dependency, status: "needs" }).label).toBe("View question · Dashboard");
+    expect(goalChip({ ...dependency, status: "needs", button: "limit" }).label).toBe("Review limit · Dashboard");
+    expect(goalChip({ ...dependency, suggested: { why: "Check", draft: GOAL } }).label).toBe("Review goal change · Dashboard");
+  });
+
+  it("distinguishes a message about another proposal from a real decision", () => {
+    const question = { ...GOAL, status: "needs" as const, now: "Tap Use new goal in the other chat." };
+    expect(pendingGoal(question)).toBe(false);
+    expect(goalChip(question).label).toBe("View question · Dashboard");
+    expect(goalChip({ ...GOAL, status: "start" }).label).toBe("Review goal · Dashboard");
+    expect(reviewPrompt(question).title).toBe("View question");
+    expect(reviewPrompt({ ...question, button: "limit" }).title).toBe("Review limit");
+    expect(reviewPrompt({ ...question, button: "done" }).title).toBe("Review completion");
+    expect(reviewPrompt({ ...question, suggested: { why: "Add a check", draft: GOAL } }).title).toBe("Review goal change");
+    expect(reviewPrompt({ ...GOAL, status: "start" }).title).toBe("Review goal");
+  });
+
+  it("registers a live review and releases the footer on teardown", () => {
+    const remove = vi.fn(), f = setup(remove);
+    expect(f.client.addChatFooterItem).toHaveBeenCalledWith({ id: "goal-review", Component: expect.any(Function) });
+    expect(pendingGoal(null)).toBe(false);
+    expect(pendingGoal(GOAL)).toBe(false);
+    expect(pendingGoal({ ...GOAL, status: "start" })).toBe(true);
+    expect(pendingGoal({ ...GOAL, suggested: { why: "Extend", draft: GOAL } })).toBe(true);
+    f.stop();
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it("puts the status first, and an open suggestion needs the person", () => {
     expect(goalChip(null).label).toBe("Goal");
     expect(goalChip(GOAL).label).toBe("Working · Dashboard");
     const { name, result, merge, release, limit } = GOAL;
-    expect(goalChip({ ...GOAL, suggested: { why: "", draft: { name, result, merge, release, limit } } }).label).toBe("Needs you · Dashboard");
+    expect(goalChip({ ...GOAL, status: "done", proven: false }).label).toBe("Closed by you · Dashboard");
+    expect(goalChip({ ...GOAL, status: "done", proven: true }).label).toBe("Done · Dashboard");
+    expect(goalChip({ ...GOAL, status: "checking", button: "resume" }).label).toBe("Waiting · Dashboard");
+    expect(goalChip({ ...GOAL, suggested: { why: "", draft: { name, result, merge, release, limit } } }).label).toBe("Review goal change · Dashboard");
     expect(goalChip(GOAL).icon).toBe(goalChip({ ...GOAL, name: "Other" }).icon);
   });
 
@@ -60,7 +110,7 @@ describe("goal chip", () => {
     expect(f.chips.get("lead")!.button).toMatchObject({ label: "Working · Dashboard", title: "Goal: Working · Dashboard" });
     expect(f.chips.get("other")!.button.label).toBe("Goal");
     f.feed([{ ...GOAL, status: "done" }]);
-    expect(f.chips.get("lead")!.button.label).toBe("Done · Dashboard");
+    expect(f.chips.get("lead")!.button.label).toBe("Closed · Dashboard");
     expect(f.client.addComposerPill).toHaveBeenCalledTimes(2);
     // A partial list never takes a chip away. A complete list and an archived chat do.
     f.list([entry("lead")], false);
@@ -91,7 +141,7 @@ describe("goal chip", () => {
     for (const until of ["2028-01-31T17:00:00Z", "2027-01-31T17:00:30Z"])
       expect(changes(from, { ...from, limit: { until } }).map((row) => row.label)).toEqual(["Limit"]);
     expect(changes(from, { ...from, release: "dev, stage", limit: { runs: 1 } })).toMatchObject([
-      { label: "Team may", before: "Build, test and fix", after: "Build, test and fix, release to dev, stage" }, { label: "Limit", after: "At most 1 agent run" }]);
+      { label: "Team may", before: "Build, test and fix", after: "Build, test and fix, release to dev, stage" }, { label: "Limit", after: "At most 1 Fleet run" }]);
   });
 
   it("keeps the place of a release, and an older goal means this Mac", () => {

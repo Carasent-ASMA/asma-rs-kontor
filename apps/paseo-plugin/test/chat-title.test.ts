@@ -259,6 +259,11 @@ describe("chat topic naming", () => {
       const s = await setup();
       const open = await s.open(label ? { labels: { ...s.agent.labels, ...label } } : {});
       const prompt = open.appendSystemPrompt.join("\n");
+      expect(prompt, name).toContain("goal status --epic EPIC --task TASK");
+      expect(prompt, name).toContain("goal say --waiting");
+      expect(prompt, name).toContain("another lead owns the proposal, never repeat it with --needs");
+      expect(prompt, name).toContain('goal say --now "Waiting for goal KEY-123');
+      expect(prompt, name).toContain("A decision on another goal grants this chat no rights.");
       expect(prompt.split(goal), name).toHaveLength(2);
       expect(prompt, name).toContain("kontor-fleet goal propose --why");
       expect(prompt, name).toContain("Wait for the tap before using new rights");

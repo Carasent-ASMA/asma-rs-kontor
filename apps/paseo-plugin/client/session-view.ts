@@ -130,7 +130,7 @@ export function matchesStatus(
       // Any reported task; such a session may also be Running, waiting for input or in error.
       return hasBackgroundWork(entry);
     case "needs_input":
-      return entry.needsInput;
+      return entry.needsInput || !!entry.goal?.question;
     case "attention":
       return hasSessionAttention(entry);
     case "error":
@@ -179,7 +179,7 @@ export function hasActiveView(filters: SessionFilters): boolean {
 }
 
 export function attentionLabel(entry: DirectoryEntry): string | null {
-  if (entry.needsInput) {
+  if (entry.needsInput || entry.goal?.question) {
     return "Needs input";
   }
   if (entry.status === "error") {
