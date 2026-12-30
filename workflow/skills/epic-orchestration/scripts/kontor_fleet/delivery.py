@@ -326,7 +326,7 @@ def _lineage(db, identity, task, goal, correction):
             raise Hold("existing_lineage", "Reconcile the existing order and continue its recorded history.")
 
 
-def task_terms(place, *, fields=None, db=None):
+def task_terms(place, *, fields=None, db=None, reassessed=None):
     """Project a task from one immutable goal. Keep its ID for every charge and stop."""
     record = _read(place["delivery_id"], envelope=True)
     terms = record["terms"]
@@ -350,7 +350,8 @@ def task_terms(place, *, fields=None, db=None):
         _require(spec and verified_qa.bundle_role(place) == role and "correction" not in place
                  and Path(place["writer_receipt"]).is_absolute(), "review_not_delegated")
         verified_qa.require_pin(place)
-        review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"], place["writer_receipt"])
+        review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
+                                  place["writer_receipt"], reassessed=reassessed)
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
                  and place["commit"] in fields["brief"] and place["expires_at"] == review["ceiling"])
@@ -414,7 +415,7 @@ def _scope(fields, place):
     return guidance._hash([fields, {k: v for k, v in place.items() if k != "session_cwd"}])
 
 
-def bind(project, fields, place, binding, watch, state, *, observe):
+def bind(project, fields, place, binding, watch, state, *, observe, adverse_only=False):
     identity = place.get("delivery_id")
     if identity is None:
         _require("delivery" not in state, "missing_delivery")
@@ -429,9 +430,15 @@ def bind(project, fields, place, binding, watch, state, *, observe):
     _require(watch and watch.get("parent") and watch.get("parent_proof")
              and fields["role"] in ("DEV", "SWE", "QA", "AUD") and fields["risk"] == "consequential"
              and "epic" in place)
+    reassessed = None
+    if adverse_only:
+        _require(state["revision"] and state["phase"] == "accepted" and prior.get("review")
+                 and fields["role"] in lifecycle.OPERATIONS and state.get("parent_delivery")
+                 and state.get("watch_intent") == guidance._hash(watch), "writer_unsettled")
+        reassessed = guidance._sha(prior["review"]["writer"])
     if fields["role"] in lifecycle.OPERATIONS:
         with _reader(project, False) as db:
-            terms = task_terms(place, fields=fields, db=db)
+            terms = task_terms(place, fields=fields, db=db, reassessed=reassessed)
     else:
         terms = task_terms(place)
     _require(terms["grant"] == watch["grant"])

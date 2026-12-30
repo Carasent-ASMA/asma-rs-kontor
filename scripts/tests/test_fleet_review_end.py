@@ -472,6 +472,20 @@ class ReviewEnd(unittest.TestCase):
     def test_owner_records_once_before_independent_successor(self):
         self.record_end(False)
 
+    def test_pending_and_queued_pass_notices_survive_upgrade(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for notice in ("pending", "queued"):
+            goal = f"review-{notice}"
+            args = (db, "project", goal, self.state, {}, "review_unconfirmed")
+            old = ("exact_report_retained", "record_inconclusive_and_recheck")
+            with patch.dict(recovery_events._REASONS, review_unconfirmed=old):
+                prior = recovery_events._record(*args, notice=notice)
+            self.assertEqual(recovery_events._record(*args, notice="pending"), prior)
+        self.assertEqual(
+            db.execute("select count(*) from recovery_events").fetchone(), (2,)
+        )
+
     def test_adverse_end_requires_intervention_and_blocks_same_review(self):
         self.record_end(True)
 
@@ -496,7 +510,7 @@ class ReviewEnd(unittest.TestCase):
             recovery_events._incident(
                 self.state, dict(status="active"), None, "review_unconfirmed"
             ),
-            ("review_unconfirmed", None),
+            ("review_adverse" if adverse else "review_unconfirmed", None),
         )
         self.enterContext(patch.object(guidance, "_review_owner", return_value=PARENT))
         self.enterContext(patch.object(guidance, "_config", return_value=("test", {})))

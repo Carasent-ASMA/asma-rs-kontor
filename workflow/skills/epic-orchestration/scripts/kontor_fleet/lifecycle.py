@@ -231,7 +231,7 @@ def check_route(spec, route):
                        for allowed in spec["routes"]), "resource_route_changed")
 
 
-def _writer(db, identity, task):
+def _writer(db, identity, task, *, reassessed=None):
     """Do not fall back to a superseded success, even when a later send is uncertain."""
     d._require(db is not None, "missing_history")
     rows = db.execute("""
@@ -252,8 +252,10 @@ def _writer(db, identity, task):
             SELECT r.evidence_hash FROM pins p JOIN results r USING(assignment_id)
              LEFT JOIN reassessments a USING(assignment_id)
              WHERE p.goal_id=? AND p.assignment_id=? AND r.outcome='verified'
-               AND a.assignment_id IS NULL
-        """, (goal, assignment)).fetchone()
+               AND ((? IS NULL AND a.assignment_id IS NULL) OR
+                    (a.assignment_id=? AND a.original_evidence_hash=r.evidence_hash
+                     AND a.evidence_hash<>r.evidence_hash))
+        """, (goal, assignment, reassessed, reassessed)).fetchone()
         d._require(state["phase"] == "accepted" and receipt and attempt.get("accepted_id")
                    and attempt["work_key"] in (["SWE", task], ["DEV", task]), "writer_unsettled")
         return assignment, receipt[0], attempt["agent_id"], state["delivery"]["ceiling"], state["slot"]
@@ -337,8 +339,9 @@ def _confirmation(db, identity, record, verification):
     return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
 
 
-def anchor(db, identity, task, role, commit, path):
-    assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
+def anchor(db, identity, task, role, commit, path, *, reassessed=None):
+    options = {} if reassessed is None else {"reassessed": reassessed}
+    assignment, digest, agent, ceiling, slot = _writer(db, identity, task, **options)
     payload = _receipt(path, assignment, digest, agent)
     if "revision" in payload:
         d._require(payload["revision"] == commit, "checkpoint_mismatch")
@@ -372,6 +375,7 @@ def verify_reply(state, attempt, payload):
         raise guidance.GuidanceError("Unconfirmed review has no verified verdict.")
     if retiring:
         if (terminals or verdict != retirement[payload["verdict"]]
+                or proof.get("adverse", False) is not (verdict == "reject")
                 or not _ended(state, attempt, state["delivery"]["goal"])):
             raise guidance.GuidanceError("Cannot retire this review.")
         terminals = {"review_end_sha256"}
@@ -426,7 +430,7 @@ def _next(db, identity, review):
             attempt = state["attempts"][-1]
             observed = (_ended(state, attempt, goal) if "review_end" in state
                         else state.get("reply_proof"))
-            if (not observed
+            if (not observed or (state.get("review_end") or {}).get("adverse")
                     or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
                         WHERE goal_id=? AND assignment_id=? AND outcome='inconclusive'""",
                         (goal, attempt["assignment_id"])).fetchone()):

@@ -319,7 +319,11 @@ as approval.
 For a retained report ending in `REJECT`, keep the exact answer, assignment,
 reviewer, role and revision. Only the original lead may record verdict
 `unconfirmed_reject` with outcome `intervention`. Preserve the adverse
-evidence and the integration hold. This settles custody without certifying
+evidence and the integration hold. If the writer was already reassessed,
+new review admission remains blocked by `writer_unsettled`. Use the
+original registered watch or reattach to that exact accepted review.
+Only its adverse observation can be retained on this path. It cannot
+start, resume or replace work. This settles custody without certifying
 a verdict, charging a new failure or opening a same-revision retry. Confirm
 the defect separately and reconcile the writer result as described above.
 A correction still needs its own authority, original worker, remaining

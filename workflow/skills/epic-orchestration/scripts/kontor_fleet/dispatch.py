@@ -5656,11 +5656,21 @@ def _dispatch(
     if initial_identity is not None:
         scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
     state = _read_state(project, goal, observe)
+    adverse_only = False
     if "delivery_id" in place or "delivery" in state:
         require(observe or consequential and watch and (supervise or orphan is not None)
                 and not bind_review,
                 "A durable delivery requires an authorized supervised placement.")
-        delivery.bind(project, fields, place, binding, watch, state, observe=observe)
+        try:
+            delivery.bind(project, fields, place, binding, watch, state, observe=observe)
+        except delivery.Hold as error:
+            # A later adverse reassessment blocks all admissions. Only reconcile
+            # an already accepted, still watched rejection on that exact writer.
+            if (error.fact["reason"] != "writer_unsettled" or observe or not watched_by_parent()
+                    or state.get("phase") != "accepted" or not (state.get("delivery") or {}).get("review")):
+                raise
+            delivery.bind(project, fields, place, binding, watch, state, observe=False, adverse_only=True)
+            adverse_only = True
         if not observe and "writer_receipt" in place:
             with delivery._reader(project, False) as db:
                 contributors = delivery.lifecycle.contributors(db, path, place["delivery_id"], place["task"])
@@ -5987,6 +5997,32 @@ def _dispatch(
         state.update(sealed)
         if checkpoint is not None:
             checkpoint_watch = True
+
+    if adverse_only:
+        # Return before routing, renewal, transport or any active supervision.
+        require(watched_by_parent() and len(attempts) == 1 and not state["recovery"]["attempts"],
+                "Require the original watched review.")
+        guard()
+        if "review_end" not in state:
+            attempt = attempts[0]
+            labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
+            info, rows = _inspect(place, attempt, labels, title, owner)
+            if info["Status"] == "closed":
+                end = _closed_reply(project, fields, place, state, labels, check, info, rows, allow_end=True)
+            else:
+                require(info["Status"] == "idle" and info["placement_unchanged"] and rows
+                        and not continuation.checkpoint(fields, rows[-1])
+                        and not continuation.quota_notice(attempt["provider"], "idle", rows[-1])
+                        and not guidance._text(rows[-1].get("text")).startswith("[System Error] "),
+                        "Wait for a finished original reply.")
+                shadow = dict(state, attempts=[dict(attempt)])
+                require(_observe(shadow, info, rows, check, place, title, lambda: None)["status"] == "reply_candidate",
+                        "Unconfirmed original input.")
+                end = reply.review_end(state, attempt, place, title, labels, rows)
+            require(end.get("adverse") is True, "Preserve the reassessed writer hold.")
+            retain(end)
+        require(state["review_end"].get("adverse") is True, "Require the exact adverse observation.")
+        return dict(state, status="review_unconfirmed")
 
     def check_refusal(attempt):
         # A bare alias can represent a whole managed family, even when

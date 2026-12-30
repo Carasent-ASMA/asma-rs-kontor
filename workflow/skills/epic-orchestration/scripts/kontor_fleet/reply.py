@@ -529,6 +529,8 @@ def proof(
         if data.get("reviewEnd") != end_trace:
             raise ValueError("Review activity changed.")
         source = {"review_end_sha256": end_trace}
+        if rows[-1]["text"].strip().splitlines()[-1] == "REJECT":
+            source["adverse"] = True
     elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
         if saved is not None and (
