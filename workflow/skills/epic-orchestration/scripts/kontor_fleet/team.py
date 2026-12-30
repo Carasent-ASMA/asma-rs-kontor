@@ -136,14 +136,14 @@ def publish(
             # A private narrow migration can precede first dispatch. Do not
             # shadow one merely because it covers a different task in this epic.
             for file in d._folder().glob("?" * 64 + ".json"):
-                other = guidance._json(file, private=True)[0]["terms"]
+                prior = guidance._json(file, private=True)[0]
+                other = prior["terms"]
+                if other["project"] != project:
+                    continue
+                tasks = set(other["tasks"]) if "tasks" in other else {other["task"]}
+                tasks.update(prior.get("lifecycle", {}).get("planned", {}))
                 d._require(
-                    other.get("schema") != "kontor/goal@1"
-                    or other["project"] != project
-                    or (
-                        other["epic"] != epic
-                        and terms["tasks"].keys().isdisjoint(other["tasks"])
-                    ),
+                    other["epic"] != epic and terms["tasks"].keys().isdisjoint(tasks),
                     "overlapping_goals",
                 )
             for name in terms["tasks"]:

@@ -18,6 +18,9 @@ class Team(unittest.TestCase):
         self.addCleanup(suite.doCleanups)
         self.case, self.h, self.terms = suite.case, suite.h, suite.terms
         suite.goal.unlink()  # The fixture normally installs a writer-only envelope.
+        # The delivery fixture also created an unclaimed single-order grant.
+        (self.single,) = delivery._folder().glob("?" * 64 + ".json")
+        self.saved = self.single.rename(self.h.root / "prior-order.json")
         self.terms["grant"] = self.h.world.grant = "c" * 64
         self.watch = Mock()
         self.watch._selected.return_value = self.h.root
@@ -203,6 +206,32 @@ class Team(unittest.TestCase):
             set(delivery._folder().iterdir()) - before,
             {delivery._folder() / (key + ".json")},
         )
+
+    def test_never_shadow_a_single_order(self):
+        self.saved.rename(self.single)
+        with self.assertRaisesRegex(ValueError, "overlapping_goals"):
+            self.publish()
+        self.assertFalse(self.suite.goal.exists())
+
+    def test_never_shadow_paused_planned_work(self):
+        task = dict(
+            self.terms["tasks"]["SYN-2"], review_sha256="b" * 64, brief_hash="c" * 64
+        )
+        other = dict(self.terms, epic="SYN-50", tasks={"SYN-3": task})
+        key = delivery.goal_id(other["project"], other["epic"], "SYN-3")
+        path = self.suite.goal.with_name(key + ".json")
+        ext = dict(
+            self.suite.extension,
+            terms_hash=team.guidance._hash(other),
+            planned={"SYN-2": str(self.h.root / "future")},
+            repository=str(self.h.cwd),
+        )
+        path.write_text(json.dumps(dict(terms=other, status="paused", lifecycle=ext)))
+        path.chmod(0o600)
+        delivery._read(key, envelope=True, publisher_status="paused")
+        with self.assertRaisesRegex(ValueError, "overlapping_goals"):
+            self.publish()
+        self.assertFalse(self.suite.goal.exists())
 
     def test_never_shadow_a_narrow_same_epic_order(self):
         task = dict(self.terms["tasks"]["SYN-2"], review_sha256="b" * 64)
