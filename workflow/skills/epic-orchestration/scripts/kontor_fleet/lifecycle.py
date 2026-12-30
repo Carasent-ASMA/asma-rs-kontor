@@ -412,8 +412,11 @@ def contributors(db, pin, identity, task):
                       or state.get("correction_proof", {}).get("policy_hash"))
             source = None
             if not policy:
-                source = d._read(identity)["tasks"][task]
-                d._require(attempt.get("guidance_scope") and db.execute(
+                source = record["terms"]["tasks"].get(task)
+                if not source and task in record["lifecycle"].get("planned", {}):
+                    source, = record["terms"]["tasks"].values()
+                d._require(source and attempt.get("work_key") == [source["role"], task]
+                           and attempt.get("guidance_scope") and db.execute(
                     "SELECT 1 FROM pins WHERE assignment_id=? AND scope=?",
                     (attempt["assignment_id"], attempt["guidance_scope"])).fetchone(), "missing_history")
             policy = _writer_policy(pin, attempt, policy, source, policies)

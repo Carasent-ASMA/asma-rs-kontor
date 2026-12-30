@@ -214,6 +214,18 @@ class LifecycleTests(unittest.TestCase):
         mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(state), self.case.root))
         self.assertEqual(lifecycle.contributors(mixed, current, self.goal.stem, "SYN-2"), {"red", "orange"})
         self.assertEqual(machine.selected(), reclassified)
+        # A pre-goal writer on a planned task must match the original scope.
+        original_record = delivery._read(self.goal.stem, envelope=True)
+        planned = dict(self.extension, planned={"SYN-3": str(h.root / "future")})
+        old = dict(state, attempts=[dict(first, work_key=["SWE", "SYN-3"], writer_epic="SYN-1")])
+        old.pop("delivery")
+        mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(old), self.case.root))
+        with patch.object(delivery, "_read", return_value=dict(original_record, lifecycle=planned)):
+            self.assertEqual(lifecycle.contributors(mixed, current, self.goal.stem, "SYN-3"), {"red"})
+            old["attempts"][0]["work_key"][0] = "DEV"
+            mixed.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(old), self.case.root))
+            with self.assertRaisesRegex(ValueError, "missing_history"):
+                lifecycle.contributors(mixed, current, self.goal.stem, "SYN-3")
         original.rename(original.with_name("not-a-snapshot"))
         with self.assertRaisesRegex(ValueError, "missing_history"):
             check()
