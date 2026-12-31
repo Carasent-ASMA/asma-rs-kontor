@@ -291,7 +291,7 @@ def _activity(db, goal_id, wait=None):
         JOIN pins p ON p.goal_id=d.goal AND p.assignment_id=json_extract(a.value,'$.assignment_id')
         JOIN results r ON r.assignment_id=p.assignment_id
         LEFT JOIN reassessments x ON x.assignment_id=r.assignment_id
-        WHERE json_extract(a.value,'$.goal_run')=? AND r.outcome IN ('verified','inconclusive','failed','intervention')
+        WHERE json_extract(a.value,'$.goal_run')=? AND r.outcome IN ('verified','inconclusive','failed','intervention','received')
         {match} ORDER BY r.sequence DESC LIMIT 1""", params).fetchone() or (0, 0, 0, None)
 
 

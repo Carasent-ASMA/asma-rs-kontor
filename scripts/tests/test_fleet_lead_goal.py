@@ -223,6 +223,8 @@ class LeadGoal(unittest.TestCase):
         lead_goal.submit("resume-worker", request)
         self.tap("resume-worker")
         self.assertTrue(allowed())
+        with patch.object(lead_goal, "read", return_value=dict(self.goal(), result="A different goal result.")):
+            self.assertFalse(allowed())
         rows[self.lead].append(typed("Do not continue", 4))
         self.assertFalse(allowed())
         lead_goal.submit("resume-worker", request)
@@ -1719,6 +1721,14 @@ class LeadGoal(unittest.TestCase):
         self.assertIn("reassessed", second["notice"])
         self.remind(received=second["notice_id"])
         self.assertNotIn("waiting", self.goal())
+
+    def test_terminal_outcomes_count_receipt_without_a_pass(self):
+        self.terminal_fixture()
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO results(assignment_id,outcome) VALUES ('pin','received')")
+            latest, _, verified, outcome = lead_goal._activity(db, self.goal()["id"])
+            self.assertTrue(latest)
+            self.assertEqual((verified, outcome), (0, "received"))
 
     def test_terminal_outcomes_and_reassessment_restart_quiet_reminders(self):
         self.terminal_fixture()

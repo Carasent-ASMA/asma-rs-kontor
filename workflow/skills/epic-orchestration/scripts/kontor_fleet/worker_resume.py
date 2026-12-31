@@ -3,7 +3,8 @@ from . import delivery as d, guidance
 
 
 def fingerprint(project, goal, task, worker, inputs, stops):
-    return guidance._hash([project, goal["id"], goal["started"], goal["mark"], goal["owner"], task, worker, inputs, stops])
+    return guidance._hash([project, goal["id"], goal["started"], goal["mark"], goal["result"],
+                           goal["owner"], task, worker, inputs, stops])
 
 
 def permitted(project, owner, task, worker, inputs, stops):
