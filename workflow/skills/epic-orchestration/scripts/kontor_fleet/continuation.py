@@ -1401,6 +1401,7 @@ try {
   const unloaded=a=>a?.status==="closed" && a.attentionReason==="finished" && !a.archivedAt && !a.internal &&
     a.runtimeInfo?.sessionId===sid;
   if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent) &&
+        typeof tail.turnId==="string" && !!tail.turnId.trim() &&
         Array.isArray(tail.turnMetrics) && tail.turnMetrics.length>0) ||
       agent.lastError || agent.providerUnavailable ||
       (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0)) throw Error();

@@ -68,7 +68,19 @@ def _answer(agent, prefix, owner=None):
         messages and messages[-1]["type"] == "assistant_message",
         "Wait for the native reply.",
     )
-    data = _line(messages[-1].get("text", ""), prefix)
+    replies = messages[-1:]
+    if owner is None:
+        # A notice of an ended background command can wake a builder after its report.
+        asked = max(
+            (i for i, row in enumerate(messages) if row["type"] == "user_message"),
+            default=-1,
+        )
+        replies = [
+            row
+            for row in messages[asked + 1 :]
+            if any(s.startswith(prefix) for s in row.get("text", "").splitlines())
+        ][-1:] or replies
+    data = _line(replies[0].get("text", ""), prefix)
     need(data, f"The final reply must include one {prefix}JSON line.")
     return data
 

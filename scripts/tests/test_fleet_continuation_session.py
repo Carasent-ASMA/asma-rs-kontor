@@ -180,12 +180,12 @@ class SessionRead(unittest.TestCase):
             {"step": "session", "requireIdle": True} if operation is None else operation,
         )
 
-    def idle(self, *, entries=None, agent=None, page=None, queue=None, held=None, terms=None):
+    def idle(self, *, entries=None, agent=None, page=None, queue=None, held=None, terms=None, recovered=()):
         self.write(entries=entries, agent=agent, page=page, queue=queue, held=held)
         proof = session_hash(["host", self.worker, self.session, "epoch", 0])
         state = dict(
             attempts=[self.attempt()],
-            recovery=dict(session=proof, attempts=[]),
+            recovery=dict(session=proof, attempts=list(recovered)),
             delivery=dict(task="SYN-2"),
         )
         team.idle(state, terms or dict(tasks={"SYN-2": dict(workspace_id="w")}))
@@ -488,6 +488,11 @@ class SessionRead(unittest.TestCase):
                 self.assertIs(proof[name], True)
                 self.idle(agent=closed, entries=entries)
 
+    def test_a_later_recovery_input_must_be_the_accepted_one(self):
+        self.idle(recovered=[self.attempt()])
+        with self.assertRaises(ValueError):
+            self.idle(recovered=[dict(self.attempt(), accepted_id=str(uuid.uuid4()))])
+
     def test_other_closed_sessions_are_refused(self):
         closed = dict(self.agent, status="closed", attentionReason="finished")
         tool = dict(type="tool_call", name="Read", callId="read", status="completed")
@@ -496,6 +501,7 @@ class SessionRead(unittest.TestCase):
         cases = dict(
             cut_off=dict(agent=closed, entries=cut_off),
             running=dict(agent=dict(closed, status="running")),
+            no_turn=dict(agent=closed, entries=[*self.entries()[:3], dict(self.entries()[3], turnId=None)]),
             empty_marker=dict(agent=closed, entries=[*cut_off[:3], dict(cut_off[3], turnMetrics=[])]),
             timeline_archived=dict(
                 agent=closed, page=dict(agent=dict(closed, archivedAt="2026-01-01T00:01:00.000Z"))),

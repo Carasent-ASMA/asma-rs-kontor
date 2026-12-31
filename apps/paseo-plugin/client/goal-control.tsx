@@ -78,7 +78,7 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: b
   async function send(action: GoalAction, draft?: GoalDraft): Promise<boolean> {
     if (busy) return false;
     const decides = !["save", "pause", "stop"].includes(action);
-    if (decides && Date.now() - heldAt.current < 1000) return false; // The second half of a double tap is no second look.
+    if (decides && Math.abs(Date.now() - heldAt.current) < 1000) return false; // The second half of a double tap is no second look.
     if (goal && read.current !== goal.version && decides) {
       read.current = goal.version;
       heldAt.current = Date.now();

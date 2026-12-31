@@ -182,6 +182,10 @@ it("sends no approval for a goal that changed after the person read it", async (
   expect(sent).toHaveLength(3);
   await press("Pause"); // Not even the second after a held tap delays this.
   expect(sent.at(-1)).toEqual(["pause", 8]);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1); // A clock that was set back blocks no tap.
+  await press("Keep current");
+  clock.mockRestore();
+  expect(sent.at(-1)).toEqual(["keep", 8]);
 });
 
 it("holds the next tap when an answer did not say that the goal changed", async () => {
