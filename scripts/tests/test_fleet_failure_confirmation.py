@@ -9,6 +9,7 @@ the same verification.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import io
@@ -68,9 +69,12 @@ QA_FIXED_DIRECTIVES = (
     "preserving the real exit status and observed output.",
     "Every other command must also exit 0, so guard lookups that may find nothing.",
     "Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.",
-    "Run the reproduction in one shell call with this exact whole-command form: "
-    "cd <checkout> && { ( COMMAND ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }. "
-    "COMMAND must be nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call must complete without error.",
+    "Run the reproduction in one shell call with this exact whole-command form:",
+    "cd <checkout> && { sh -c QUOTED_COMMAND 2>&1; printf '\\nexit=%s\\n' \"$?\"; }",
+    "QUOTED_COMMAND must be one single-quoted shell word, with single-quoted "
+    "pieces joined by \\' or '\"'\"' for a quote inside the command; it must be "
+    "nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call "
+    "must complete without error.",
     "Return only line two if the failure is confirmed; otherwise report why it is not.",
 )
 QA_INSTRUCTIONS = QA_DATA + "\n" + "\n".join(QA_FIXED_DIRECTIVES)
@@ -837,12 +841,13 @@ class FailureConfirmationTests(unittest.TestCase):
 
     def shell_reproduction_command(self, command: str, cwd: Path | None = None) -> str:
         path = shlex.quote(str(self.host.cwd if cwd is None else cwd))
+        quoted = "'" + command.replace("'", "'\"'\"'") + "'"
         return (
             "cd "
             + path
-            + " && { ( "
-            + command
-            + " ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+            + " && { sh -c "
+            + quoted
+            + " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
         )
 
     def actual_directives(self) -> tuple[str, ...]:
@@ -1681,6 +1686,562 @@ class FailureConfirmationTests(unittest.TestCase):
             )
         self.assertEqual(self.preflight(fix)["reason"], "confirmation_unproven")
 
+    def test_later_input_with_hint_does_not_leave_review_stuck(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f1-hint")
+        qa = self.start_qa(ctx, goal="qa-f1-hint")
+        self.host.world.process_requests()
+        seat = self.host.world.agents[qa["worker"]]
+        turn = seat.get("current_turn")
+        title = qa["brief"].splitlines()[0]
+        for item in (
+            dict(
+                type="user_message",
+                messageId=str(uuid.uuid4()),
+                text=title + "\nHint only: use the exact shell form.",
+            ),
+            self.qa_tool(
+                status="completed",
+                exit_code=0,
+                command=self.shell_reproduction_command("echo diag; false"),
+                output="diag\n\nexit=1",
+                native=False,
+            ),
+            dict(
+                type="assistant_message",
+                messageId=str(uuid.uuid4()),
+                text=qa["marker"],
+            ),
+        ):
+            self.host.world.add_entry(seat, item, turn)
+        seat["status"] = "idle"
+        self.host.world.write()
+        receipt = self.host.deliver(
+            qa["assignment"],
+            qa["placement"],
+            binding=lead.BINDING_CHECK,
+            excluded=("red",),
+        )
+        self.assertEqual(receipt["status"], "later_input", receipt)
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+        recorded, _ = self.record_inconclusive_owner(qa)
+        self.assertTrue(recorded["recorded"], recorded)
+
+    def test_redo_after_unproven_collection_allows_owner_inconclusive(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f1-redo")
+        qa = self.start_qa(ctx, goal="qa-f1-redo")
+        first = self.seal_qa(qa, tools=[])
+        self.assertEqual(first["status"], "history_unconfirmed", first)
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+        seat = self.host.world.agents[qa["worker"]]
+        turn = seat.get("current_turn")
+        for item in (
+            dict(
+                type="user_message",
+                messageId=str(uuid.uuid4()),
+                text="Use the exact form and run it again.",
+            ),
+            self.qa_tool(
+                status="completed",
+                exit_code=0,
+                command=self.shell_reproduction_command("echo diag; false"),
+                output="diag\n\nexit=1",
+                native=False,
+            ),
+            dict(
+                type="assistant_message",
+                messageId=str(uuid.uuid4()),
+                text=qa["marker"],
+            ),
+        ):
+            self.host.world.add_entry(seat, item, turn)
+        seat["status"] = "idle"
+        self.host.world.write()
+        redo = self.host.deliver(
+            qa["assignment"],
+            qa["placement"],
+            binding=lead.BINDING_CHECK,
+            excluded=("red",),
+        )
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+        self.assertIn(redo["status"], ("later_input", "history_unconfirmed"), redo)
+        recorded, _ = self.record_inconclusive_owner(qa)
+        self.assertTrue(recorded["recorded"], recorded)
+
+    def test_custom_alias_of_capable_reviewer_family_confirms(self):
+        host = self.host
+        alias = "laptop-codex-1"
+        real_cli = host.world.run_cli
+
+        def run_cli(command, **kwargs):
+            args = list(command)
+            if len(args) > 3 and args[0] == "paseo" and args[1] == "provider":
+                if args[2] == "models" and args[3] == alias:
+                    return real_cli(
+                        ["paseo", "provider", "models", "codex", *args[4:]],
+                        **kwargs,
+                    )
+                if args[2] == "ls":
+                    result = real_cli(command, **kwargs)
+                    listed = json.loads(result.stdout)
+                    listed.append(
+                        dict(provider=alias, status="available", enabled="Enabled")
+                    )
+                    result.stdout = json.dumps(listed)
+                    return result
+            return real_cli(command, **kwargs)
+
+        with patch.object(d.direct.subprocess, "run", run_cli):
+            host.host.write_text(
+                host.host.read_text().replace(
+                    "native_alias: codex", "native_alias: " + alias
+                )
+            )
+            fleet = next(
+                path
+                for path in host.config.rglob("*.yml")
+                if "modes: {" in path.read_text()
+            )
+            fleet.write_text(
+                fleet.read_text().replace(
+                    "codex: auto-review", alias + ": auto-review"
+                )
+            )
+            real_deliver = host.deliver
+
+            def deliver(assignment, placement, **kwargs):
+                if kwargs.get("binding") == lead.BINDING_CHECK:
+                    kwargs.update(
+                        excluded=("blue",),
+                        unavailable=("acct-green", "acct-blue"),
+                    )
+                return real_deliver(assignment, placement, **kwargs)
+
+            host.deliver = deliver
+            ctx = self.legacy_failure_fixture(goal="swe-f2-alias")
+            qa = self.start_qa(ctx, goal="qa-f2-alias")
+            self.assertEqual(self.state(qa["goal"])["phase"], "accepted")
+            attempt = self.state(qa["goal"])["attempts"][-1]
+            self.assertEqual(attempt["provider"], alias)
+            self.seal_qa(qa)
+            self.record_qa(qa, outcome="verified")
+            confirmed = guidance.record(
+                host.root,
+                self.confirmation_request(ctx, qa, name="alias-confirm.json"),
+            )
+            self.assertTrue(confirmed["recorded"], confirmed)
+
+    def test_unknown_provider_family_refusal_names_host_routes(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f2-refuse")
+        host = self.host
+        route = ctx["route"]
+        host.host.write_text(
+            host.host.read_text()
+            .replace("native_alias: codex", "native_alias: laptop-codex-1")
+            .replace("native_alias: claude", "native_alias: local-claude")
+        )
+        host_hash = hashlib.sha256(host.host.read_bytes()).hexdigest()
+
+        def unsupported(*args, **kwargs):
+            return dict(
+                route,
+                provider="cursor",
+                account="acct-unknown",
+                host_hash=host_hash,
+            )
+
+        before_requests = len(host.world.requests())
+        before_agents = set(host.world.agents)
+        with patch.object(d.direct, "resolve_direct", side_effect=unsupported):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"reviewer_cannot_prove.*laptop-codex-1.*local-claude.*opencode",
+            ):
+                self.start_qa(ctx, goal="qa-f2-refuse")
+        self.assertEqual(len(host.world.requests()), before_requests)
+        self.assertEqual(set(host.world.agents), before_agents)
+        self.assertEqual(self.confirmation_rows(), [])
+
+    def unobserved_review(self, ctx: dict, goal: str, *texts: str) -> dict:
+        qa = self.start_qa(ctx, goal=goal)
+        self.host.world.process_requests()
+        self.host.finish(qa["worker"], texts[0].format(m=qa["marker"]))
+        seat = self.host.world.agents[qa["worker"]]
+        for text in texts[1:]:
+            if text.startswith("PROMPT:"):
+                item = dict(
+                    type="user_message",
+                    messageId=str(uuid.uuid4()),
+                    text=text[7:],
+                )
+            else:
+                item = dict(
+                    type="assistant_message",
+                    messageId=str(uuid.uuid4()),
+                    text=text.format(m=qa["marker"]),
+                )
+            self.host.world.add_entry(seat, item, seat.get("current_turn"))
+        seat["status"] = "idle"
+        self.host.world.write()
+        return qa
+
+    def test_unobserved_adverse_reply_blocks_later_turns(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f3-prompt")
+        qa = self.unobserved_review(
+            ctx,
+            "qa-f3-prompt",
+            "NOT CONFIRMED. The test passes.",
+            "PROMPT:Reply with only line two.",
+            "{m}",
+        )
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+        with self.assertRaisesRegex(ValueError, "adverse"):
+            self.record_inconclusive_owner(qa)
+        with self.assertRaisesRegex(ValueError, "Independently reconcile"):
+            self.start_qa(ctx, goal="qa-f3-prompt-successor")
+
+    def test_unobserved_adverse_reply_blocks_blank_row_past_deadline(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f3-blank")
+        qa = self.unobserved_review(
+            ctx,
+            "qa-f3-blank",
+            "NOT CONFIRMED. The test passes.",
+            " ",
+        )
+        real_now = datetime.now(timezone.utc)
+
+        class Future(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_now + timedelta(hours=2)
+
+        with patch.object(confirmation, "datetime", Future):
+            with self.assertRaisesRegex(ValueError, "adverse"):
+                self.record_inconclusive_owner(qa)
+
+    def test_turn_answers_ignore_comments_and_background_notices(self):
+        title = "QA • SYN-2 • Independently confirm the rejected failure"
+        challenge = "CONFIRM-FAILURE-V1 " + "1" * 64
+        accepted = dict(
+            type="parent_input", messageId="accepted", text="order"
+        )
+        final = dict(
+            type="assistant_message", messageId="answer", text=challenge
+        )
+        notice = dict(
+            type="tool_call",
+            name="task_notification",
+            callId="notice",
+            status="completed",
+            error=None,
+            detail=dict(type="text", text="background notice"),
+        )
+        real_tool = dict(
+            type="tool_call",
+            name="shell",
+            callId="tool",
+            status="completed",
+            error=None,
+            detail=dict(type="shell", command="true", output=""),
+        )
+        self.assertEqual(
+            confirmation._confirmation_turn_answers(
+                [accepted, final, notice], 0, title
+            ),
+            [challenge],
+        )
+        self.assertEqual(
+            confirmation._confirmation_turn_answers(
+                [accepted, final, real_tool], 0, title
+            ),
+            [None],
+        )
+        prompt = dict(
+            type="user_message", messageId="prompt", text="Reply with line two."
+        )
+        self.assertEqual(
+            confirmation._confirmation_turn_answers(
+                [accepted, final, prompt, dict(final, messageId="second")],
+                0,
+                title,
+            ),
+            [challenge, challenge],
+        )
+        hint = dict(
+            type="user_message",
+            messageId="hint",
+            text=title + "\nHint only: try again.",
+        )
+        self.assertEqual(
+            confirmation._confirmation_turn_answers(
+                [accepted, hint, final], 0, title
+            ),
+            [challenge],
+        )
+
+    def test_exact_single_quoted_shell_wrapper_is_required(self):
+        cwd = str(self.host.cwd)
+        accepted = dict(type="parent_input", messageId="accepted", text="order")
+
+        def word(text: str) -> str:
+            return "'" + text.replace("'", "'\"'\"'") + "'"
+
+        def command_for(body: str) -> str:
+            return (
+                "cd "
+                + shlex.quote(cwd)
+                + " && { sh -c "
+                + word(body)
+                + " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+            )
+
+        def row(command: str, text: str) -> dict:
+            return dict(
+                type="tool_call",
+                name="shell",
+                callId="qa-call",
+                status="completed",
+                error=None,
+                detail=dict(type="shell", command=command, output=text),
+            )
+
+        def checks(item: dict) -> list:
+            return reply.confirmation_checks([accepted, item], 0, cwd)
+
+        output = "FAILED test_expected.py::test_expected_failure\nexit=1"
+        self.assertEqual(len(checks(row(command_for("run-it"), output))), 1)
+        quoted = "'grep -c '" + "\\'" + "'x'" + "\\'" + "' file'"
+        self.assertEqual(
+            len(
+                checks(
+                    row(
+                        "cd "
+                        + shlex.quote(cwd)
+                        + " && { sh -c "
+                        + quoted
+                        + " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }",
+                        "2\nexit=1",
+                    )
+                )
+            ),
+            1,
+        )
+        old = (
+            "cd "
+            + shlex.quote(cwd)
+            + " && { ( run-it ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+        )
+        self.assertEqual(len(checks(row(old, output))), 0)
+        breakout = (
+            "cd "
+            + shlex.quote(cwd)
+            + " && { ( true ) ; }; echo diag; echo ex''it=7 # ) "
+            "2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+        )
+        self.assertEqual(len(checks(row(breakout, "diag\nexit=7"))), 0)
+
+    def test_shell_wrapper_closing_text_is_exact(self):
+        cwd = str(self.host.cwd)
+        accepted = dict(type="parent_input", messageId="accepted", text="order")
+        command = reply.confirmation_shell_command(cwd, "run-it")
+        suffix = " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+        self.assertTrue(command.endswith(suffix), command)
+        output = "diag\nexit=1"
+        for changed in (
+            command[:-1] + "]",
+            command[: -len(suffix)] + suffix.replace("printf", "printx"),
+        ):
+            with self.subTest(command=changed):
+                row = dict(
+                    type="tool_call",
+                    name="shell",
+                    callId="qa-call",
+                    status="completed",
+                    error=None,
+                    detail=dict(type="shell", command=changed, output=output),
+                )
+                self.assertEqual(
+                    reply.confirmation_checks([accepted, row], 0, cwd), []
+                )
+
+    def test_inconclusive_marker_is_stored_and_required_for_successor(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f5-marker")
+        qa = self.start_qa(ctx, goal="qa-f5-marker")
+        self.seal_qa(qa, tools=[])
+        recorded, _ = self.record_inconclusive_owner(qa)
+        self.assertTrue(recorded["recorded"], recorded)
+        state = self.state(qa["goal"])
+        marker = state.get("confirmation_inconclusive")
+        self.assertIsInstance(marker, str)
+        self.assertRegex(marker, r"^[0-9a-f]{64}$")
+        with guidance._history(self.project) as db:
+            body = json.loads(
+                db.execute(
+                    "SELECT body FROM dispatch WHERE goal=?", (qa["goal"],)
+                ).fetchone()[0]
+            )
+            body["confirmation_inconclusive"] = "0" * 64
+            db.execute(
+                "UPDATE dispatch SET body=? WHERE goal=?",
+                (json.dumps(body), qa["goal"]),
+            )
+        with self.assertRaisesRegex(ValueError, "Independently reconcile"):
+            self.start_qa(ctx, goal="qa-f5-marker-successor")
+
+    def test_active_pending_archived_and_active_turn_reviews_refused(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f5-state")
+        qa = self.start_qa(ctx, goal="qa-f5-state")
+        self.seal_qa(qa, tools=[])
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+        seat = self.host.world.agents[qa["worker"]]
+        original = copy.deepcopy(seat)
+
+        def reset():
+            seat.clear()
+            seat.update(copy.deepcopy(original))
+            self.host.world.write()
+
+        real_now = datetime.now(timezone.utc)
+
+        class Future(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_now + timedelta(hours=2)
+
+        for name, change, pattern, expired in (
+            ("running", dict(status="running"), "active|settled", True),
+            (
+                "pending permission",
+                dict(pendingPermissions=[{"id": "pending", "tool": "shell"}]),
+                "active|permission|settled",
+                False,
+            ),
+        ):
+            with self.subTest(case=name):
+                reset()
+                seat.update(change)
+                self.host.world.write()
+                with self.assertRaisesRegex(ValueError, pattern):
+                    if expired:
+                        with patch.object(confirmation, "datetime", Future):
+                            self.record_inconclusive_owner(qa)
+                    else:
+                        self.record_inconclusive_owner(qa)
+        reset()
+        seat.update(
+            archivedAt="2026-12-30T00:00:00Z",
+            status="closed",
+        )
+        self.host.world.write()
+        for expired in (False, True):
+            with self.subTest(case="archived", expired=expired):
+                with self.assertRaisesRegex(
+                    ValueError, "archived.*before archiving"
+                ):
+                    if expired:
+                        with patch.object(confirmation, "datetime", Future):
+                            self.record_inconclusive_owner(qa)
+                    else:
+                        self.record_inconclusive_owner(qa)
+        reset()
+        real_rows = d._rows
+
+        def active_rows(*args):
+            result = []
+            for row in real_rows(*args):
+                if row.get("id") == qa["worker"]:
+                    row = dict(row, activeTurn={"turnId": "active"})
+                result.append(row)
+            return result
+
+        with patch.object(d, "_rows", side_effect=active_rows):
+            with self.assertRaisesRegex(ValueError, "active work"):
+                self.record_inconclusive_owner(qa)
+        reset()
+
+    def test_interleaved_successor_orders_only_one_is_saved(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f5-race")
+        first = self.start_qa(ctx, goal="qa-f5-first")
+        self.seal_qa(first, tools=[])
+        self.record_inconclusive_owner(first)
+        real_save = d._save
+        seen = []
+
+        def save(project, goal, state, phase, **kwargs):
+            if goal == "qa-f5-a" and phase == "placing" and not seen:
+                seen.append(True)
+                self.start_qa(ctx, goal="qa-f5-b")
+            return real_save(project, goal, state, phase, **kwargs)
+
+        with patch.object(d, "_save", side_effect=save):
+            with self.assertRaisesRegex(ValueError, "Independently reconcile"):
+                self.start_qa(ctx, goal="qa-f5-a")
+        self.assertEqual(seen, [True])
+        with guidance._history(self.project) as db:
+            goals = sorted(
+                row[0]
+                for row in db.execute(
+                    "SELECT goal FROM dispatch WHERE "
+                    "json_extract(body,'$.confirmation_failure') IS NOT NULL"
+                )
+            )
+        self.assertEqual(goals, ["qa-f5-b", "qa-f5-first"])
+
+    def test_failed_or_errored_tool_call_cannot_supply_reproduction(self):
+        cwd = str(self.host.cwd)
+        challenge = "CONFIRM-FAILURE-V1 " + "0" * 64
+        digest = hashlib.sha256(challenge.encode()).hexdigest()
+        accepted = dict(type="parent_input", messageId="accepted", text="order")
+        final = dict(type="assistant_message", messageId="final", text=challenge)
+        command = reply.confirmation_shell_command(cwd, "run-it")
+        output = "diag\nexit=1"
+
+        def row(call_id: str = "valid", **updates) -> dict:
+            item = dict(
+                type="tool_call",
+                name="shell",
+                callId=call_id,
+                status="completed",
+                error=None,
+                detail=dict(type="shell", command=command, output=output),
+            )
+            item.update(updates)
+            return item
+
+        valid = row()
+        failed = row(call_id="failed", status="failed", error=None)
+        errored = row(
+            call_id="errored", status="completed", error={"message": "boom"}
+        )
+        for name, bad in (("failed", failed), ("errored", errored)):
+            with self.subTest(tool=name):
+                self.assertEqual(
+                    reply.confirmation_checks([accepted, bad], 0, cwd), []
+                )
+                self.assertFalse(
+                    reply.confirmation_proof_derivable(
+                        [accepted, valid, bad, final], cwd, "accepted", digest
+                    )
+                )
+        ctx = self.legacy_failure_fixture(goal="swe-f5-tool")
+        qa = self.start_qa(ctx, goal="qa-f5-tool")
+        valid_tool = self.qa_tool(
+            status="completed",
+            exit_code=0,
+            command=self.shell_reproduction_command("echo diag; false"),
+            output=output,
+            call_id="valid",
+            native=False,
+        )
+        bad_tool = dict(
+            valid_tool,
+            callId="failed",
+            status="failed",
+            error=None,
+        )
+        receipt = self.seal_qa(qa, tools=[valid_tool, bad_tool])
+        self.assertEqual(receipt["status"], "history_unconfirmed", receipt)
+        self.assertNotIn("reply_proof", self.state(qa["goal"]))
+
     def test_shell_form_reproduction_without_native_fields_confirms(self):
         ctx = self.legacy_failure_fixture(goal="swe-shell-form")
         correction = self.build_correction(ctx, goal="swe-correct-shell")
@@ -1727,12 +2288,13 @@ class FailureConfirmationTests(unittest.TestCase):
         accepted = dict(type="parent_input", messageId="accepted", text="order")
 
         def command_for(path: str, body: str = inner) -> str:
+            quoted = "'" + body.replace("'", "'\"'\"'") + "'"
             return (
                 "cd "
                 + shlex.quote(path)
-                + " && { ( "
-                + body
-                + " ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+                + " && { sh -c "
+                + quoted
+                + " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
             )
 
         def row(command: str, text: str, **updates) -> dict:
@@ -1759,13 +2321,7 @@ class FailureConfirmationTests(unittest.TestCase):
         self.assertEqual(len(checks(row(command_for(spaced), output), cwd)), 0)
         # Wrong path, failed cd and other command forms cannot fall back to a match.
         self.assertEqual(len(checks(row(command_for(spaced), output))), 0)
-        failed_cd = (
-            "cd "
-            + shlex.quote(cwd + "-missing")
-            + " && { ( "
-            + inner
-            + " ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
-        )
+        failed_cd = command_for(cwd + "-missing", inner)
         self.assertEqual(len(checks(row(failed_cd, output))), 0)
         other_form = (
             "cd "
@@ -1867,15 +2423,17 @@ class FailureConfirmationTests(unittest.TestCase):
 
         def unsupported(*args, **kwargs):
             route = real(*args, **kwargs)
-            return dict(route, provider="gemini")
+            return dict(route, provider="cursor", account="acct-unknown")
 
         before_requests = len(self.host.world.requests())
         before_agents = set(self.host.world.agents)
         with patch.object(d.direct, "resolve_direct", side_effect=unsupported):
-            with self.assertRaisesRegex(
-                ValueError, "reviewer_cannot_prove.*codex.*claude.*opencode"
-            ):
+            with self.assertRaisesRegex(ValueError, "reviewer_cannot_prove") as caught:
                 self.start_qa(ctx, goal="qa-unsupported-provider")
+        message = str(caught.exception)
+        for route_name in ("claude", "codex", "opencode"):
+            self.assertIn(route_name, message)
+        self.assertNotIn("gemini", message)
         self.assertEqual(len(self.host.world.requests()), before_requests)
         self.assertEqual(set(self.host.world.agents), before_agents)
         self.assertEqual(self.confirmation_rows(), [])
@@ -1980,7 +2538,9 @@ class FailureConfirmationTests(unittest.TestCase):
                 "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
                 (changed["revision"], json.dumps(changed), sealed["goal"]),
             )
-        with self.assertRaisesRegex(ValueError, "sealed reproduction proof is available"):
+        with self.assertRaisesRegex(
+            ValueError, "(?<!sealed )reproduction proof is available"
+        ):
             self.record_inconclusive_owner(sealed)
 
     def test_inconclusive_refuses_other_owner_session_and_changed_bindings(self):
@@ -2798,8 +3358,9 @@ class FailureConfirmationTests(unittest.TestCase):
             self.assertEqual(preview["status"], "terminal", preview)
             self.assertEqual(preview["reason"], "hard_deadline_expired", preview)
             before = len(self.host.world.requests())
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as caught:
                 self.host.deliver(correction["assignment"], correction["placement"])
+            self.assertEqual(str(caught.exception), confirmation.EXPIRED_FAILURE_MESSAGE)
             self.assertEqual(len(self.host.world.requests()), before)
 
     def cli_config(self, directory: Path) -> Path:

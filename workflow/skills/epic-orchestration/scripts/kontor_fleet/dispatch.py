@@ -31,6 +31,49 @@ from . import confirmation, continuation, delivery, direct, follow, guidance, le
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
 _CONFIRMATION_REVIEWER_PROVIDERS = ("codex", "claude", "opencode")
 _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
+
+
+def _confirmation_provider_family(host_data: bytes, route: dict) -> str | None:
+    try:
+        host = direct._mapping(direct.load_settings(host_data))
+        accounts = direct._mapping(host.get("provider_accounts"))
+        account = direct._mapping(accounts.get(route.get("account")))
+    except (
+        direct.DirectRouteError,
+        direct.yaml.YAMLError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    family = account.get("provider")
+    return family if isinstance(family, str) else None
+
+
+def _confirmation_host_routes(host_data: bytes) -> list[str]:
+    try:
+        host = direct._mapping(direct.load_settings(host_data))
+        accounts = direct._mapping(host.get("provider_accounts"))
+    except (
+        direct.DirectRouteError,
+        direct.yaml.YAMLError,
+        TypeError,
+        ValueError,
+    ):
+        return []
+    names = set()
+    for value in accounts.values():
+        try:
+            account = direct._mapping(value)
+        except direct.DirectRouteError:
+            continue
+        alias = account.get("native_alias")
+        if (
+            account.get("provider") in _CONFIRMATION_REVIEWER_PROVIDERS
+            and isinstance(alias, str)
+            and alias
+        ):
+            names.add(alias)
+    return sorted(names)
 _SWITCH_READBACK_SECONDS = 15
 _SEND_READBACK_SECONDS = 20
 _SEND_READBACK_INTERVAL = 1.0
@@ -884,7 +927,7 @@ def _correction_validate(
     )
     place_expires = _utc_deadline(place["expires_at"], "Invalid correction expiry.")
     if original_expires <= now:
-        raise DispatchError("Original assignment budget expired.")
+        raise DispatchError(confirmation.EXPIRED_FAILURE_MESSAGE)
     if place_expires <= now or place_expires > original_expires:
         raise DispatchError("Correction cannot extend the original budget.")
     if "remaining_budget" in intent:
@@ -2029,9 +2072,12 @@ _CONFIRMATION_QA_DIRECTIVES = (
     "preserving the real exit status and observed output.",
     "Every other command must also exit 0, so guard lookups that may find nothing.",
     "Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.",
-    "Run the reproduction in one shell call with this exact whole-command form: "
-    "cd <checkout> && { ( COMMAND ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }. "
-    "COMMAND must be nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call must complete without error.",
+    "Run the reproduction in one shell call with this exact whole-command form:",
+    "cd <checkout> && { sh -c QUOTED_COMMAND 2>&1; printf '\\nexit=%s\\n' \"$?\"; }",
+    "QUOTED_COMMAND must be one single-quoted shell word, with single-quoted "
+    "pieces joined by \\' or '\"'\"' for a quote inside the command; it must be "
+    "nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call "
+    "must complete without error.",
     "Return only line two if the failure is confirmed; otherwise report why it is not.",
 )
 
@@ -3022,7 +3068,13 @@ def _checkout(place: dict) -> None:
     )
 
 
-def _deadline(place: dict, reason: str = "Placement window expired.") -> None:
+def _deadline(place: dict, reason: str | None = None) -> None:
+    if reason is None:
+        reason = (
+            confirmation.EXPIRED_FAILURE_MESSAGE
+            if "correction" in place or "failure_receipt" in place
+            else "Placement window expired."
+        )
     expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
@@ -6913,11 +6965,18 @@ def _dispatch(
             "Fleet or host changed. Reconcile this pin.",
         )
         if state.get("confirmation_findings") or state.get("confirmation_review"):
+            family = _confirmation_provider_family(host_data, route)
+            routes = _confirmation_host_routes(host_data)
             require(
-                route.get("provider") in _CONFIRMATION_REVIEWER_PROVIDERS,
-                "reviewer_cannot_prove: reviewer provider "
+                family in _CONFIRMATION_REVIEWER_PROVIDERS,
+                "reviewer_cannot_prove: reviewer route "
                 + repr(route.get("provider"))
-                + " is not known to store shell command and output; use codex, claude or opencode.",
+                + " has provider family "
+                + repr(family)
+                + " whose stored shell shape is unknown; use one of this host's "
+                "capable routes: "
+                + (", ".join(routes) if routes else "none configured")
+                + ".",
             )
         mode = modes.get(route["provider"])
         require(

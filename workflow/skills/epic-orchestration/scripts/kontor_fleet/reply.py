@@ -278,12 +278,51 @@ def watched_resume(state):
 _TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
               WebFetch="fetch", WebSearch="search", ToolSearch="unknown")
 _BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
-_CONFIRMATION_WRAPPER_SUFFIX = " ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+_CONFIRMATION_SUFFIX = " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+
+
+def _single_quoted_word(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _confirmation_word(value: str) -> str | None:
+    """Decode one shell word made only of single-quoted pieces and allowed quote joins."""
+    if not value:
+        return None
+    pieces = []
+    index = 0
+    while True:
+        if index >= len(value) or value[index] != "'":
+            return None
+        end = value.find("'", index + 1)
+        if end == -1:
+            return None
+        pieces.append(value[index + 1:end])
+        index = end + 1
+        if index == len(value):
+            break
+        if value.startswith("\\'", index):
+            pieces.append("'")
+            index += 2
+        elif value.startswith("\"'\"", index):
+            pieces.append("'")
+            index += 3
+        else:
+            return None
+        if index >= len(value) or value[index] != "'":
+            return None
+    return "".join(pieces)
 
 
 def confirmation_shell_command(cwd: str, command: str) -> str:
     """Return the exact shell wrapper that captures status without a native exit field."""
-    return "cd " + shlex.quote(cwd) + " && { ( " + command + _CONFIRMATION_WRAPPER_SUFFIX
+    return (
+        "cd "
+        + shlex.quote(cwd)
+        + " && { sh -c "
+        + _single_quoted_word(command)
+        + _CONFIRMATION_SUFFIX
+    )
 
 
 def _confirmation_output(output: str) -> bool:
@@ -329,11 +368,19 @@ def _confirmation_check(row: dict, cwd: str):
         return None
     if not isinstance(command, str) or not isinstance(output, str):
         return None
-    prefix = "cd " + shlex.quote(cwd) + " && { ( "
-    if not command.startswith(prefix) or not command.endswith(_CONFIRMATION_WRAPPER_SUFFIX):
+    prefix = "cd " + shlex.quote(cwd) + " && { sh -c "
+    if not command.startswith(prefix):
         return None
-    inner = command[len(prefix):len(command) - len(_CONFIRMATION_WRAPPER_SUFFIX)]
-    if not inner.strip() or "exit=" in inner or "CONFIRM-FAILURE-V1" in inner:
+    if not command.endswith(_CONFIRMATION_SUFFIX):
+        return None
+    word = command[len(prefix):len(command) - len(_CONFIRMATION_SUFFIX)]
+    inner = _confirmation_word(word)
+    if (
+        inner is None
+        or not inner.strip()
+        or "exit=" in inner
+        or "CONFIRM-FAILURE-V1" in inner
+    ):
         return None
     if not _confirmation_output(output):
         return None
@@ -355,28 +402,76 @@ def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
     return checks
 
 
-def confirmation_proof_derivable(
-    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
-) -> bool:
-    """Return whether the current native timeline already satisfies the proof predicate."""
-    if not rows:
-        return False
+def _confirmation_interval(rows: list[dict], accepted_id: str) -> list[dict] | None:
+    """Only the history before the first later input can seal an original reply."""
     start = next(
         (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
         None,
     )
-    if start is None or rows[-1].get("type") != "assistant_message":
-        return False
+    if start is None:
+        return None
+    boundary = next(
+        (
+            index
+            for index in range(start + 1, len(rows))
+            if rows[index].get("type") in INPUT_TYPES or peer(rows[index])
+        ),
+        None,
+    )
+    return rows if boundary is None else rows[:boundary]
+
+
+def confirmation_reproduction(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> str:
+    """Return the sealing reproduction hash, or refuse exactly like sealing does."""
+    start = next(
+        (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
+        None,
+    )
+    if start is None:
+        raise ValueError("Require the accepted confirmation review input.")
+    if any(
+        row.get("type") in INPUT_TYPES or peer(row)
+        for row in rows[start + 1:]
+    ):
+        raise ValueError("Later input prevents sealing this confirmation review.")
+    if not rows or rows[-1].get("type") != "assistant_message":
+        raise ValueError("Require the final confirmation review answer.")
     text = rows[-1].get("text")
     if not isinstance(text, str) or not text.strip() or _digest(text) != review_digest:
-        return False
-    if not confirmation_checks(rows, start, cwd):
-        return False
+        raise ValueError("Require the exact sealed failure confirmation answer.")
     calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
+    if any(
+        row.get("status") != "completed" or row.get("error") is not None
+        for row in calls
+    ):
+        raise ValueError("Unresolved reproduction tool call.")
     try:
-        return len({_id(row["callId"]) for row in calls}) == len(calls)
+        identities = {_id(row["callId"]) for row in calls}
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Repeated reproduction tool identity.") from None
+    if len(identities) != len(calls):
+        raise ValueError("Repeated reproduction tool identity.")
+    if not confirmation_checks(rows, start, cwd):
+        raise ValueError("Require captured evidence of the independent reproduction.")
+    return continuation.pool_hash(calls)
+
+
+def confirmation_proof_derivable(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> bool:
+    """Return whether sealing would accept this exact native timeline."""
+    if not rows:
+        return False
+    interval = _confirmation_interval(rows, accepted_id)
+    if interval is None:
+        return False
+    try:
+        confirmation_reproduction(interval, cwd, accepted_id, review_digest)
     except (KeyError, TypeError, ValueError):
         return False
+    return True
 
 
 def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
@@ -483,15 +578,12 @@ def proof(
     if state.get("confirmation_findings") and last_hash == state["confirmation_review"]:
         # Commit the observed command and diagnostic to the reply. Only an
         # independent verifier can judge their technical sufficiency.
-        start = next((i for i, row in enumerate(rows)
-                      if row.get("messageId") == attempt["accepted_id"]), None)
-        checks = confirmation_checks(rows, start, place["cwd"]) if start is not None else []
-        if not checks:
-            raise ValueError("Require captured evidence of the independent reproduction.")
-        calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
-        if len({_id(row["callId"]) for row in calls}) != len(calls):
-            raise ValueError("Repeated reproduction tool identity.")
-        reproduction = continuation.pool_hash(calls)
+        reproduction = confirmation_reproduction(
+            rows,
+            place["cwd"],
+            attempt["accepted_id"],
+            state["confirmation_review"],
+        )
     admission = None
     if previous:
         transport = active.get("resume") or active.get("switch")

@@ -21,7 +21,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Fleet can confirm a lead-recorded failure reviewed by Claude or OpenCode through the exact quoted shell wrapper when the reviewer provider stores command and output, refuses providers that cannot prove it before starting a session, and allows one owner-recorded inconclusive review without proof plus exactly one successor review (ASMA-9932).
+- Fleet can confirm a lead-recorded failure reviewed by Claude or OpenCode through the exact single-quoted shell wrapper when the reviewer account's provider family stores command and output, refuses unknown families before starting a session with this host's capable routes, judges every review turn, requires the exact closure, counts no failed or errored tool call, requires the owner to record before archiving, reports the plain expiry sentence on correction and confirmation, and allows one owner-recorded inconclusive review without proof plus exactly one successor review (ASMA-9932).
 
 - A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check or audit that did not pass and was not corrected is told to the operator, who decides. A ticket belongs to one plan.
 

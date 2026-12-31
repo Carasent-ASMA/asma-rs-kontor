@@ -63,6 +63,14 @@ _COMMIT = re.compile(r"[0-9a-f]{40}")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _WRITER_ROLES = frozenset({"SWE", "DEV"})
 _QA_ROLE = "QA"
+EXPIRED_FAILURE_MESSAGE = (
+    "The original failure deadline has expired. The failure stays recorded as "
+    "failed; further work needs a new ticket planned under the lead's goal."
+)
+_ARCHIVED_REVIEW = (
+    "The confirmation review session is archived; the owner records the review "
+    "before archiving its session."
+)
 _COLUMNS = (
     "assignment_id",
     "goal_id",
@@ -601,10 +609,7 @@ def _deadline(state: dict, attempt: dict) -> datetime:
 
 def _check_deadline(state: dict, attempt: dict) -> None:
     if _deadline(state, attempt) <= datetime.now(timezone.utc):
-        raise ExpiredConfirmation(
-            "The original failure deadline has expired. The failure stays recorded as "
-            "failed; further work needs a new ticket planned under the lead's goal."
-        )
+        raise ExpiredConfirmation(EXPIRED_FAILURE_MESSAGE)
 
 
 def _findings(receipt):
@@ -1105,6 +1110,63 @@ def _inconclusive_binding(db, qa_goal, state):
     return binding, original_state, original_attempt, request, place, original_receipt
 
 
+def _confirmation_input(row):
+    from . import reply
+
+    return row.get("type") in reply.INPUT_TYPES or reply.peer(row)
+
+
+def _confirmation_hint(row, title):
+    if not _confirmation_input(row) or row.get("type") == "tool_call":
+        return False
+    text = row.get("text")
+    if not isinstance(text, str):
+        return False
+    header, separated, body = text.partition("\n")
+    if separated:
+        return (
+            header == title
+            and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
+        )
+    return re.fullmatch(r"Hint only: [^\r\n]+", text) is not None
+
+
+def _confirmation_turn_answer(rows):
+    nonblank = []
+    for index, row in enumerate(rows):
+        if row.get("type") != "assistant_message":
+            continue
+        text = row.get("text")
+        if not isinstance(text, str):
+            raise ConfirmationError(
+                "The reviewer's final response is invalid and cannot be recorded inconclusive."
+            )
+        if text.strip():
+            nonblank.append((index, text))
+    if not nonblank:
+        return None
+    index, text = nonblank[-1]
+    if any(
+        row.get("type") == "tool_call"
+        and row.get("name") != "task_notification"
+        for row in rows[index + 1:]
+    ):
+        return None
+    return text
+
+
+def _confirmation_turn_answers(rows, start, title):
+    turns = [[]]
+    for row in rows[start + 1:]:
+        if _confirmation_input(row):
+            if _confirmation_hint(row, title):
+                continue
+            turns.append([])
+        else:
+            turns[-1].append(row)
+    return [_confirmation_turn_answer(turn) for turn in turns]
+
+
 def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
     """Validate one owner-recorded inconclusive review that supplied no proof."""
     if not isinstance(state, dict):
@@ -1204,15 +1266,27 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
     )
     title = f"QA • {binding['task']} • Independently confirm the rejected failure"
     try:
-        info, rows = dispatch._inspect(
-            place, qa_attempt, labels, title, binding["owner"]
-        )
         seats = [
             seat
             for seat in dispatch._rows("ls", "-a", "-g", "--background")
             if seat.get("id") == qa_attempt["agent_id"]
         ]
+        if any(seat.get("archivedAt") for seat in seats):
+            raise ConfirmationError(_ARCHIVED_REVIEW)
+        info, rows = dispatch._inspect(
+            place, qa_attempt, labels, title, binding["owner"]
+        )
+    except ConfirmationError:
+        raise
     except (ValueError, OSError):
+        try:
+            current = direct._mapping(
+                dispatch._paseo("inspect", qa_attempt["agent_id"])
+            )
+        except (ValueError, OSError):
+            current = {}
+        if current.get("Archived") is True:
+            raise ConfirmationError(_ARCHIVED_REVIEW) from None
         raise ConfirmationError(
             "Cannot inspect the native confirmation review session."
         ) from None
@@ -1271,38 +1345,29 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
         raise ConfirmationError(
             "The confirmation review input is missing from its native timeline."
         )
-    final_text = None
-    for row in rows[start + 1:]:
-        if row.get("type") != "assistant_message":
-            continue
-        text = row.get("text")
-        if not isinstance(text, str):
-            raise ConfirmationError(
-                "The reviewer's final response is invalid and cannot be recorded inconclusive."
-            )
-        final_text = text if text.strip() else None
-    if final_text is not None and final_text != _challenge(binding):
+    challenge = _challenge(binding)
+    answers = _confirmation_turn_answers(rows, start, title)
+    if any(answer is not None and answer != challenge for answer in answers):
         raise ConfirmationError(
             "The reviewer's final response is adverse and cannot be recorded inconclusive."
+        )
+    if any(answer is None for answer in answers) and not expired:
+        raise ConfirmationError(
+            "A review turn with no answer can only be recorded inconclusive "
+            "after its order deadline."
         )
     if "reply_proof" in qa_state or "checkpoint_proof" in qa_state:
         raise ConfirmationError(
             "A sealed confirmation review cannot be recorded inconclusive."
         )
-    if final_text is None:
-        if not expired:
-            raise ConfirmationError(
-                "A review with no final response can only be recorded inconclusive "
-                "after its order deadline."
-            )
-    elif reply.confirmation_proof_derivable(
+    if any(answer is not None for answer in answers) and reply.confirmation_proof_derivable(
         rows,
         binding["cwd"],
         qa_attempt["accepted_id"],
         qa_state["confirmation_review"],
     ):
         raise ConfirmationError(
-            "A sealed reproduction proof is available; record the verified confirmation instead."
+            "A reproduction proof is available; record the verified confirmation instead."
         )
     result = dict(
         outcome="inconclusive",
