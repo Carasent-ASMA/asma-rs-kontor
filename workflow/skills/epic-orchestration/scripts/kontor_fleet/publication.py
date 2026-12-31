@@ -67,7 +67,8 @@ def check(supervisor, title, revision, plugin=None):
             for path in d._folder().glob("?" * 64 + ".json"):
                 record = d._raw(path.stem)
                 d._require(task not in record["terms"].get("tasks", {})
-                           and task not in record.get("lifecycle", {}).get("planned", {}), "outside_goal")
+                           and task not in record.get("lifecycle", {}).get("planned", {})
+                           and task not in record.get("lifecycle", {}).get("before", []), "outside_goal")
         return dict(status="unmanaged", revision=revision)
     if goal["status"] == "done":
         raise g._hold("goal_done", "This Goal is closed. Free discussion remains available. "
