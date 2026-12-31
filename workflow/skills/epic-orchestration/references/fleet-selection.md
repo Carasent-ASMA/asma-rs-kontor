@@ -650,9 +650,10 @@ revision independently, then repeat the rejected audit on that revision.
 
 Listen while the reviewer works, so that its end becomes a sealed answer.
 As the original lead, repeat `kontor fleet dispatch` with the same binding,
-assignment, placement and exclusions, but without `--supervise`. One call
-listens for about a minute and sends nothing again. Repeat it until the
-status is `reply_observed` or the reviewer has stopped.
+assignment, placement and exclusions. One call listens for about a minute
+and sends nothing again while the reviewer works. After a broken connection
+it can continue the reviewer once. Repeat it until the status is
+`reply_observed` or the reviewer has stopped.
 
 A parent can receive a report while the observer misses the completion
 event. For an unchanged, watched QA or AUD assignment delivered by the
