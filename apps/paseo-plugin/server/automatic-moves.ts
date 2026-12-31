@@ -1,19 +1,27 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { RouteEvidenceService } from "./capacity-route-evidence";
 
-// Keep the cause in this worker only. No extra timeline writes, model prompts,
-// account labels or turn content. Losing a receipt leaves the cause unknown.
+// Keep the cause in this worker and, when a private route store is supplied,
+// durably beside it. No extra timeline writes, model prompts, account labels or
+// turn content. Losing a receipt leaves the cause unknown.
 type Receipt = {
   fromModel: string | null; toModel: string | null;
   host: string; agent: string; row: string; from: string; to: string; start: number; end: number;
 };
 const receipts = new WeakMap<PluginServerContext, Receipt[]>();
 
-export function rememberMove(server: PluginServerContext, entry: Receipt) {
-  if (!entry.host || entry.row.length > 256 || entry.end < entry.start) return;
+export async function rememberMove(server: PluginServerContext, entry: Receipt,
+  durable?: RouteEvidenceService | null): Promise<boolean> {
+  if (!entry.host || entry.row.length > 256 || entry.end < entry.start) return false;
   const items = receipts.get(server) ?? [];
-  if (items.length >= 1024) items.shift();
-  items.push(entry);
-  receipts.set(server, items);
+  if (!items.some(item => JSON.stringify(item) === JSON.stringify(entry))) {
+    if (items.length >= 1024) items.shift();
+    items.push(entry);
+    receipts.set(server, items);
+  }
+  if (!durable) return true;
+  try { return await durable.rememberMove(entry); }
+  catch { return false; }
 }
 
 export function confirmedMove(server: PluginServerContext | undefined, host: string, agent: string,

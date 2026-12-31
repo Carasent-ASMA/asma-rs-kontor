@@ -61,14 +61,16 @@ function Switches({ scope, session, colors, explicit, trace }: { trace?: SwitchT
   useEffect(() => observeCapacity(scope, read, setHistory), [scope.hostId, scope.agentId, read]);
   if (typeof history === "string") return <Copy colors={colors} small muted>Switch history · {gap[history]}</Copy>;
   const events = traceEvents(history.events,trace?.period);
-  if (!events.length && !history.partial) return explicit ? <Copy colors={colors} small>No matching route events in the last 100 timeline entries.</Copy> : null;
+  const recorded = history.recordedState;
+  if (!events.length && !history.partial) return explicit ? <Copy colors={colors} small>No matching route events in the recorded history{trace ? " for this period" : " for the last 100 timeline entries"}.</Copy> : null;
   const count = events.filter(row => row.changed).length;
   return <View style={{ gap: 6 }}>
-    <Copy colors={colors}>{history.partial ? (count ? count + "+" : "Unknown") : count} confirmed changes · Last 100 timeline entries</Copy>
-    {history.partial ? <Copy colors={colors} small>Some events use an unsupported format.</Copy> : null}
-    {events.map(({event, changed, inBlock}, index) => {
+    <Copy colors={colors}>{history.partial ? (count ? count + "+" : "Unknown") : count} confirmed changes · {recorded === "recorded" ? "Timeline and recorded route evidence" : recorded === "absent" ? "Last 100 timeline entries · no recorded route history yet" : "Last 100 timeline entries"}</Copy>
+    {history.partial ? <Copy colors={colors} small>Some events are unsupported, truncated or could not be read completely.</Copy> : null}
+    {recorded === "unavailable" ? <Copy colors={colors} small>Recorded route evidence is unavailable; showing only the last 100 timeline entries.</Copy> : null}
+    {events.map(({event, changed, inBlock, inOutage}, index) => {
       const route = event.route;
-      const name = (key: string | null) => key && trace ? trace.name(key) : "Unmatched account";
+      const name = (key: string | null) => key ? (trace ? trace.name(key) : `Account …${key.slice(-6)}`) : "Unknown account";
       const label = route?.kind === "provider" ?
         [route.from,route.fromModel].filter(Boolean).join(" · ") + " → " + [route.to,route.toModel].filter(Boolean).join(" · ")
         : route ? name(route.from) + (changed ? " → " + name(route.to) : "") : null;
@@ -76,13 +78,15 @@ function Switches({ scope, session, colors, explicit, trace }: { trace?: SwitchT
         !isArchivedSession(entry) && freshAvailability(entry)?.state !== "missing");
       return <View key={index} style={{ gap: 3, paddingVertical: 6, paddingLeft: 9, borderLeftWidth: 3,
         borderLeftColor: changed ? colors.accent : colors.border }}>
+        {event.recorded ? <Copy colors={colors} small>Recorded route event · {event.outcome}</Copy> : null}
         {route?.kind === "provider" && route.automatic ? <Copy colors={colors} small>Automatic takeover · vendor accounts exhausted{route.sourceAccount ? " · " + name(route.sourceAccount) : ""}</Copy> : null}
         {label ? <Text style={{color:colors.foreground, fontWeight:"600",fontSize:14}}>{label}</Text> : null}
         {inBlock ? <Copy colors={colors} small>During a recorded limit on the source account</Copy> : null}
+        {inOutage ? <Copy colors={colors} small>During a recorded {inOutage.provider} incident · time overlap only, not a confirmed cause</Copy> : null}
         <Copy colors={colors} small>{date(event.at)} · {event.reason === "unknown" ? "cause unknown" : event.reason.replace("_", " ")} · {event.outcome}</Copy>
         {event.continuation ? target && session.onOpen ?
           <Action colors={colors} label="Open continuation" accessibilityLabel={`Open continuation · ${target.title}`} onPress={() => session.onOpen?.(target)} /> :
-          <Copy colors={colors} small muted>Continuation unavailable here</Copy> : null}
+          <Copy colors={colors} small muted>{event.recorded ? "Continuation recorded; target unavailable here" : "Continuation unavailable here"}</Copy> : null}
       </View>;
     })}
   </View>;
@@ -241,7 +245,7 @@ function SwitchExplorer({ hostId, directory, colors, onOpen, trace }: {
 
 function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Props) {
   const [open, setOpen] = useState(!!initialOpen);
-  const [mode, setMode] = useState<"accounts" | "history" | "usage">(initialOpen ? "history" : "accounts");
+  const [mode, setMode] = useState<"accounts" | "history" | "usage">("accounts");
   const [days, setDays] = useState<Period>(7);
   const [revision, refresh] = useState(0);
   const [, setNow] = useState(Date.now);
@@ -289,12 +293,10 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   const heading = { color: colors.foreground, fontWeight: "600", fontSize: 15 } as const;
   const legend = { fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, textAlign: "right" } as const;
   const historyPanel = mode === "history" && open ? <>
-    <CapacityHistory key={hostId} portfolio={initialOpen} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels}
+    <CapacityHistory key={hostId} hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels}
       switches={(period,name) => <SwitchExplorer hostId={hostId} colors={colors} directory={directory} onOpen={onOpen} trace={{period,name}} />} />
   </> : null;
-  return <View style={{ gap: 10 }}>
-    {initialOpen ? historyPanel : null}
-    <View testID="ai-capacity" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, paddingHorizontal: 10, gap: 4 }}>
+  return <View testID="ai-capacity" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, paddingHorizontal: 10, gap: 4 }}>
     <View style={line}>
       <Pressable accessibilityRole="button" accessibilityLabel={"AI capacity · Host-wide · " + note} accessibilityState={{ expanded: open }}
         aria-expanded={open} onPress={() => setOpen(!open)} style={({ pressed }) => ({ ...pressFeedback(colors, pressed), ...line, minHeight: 48, flex: 1 })}>
@@ -322,7 +324,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
         <Action label="History" selected={mode === "history"} onPress={() => setMode("history")} colors={colors} />
         <Action label="OpenCode usage" selected={mode === "usage"} onPress={() => setMode("usage")} colors={colors} />
       </View>
-      {mode === "history" ? (initialOpen ? null : historyPanel) : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+      {mode === "history" ? historyPanel : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
         {mode === "accounts" ? <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 310, minWidth: 0, gap: 4 }}>
           <View style={line}>
             <Text style={[heading, nameCell]}>{accounts.length ? "ZeroSub" : "Paseo"}</Text>
@@ -349,6 +351,5 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
       <Capacity hostId={hostId} online colors={colors} session={{ entry, entries: directory, onOpen }} />
       <SessionUsageLines entry={entry} colors={colors} stale={false} />
     </OperationSheet> : null}
-    </View>
   </View>;
 }

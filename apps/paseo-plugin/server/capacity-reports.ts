@@ -3,22 +3,25 @@ import { confirmedMove } from "./automatic-moves";
 import { z } from "zod";
 import type { AccountHistory, AccountRouting, AccountSwitch, CapacityReports, CapacityRow } from "../shared/ai-capacity";
 import type { OpaqueIdentity } from "./opaque-identity";
+import { CAPACITY_SOURCES, safeDisplayProviderName, safeStoredProviderName } from "../shared/capacity-vocabulary";
+import type { HistoryRouteObservation, StoredMoveReceipt, StoredRouteEvent } from "./capacity-route-evidence";
+import { routeChatRef, routeRowRef } from "./capacity-route-evidence";
 
 // Labels, display names, problems, details and account fields can contain
 // credentials or identities. Only known source names and local references leave.
-const sources = new Map(Object.entries({
-  opencode: "OpenCode", codex: "Codex", claude: "Claude", cursor: "Cursor", copilot: "Copilot", kimi: "Kimi", grok: "Grok",
-  zai: "Z.ai", "zai-coding-plan": "Z.ai Coding Plan", minimax: "MiniMax", "opencode-go": "OpenCode Go", "openrouter-host": "OpenRouter",
-  pi: "Pi", antigravity: "Antigravity",
-}));
+const sources = CAPACITY_SOURCES;
 
 function sourceName(source: string) {
   return sources.get(source) ?? "Other";
 }
 export const CAPACITY_PROVIDER_NAMES: ReadonlySet<string> = new Set([...sources.values(), "Other"]);
 const WINDOW_LABEL = /^(?:5 hours|Weekly|Monthly spend|Window \d{1,3}|Weekly · (?:Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?: [0-9.]{1,5})?|Code review(?: · (?:\d{1,3} h|Weekly))?|\d{1,4} h(?: · Window \d{1,3})?)$/;
+/** Display allowlist for live rows; never used to validate stored history. */
 export function safeProviderName(value: string) {
-  return CAPACITY_PROVIDER_NAMES.has(value);
+  return safeDisplayProviderName(value);
+}
+export function safeHistoryProviderName(value: string) {
+  return safeStoredProviderName(value);
 }
 /** Window labels stored on disk must be our normalized public form, never a raw vendor label. */
 export function safeWindowLabel(value: string) {
@@ -216,14 +219,41 @@ export function accountRouting(value: unknown, agentId: string | null, hostId = 
   return { ...links, destination, rows };
 }
 
-export type HistoryRouting = { rows: CapacityRow[] };
+export type HistoryRouting = {
+  rows: CapacityRow[];
+  /** Unambiguous settled agent routes and their readiness for the local
+   * route-evidence store. They are never added to history.json. */
+  routes?: HistoryRouteObservation[];
+};
 
 /** Full host-wide ZeroSub rows used only by the local observation store.
- * Routes are not retained: a changed route is not a switch cause. */
+ * A changed route is recorded as an observed route change with an unknown
+ * cause, never as a switch cause. */
 export function historyRouting(value: unknown, hostId: string, identity: OpaqueIdentity): HistoryRouting | null {
   const data = state.safeParse(value).data;
   if (!data || new Set(data.accounts.map(a => a.id)).size !== data.accounts.length) return null;
-  return { rows: projectAccounts(data, hostId, identity) };
+  const rows = projectAccounts(data, hostId, identity);
+  const indexById = new Map(data.accounts.map((account, index) => [account.id, index]));
+  const seen = new Set<string>(), ambiguous = new Set<string>();
+  for (const route of data.agents) {
+    if (seen.has(route.agentId)) ambiguous.add(route.agentId);
+    seen.add(route.agentId);
+  }
+  const routes: HistoryRouteObservation[] = data.agents.flatMap(route => {
+    if (route.pendingAccountId !== null) return [];
+    if (ambiguous.has(route.agentId) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(route.agentId)) return [];
+    const index = indexById.get(route.accountId);
+    if (index === undefined) return [];
+    const account = data.accounts[index]!;
+    if (account.family !== route.family) return [];
+    const accountKey = rows[index]?.key;
+    if (!accountKey) return [];
+    const status = account.status;
+    const readiness = status === "ready" || status === "limited" || status === "checking" || status === "disabled" || status === "signed_out"
+      ? status : "unknown";
+    return [{ agentId: route.agentId, accountKey, provider: sourceName(account.family), state: readiness }];
+  });
+  return { rows, routes };
 }
 
 const switchItem = z.object({
@@ -243,8 +273,31 @@ export function publicModel(value: unknown) {
   return /^(?:claude-(?:opus|sonnet|haiku)|gpt|grok|deepseek|glm|gemini|muse-ember)(?:[-.]\d{1,2}){0,3}(?:-(?:xhigh|pro|flash|high|codex|astra|terra|sol))?$/i.test(leaf) ? leaf : null;
 }
 
+export type DurableSwitchEvidence = {
+  events: readonly StoredRouteEvent[];
+  receipts: readonly StoredMoveReceipt[];
+  truncated?: boolean;
+};
+
+/** Match a persisted Kontor move receipt using the same exact host, chat, row,
+ * provider pair and time rules as the in-worker receipt. */
+export function confirmedStoredMove(receipts: readonly StoredMoveReceipt[], identity: OpaqueIdentity,
+  hostId: string, agentId: string, rowId: string, from: unknown, to: unknown, at: number) {
+  if (!hostId || !identity) return undefined;
+  const chat = routeChatRef(identity, hostId, agentId), row = routeRowRef(identity, hostId, rowId);
+  const matches = receipts.filter(item => item.host === hostId && item.chat === chat && item.row === row);
+  const match = matches.length === 1 ? matches[0] : undefined;
+  return match && match.from === from && match.to === to && match.start <= at && at <= match.end ? match : undefined;
+}
+
+function storedEventKey(identity: OpaqueIdentity | null, hostId: string, event: AccountSwitch) {
+  const continuation = event.continuation && identity ? routeChatRef(identity, hostId, event.continuation) : event.continuation;
+  return JSON.stringify([event.at, event.reason, event.outcome, continuation ?? null, event.route ?? null]);
+}
+
 export function recentSwitches(entries: readonly { item: unknown; timestamp?: string }[], agentId: string,
-  hostId = "", identity: OpaqueIdentity | null = null, server?: PluginServerContext): AccountHistory {
+  hostId = "", identity: OpaqueIdentity | null = null, server?: PluginServerContext,
+  durable?: DurableSwitchEvidence): AccountHistory {
   const events: AccountSwitch[] = [];
   let partial = false;
   const tail = entries.slice(-100);
@@ -260,7 +313,10 @@ export function recentSwitches(entries: readonly { item: unknown; timestamp?: st
       if (!at || !from || !to || from === to) { partial = true; continue; }
       // Require the exact ZeroSub row and a successful automatic switch receipt.
       const receipt = prior && prior.family === data.fromProvider
-        ? confirmedMove(server, hostId, agentId, prior.id, data.fromProvider, data.toProvider, Date.parse(at)) : undefined;
+        ? confirmedMove(server, hostId, agentId, prior.id, data.fromProvider, data.toProvider, Date.parse(at))
+          ?? (identity && durable ? confirmedStoredMove(durable.receipts, identity, hostId, agentId, prior.id,
+            data.fromProvider, data.toProvider, Date.parse(at)) : undefined)
+        : undefined;
       const proof = receipt && prior ? { automatic: true as const, sourceAccount: prior.account } : undefined;
       events.push({ at, reason: proof ? "exhausted" : "unknown", outcome: "switched", continuation: null,
         route: { kind: "provider", from, to, fromModel: publicModel(data.fromModel ?? receipt?.fromModel),
@@ -288,6 +344,26 @@ export function recentSwitches(entries: readonly { item: unknown; timestamp?: st
       continuation: target && target !== agentId ? target : null, ...(route ? { route } : {}) });
   }
   // Duplicate canonical entries must not count as distinct transitions.
-  const distinct = new Map(events.map(event => [JSON.stringify(event), event]));
-  return { events: [...distinct.values()].reverse(), partial };
+  const distinct = new Map<string, { event: AccountSwitch; order: number }>();
+  events.forEach((event, index) => {
+    const keyValue = storedEventKey(identity, hostId, event);
+    if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: index });
+  });
+  if (durable && identity) {
+    let order = events.length;
+    for (const stored of durable.events) {
+      const at = new Date(stored.at).toISOString();
+      const event: AccountSwitch = {
+        at, reason: stored.reason, outcome: stored.outcome,
+        continuation: stored.continuation ?? null, ...(stored.route ? { route: stored.route } : {}), recorded: true,
+      };
+      // Stored continuations are already host-scoped opaque chat references.
+      const keyValue = JSON.stringify([at, stored.reason, stored.outcome, stored.continuation ?? null, stored.route ?? null]);
+      if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: order++ });
+    }
+    if (durable.truncated) partial = true;
+  }
+  const ordered = [...distinct.values()].sort((left, right) =>
+    Date.parse(right.event.at) - Date.parse(left.event.at) || right.order - left.order).map(entry => entry.event);
+  return { events: ordered.slice(0, 100), partial };
 }

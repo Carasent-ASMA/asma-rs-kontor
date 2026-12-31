@@ -42,11 +42,11 @@ const routing = z.object({
   destination: z.string().max(64).nullable(),
 }).strict();
 export type AccountRouting = z.infer<typeof routing>;
-const model = z.string().max(64).nullable();
 const routeChange = z.discriminatedUnion("kind", [
   z.object({kind:z.literal("account"), from:opaqueKey, to:opaqueKey}).strict(),
   z.object({kind:z.literal("provider"), from:z.string().max(48), to:z.string().max(48),
-    fromModel:model, toModel:model, automatic:z.literal(true).optional(), sourceAccount:opaqueKey.optional()}).strict(),
+    fromModel:z.string().max(64).nullable(), toModel:z.string().max(64).nullable(),
+    automatic:z.literal(true).optional(), sourceAccount:opaqueKey.optional()}).strict(),
 ]);
 const event = z.object({
   route: routeChange.optional(),
@@ -54,9 +54,11 @@ const event = z.object({
   reason: z.enum(["unknown", "limit", "signed_out", "manual", "default", "removed", "disabled", "enabled", "exhausted", "room", "pacing", "near_limit"]),
   outcome: z.enum(["switched", "pending", "continued", "stayed", "reset"]),
   continuation: id.nullable(),
+  recorded: z.literal(true).optional(),
 }).strict();
 export type AccountSwitch = z.infer<typeof event>;
-const history = z.object({ events: z.array(event).max(100), partial: z.boolean() }).strict();
+const history = z.object({ events: z.array(event).max(100), partial: z.boolean(),
+  recordedState: z.enum(["recorded", "absent", "unavailable"]).optional() }).strict();
 export type AccountHistory = z.infer<typeof history>;
 
 function read<T extends z.ZodType>(name: string, data: T) {

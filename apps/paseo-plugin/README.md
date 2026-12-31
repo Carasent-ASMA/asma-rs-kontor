@@ -232,17 +232,36 @@ stable opaque tag, and never invent a letter for an offline account.
   when no account or provider filter is set. A continuation alone proves no
   change of vendor. The timeline can show a switch during a limit without
   establishing why the switch happened.
+- **Recorded route evidence** keeps bounded private host-scoped observations
+  of route changes, continuations, reasons and observed account readiness
+  under `<paseoHome>/plugin-state/kontor/capacity-history-v1/route-evidence.json`.
+  It uses opaque chat, account and event references, allowlisted provider
+  display names and public model identifiers only: no raw chat content,
+  account names, credentials, new hook or permission. Timeline reads and
+  host-wide routing observations add to it; observed account route changes
+  have cause unknown. It survives worker restart and plugin rollback because
+  it is a separate file the prior plugin version never reads.
 - **Automatic takeover** requires a successful Kontor move, its original
   exhaustion event and a matching host, chat, provider pair and event time.
-  Only the latest 1,024 receipts in the running plugin are available. A
-  restart drops those receipts. Native history can still prove the move.
-  Model names are limited to recognized public identifiers.
+  The latest 1,024 move receipts are kept in the worker and durably in the
+  private route evidence store, so proof survives restart. Native history can
+  still prove the move. Model names are limited to recognized public
+  identifiers.
 - The availability bars distinguish observed coverage from confirmed closed
-  limits. Account time adds the closed spans. Elapsed time counts concurrent
-  limits once. Work delayed requires a recorded limit cause and both ready
-  and start times. Shares require historical token attribution. Dated fees
-  and metered spend use their recorded currencies. Missing evidence stays
-  unknown. No charges are estimated from balances or subscription limits.
+  limits. Account time adds closed spans; a limit carried in from before the
+  period is clipped to the period and not counted as a new hit. A reset
+  crossing inside a block withholds its duration even when another quota
+  window observed the account. A continuous same-cycle observation exactly at
+  the exclusive period end proves coverage to that boundary only and never
+  supplies in-period usage or events; coverage is never fabricated after the
+  last sample. Elapsed time counts concurrent limits once. Work delayed keeps
+  recorded limit-caused and outage-caused waits separate; overlapping waits
+  in one chat count once, and a missing start makes the affected delay
+  unknown. Vendor incidents are linked to accounts and route events by
+  matching provider and recorded time only, never shown as a cause or
+  inferred from proximity. Shares require historical token attribution.
+  Dated fees and metered spend use their recorded currencies. Missing evidence
+  stays unknown. No charges are estimated from balances or subscription limits.
 - The exact table under **Coverage, gaps and exact values** pages 40
   observations at a time. Coverage is the union of continuous observed
   intervals in the selected series, not the sum of account or source coverage
@@ -280,8 +299,18 @@ evidence survives compaction without inferring coverage from an hourly or
 daily point alone. The store is capped at 40,000 points and 8,192 per series,
 8 MiB, 512 series, 2,000 coverage segments and 2,000 limit events; one read
 returns at most 128 series, 4,096 points per series and 1,000 limit
-transitions. Truncation, reduced resolution and a partial limit set are
-labelled in the view.
+transitions (including carried state as coverage context, never a new hit).
+Truncation, reduced resolution and a partial limit set are labelled in the
+view. `route-evidence.json` sits beside it with the same owner-only directory
+and file checks, atomic replacement, a 1 MiB limit, 400-day retention and
+caps of 2,000 events, 1,024 move receipts, 2,048 routes and 512 readiness
+records; its read is host-scoped and an unreadable file degrades only the
+route-evidence label. `history.json` keeps the prior version's exact schema
+and provider vocabulary, so rollback reads and writes continue to work; only
+live display names such as OpenCode are kept separate from stored providers.
+The background sampler also records observed account route changes and latest
+readiness in the separate route store, still using only the loopback
+`zerosub.state` read.
 
 The background sampler calls only the loopback `zerosub.state {}` endpoint
 every ten minutes (configurable from one minute to one day through
@@ -361,12 +390,16 @@ example uses fictional values.
 Give each usage entry and charge a stable identifier. Identical duplicates
 count once. Conflicting identifiers invalidate the import. Use a known
 Kontor role or `null` for unassigned usage. Subscription and metered charges
-use nonnegative minor units and the original ISO currency. Only a limit-caused
-wait with a recorded start contributes to observed delay. Record outages
-independently of account status. Use explicit offsets and a snapshot time at
-or after every record. The limits are 4,096 usage entries, 512 charges,
-1,024 waits and 256 incidents. The host masks identifiers before returning
-records. A missing, mismatched or unreadable import leaves quota history intact.
+use nonnegative minor units and the original ISO currency. A wait records an
+explicit `limit` or `outage` cause; only a wait with a recorded start
+contributes to observed delay and a missing start leaves that delay unknown.
+Record outages independently of account status. Incidents are linked to
+outage waits and route events only when the recorded provider matches and
+the times overlap, never as a cause from proximity. Use explicit offsets and
+a snapshot time at or after every record. The limits are 4,096 usage entries,
+512 charges, 1,024 waits and 256 incidents. The host masks identifiers before
+returning records. A missing, mismatched or unreadable import leaves quota
+history intact.
 
 ### Optional provider balances
 

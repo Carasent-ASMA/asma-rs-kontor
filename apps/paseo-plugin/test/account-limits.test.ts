@@ -67,7 +67,7 @@ it("clips limits, observations and coverage to the same exact period without los
   const result = historyWindow(data, Date.parse(at(5)), Date.parse(at(21)));
   expect(result.series[0]!.points.map(p => p.at)).toEqual([5,10,15,20].map(at));
   expect(result.coverage).toMatchObject([{from:at(5),to:at(21)}]);
-  expect(result.limits.map(l => l.at)).toEqual([5,16].map(at));
+  expect(result.limits.map(l => l.at)).toEqual([1,5,16].map(at));
   expect(historyWindow(data, Date.parse(at(0)), Date.parse(at(40))).partial).toBe(true);
 });
 

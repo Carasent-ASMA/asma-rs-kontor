@@ -102,7 +102,8 @@ function ExactValues({ item, name, colors, sampleIntervalMs, from, to }: {
   item: HistorySeries; name: string; colors: Colors; sampleIntervalMs: number; from: string; to: string;
 }) {
   const [page, setPage] = useState(0);
-  const points = [...item.points].sort((left, right) => Date.parse(left.at) - Date.parse(right.at)).reverse();
+  const points = [...item.points].filter(point => !point.endpoint)
+    .sort((left, right) => Date.parse(left.at) - Date.parse(right.at)).reverse();
   const pages = Math.max(1, Math.ceil(points.length / 40));
   const current = Math.min(page, pages - 1);
   const shown = points.slice(current * 40, current * 40 + 40);
@@ -146,7 +147,7 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
       : scene ? <>
         <View accessibilityRole="image" accessibilityLabel={
           `Used percent over local time. ${series.map(item => {
-            const observed = item.points.filter(point => point.quality === "observed" && point.used !== null);
+            const observed = item.points.filter(point => !point.endpoint && point.quality === "observed" && point.used !== null);
             const latest = observed.at(-1);
             return `${item.provider} ${item.accountTag} ${item.window}: ${latest ? percent(latest.used!) + " latest" : "no observed value"}`;
           }).join("; ")}. Dashed lines are resets; shaded bands have no observation.`
@@ -288,8 +289,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
   const coverage = observationCoveredMs(spans.map(span => ({ from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() })));
   const spanMs = Math.max(1, to.getTime() - from.getTime());
   const gaps = value ? observedGaps(spans, value.from, value.to) : [];
-  const observed = active.flatMap(item => item.points).filter(point => point.quality === "observed" && point.used !== null);
-  const unknown = active.flatMap(item => item.points).filter(point => point.quality !== "observed");
+  const observed = active.flatMap(item => item.points).filter(point => !point.endpoint && point.quality === "observed" && point.used !== null);
+  const unknown = active.flatMap(item => item.points).filter(point => !point.endpoint && point.quality !== "observed");
   const episodes = active.flatMap(limitEpisodes).sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
   const episodeLabel = (episode: (typeof episodes)[number]) => {
     const item = active.find(series => series.key === episode.seriesKey);
@@ -450,8 +451,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       </Disclosure>
       <Disclosure colors={colors} label="Coverage, gaps and exact values">
         <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{`${spans.length ? `Observed-reading union ${(coverage / 3600000).toFixed(1)} h of ${(spanMs / 3600000).toFixed(1)} h.` : "No observed-reading span to assess."} ${spans.length ? (gaps.length ? `${gaps.length} gap(s): ` + gaps.slice(0, 4).map(gap => `${new Date(gap.from).toLocaleString()}–${new Date(gap.to).toLocaleString()}`).join(", ") + (gaps.length > 4 ? "…" : "") : "No gap between observed readings.") : ""}`}</Text>
-        <Copy small muted colors={colors}>Coverage is the union of actual observed readings, never summed across accounts or claimed from sampler heartbeats. A sparse series may still have few readings inside the union.</Copy>
-        <Copy small muted colors={colors}>Switch history uses recorded chat events. Automatic takeovers require a matching Kontor receipt from this plugin run.</Copy>
+        <Copy small muted colors={colors}>Coverage is the union of actual observed readings, never summed across accounts or claimed from sampler heartbeats. A sparse series may still have few readings inside the union. An observation exactly at the exclusive period end proves continuity to that boundary only and is never counted as usage or an event.</Copy>
+        <Copy small muted colors={colors}>Switch history uses recorded chat events together with this host's bounded private route evidence. Automatic takeovers require a matching Kontor move receipt for host, chat, provider pair and time; recorded receipts survive restart.</Copy>
         {active.map(item => <ExactValues key={item.key} item={item} name={accountName(item)} colors={colors}
           sampleIntervalMs={value.sampleIntervalMs} from={value.from} to={value.to} />)}
       </Disclosure>

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { CapacityHistory } from "../shared/capacity-history";
+import { REAL_WAIT_UNAVAILABLE, type CapacityHistory } from "../shared/capacity-history";
 import { reportedFacts, type CapacityFacts, type TraceScope } from "./capacity-trace";
 import { accountLimits, durationMs, formatObservedTime } from "./account-limits";
 import { CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
@@ -15,8 +15,14 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
   const report = accountLimits(data, providers, accounts);
   const { start, end, rows, partial, unattributed } = report;
   const missing = unattributed ? unattributed + " accounts with unknown provider or missing history" : "";
-  const scope = { start,end,keys:rows.map(row => row.key),filtered:!!(providers.length || accounts.length),intervals:rows };
-  const evidence = reportedFacts(facts,scope);
+  const scope: TraceScope = {
+    start, end, keys: rows.map(row => row.key), filtered: !!(providers.length || accounts.length),
+    providers,
+    intervals: rows.map(row => ({ key: row.key, spans: row.spans, provider: row.provider })),
+  };
+  // Incidents are linked to selected-account provider and time only; never causation.
+  const evidence = reportedFacts(facts, scope);
+  const switchScope: TraceScope = { ...scope, outages: evidence.outages };
   const position = (t: number): `${number}%` => `${100 * (t - start) / Math.max(1, end - start)}%`;
   const dark = surfaceIsDark(colors);
   const amber = readableInk(dark ? "#ffcc74" : "#805009", colors, 4.5);
@@ -25,6 +31,26 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
   const frame = { borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, borderRadius: 12 };
   const date = (stamp: number) => new Date(stamp).toLocaleDateString(undefined, { day: "numeric", month: "short" });
   const gap = rows.reduce((sum,row) => sum + Math.max(0, end - start - durationMs(row.coverage)), 0);
+  const routeVisible = (event: NonNullable<CapacityHistory["routeEvidence"]>["events"][number]) => {
+    if (!providers.length && !accounts.length) return true;
+    const route = event.route;
+    if (route?.kind === "provider") {
+      const source = route.sourceAccount;
+      return providers.includes(route.from) || providers.includes(route.to) ||
+        (!!source && accounts.includes(source)) ||
+        (!!source && rows.some(row => row.key === source));
+    }
+    if (route?.kind === "account") {
+      return [route.from, route.to].some(key => !!key && accounts.includes(key)) ||
+        [route.from, route.to].some(key => !!key && rows.some(row => row.key === key));
+    }
+    return true;
+  };
+  const routeReadiness = (data.routeEvidence?.readiness ?? []).filter(row =>
+    (!accounts.length || accounts.includes(row.accountKey)) &&
+    (!providers.length || rows.some(item => item.key === row.accountKey)));
+  const routeEvents = (data.routeEvidence?.events ?? []).filter(routeVisible);
+  const allBlocks = rows.flatMap(row => row.blocks.map(block => ({ row, block })));
   return <View style={{ gap: 10 }}>
     {partial ? <Text style={{ color: amber, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Observed totals · {gap ? formatObservedTime(gap, false) + " of account data missing" : "partial history"}{missing ? " · " + missing : ""}</Text> : null}
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
@@ -53,7 +79,7 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
       {!rows.length ? <Copy small colors={colors}>No account routing history for this selection. Limits unknown.</Copy> : null}
       {rows.map(row => {
         const label = accountName(row.key);
-        const count = row.conflict ? "Conflict" : row.partial && !row.blocks.length ? "—" : row.blocks.length + (row.partial ? "+" : "");
+        const count = row.conflict ? "Conflict" : row.partial && !row.blocks.length ? "—" : row.hits + (row.partial ? "+" : "");
         const total = row.partial && !row.limitedMs ? "Partial" : formatObservedTime(row.limitedMs, false);
         const observed = formatObservedTime(durationMs(row.coverage), !row.coverage.length);
         const expanded = selected === row.key;
@@ -67,7 +93,7 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
                 position: "absolute", left: position(s.start), right: position(start + end - s.end), top: 0, bottom: 0,
                 backgroundColor: i ? amber : green, opacity: i ? 1 : 0.55,
               }} />))}
-              {row.blocks.map(b => <View key={b.observedAt} style={{ position: "absolute", left: position(Date.parse(b.observedAt)), width: 2, top: 0, bottom: 0, backgroundColor: amber }} />)}
+              {row.blocks.map(b => <View key={b.observedAt} style={{ position: "absolute", left: position(Math.max(start, Date.parse(b.observedAt))), width: 2, top: 0, bottom: 0, backgroundColor: amber }} />)}
             </View>
             <View style={{ flexBasis: "22%", alignItems: "flex-end" }}>
               <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>{count}</Text>
@@ -77,9 +103,13 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
           {expanded ? <>
             <RoleShares facts={facts} scope={{...scope,filtered:true,keys:[row.key]}} colors={colors} />
             <Copy colors={colors} small>{observed} covered · weekly peak {row.peak === null ? "unknown" : Math.round(row.peak) + "%"}</Copy>
-            {row.blocks.map(block => <Copy key={block.observedAt} small colors={colors}>
-              {new Date(block.observedAt).toLocaleString()} → {block.endedAt ? new Date(block.endedAt).toLocaleString() : "no ready reading"}
-              {row.spans.some(s => s.start === Date.parse(block.observedAt)) ? "" : " · duration unknown"}
+            {row.blocks.map(block => <Copy key={block.observedAt + "-" + (block.endedAt ?? "open")} small colors={colors}>
+              {block.carried ? "Continued from before period" : new Date(block.observedAt).toLocaleString()} → {block.endedAt ? new Date(block.endedAt).toLocaleString() : "no ready reading"}
+              {block.proof === "observed" && block.span ? " · " + formatObservedTime(block.span.end - block.span.start, false) + " observed"
+                : block.proof === "reset-crossing" ? " · duration withheld (reset crossing)"
+                  : block.proof === "open" ? " · duration unknown (no ready reading)"
+                    : block.proof === "uncovered" ? " · duration unknown (no continuous observation)"
+                      : block.proof === "truncated" ? " · duration unknown (truncated history)" : ""}
             </Copy>)}
             {!row.blocks.length ? <Copy small colors={colors}>{row.conflict ? "Account evidence conflicts." : "No limit entry observed."}</Copy> : null}
           </> : null}
@@ -88,24 +118,73 @@ export function LimitSummary({ data, providers, accounts, colors, accountName, s
       <Disclosure small colors={colors} label="Time and coverage">
         <Copy small colors={colors}>Any limited · {formatObservedTime(report.elapsedMs, partial)}</Copy>
         {rows.length > 1 ? <Copy small colors={colors}>All limited · {report.overlapMs === null ? "Unknown" : formatObservedTime(report.overlapMs, false)}</Copy> : null}
-        <Copy small muted colors={colors}>Time limited sums observed closed blocks across accounts. Marks show limit entries. A quota reading alone cannot prove availability, a vendor outage or work delayed.</Copy>
+        <Copy small muted colors={colors}>Time limited sums observed closed blocks across accounts. A limit carried in from before the period is clipped and not counted as a new hit. A reset crossing inside a block withholds its duration even when another quota window was observed. Marks show limit entries. A quota reading alone cannot prove availability, a vendor outage or work delayed.</Copy>
       </Disclosure>
     </View>
-    {switches?.(scope,accountName)}
+    <Disclosure colors={colors} label={`Account block estimates · ${allBlocks.length}`}>
+      {allBlocks.length ? allBlocks.map(({ row, block }) => <Copy key={`${row.key}-${block.observedAt}-${block.endedAt ?? "open"}`} small colors={colors}>
+        {accountName(row.key)} · {block.carried ? "limited before this period" : "limited observed " + new Date(block.observedAt).toLocaleString()}
+        {block.until ? " · until " + new Date(block.until).toLocaleString() : " · until unknown"}
+        {block.endedAt ? " · ready observed " + new Date(block.endedAt).toLocaleString() : ""}
+        {block.proof === "observed" && block.span ? " · " + formatObservedTime(block.span.end - block.span.start, false) + " observed"
+          : block.proof === "reset-crossing" ? " · duration withheld (reset crossing)"
+            : block.proof === "open" ? " · duration unknown (no ready reading)"
+              : block.proof === "uncovered" ? " · duration unknown (no continuous observation)"
+                : block.proof === "truncated" ? " · duration unknown (truncated history)" : ""}
+      </Copy>) : <Copy small colors={colors}>No account block estimate in this range.</Copy>}
+      <Copy small colors={colors}>{REAL_WAIT_UNAVAILABLE}</Copy>
+    </Disclosure>
+    {switches?.(switchScope, accountName)}
     {data.recordState ? <Copy small muted colors={colors}>{data.facts
       ? "Imported records · as of " + new Date(data.facts.asOf).toLocaleString()
       : data.recordState === "absent" ? "No supplementary account records on this host."
         : "Supplementary records unavailable. Check the private import."}</Copy> : null}
     <Disclosure colors={colors} label="Work delayed and vendor outages">
-      <Copy small colors={colors}>{evidence.delay === null ? "No confirmed ready-to-start wait with a limit cause." :
+      <Copy small colors={colors}>{evidence.delay === null ?
+        (evidence.incomplete.limit || evidence.incomplete.outage
+          ? "Unknown: a recorded wait is missing its start time." : "No recorded wait for the selected accounts in this period.") :
         formatObservedTime(evidence.delay,false) + " observed across " + evidence.waits.size +
-        (evidence.waits.size === 1 ? " chat." : " chats.") + " Overlapping waits in a chat count once."}</Copy>
-      <Copy small muted colors={colors}>Vendor incidents · all providers in this period</Copy>
+        (evidence.waits.size === 1 ? " chat." : " chats.") + " Overlapping limit and outage waits in one chat count once."}</Copy>
+      <Copy small colors={colors}>Limit-caused waits · {evidence.limitDelay === null
+        ? (evidence.incomplete.limit ? "Unknown (incomplete input)" : "None recorded")
+        : formatObservedTime(evidence.limitDelay,false) + " across " + evidence.limitWaits.size + (evidence.limitWaits.size === 1 ? " chat." : " chats.")}</Copy>
+      <Copy small colors={colors}>Outage-caused waits · {evidence.outageDelay === null
+        ? (evidence.incomplete.outage ? "Unknown (incomplete input)" : "None recorded")
+        : formatObservedTime(evidence.outageDelay,false) + " across " + evidence.outageWaits.size + (evidence.outageWaits.size === 1 ? " chat." : " chats.")}</Copy>
+      <Copy small muted colors={colors}>Vendor incidents · all providers in this period · linked by matching provider and recorded time, never by proximity or shown as a cause.</Copy>
       {!evidence.outages.length ? <Copy small colors={colors}>No outage evidence available.</Copy> : null}
-      {evidence.outages.map((incident,i) => <Copy small colors={colors} key={i}>
-        {incident.provider} · {new Date(incident.start).toLocaleString()} → {new Date(incident.end).toLocaleString()}
-      </Copy>)}
+      {evidence.outages.map((incident,i) => <View key={i} style={{ gap: 2 }}>
+        <Copy small colors={colors}>
+          {incident.provider} · {new Date(incident.start).toLocaleString()} → {new Date(incident.end).toLocaleString()}
+        </Copy>
+        <Copy small muted colors={colors}>{incident.linkedChats
+          ? "Linked explicit outage waits on matching-provider accounts: " + formatObservedTime(incident.linkedMs, false) + " across " + incident.linkedChats + (incident.linkedChats === 1 ? " chat." : " chats.")
+          : "No linked outage wait in the selected accounts."}</Copy>
+      </View>)}
     </Disclosure>
+    {data.routeEvidence ? <Disclosure colors={colors} label={`Recorded routes and readiness · ${routeEvents.length}`}>
+      <Copy small muted colors={colors}>Bounded private host-scoped evidence. A recorded route change does not prove why it happened; pending or continued outcomes are not confirmed takeovers.</Copy>
+      {data.routeEvidence.state === "absent" ? <Copy small colors={colors}>No recorded route evidence on this host yet.</Copy> : null}
+      {data.routeEvidence.state === "unavailable" ? <Copy small colors={colors}>Recorded route evidence is unavailable. Quota history and native timeline reads remain separate.</Copy> : null}
+      {data.routeEvidence.partial ? <Copy small colors={colors}>Recorded route evidence is truncated or partial.</Copy> : null}
+      {!routeEvents.length && data.routeEvidence.state !== "absent" && data.routeEvidence.state !== "unavailable" ? <Copy small colors={colors}>No recorded route change for this selection and period.</Copy> : null}
+      {routeEvents.slice(0, 100).map((event, index) => {
+        const route = event.route;
+        const label = route?.kind === "provider"
+          ? [route.from, route.fromModel].filter(Boolean).join(" · ") + " → " + [route.to, route.toModel].filter(Boolean).join(" · ")
+          : route ? accountName(route.from ?? route.to) + " → " + accountName(route.to) : "Route event";
+        return <Copy key={index} small colors={colors}>
+          {new Date(event.at).toLocaleString()} · Chat ref …{event.chat.slice(-4)} · {label} · {event.reason === "unknown" ? "cause unknown" : event.reason.replace("_", " ")} · {event.outcome}
+          {route?.kind === "provider" && route.automatic ? " · automatic takeover" : ""}
+          {event.continuation ? " · continuation recorded" : ""}
+        </Copy>;
+      })}
+      <Copy small muted colors={colors}>Account readiness observed from routing</Copy>
+      {!routeReadiness.length ? <Copy small colors={colors}>No recorded readiness for this selection.</Copy> : null}
+      {routeReadiness.slice(0, 100).map(row => <Copy key={row.accountKey} small colors={colors}>
+        {accountName(row.accountKey)} · {row.state} · observed {new Date(row.observedAt).toLocaleString()}
+      </Copy>)}
+    </Disclosure> : <Copy small muted colors={colors}>Recorded route evidence is unavailable on this host.</Copy>}
     <Disclosure colors={colors} label="Token shares by role">
       <RoleShares facts={facts} scope={scope} colors={colors} />
     </Disclosure>
