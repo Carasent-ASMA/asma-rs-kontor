@@ -485,12 +485,8 @@ def idle(state, terms):
     source = terms["tasks"][token["task"] if token else attempt["work_key"][1]]
     proof = continuation._native(attempt, {"step": "session", "requireIdle": True})
     d._require(
-        (
-            proof.get("started") is True
-            or proof.get("inert") is True
-        )
         # The bridge admits a closed session only when Paseo marked it as finished.
-        and proof.get("status") in ("idle", "closed")
+        proof.get("status") in ("idle", "closed")
         and proof.get("session") == guidance._sha(recovery["session"])
         and (
             proof.get("input") == guidance._text(last["accepted_id"])
@@ -503,6 +499,15 @@ def idle(state, terms):
         ),
         "writer_unsettled",
     )
+    complete = proof.get("started") is True or proof.get("inert") is True
+    if not complete and proof.get("provider") == "opencode" and proof.get("status") == "idle":
+        raise d.Hold(
+            "writer_unsettled",
+            "If a background test woke this builder, check for stops and pending work. "
+            "Only the original lead on an authorized open order may send a hint asking for "
+            "the unchanged final commit. Wait for the reply and repeat this check.",
+        )
+    d._require(complete, "writer_unsettled")
 
 
 def _supervisor(config):

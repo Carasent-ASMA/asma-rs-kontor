@@ -1018,12 +1018,17 @@ class NativeReply(unittest.TestCase):
             )
         independent = dict(
             assignment_id=meta["assignment_id"],
-            executor="test",
+            executor=meta["reviewer"]["native_id"],
             verifier="independent",
             outcome="failed",
         )
         evidence = self.owner.root / "evidence.json"
         report = self.owner.root / "result.json"
+        evidence.write_text(json.dumps(dict(independent, evidence=dict(check="synthetic"))))
+        report.write_text(json.dumps(dict(independent, evidence_path=str(evidence))))
+        with self.assertRaisesRegex(ValueError, "independent native verifier"):
+            d.guidance.record(self.owner.root, report)
+        independent["verifier"] = "00000000-0000-4000-8000-000000000099"
         evidence.write_text(json.dumps(dict(independent, evidence=dict(check="synthetic"))))
         report.write_text(json.dumps(dict(independent, evidence_path=str(evidence))))
         self.assertTrue(d.guidance.record(self.owner.root, report)["recorded"])

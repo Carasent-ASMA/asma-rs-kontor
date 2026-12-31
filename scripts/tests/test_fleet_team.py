@@ -300,6 +300,32 @@ class Team(unittest.TestCase):
         )
         self.h.world.write()
 
+    def test_opencode_background_work_needs_a_lead_hint_on_the_same_order(self):
+        h = self.h
+        policy = h.config / "fleet.yml"
+        policy.write_text(policy.read_text().replace(f"{BUILDER}: build", f"{BUILDER}: chain-opencode"))
+        self._frozen()
+        state = h.state(self.case.root)
+        seat = h.world.agents[self.case.worker]
+        self.assertEqual(seat["provider"], "opencode")
+        h.world.add_entry(seat, dict(type="tool_call", name="bash", status="completed",
+                                     callId="wake", error=None), "wake")
+        seat["current_turn"] = "wake"
+        h.finish(self.case.worker, "The background test completed.")
+        with self.assertRaisesRegex(delivery.Hold, "writer_unsettled.*original lead.*hint.*unchanged"):
+            team.idle(state, self.terms)
+        h.world.add_entry(seat, h.world.peer(self.terms["owner"], "Hint only: confirm the unchanged final commit.",
+                                             str(uuid.uuid4())), "hint")
+        seat["current_turn"] = "hint"
+        h.finish(self.case.worker, "The final commit is unchanged.")
+        team.idle(state, self.terms)
+        h.world.add_entry(seat, h.world.peer(str(uuid.uuid4()), "Another reply.", str(uuid.uuid4())), "peer")
+        seat["current_turn"] = "peer"
+        h.finish(self.case.worker, "Done.")
+        with self.assertRaises(ValueError) as error:
+            team.idle(state, self.terms)
+        self.assertNotIn("hint", str(error.exception))
+
     def test_inert_background_turn_allows_initial_check_and_settlement(self):
         import test_fleet_lead_corrections as native
         from kontor_fleet import dispatch

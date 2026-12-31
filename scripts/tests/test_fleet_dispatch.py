@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
@@ -907,6 +908,155 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(self.deliver(observe=True)["status"], "accepted")
             self.assertTrue(trace and all(stmt.startswith("SELECT ") for stmt in trace))
             self.assertEqual(ledger.read_bytes(), before)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_short_ledger_lock_waits_without_reissuing_the_order(self):
+        from kontor_fleet import review
+
+        self.reject = False
+        self.deliver()
+        project = d.guidance._config(self.root)[0]
+        ledger = d.guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(ledger, check_same_thread=False)) as db:
+            db.execute("CREATE TABLE supervised (goal TEXT PRIMARY KEY, request TEXT)")
+            request = {"goal_id": GOAL}
+            db.execute("INSERT INTO supervised VALUES (?,?)", (GOAL, json.dumps(request)))
+            db.commit()
+
+            def resolve():
+                with self.assertRaisesRegex(ValueError, "No unique current review notice"):
+                    review.Checkpoint(None, self.root, {}, None).receive_assignment(
+                        project, DIGEST, watch_grant=None
+                    )
+                return True
+
+            for probe in (
+                lambda: d._has_reservation(project, GOAL),
+                lambda: d._read_state(project, GOAL, observe=True)["phase"] == "accepted",
+                lambda: d.reply._registration(project, GOAL, d.guidance._hash(request)) == request,
+                resolve,
+            ):
+                with self.subTest(probe=probe):
+                    db.execute("BEGIN EXCLUSIVE")
+                    timer = threading.Timer(0.08, db.rollback)
+                    timer.start()
+                    try:
+                        self.assertTrue(probe())
+                    except (ValueError, sqlite3.Error) as error:
+                        self.fail(f"Short-lived contention should clear on a passive read: {error}")
+                    finally:
+                        timer.join()
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_preflight_contention_does_not_suggest_a_resend(self):
+        with patch.object(d, "_placement", side_effect=d.delivery.Hold("ledger_busy", "Retry.")):
+            with self.assertRaisesRegex(ValueError, "unknown.*Do not resend.*--observe"):
+                self.deliver()
+        self.assertFalse(self.sends)
+
+    def test_dispatch_outputs_the_order_status_on_ledger_errors(self):
+        from kontor_fleet import __main__ as cli
+
+        for error in (d.guidance.LedgerError, d.OrderIOError):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            args = ["fleet", "--config-dir", str(self.root), "dispatch", "--binding-key", BINDING,
+                    "--assignment", str(self.assignment), "--placement", str(self.place)]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(cli, "run", side_effect=error(d.guidance._BUSY_ORDER)),
+                redirect_stdout(stdout), redirect_stderr(stderr),
+            ):
+                self.assertEqual(cli.main(), 1)
+            held = json.loads(stdout.getvalue())
+            self.assertEqual(held["status"], "held")
+            self.assertEqual(held.get("reason"), stderr.getvalue().strip())
+            self.assertIn("Do not resend", held["reason"])
+
+    def test_unreadable_reservation_never_counts_as_a_new_order(self):
+        self.reject = False
+        self.deliver()
+        project = d.guidance._config(self.root)[0]
+        with closing(sqlite3.connect(d.guidance._state_file(project))) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            with self.assertRaisesRegex(ValueError, "unknown.*Do not resend"):
+                d._has_reservation(project, GOAL)
+        with patch.object(d.guidance, "_read_ledger", side_effect=sqlite3.OperationalError("private")):
+            with self.assertRaisesRegex(ValueError, "unknown.*Do not resend") as caught:
+                d._has_reservation(project, GOAL)
+            self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_file_error_after_native_send_reports_uncertainty_without_resending(self):
+        self.reject = False
+        inspect = d._inspect
+
+        def lost(*args, **kwargs):
+            if self.sends:
+                raise OSError("private metadata")
+            return inspect(*args, **kwargs)
+
+        with patch.object(d, "_inspect", lost):
+            with self.assertRaisesRegex(ValueError, "saved.*sending.*unknown.*Do not resend.*--observe") as error:
+                self.deliver()
+            self.assertNotIn("private", str(error.exception))
+            self.assertNotIsInstance(error.exception, d.guidance.LedgerError)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_file_error_after_acceptance_reports_saved_or_unknown(self):
+        self.reject = False
+        send = d._dispatch
+
+        def lost(*args, **kwargs):
+            self.assertEqual(send(*args, **kwargs)["status"], "accepted")
+            raise OSError("private file")
+
+        with patch.object(d, "_dispatch", lost):
+            with self.assertRaisesRegex(ValueError, "saved.*accepted.*Do not resend.*--observe") as error:
+                self.deliver()
+            self.assertNotIn("private", str(error.exception))
+            with patch.object(d, "_dispatch", side_effect=OSError("private file")):
+                with patch.object(d, "_read_state", side_effect=OSError("private read")):
+                    with self.assertRaisesRegex(ValueError, "unknown.*Do not resend.*--observe"):
+                        self.deliver()
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_unrelated_file_error_before_reservation_is_preserved(self):
+        with patch.object(d, "_keep_host", side_effect=OSError("unavailable host")):
+            with self.assertRaisesRegex(OSError, "unavailable host"):
+                self.deliver()
+        self.assertFalse(self.sends)
+
+    def test_failure_after_acceptance_reconciles_saved_phase_or_reports_unknown(self):
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        send = d._dispatch
+
+        def contend(*args, **kwargs):
+            self.assertEqual(send(*args, **kwargs)["status"], "accepted")
+            writer.execute("BEGIN IMMEDIATE")
+            with d.guidance._history(project, wait=False):
+                self.fail("A safety fence must never ignore a busy writer.")
+
+        with closing(sqlite3.connect(d.guidance._state_file(project))) as writer:
+            with patch.object(d, "_dispatch", contend):
+                with self.assertRaisesRegex(ValueError, "saved.*accepted.*Do not resend.*--observe"):
+                    self.deliver()
+            writer.rollback()
+            self.assertEqual(self.deliver(observe=True)["status"], "accepted")
+            with patch.object(d, "_dispatch", side_effect=sqlite3.OperationalError("private")):
+                self.place.write_text(json.dumps(dict(self.placement, commit="b" * 40)))
+                with self.assertRaisesRegex(ValueError, "unknown.*Do not resend") as changed:
+                    self.deliver()
+                self.assertNotIn("accepted", str(changed.exception))
+                self.place.write_text(json.dumps(self.placement))
+                saved = d._read_state(project, GOAL, observe=True)
+                with patch.object(d, "_read_state", return_value=dict(saved, phase="sending")):
+                    with self.assertRaisesRegex(ValueError, "saved.*sending.*unknown.*Do not resend"):
+                        self.deliver()
+                with patch.object(d, "_read_state", side_effect=ValueError("not readable")):
+                    with self.assertRaisesRegex(ValueError, "unknown.*Do not resend.*--observe") as error:
+                        self.deliver()
+                    self.assertNotIn("private", str(error.exception))
         self.assertEqual(self.sends, [PROMPT])
 
     def test_passive_read_sees_committed_state_during_write_and_holds_on_exclusive_lock(self):

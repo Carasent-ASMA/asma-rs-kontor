@@ -9,7 +9,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { canReplyToGoal, reportedDependency, goalCardKind, goalSchema, goalReply, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
 import { createStateRoot } from "./session-create";
-import { isPersonMessage } from "./chat-title";
+import { isComposerReply } from "./chat-title";
 import { fleetCommand, runEditCommand, type RunEdit } from "./fleet";
 import { parentBinding } from "./labels";
 
@@ -308,7 +308,7 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     if (!agent || agent.archivedAt) return;
     const page = await api.agents.ref(owner).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1, wholeTurns: true });
     if (page.error || page.agentId !== owner || (page.agent && page.agent.id !== owner)
-      || !page.entries.some(entry => entry.turnId === turnId && Date.parse(entry.timestamp) >= since && isPersonMessage(entry))) return;
+      || !page.entries.some(entry => entry.turnId === turnId && Date.parse(entry.timestamp) >= since && isComposerReply(entry))) return;
     await inTurn(owner, async () => {
       readGoals(names());
       const latest = goals.find(g => g.owner === owner);

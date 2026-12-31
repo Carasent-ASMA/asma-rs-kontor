@@ -22,6 +22,7 @@ Commands::
 
     kontor-ops.py record-build --install-dir DIR --commit SHA [--tree SHA]
     kontor-ops.py verify-build --install-dir DIR [--commit SHA]
+    kontor-ops.py workstation-release --head DIR COMMIT --file FILE SHA256 -- COMMAND ...
     kontor-ops.py readback --state-root DIR --base-url URL \
         --expected-realm REALM --expected-schema N [--install-dir DIR] \
         [--expected-sha256 NAME=SHA256] [--require-build-commit] [--json-out FILE]
@@ -33,9 +34,11 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -405,6 +408,66 @@ def _parse_expected(values: list[str]) -> dict[str, str]:
     return expected
 
 
+def workstation_release(
+    heads: list[list[str]], files: list[list[str]], argv: list[str]
+) -> int:
+    """Hold one local lock through the authorized foreground switch and recovery."""
+    if os.name != "posix":
+        raise Refused("workstation releases require POSIX locking")
+    import fcntl
+
+    if len(argv) < 2 or argv[0] != "--":
+        raise Refused("supply the foreground release procedure after --")
+    lock = Path.home() / ".local/state/kontor/workstation-release.lock"
+    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise Refused("workstation release lock must be a private regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused(
+                "another workstation release is active, reconcile before retry"
+            ) from None
+        if not os.path.samestat(info, lock.lstat()):
+            raise Refused("workstation release lock changed")
+
+        # A caller's repository override could redirect a checkout switch.
+        if any(
+            k in os.environ
+            for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+        ):
+            raise Refused("run the workstation release outside repository overrides")
+        for repo, expected in heads:
+            actual = subprocess.check_output(
+                ["git", "-C", repo, "rev-parse", "--show-toplevel", "HEAD"],
+                text=True,
+            ).splitlines()
+            required = [str(Path(repo).resolve()), expected]
+            if actual != required or not COMMIT_PATTERN.fullmatch(expected):
+                raise Refused(
+                    f"installed checkout changed at {repo}, reconcile before release"
+                )
+        for name, expected in files:
+            path = Path(name)
+            if not stat.S_ISREG(path.lstat().st_mode) or digest(path) != expected:
+                raise Refused(
+                    f"installed file changed at {name}, reconcile before release"
+                )
+
+        # The child also keeps the lock if the wrapper is interrupted. Never unlink it.
+        return subprocess.run(argv[1:], pass_fds=(fd,)).returncode
+    finally:
+        os.close(fd)
+
+
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="kontor-ops.py",
@@ -423,6 +486,17 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     verify = commands.add_parser("verify-build", help="check build-commit sidecars")
     verify.add_argument("--install-dir", type=Path, required=True)
     verify.add_argument("--commit")
+
+    release = commands.add_parser(
+        "workstation-release", help="exclude concurrent and stale workstation releases"
+    )
+    release.add_argument(
+        "--head", nargs=2, action="append", required=True, metavar=("DIR", "COMMIT")
+    )
+    release.add_argument(
+        "--file", nargs=2, action="append", required=True, metavar=("FILE", "SHA256")
+    )
+    release.add_argument("procedure", nargs=argparse.REMAINDER)
 
     read = commands.add_parser("readback", help="run the post-deploy readback set")
     read.add_argument("--state-root", type=Path, required=True)
@@ -445,6 +519,10 @@ def main(argv: list[str] | None = None) -> int:
                 arguments.commit,
                 arguments.tree,
                 arguments.recorded_at,
+            )
+        elif arguments.command == "workstation-release":
+            return workstation_release(
+                arguments.head, arguments.file, arguments.procedure
             )
         elif arguments.command == "verify-build":
             document = verify_build(arguments.install_dir, arguments.commit)

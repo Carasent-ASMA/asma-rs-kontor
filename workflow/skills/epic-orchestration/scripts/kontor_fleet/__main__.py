@@ -855,7 +855,7 @@ def main() -> int:
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
         reason = _reason(error)
         held = {"status": "held", "operation": args.action}
-        if args.action in ("apply", "edit", "goal"):
+        if args.action in ("apply", "edit", "goal") or isinstance(error, (guidance.LedgerError, dispatch.OrderIOError)):
             held["reason"] = reason
         if args.action == "goal":
             # A person can read this after a tap.

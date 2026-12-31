@@ -573,6 +573,34 @@ class LifecycleTests(unittest.TestCase):
                       evidence=dict(raw, verdict="unreadable"))
         self.assertNotEqual(self.propose()["assignment"]["goal_id"], goal)
 
+    def test_same_revision_recheck_explains_wait_and_preserves_order(self):
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        h = self.h
+        first = self.propose()
+        job, place = self.files(first)
+        goal = first["assignment"]["goal_id"]
+        h.deliver(job, place, binding=AUD, excluded=("red",))
+        h.world.process_requests()
+        reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+        self.terminal(job, place, AUD, "hold")
+        h.record(goal, outcome="inconclusive", executor=reviewer, verifier=leases.LEAD,
+                 evidence=dict(revision=self.commit, role="AUD", answer="HOLD", verdict="hold"))
+        successor = self.propose()
+        job, place = self.files(successor)
+        count = len(h.world.requests())
+        with self.assertRaisesRegex(ValueError, "unload.*60.*idle minutes.*5 minutes"):
+            h.deliver(job, place, binding=AUD, excluded=("red",))
+        self.assertEqual(len(h.world.requests()), count)
+        self.assertEqual(self.case.charges(), 2)
+        h.world.close_worker(reviewer)
+        h.world.write()
+        receipt = h.deliver(job, place, binding=AUD, excluded=("red",))
+        self.assertEqual(receipt["status"], "accepted")
+        second = h.state(successor["assignment"]["goal_id"])["attempts"][-1]["agent_id"]
+        self.assertNotEqual(second, reviewer)
+
     def test_confirmed_hold_replaces_reviewer_but_no_counter_approves_spending(self):
         from kontor_fleet import recovery_events
 

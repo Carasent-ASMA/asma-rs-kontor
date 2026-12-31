@@ -530,6 +530,14 @@ A closed Goal permits discussion but grants no new publication rights.
 Identify the ticket first in every managed title. Verify installed dependencies
 against the lockfile separately from the plugin source check.
 
+For releases to a shared Mac, record installed checkout heads and artifact
+hashes at preparation. Use the source pack's
+`operations/scripts/kontor-ops.py workstation-release` around the entire
+authorized installation, readback and recovery procedure. Follow the
+workstation release guard in `operations/DEPLOY-READBACK-ROLLBACK.md`.
+If another session is releasing or the baseline changed, reconcile its
+result, preserve newer work and qualify the remaining changes before retrying.
+
 Changing the wanted result of an enrolled standalone ticket invalidates
 its original challenge. For a different result start a separately authorized
 ticket and obtain its own plan challenge before assigning work.
@@ -917,29 +925,117 @@ confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
 
-Listen while the reviewer works, so that its end becomes a sealed answer.
-As the original lead, repeat `kontor fleet dispatch` with the same binding,
-assignment, placement and exclusions. One call listens for about a minute
-and sends nothing again while the reviewer works. After a broken connection
-it can continue the reviewer once. Repeat it until the status is
-`reply_observed` or the reviewer has stopped.
+On a registered machine, Fleet starts one read-only listener before the
+parent sends the original QA or AUD order. It follows that turn on Claude,
+Codex or OpenCode, even after the calling command exits. It checks the
+original enrollment and deadline, captures the input, start and completion
+events and retains their evidence on the same assignment. It cannot send,
+retry, settle a review or extend a deadline. The original watch or lead
+compares both native histories and the checkout before sealing the answer.
+To inspect progress, use the same binding, assignment, placement and
+exclusions with `kontor fleet dispatch`. Check the returned note if the
+review is held. Never replay an uncertain send.
 
-A parent can receive a report while the observer misses the completion
-event. For an unchanged, watched QA or AUD assignment delivered by the
-parent to Claude, Fleet can report `review_unconfirmed` if both histories
-agree on the finished turn. The reviewer can be idle or closed with
-a finished status. Both histories must agree on the shell activity.
-A failed shell command with exit code 1 or 2 needs a later successful
-command. A command that moved to the background is over only when the
-runtime's own notice names the same command and says completed, failed
-or stopped. A stop call alone is no proof. A context compaction must start and complete in the same turn. This preserves an observation without certifying
-the result. A passive read cannot create that observation. Use the
+If an event was lost, the original watch can still report
+`review_unconfirmed` for an unchanged peer review on these providers.
+Both histories must agree on the original finished turn, including every
+tool call. An idle or closed session with a finished status may qualify.
+A failed command needs a confirmed exit or an explicit pre-execution
+denial. Without a witness, a later call must have started after the
+failure. With a live witness, all failed tools, including parallel checks,
+must have confirmed terminal results before the explicit final verdict.
+Exits 126, 127 and 128 can indicate ordinary failures. Missing status,
+timeout, cancellation and signal exits cannot certify the review.
+Command output can mention a timeout or signal. OpenCode can also prove
+an explicit pre-execution denial on a local shell, read, write, edit,
+grep or glob request. A generic error message does not establish this.
+
+If only Paseo's structural `agent_finished` or `agent_closed` notices
+follow a completed review, the original watch can retain the report for
+retirement only. Both histories must agree on every notice after the
+answer. Keep any live witness and all rejection findings. A message,
+an ambiguous notice or later activity still prevents this recovery.
+If the original send acknowledgement was lost, the owner can reconcile
+an idle review only after both histories confirm the reserved parent
+message and the exact answer and notices. A passive read cannot do this.
+
+Fleet checks explicit background operators and common launch commands.
+At the top level and inside a literal `bash -c` command, it checks
+Bash operators and literal `trap` actions. For `sh`, `dash`, `zsh` and
+`ksh`, keep the `-c` operand to a simple command with plain words, such
+as `sh -c 'rg screen apps'`. Operators such as `&>` and `|&` may start
+background work in another shell. Use `$(...)` for data instead of
+backticks. A heredoc delimiter must end its command line. Put any output
+redirect before the delimiter and keep the entire body in the same group.
+Quote the delimiter if the body contains line continuations.
+Avoid override redirects such as `>!` and `>|`. Fleet holds
+ambiguous syntax on both verification and retirement. It recognizes
+`builtin`, `command`, `exec`, `env`, `sudo`, `time` and `timeout` with
+supported options. Unknown options on these
+wrappers or an executable shell reading from stdin can hold the review.
+
+Fleet checks interpreter options before the script or command. It
+recognizes short flags with a `-` or `+` prefix and stops at `--`. A
+standalone `--help` or `--version` also qualifies. Script arguments are
+outside this check.
+
+- Bash short flags can combine letters from `abcefhiklmnoprtuvxBCDEHOPT`.
+  Each `o` or `O` takes a separate plain option name. Supported long flags
+  are `--login`, `--noediting`, `--noprofile`, `--norc`, `--posix`,
+  `--restricted` and `--verbose`. Both `--rcfile` and `--init-file` take
+  a literal path.
+- For `sh`, `zsh`, `dash` and `ksh`, short flags can combine letters from
+  `cefilnuvx`. A single `o` can appear last, with a separate name as in
+  `sh -euo pipefail scripts/verify.sh`. The check also accepts `--login`
+  for `sh` and `zsh`, and `--no-rcs` for `zsh`. Unknown options, attached
+  names and mode switches such as `zsh --emulate sh` hold the review.
+
+Fleet checks the commands after `if`, `elif` and `do`, inside subshells
+and after loop headers, including Zsh `repeat`. It recognizes the Zsh
+prefixes `nocorrect` and `noglob`. Keep loops simple, with one variable
+and a separate `do` body. Fleet holds `case` statements and shell function
+definitions (both `name()` and `function name`) because it cannot verify
+all their command boundaries. Empty array assignments such as `a=()`
+remain supported.
+A shell exit cannot confirm that children started by process substitution
+(`<(...)` or `>(...)`) ended. Either form holds the review, including
+retirement. For verifiable checks, run the commands in the foreground
+first and compare their output files. Ordinary redirection and command
+substitution (`$(...)`) remain supported.
+Use literal executable paths, wrapper options and shell or trap operands.
+A quoted environment value such as `env HOME="$tmp" cargo test` is
+supported. Parameter and filename expansions, including `~` and Zsh
+`=name`, cannot identify an executable for a verdict. Complex arithmetic,
+array expansions and compound `[[ ... ]]` tests can hold a review when
+an operand looks like a command. Prefer separate tests, for example
+`[ "$a" = x ] && [ "$b" = y ]`.
+A completed OpenCode foreground probe can still retire without a verdict
+when it has an ordinary exit and directly calls a quoted loop variable
+over absolute paths. Only file tests and display of the loop value may
+intervene. Launch commands, shell names and unresolved work still hold.
+This check does not inspect scripts, resolve aliases or infer what
+other wrappers or subprocesses do. A promoted shell
+needs an exact terminal record from the runtime. Claude's task notice
+must identify the original command and task. A failed task needs a
+confirmed ordinary exit in the native failure summary to certify a verdict.
+A stopped task, an unconfirmed exit or a unique notice tied only to a
+completed foreground call permits retirement only. Such a foreground
+notice cannot clear another task.
+OpenCode must confirm the same shell,
+session, command and process exited before the answer. A stop request
+alone proves nothing. A promoted process deliberately terminated by a
+matching cleanup command can support retirement only. This requires
+the original background call, a recorded SIGTERM or exit 143 and the
+later successful cleanup targeting that command. A retained witness
+preserves the restriction even after the runtime record disappears. A context compaction must start and complete in
+the same turn. Keep the witness when this happens. A compacted review
+can only be retired without certifying the result. A passive read cannot create that observation. Use the
 existing authorized watch or reattach as the original lead. This also
 works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
 
 Only the original lead can record this case. Preserve the complete report
-ending in `PASS` and the exact assignment, role and revision. Use verdict
+ending in `PASS` or `HOLD` and the exact assignment, role and revision. Use verdict
 `unconfirmed` with outcome `inconclusive`. Keep every finding and hold.
 Recheck the same revision with a new independent cycle that reconciles
 the predecessor. Never resubmit the old order or use the observation

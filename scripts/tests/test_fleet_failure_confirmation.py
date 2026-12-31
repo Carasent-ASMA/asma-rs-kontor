@@ -1884,6 +1884,69 @@ class FailureConfirmationTests(unittest.TestCase):
         self.host.world.write()
         return qa
 
+    def _end_notice(self, qa, name="agent_finished"):
+        row = dict(
+            type="tool_call", name=name, callId="paseo-agent-message:" + str(uuid.uuid4()),
+            status="completed", error=None,
+            detail=dict(type="plain_text", icon="bot", label="Another task", text="Finished."),
+        )
+        seat = self.host.world.agents[qa["worker"]]
+        self.host.world.add_entry(seat, row, seat["current_turn"])
+        self.host.world.write()
+        self.assertTrue(reply.new_input(row))
+        return seat
+
+    def test_only_retirement_can_read_a_structural_end_notice(self):
+        ctx = self.legacy_failure_fixture()
+        qa = self.unobserved_review(ctx, "qa-notice", "{m}")
+        self._end_notice(qa)
+        self._end_notice(qa, "agent_closed")
+        inspect = d._inspect
+        checked = []
+
+        def compare(*args, **kwargs):
+            if kwargs.get("retiring_confirmation"):
+                # Use the very same enrollment for the ordinary proof path.
+                with self.assertRaises(ValueError):
+                    inspect(*args)
+                checked.append(True)
+            return inspect(*args, **kwargs)
+
+        with self.past_review_deadline(), patch.object(d, "_inspect", compare):
+            result, _ = self.record_inconclusive_owner(qa)
+        self.assertTrue(checked)
+        self.assertTrue(result["recorded"])
+        state = self.state(qa["goal"])
+        self.assertIn("confirmation_inconclusive", state)
+        self.assertNotIn("reply_proof", state)
+        self.assertEqual(self.confirmation_rows(), [])
+        self.assertTrue(self.propose(ctx))
+
+    def test_end_notice_never_hides_an_adverse_answer(self):
+        ctx = self.legacy_failure_fixture()
+        qa = self.unobserved_review(ctx, "qa-notice", "NOT CONFIRMED. The test passes.")
+        seat = self._end_notice(qa)
+        self.host.finish(seat["id"], qa["marker"])
+        with self.past_review_deadline(), self.assertRaisesRegex(ValueError, "adverse"):
+            self.record_inconclusive_owner(qa)
+
+    def test_ambiguous_notice_still_prevents_retirement(self):
+        ctx = self.legacy_failure_fixture()
+        qa = self.unobserved_review(ctx, "qa-notice", "{m}")
+        seat = self._end_notice(qa)
+        with patch.dict(seat, status="unknown"), self.past_review_deadline():
+            self.host.world.write()
+            with self.assertRaisesRegex(ValueError, "not settled"):
+                self.record_inconclusive_owner(qa)
+        row = seat["entries"][-1]["item"]
+        for change in (dict(agentMessage={}), dict(name="agent_message"), dict(status="running"),
+                       dict(callId="paseo-agent-message:unknown"), dict(detail={"text": "finished"}),
+                       dict(callId="paseo-agent-message:" + self.state(qa["goal"])["attempts"][-1]["accepted_id"])):
+            with self.subTest(change=change), patch.dict(row, change):
+                self.host.world.write()
+                with self.past_review_deadline(), self.assertRaisesRegex(ValueError, "Cannot inspect"):
+                    self.record_inconclusive_owner(qa)
+
     def test_unobserved_adverse_reply_blocks_later_turns(self):
         ctx = self.legacy_failure_fixture(goal="swe-f3-prompt")
         qa = self.unobserved_review(
@@ -2872,6 +2935,24 @@ class FailureConfirmationTests(unittest.TestCase):
             self.seal_qa(qa)
         self.assertTrue(changed)
         self.assertNotIn("reply_proof", self.state(qa["goal"]))
+
+    def test_review_expiry_does_not_end_the_original_failure(self):
+        ctx = self.legacy_failure_fixture()
+        write = self.host.write_placement
+
+        def expired(*args, **kwargs):
+            kwargs["expires"] = fixture.utc_after(-5)
+            return write(*args, **kwargs)
+
+        before = len(self.host.world.requests())
+        with (
+            patch.object(self.host, "write_placement", expired),
+            self.assertRaisesRegex(ValueError, "confirmation review window") as caught,
+        ):
+            self.start_qa(ctx)
+        self.assertNotIn("new ticket", str(caught.exception))
+        self.assertEqual(len(self.host.world.requests()), before)
+        self.assertTrue(self.propose(ctx)["review_response"])
 
     def test_expiry_caps_qa_before_admission(self):
         ctx = self.legacy_failure_fixture()

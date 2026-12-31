@@ -15,6 +15,52 @@ bootstrap a plist whose `Label` differs from `--label`.
 realm and a disposable label first (section 9). A live deploy is KR-14's
 decision, not this runbook's.
 
+## Workstation release guard
+
+When a release updates an existing shared workstation installation, capture
+the actual installed checkout heads and file digests **at preparation**.
+Keep that baseline with the approved candidate and recovery plan. Use the
+following guard around the whole authorized foreground procedure on the
+target account. Supply the saved values, never fresh hashes of whatever is
+present at switch time.
+
+```sh
+python3 operations/scripts/kontor-ops.py workstation-release \
+  --head "$SOURCE" "$INSTALLED_SOURCE" --head "$CATALOG" "$INSTALLED_CATALOG" \
+  --file "$PLUGIN_RECEIPT" "$INSTALLED_RECEIPT_SHA256" \
+  --file "$WORKFLOW_PIN" "$INSTALLED_PIN_SHA256" \
+  --file "$CLI" "$INSTALLED_CLI_SHA256" --file "$MARKER" "$INSTALLED_MARKER_SHA256" \
+  -- "$APPROVED_PROCEDURE"
+```
+
+Repeat `--head` and `--file` for all affected checkouts and artifacts.
+The guard takes an exclusive, nonblocking POSIX lock on
+`~/.local/state/kontor/workstation-release.lock`, then checks every supplied
+head and regular file before starting the procedure. Never remove that file.
+Use the same account and home across sessions. Keep any earlier physical
+checkout and plugin locks inside the guard in that order. All release owners
+must cooperate. The lock cannot exclude unrelated administrative commands.
+
+Within the guard, verify the active plugin path and project bindings, actual
+installed package members and executable provenance against the prepared
+baseline. At preparation record the index entries and working copies of
+existing edits. Before each switch or rollback, compare these records and
+check the incoming paths for new edits and untracked or ignored collisions.
+Refuse drift or overlap. Preserve unrelated edits and verify them again
+afterward. A matching checkout head alone cannot prove this.
+
+Keep the required publication checks,
+intent, backup, switch, supported plugin activation, readback and any immediate
+rollback inside one foreground procedure. The guard supplies no approval.
+Do not detach a writer.
+
+On contention, let the owner finish and reconcile the resulting version.
+On drift, compare the earlier and current installation. Qualify the remaining
+changes against the new baseline before proceeding. For a later rollback,
+use the same guard with the expected **replacement** versions. A failed
+procedure may already have made changes. Read its intent and actual state
+before any retry. Preserve newer work and keep compatible readers.
+
 ## 1. Preconditions
 
 | Fact | Where it comes from |
