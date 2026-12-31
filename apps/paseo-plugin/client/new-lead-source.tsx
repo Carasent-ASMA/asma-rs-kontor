@@ -7,7 +7,7 @@ import type { DirectoryEntry } from "./session-directory";
 import { matchesQuery } from "./session-view";
 import { DenseSessionRow } from "./dense-session-row";
 import { Action, COARSE_POINTER, CONTROL_HEIGHT, type Colors } from "./page-controls";
-import { readableInk } from "./session-status-ink";
+import { textPrimary } from "./session-status-ink";
 import { lastActivity } from "./session-row-format";
 import { parseTime, useClock } from "./session-time";
 
@@ -111,8 +111,8 @@ export function LeadSourcePicker({ colors, compact, sources, opened, selected, h
       <Text style={muted}>No summary is pinned. The lead copies this session's last assistant message before its first task.</Text>
     </> : revision ? <>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon name="FileText" size={14} color={readableInk(colors.accent, colors)} />
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Saved summary · r{revision.revision}</Text>
+        <Icon name="FileText" size={14} color={textPrimary(colors)} />
+        <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Saved summary · r{revision.revision}</Text>
       </View>
       <Text numberOfLines={3} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{revision.sections.task}</Text>
       <Text numberOfLines={1} style={{ ...muted, fontSize: 12, lineHeight: 16 }}>Source: {revision.sourceTitle} · covers up to {revision.cutoff}</Text>

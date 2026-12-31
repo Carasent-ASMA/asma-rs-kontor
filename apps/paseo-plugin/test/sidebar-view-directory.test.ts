@@ -74,6 +74,18 @@ describe("Kontor sidebar view directory ownership", () => {
     ]);
   });
 
+  it("keeps the server line at its height above a long list", () => {
+    model.hosts = [{ serverId: "srv_b", label: "TEST", status: "online" }];
+    let tree: unknown;
+    harness.current.render(() => {
+      const { children: element } = KontorSidebarView(VIEW_PROPS)!.props as { children: { type: (props: unknown) => unknown; props: unknown } };
+      return tree = element.type(element.props);
+    });
+    type Node = { props?: { testID?: string; style?: unknown; children?: unknown } };
+    const walk = (node: unknown): Node[] => Array.isArray(node) ? node.flatMap(walk) : node && typeof node === "object" ? [node as Node, ...walk((node as Node).props?.children)] : [];
+    expect(walk(tree).find((node) => node.props?.testID === "kontor-sidebar-host")!.props!.style).toMatchObject({ flexShrink: 0, lineHeight: 16 });
+  });
+
   it("does not claim the owner when a read-only mount retains another host first", async () => {
     const directory = await vi.importActual<typeof import("../client/use-session-directory")>("../client/use-session-directory");
     const seen: number[] = [];

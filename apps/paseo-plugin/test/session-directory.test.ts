@@ -732,7 +732,9 @@ describe("SessionDirectory", () => {
     expect(matching("earlier_error")).toHaveLength(13);
     await directory.setIncludeArchived(true);
     expect(directory.getState().entries).toHaveLength(215);
-    expect(matching("earlier_error")).toHaveLength(14);
+    // The archived record is held, but only Archived lists it.
+    expect(matching("earlier_error")).toHaveLength(13);
+    expect(matching("archived").map((item) => item.id)).toEqual(["archived"]);
     expect(directory.getState().entries.find((item) => item.id === "archived")?.archivedAt).not.toBeNull();
     await directory.setIncludeArchived(false);
     expect(directory.getState().entries).toHaveLength(214);

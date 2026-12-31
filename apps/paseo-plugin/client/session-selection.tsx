@@ -4,6 +4,7 @@ import { Icon } from "@getpaseo/plugin/client/react-native";
 import { CONTROL_HEIGHT, spaceActivates, type Colors } from "./page-controls";
 import { useControlHelp } from "./control-help";
 import { TAKEOVER_EFFECTS } from "./session-takeover";
+import { textPrimary } from "./session-status-ink";
 
 const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 const focusRing = (colors: Colors, focused?: boolean) => focused && Platform.OS === "web" ? { outlineStyle: "solid" as const, outlineWidth: 2, outlineColor: colors.accent } : {};
@@ -199,7 +200,7 @@ export function SelectionBar({ count, takeover, auto, archive, colors, archiveRe
           onTouchStart={(e) => { if (limits.heldOpen) e.stopPropagation(); }}
           onPress={() => { limits.open ? limits.dismiss() : limits.hold(); }}
           style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 6, ...focusRing(colors, focused) })}>
-          <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Limits</Text>
+          <Text numberOfLines={1} style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Limits</Text>
         </Pressable> : null}
       </View> : null}
       {/* The buttons row is LAST in the scroll (R38-D2-r2): on a short root the bar takes what is left,

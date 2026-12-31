@@ -38,7 +38,16 @@ export function lastActivity(entry: Pick<DirectoryEntry, "activeTurnStartedAt" |
  * still decides who belongs in Last activity. Sessions with no prompt, and ties, keep their inventory order.
  */
 export function byLastActivity<T extends Pick<DirectoryEntry, "lastUserMessageAt">>(entries: readonly T[]): T[] {
-  return entries.map((entry, index) => ({ entry, index, at: parseTime(entry.lastUserMessageAt) }))
+  return newestFirst(entries, (entry) => entry.lastUserMessageAt);
+}
+
+/** Most recently archived first; Archived's own order. */
+export function byArchiveTime<T extends Pick<DirectoryEntry, "archivedAt">>(entries: readonly T[]): T[] {
+  return newestFirst(entries, (entry) => entry.archivedAt);
+}
+
+function newestFirst<T>(entries: readonly T[], time: (entry: T) => string | null | undefined): T[] {
+  return entries.map((entry, index) => ({ entry, index, at: parseTime(time(entry)) }))
     .sort((a, b) => a.at === null || b.at === null ? a.at === b.at ? a.index - b.index : a.at === null ? 1 : -1 : b.at - a.at || a.index - b.index)
     .map(({ entry }) => entry);
 }
@@ -81,8 +90,9 @@ export function sessionWork(entry: DirectoryEntry): { readonly task: string | nu
   return { task: [...TASK_JIRA_LABELS, TASK_TICKET_LABEL].map((key) => entry.labels[key]?.trim()).find((value) => !!value) ?? null, pr: pr ? `PR ${pr}` : null };
 }
 
-/** The origin line's time: `updated` is "upd <age>" from metadata `updatedAt`; `asked` is "asked <age>" from the last prompt, and nothing without one. */
-export type OriginTime = "updated" | "asked";
+/** The origin line's time: `updated` is "upd <age>" from metadata `updatedAt`; `asked` is "asked <age>" from the last prompt, and nothing without one;
+ * `archived` is "archived <age>" from `archivedAt`, and "upd <age>" when that time cannot be read. */
+export type OriginTime = "updated" | "asked" | "archived";
 
 /**
  * A "ROLE • SCOPE • topic" title shows its topic; its role and scope move to the smaller origin line with the labelled
@@ -95,12 +105,13 @@ export function rowOrigin(entry: DirectoryEntry, now: number, time: OriginTime =
   const named = parts.length >= 3 && parts.every(Boolean);
   // "LSA • topic" names only its role, which the origin already carries.
   const roleOnly = parts.length === 2 && parts.every(Boolean) && parts[0] === role;
-  const age = compactAge(parseTime(time === "asked" ? entry.lastUserMessageAt : entry.updatedAt), now);
+  const archived = time === "archived" ? compactAge(parseTime(entry.archivedAt), now) : null;
+  const age = archived ?? compactAge(parseTime(time === "asked" ? entry.lastUserMessageAt : entry.updatedAt), now);
   const scope = named ? parts[1]! : null, { task, pr } = sessionWork(entry);
   // A name already on the line, such as a task its scope names, or a workspace title segment ("TSW • ASMA-8641") naming one, is not repeated.
   const lead = [role, scope, task, pr, deskName(entry.projectName)], repeated = (part: string) => lead.some((other) => other?.toUpperCase() === part.toUpperCase());
   const workspace = entry.workspaceName?.split("•").map((segment) => segment.trim()).filter((segment) => segment && !repeated(segment)).join(" • ") || null;
-  const origin = [...lead, workspace, age ? `${time === "asked" ? "asked" : "upd"} ${age}` : null]
+  const origin = [...lead, workspace, age ? `${archived ? "archived" : time === "asked" ? "asked" : "upd"} ${age}` : null]
     .filter((part): part is string => !!part).filter((part, index, all) => all.findIndex((other) => other.toUpperCase() === part.toUpperCase()) === index);
   return { title: named ? parts.slice(2).join(" • ") : roleOnly ? parts[1]! : entry.title, origin };
 }

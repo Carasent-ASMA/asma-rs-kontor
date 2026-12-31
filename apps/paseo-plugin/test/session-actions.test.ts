@@ -14,7 +14,7 @@ function navigation(): SessionNavigation & { openAgent: ReturnType<typeof vi.fn>
 }
 
 describe("switcher view hand-off", () => {
-  const running: SwitchView = { status: "running", query: "", membership: "sessions" };
+  const running: SwitchView = { status: "running", query: "" };
 
   it("consumes an Overview request even when refused and never falls through to Sessions", () => {
     const input = { hostId: "host-a", entries: [], navigation: navigation(), onView: vi.fn() };
@@ -38,9 +38,9 @@ describe("switcher view hand-off", () => {
 
   it.each<SwitchView>([
     running,
-    { status: "activity", query: "route review", membership: "sessions" },
-    { status: "all", query: "route", membership: "archived" },
-  ])("consumes $status in $membership with its search once without opening an agent", (view) => {
+    { status: "activity", query: "route review" },
+    { status: "archived", query: "route" },
+  ])("consumes $status with its search once without opening an agent", (view) => {
     const onView = vi.fn(), nav = navigation();
     const key = handOffOpen("host-a", { kind: "view", ...view });
     const input = { hostId: "host-a", key, entries: [], navigation: nav, onView };
@@ -348,8 +348,8 @@ describe("composer hand-off to the Kontor screen", () => {
 
   it("hands the switcher's view to Sessions without opening or recording anything", () => {
     const nav = navigation(), onView = vi.fn();
-    expect(screen("host-a", handOffOpen("host-a", { kind: "view", status: "error", query: "route", membership: "sessions" }), nav, onView)).toEqual({ ok: true });
-    expect(onView).toHaveBeenCalledExactlyOnceWith({ status: "error", query: "route", membership: "sessions" });
+    expect(screen("host-a", handOffOpen("host-a", { kind: "view", status: "error", query: "route" }), nav, onView)).toEqual({ ok: true });
+    expect(onView).toHaveBeenCalledExactlyOnceWith({ status: "error", query: "route" });
     expect(nav.openAgent).not.toHaveBeenCalled();
     expect(readRecent("host-a").record.visits).toEqual([]);
   });

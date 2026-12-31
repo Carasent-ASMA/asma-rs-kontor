@@ -2,6 +2,7 @@ import { Text, View } from "react-native";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import type { DirectoryState } from "./session-directory";
 import type { Colors } from "./page-controls";
+import { textPrimary } from "./session-status-ink";
 export function nativeFreshnessLabel(input: { hostStatus: PluginHostSummary["status"]; status: DirectoryState["status"]; live: boolean; source?: DirectoryState["source"]; inventoryComplete?: boolean }): string {
   if (input.source === "catalog") return input.inventoryComplete === false ? "Catalog partial" : "Catalog";
   if (input.source === "catalog-snapshot") return "Snapshot";
@@ -16,7 +17,7 @@ export function nativeFreshnessLabel(input: { hostStatus: PluginHostSummary["sta
 }
 export function nativeFreshnessColor(label: string, colors: Colors): string {
   if (label === "Live") return colors.statusSuccess;
-  if (label === "Catalog") return colors.accent;
+  if (label === "Catalog") return textPrimary(colors);
   if (["Reading", "Stale", "Reconnecting", "Host idle", "Catalog partial", "Snapshot"].includes(label)) return colors.statusWarning;
   return colors.statusDanger;
 }

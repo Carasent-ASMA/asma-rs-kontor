@@ -150,7 +150,7 @@ startHostDirectory(HOST,'online');
 const navigation={openAgent:input=>{window.fixture.opens.push(input);},openWorkspace:()=>{throw new Error('Unexpected workspace navigation');}};
 /** Stand-in for the Kontor screen's hand-off effect: the same call, keyed on the same param. */
 function KontorStandIn({params}){const directory=useSessionDirectory({hostId:HOST,hostStatus:'online'});const toast=useToast();const [view,setView]=useState(()=>readSessionView(HOST));
- // The switcher's state, search and membership arrive whole, as the Kontor screen's Sessions applies them.
+ // The switcher's state and search arrive whole, as the Kontor screen's Sessions applies them.
  useEffect(()=>{const result=openHandOff({hostId:HOST,key:params.target,entries:directory.state.entries,navigation,onOverview:()=>window.fixture.views.push('Overview'),onView:shown=>{const next=patchSessionView(HOST,switchViewPatch(readSessionView(HOST),shown));setView(next);window.fixture.views.push(shown)}});
   window.fixture.results.push(result);if(result&&!result.ok&&result.reason!=='stale')toast.error(result.message);},[params.target]);
  const matching=view.status==='provider_blocked'?providerBlockedView({state:directory.state,includeArchived:false,candidates:directory.state.entries,reads:new Map(),freshness:'Live',blocked:null}).sessions:filterDirectoryEntries(directory.state.entries,view);
@@ -219,7 +219,7 @@ async function rowAction(page, id, key) {
 const ROW_PARTS = new Set(['state', 'body', 'opened', 'origin', 'model', 'tokens', 'note', 'choice']);
 const listedIds = page => page.getByTestId('kontor-switch-list').evaluate(list => [...list.querySelectorAll('[data-testid^="session-row-"]')].map(node => node.dataset.testid.slice(12)))
   .then(ids => ids.filter(id => !ROW_PARTS.has(id)));
-// Every nonarchived session is listed under All, one of the nine states: a tile where the toolbar has room for it, else in More.
+// Every nonarchived session is listed under All, one of the states: a tile where the toolbar has room for it, else in More.
 async function pickState(page, status) {
   const tile = page.getByTestId('kontor-switch-state-' + status);
   if (await tile.count()) return tile.click();
@@ -473,7 +473,7 @@ async function run(name, test) {
         assert.deepEqual((await page.getByTestId('fixture-status-ids').innerText()).split(',').sort(),['batch-02','dup-2']);
         const result=await page.evaluate(()=>({screens:window.fixture.screens.length,closes:window.fixture.closes,draft:window.fixture.draft,pending:window.fixture.pendingQuestion,opens:window.fixture.opens,views:window.fixture.views,rpcs:window.fixture.calls.map(call=>call.name)}));
         assert.equal(result.screens,1);assert.equal(result.closes,1);assert.equal(result.draft,before.draft);assert.equal(result.pending,before.pending);assert.deepEqual(result.opens,[]);
-        assert.deepEqual(result.views,[{status:'needs_input',query:'',membership:'sessions'}]);
+        assert.deepEqual(result.views,[{status:'needs_input',query:''}]);
         assert.ok(result.rpcs.every(name=>name==='sessions.create-options'||name==='sessions.navigator-capabilities'),'only read-only catalog and capability reads');assert.deepEqual(errors,[]);
         return {boxes,expected,reopenDismissal:'Synthetic host close callback; no Escape-from-textbox claim',inventoryBefore:before.calls,inventoryAfterReconnect:afterReconnect,result,errors};
       }finally{await context.close();}
@@ -570,7 +570,7 @@ async function run(name, test) {
         await page.getByText('Kontor with a request', { exact: true }).waitFor();
         const now = await state(page);
         assert.equal(now.screens.length, 1); assertKeyOnly(now.screens[0], ['batch']);
-        assert.deepEqual(now.views, [{ status: 'all', query: 'batch', membership: 'sessions' }]); assert.deepEqual(now.opens, []); assert.deepEqual(now.toasts, []);
+        assert.deepEqual(now.views, [{ status: 'all', query: 'batch' }]); assert.deepEqual(now.opens, []); assert.deepEqual(now.toasts, []);
         assert.deepEqual(now.recent, ['dup-2', 'dup-1']);
       } finally { await context.close(); }
     });
@@ -778,10 +778,18 @@ async function run(name, test) {
       try {
         await page.getByTestId('kontor-switch-more').click();
         const archived = page.getByTestId('kontor-switch-more-archived');
-        await expect(archived).toHaveAttribute('aria-label', 'Archived sessions, 1');
+        await expect(archived).toHaveAttribute('aria-label', 'Archived, 1');
         await expect(archived).toContainText('1');
         await archived.screenshot({ path: path.join(output, `archived-${width}.png`) });
+        // Archived filters this list in place, as every state does; the archive is read only now.
+        assert.equal(await page.evaluate(() => window.fixture.inventoryCalls.filter(call => call.filter?.includeArchived && call.page?.limit !== 1).length), 0);
+        await archived.click();
+        await expect(page.getByTestId('kontor-switch-view-name')).toHaveText('Archived');
+        await expect(page.getByTestId('session-row-batch-archived')).toHaveCount(1);
+        assert.deepEqual(await listedIds(page), ['batch-archived']);
+        assert.deepEqual((await state(page)).screens, []);
         // All filters is a popover over the list; Escape closes only it.
+        await page.getByTestId('kontor-switch-more').click();
         await page.keyboard.press('Escape');
         await page.getByRole('button', { name: 'New lead', exact: true }).click();
         await chooseModel(page);

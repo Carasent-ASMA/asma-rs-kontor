@@ -41,6 +41,7 @@ describe("compact session row content", () => {
     expect(sessionRowDetails(value)).toContainEqual({ label: "Archive membership", value: "Not archived" });
     expect(sessionRowDetails(value)).toContainEqual({ label: "Background work", value: "Not reported" });
     expect(sessionRowDetails({ ...value, backgroundWork: { count: 2, runningCount: 1 } })).toContainEqual({ label: "Background work", value: "2 reported, 1 running" });
+    for (const [working, words] of [[undefined, "Not reported"], [0, "None working"], [2, "2 working"]] as const) expect(sessionRowDetails(value, working)).toContainEqual({ label: "Subagents", value: words });
     expect(sessionRowDetails({ ...value, archivedAt: "2026-10-25T10:00:00Z" })).toContainEqual({ label: "Archive membership", value: "Archived · 2026-10-25T10:00:00Z" });
   });
 });

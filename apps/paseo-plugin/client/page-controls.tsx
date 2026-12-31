@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useActionHelp, useControlHelp } from "./control-help";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, textPrimary } from "./session-status-ink";
 export type Colors = PluginTheme["colors"];
 /**
  * The one height of every button, select and single-line field, for a mouse and a finger. Used as a minimum, so larger text
@@ -27,8 +27,11 @@ export function DisclosureChevron({ open, colors, size = 14 }: { open: boolean; 
 export function ChoosePlanButton({ colors, compact, onPress }: { colors: Colors; compact: boolean; onPress: () => unknown }) {
   return <Action colors={colors} small={!compact} label="Choose plan" onPress={onPress} />;
 }
-/** Wide tabs follow the prototype's compact left-grouped strip; stacked tabs are the compact bottom bar. Every other style keeps the control height. */
-export function Action({ label, accessibilityLabel, onPress, colors, icon, stacked = false, tab = false, selected: selectedProp, disabled = false, expanded, trailing, small = false, iconOnly = false, help, ref }: {
+/** The desktop tabs of the header: a tab's box, whose line shows only when selected, and its label. The header measures its views with the same two, the label in its selected weight. The browser rings keyboard focus itself, kept inside the tab so the line of tabs cannot clip it. */
+export const STRIP_FRAME = { minHeight: CONTROL_HEIGHT, paddingHorizontal: 10, paddingVertical: 7, borderBottomWidth: 3, justifyContent: "center", flexDirection: "row", alignItems: "center", gap: 4, outlineOffset: -2 } as const;
+export const STRIP_TEXT = { fontSize: 14, lineHeight: 20 } as const;
+/** Desktop tabs are plain labels, the selected one underlined; stacked tabs are the compact bottom bar. Every other style keeps the control height. */
+export function Action({ label, accessibilityLabel, onPress, colors, icon, stacked = false, tab = false, selected: selectedProp, disabled = false, expanded, trailing, small = false, iconOnly = false, help, width, ref }: {
   label: string; colors: Colors; selected?: boolean; disabled?: boolean;
   /** A returned promise shows pending and ignores presses until it settles. Its owner reports the result or error. */
   onPress: () => unknown;
@@ -39,6 +42,8 @@ export function Action({ label, accessibilityLabel, onPress, colors, icon, stack
   accessibilityLabel?: string;
   /** Menu or disclosure trigger state. */
   expanded?: boolean; trailing?: ReactNode; small?: boolean;
+  /** A desktop tab's least width: the one its bold, selected label takes, so choosing a tab moves none of them. */
+  width?: number;
   ref?: Ref<View>;
 }) {
   const selected = selectedProp ?? false;
@@ -50,7 +55,7 @@ export function Action({ label, accessibilityLabel, onPress, colors, icon, stack
   const strip = !stacked && (tab || trailing !== undefined);
   const compactButton = small && !stacked && !strip;
   // The outlined styles say selected with the shared frame and ink; an open menu button keeps its normal look.
-  const outlined = (hideLabel || compactButton), on = outlined && selected, ink = on ? primaryInk(colors) : undefined;
+  const outlined = (hideLabel || compactButton), on = outlined && selected, ink = on ? textPrimary(colors) : undefined;
   const [pending, setPending] = useState(false);
   // A ref, not state: a second tap can arrive before the pending render commits.
   const inFlight = useRef(false);
@@ -64,12 +69,13 @@ export function Action({ label, accessibilityLabel, onPress, colors, icon, stack
     result.then(settle, settle);
   };
   return <Pressable {...hint.bindings} accessibilityRole={tab ? "tab" : "button"} accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{ ...(tab || selectedProp !== undefined ? { selected } : {}), disabled, ...(pending ? { busy: true } : {}), ...(expanded === undefined ? {} : { expanded }) }} aria-expanded={expanded} aria-busy={pending || undefined} {...aria}
-    disabled={disabled} {...NO_PRESS_DELAY} onPress={press} style={({ pressed }: { pressed: boolean }) => ({ ...pressFeedback(colors, pressed, selected || on, disabled), ...(hideLabel ? { minWidth: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, ...outlineFrame(colors, on, 7), alignItems: "center", justifyContent: "center", borderRadius: 6 } : strip ? { minHeight: CONTROL_HEIGHT, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 5, justifyContent: "center", flexDirection: "row", alignItems: "center", gap: 4 }
+    // The web selects a tab on Enter alone; Space must do it too.
+    {...(tab && "document" in globalThis ? spaceActivates(press, disabled) : {})}
+    disabled={disabled} {...NO_PRESS_DELAY} onPress={press} style={({ pressed }: { pressed: boolean }) => ({ ...pressFeedback(colors, pressed, (selected && !strip) || on, disabled), ...(hideLabel ? { minWidth: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, ...outlineFrame(colors, on, 7), alignItems: "center", justifyContent: "center", borderRadius: 6 } : strip ? { ...STRIP_FRAME, minWidth: width, borderBottomColor: selected ? textPrimary(colors) : "transparent" }
       : compactButton ? { minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, ...outlineFrame(colors, on, 9), justifyContent: "center", flexDirection: "row", alignItems: "center", gap: 5, borderRadius: 6 }
       : { minHeight: stacked ? 48 : CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, flex: stacked ? 1 : undefined, paddingHorizontal: stacked ? 2 : 10, justifyContent: "center", borderRadius: stacked ? 6 : 8, flexDirection: stacked ? "column" : "row", alignItems: "center", gap: stacked ? 3 : 5 }) })}>
-    {pending ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : icon && (!strip || hideLabel) ? <Icon name={icon} size={stacked ? 19 : 16} color={ink ?? (selected ? colors.accent : colors.foregroundMuted)} /> : null}
-    {/* A selected label keeps the accent only where it reads at 4.5:1; elsewhere the green icon and surface carry the selection. */}
-    {hideLabel ? null : <Text numberOfLines={1} ellipsizeMode="tail" style={{ flexShrink: 1, color: ink ?? (strip ? (selected ? colors.foreground : colors.foregroundMuted) : selected ? readableInk(colors.accent, colors, 4.5) : colors.foreground), fontSize: stacked || strip || compactButton ? 12 : 13, lineHeight: stacked || strip || compactButton ? 16 : undefined, fontWeight: strip && selected ? "600" : compactButton ? "600" : "400" }}>{label}</Text>}
+    {pending ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : icon && (!strip || hideLabel) ? <Icon name={icon} size={stacked ? 19 : 16} color={ink ?? (selected ? textPrimary(colors) : colors.foregroundMuted)} /> : null}
+    {hideLabel ? null : <Text numberOfLines={1} ellipsizeMode="tail" style={{ flexShrink: 1, color: ink ?? (selected ? textPrimary(colors) : strip ? colors.foregroundMuted : colors.foreground), ...(strip ? STRIP_TEXT : { fontSize: stacked || compactButton ? 12 : 13, lineHeight: stacked || compactButton ? 16 : undefined }), fontWeight: compactButton || (strip && selected) ? "600" : "400" }}>{label}</Text>}
     {trailing ? <View importantForAccessibility="no" accessibilityElementsHidden style={{ flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
       {typeof trailing === "string" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{trailing}</Text> : trailing}
     </View> : null}
@@ -117,7 +123,7 @@ export function Disclosure({ label, accessibilityLabel, colors, children, open, 
   const expanded = open ?? local;
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }} aria-expanded={expanded} accessibilityLabel={accessibilityLabel ?? label} {...NO_PRESS_DELAY} onPress={() => { setLocal(!expanded); onToggle?.(!expanded); }} style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, justifyContent: "center", alignSelf: "flex-start", ...pressFeedback(colors, pressed) })}>
-      <Text style={{ color: small ? colors.foregroundMuted : colors.accent, fontSize: small ? 12 : 13, lineHeight: small ? 16 : undefined }}>{expanded ? "▾" : "▸"} {label}</Text>
+      <Text style={{ color: small ? colors.foregroundMuted : textPrimary(colors), fontSize: small ? 12 : 13, lineHeight: small ? 16 : undefined }}>{expanded ? "▾" : "▸"} {label}</Text>
     </Pressable>
     {expanded ? children : null}
   </View>;

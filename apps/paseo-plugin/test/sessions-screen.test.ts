@@ -272,7 +272,6 @@ describe("Kontor filters affordance", () => {
       query: "ASMA-8540",
       status: "running",
       shortcut: "Adam",
-      includeArchived: true,
       advancedOpen: true,
       scrollOffset: 240,
     });

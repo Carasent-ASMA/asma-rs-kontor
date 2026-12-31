@@ -2,7 +2,7 @@ import { useEffect, useRef, type ReactNode, type Ref } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { Action, CONTROL_HEIGHT, type Colors } from "./page-controls";
-import { nativeFocus, outlineFrame } from "./session-status-ink";
+import { nativeFocus, outlineFrame, textPrimary } from "./session-status-ink";
 import { useActionHelp } from "./control-help";
 import { anchoredPanelOpen } from "./anchored-menu";
 
@@ -91,7 +91,7 @@ export function NoticeAction({ icon, accessibilityLabel, help, colors, onPress, 
 export function NoticesButton({ notices, colors, onPress, ref }: { notices: readonly Notice[]; colors: Colors; compact: boolean; onPress: () => void; ref?: Ref<View> }) {
   // The tray's voice is its most severe current notice: danger, then warning, then the catalog's info accent.
   const ink = notices.some((notice) => notice.tone === "danger") ? colors.statusDanger
-    : notices.some((notice) => notice.tone === "warning") ? colors.statusWarning : colors.accent;
+    : notices.some((notice) => notice.tone === "warning") ? colors.statusWarning : textPrimary(colors);
   const summary = notices.map((notice) => notice.summary).join("; ");
   const hint = `Notices. Show ${notices.length} notice${notices.length === 1 ? "" : "s"}: ${summary}.`;
   const help = useActionHelp(hint, ref);

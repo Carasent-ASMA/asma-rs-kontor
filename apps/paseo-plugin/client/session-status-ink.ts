@@ -17,11 +17,11 @@ export function surfaceIsDark(colors: Pick<Colors, "surface0">): boolean {
 
 function statusColor(status: StatusFilter | null, colors: Colors): string {
   switch (status) {
-    case "running": return colors.accent;
+    case "running": return textPrimary(colors);
     case "error": return colors.statusDanger;
     case "needs_input": return colors.statusWarning;
     case "attention": return colors.statusSuccess;
-    case "all": case "favorites": return colors.foreground;
+    case "all": case "favorites": case "archived": return colors.foreground;
     default: return colors.foregroundMuted;
   }
 }
@@ -53,17 +53,23 @@ export function readableInk(ink: string, colors: Colors, min = 3): string {
   return readable ? ink : colors.foreground;
 }
 
-/** Paseo's green primary, too dark for text on dark surfaces, and the brighter green chosen for it there. */
-const PASEO_GREEN = "#20744a", PASEO_GREEN_ON_DARK = "#37C87F";
+/** Paseo's green primary, which fills. As text it is too dark on dark surfaces, so green text has these two colors instead. */
+const PASEO_GREEN = "#20744a";
+export const TEXT_PRIMARY = { dark: "#37C87F", light: "#00803F" } as const;
+/** The long arc of the work spinner, beside `TEXT_PRIMARY`. A mark only: it is too faint for text. */
+export const SPINNER_RING = { dark: "#1C7548", light: "#51FF93" } as const;
 
-/** The primary color of an open or selected control: the chosen bright green in the dark green theme; otherwise the theme's own primary where it reads as text (4.5:1) on every surface, or its nearest shade toward the foreground that does. */
-export function primaryInk(colors: Colors): string {
+/**
+ * The one color of primary (green) text and of the icon, check mark or border that belongs to it: `TEXT_PRIMARY` in the green theme.
+ * Any other theme gets its own primary where it reads as text (4.5:1) on every surface, or its nearest shade toward the foreground that does.
+ */
+export function textPrimary(colors: Colors): string {
   const channels = (color: string) => {
     const hex = color.length === 4 ? color.slice(1).split("").map(value => value + value).join("") : color.slice(1);
     return [0, 2, 4].map(at => Number.parseInt(hex.slice(at, at + 2), 16));
   };
   if (!colors.accent) return colors.foreground;
-  if (colors.accent.toLowerCase() === PASEO_GREEN && surfaceIsDark(colors)) return PASEO_GREEN_ON_DARK;
+  if (colors.accent.toLowerCase() === PASEO_GREEN) return surfaceIsDark(colors) ? TEXT_PRIMARY.dark : TEXT_PRIMARY.light;
   const to = channels(colors.foreground);
   for (let step = 0; step < 20; step++) {
     const ink = step ? "#" + channels(colors.accent).map((value, index) => Math.round(value + (to[index]! - value) * step / 20).toString(16).padStart(2, "0")).join("") : colors.accent;
@@ -77,12 +83,12 @@ export const selectedBorder = (colors: Colors): number => surfaceIsDark(colors) 
 
 /**
  * The frame of a secondary outline button. An active filter or Grouped view turns the border primary at `selectedBorder`, and its
- * label and icon take `primaryInk`; no check mark. A button that only opens something keeps the normal frame while open. A thicker
+ * label and icon take `textPrimary`; no check mark. A button that only opens something keeps the normal frame while open. A thicker
  * border takes its room from the padding, so nothing moves.
  */
 export function outlineFrame(colors: Colors, on: boolean, paddingHorizontal = 0, paddingVertical = 0) {
   const borderWidth = on ? selectedBorder(colors) : 1, extra = borderWidth - 1;
-  return { borderWidth, borderColor: on ? primaryInk(colors) : colors.border,
+  return { borderWidth, borderColor: on ? textPrimary(colors) : colors.border,
     paddingHorizontal: Math.max(0, paddingHorizontal - extra), paddingVertical: Math.max(0, paddingVertical - extra) };
 }
 

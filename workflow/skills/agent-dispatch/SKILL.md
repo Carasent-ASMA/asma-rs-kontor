@@ -5,6 +5,9 @@ description: Use when a short request must start or delegate work to a declared 
 
 # Agent dispatch
 
+Use [review cycles](../epic-orchestration/references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
+QA receives only a reference to the checked builder proof. Use synthetic or redacted examples only. Keep secrets, personal data and raw logs out of the handoff.
+
 Turns a bounded short request into one correctly placed, briefed occupant for a
 **declared logical seat**. Dispatch selects **who** may launch **which** seat under
 the selected workflow; it does not resolve model chains, publish YAML, route
@@ -78,7 +81,34 @@ work, use the
 
 ## Seat start and communication
 
-The first message carries everything: the exact seat name alone on the first
+Discuss and act on explicit requests within existing authority without
+requiring a Goal. Never invent tickets or treat a preflight as a live reply.
+For a team request, check the requested operation before proposing a Goal.
+Resolve each team to its configured roster, then apply the seat procedure
+per slot. Verify each distinct team run, its placement and every declared
+slot before counting it. A role or attached chat alone cannot stand in for
+a team. Idle slots need no turn. Count requested replies separately from
+slots. For different teams verify distinct templates. Never switch launch
+paths to evade a refusal or run limit. Never interpret fictional identifiers as live tickets or request
+real Jira records for a simulation. If unsupported, explain the missing
+operation once. Label any roster preview as a preview. Recheck only when
+the request or evidence changes.
+
+For Goal-managed Direct delivery, first agree on
+[the goal of the lead chat](../epic-orchestration/references/fleet-selection.md#work-under-the-goal-of-the-lead-chat).
+The operator's tap on Start is its one approval. Then inspect the roles
+and remaining allocation with the `team` command shown there.
+The authorized coordinator assigns eligible workers within the existing
+goal. Include independent QA and audit without a new operator message
+per worker. Keep prior restrictions, admission and release decisions.
+For an independent check within an approved Direct goal, use
+[supervised delegation](../epic-orchestration/references/fleet-selection.md#receive-a-delegated-verification).
+Keep `offer_new_lsa` for separate topics. An attached worker can start on
+a validated order without waiting for the operator to repeat it.
+
+For supervised Fleet work the placement probe gets only READY. The worker
+validates the separate native assignment with `kontor-fleet accept`.
+For a manual seat brief, send the exact seat name alone on the first
 line, the [seat card](../seat-cards/SKILL.md) (role, personality, hard rules,
 steps, output format), then facts collected by a script. Fixed text comes first
 and is the same for every seat of the same role, so the provider's prompt cache
@@ -130,7 +160,7 @@ Existing epics keep their names, seats and placement.
 
 1. **Classify the request.** Map the short text to one declared logical seat or
    supported consultation protocol (Advisor, qualified planning pair, Independent
-   Review). Reject ambiguous multi-seat requests until one target is explicit.
+   Review). For a team, use its declared slots. Ask only about unresolved choices that block placement.
 2. **Resolve scope and workflow.** Confirm epic/task tracker key, receiving
    checkout (absolute path for the seat's real `cwd`, not the launcher's assumed
    tree), selected workflow revision and eligibility (phase, dependencies, holds,

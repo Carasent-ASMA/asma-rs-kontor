@@ -9,6 +9,13 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## Goal of a lead chat
+
+Use `?scenario=goal` for the chip above the message box and the plugin's own
+goal view, `client/goal-view.tsx`, in a synthetic lead chat. The buttons at the
+top change the status. Add `&goal=start`, `&goal=needs` or another status and
+`&open=1` to link one view. No goal reaches a Paseo host.
+
 ## Separate-work card preview
 
 Use `?scenario=separate-work` for a synthetic LSA lead chat carrying the real
@@ -41,6 +48,15 @@ It captures the settled History chart at phone and desktop widths and asserts
 the panel and the next sibling do not overlap. It reports the fixture's missing
 PR desk and shared work catalog projections separately from errors in the
 account flows.
+
+## Epic portfolio effectiveness
+
+Open **Overview → Epic portfolio** in `?scenario=integrated-review`.
+The section counts only reported pilot tasks in filtered epics. Compare
+known zeros with partial cost coverage. **Scope and measures** explains
+the denominators. Append `&quality=empty` for no matching reports or
+`&quality=unavailable` for a failed read with a retry button. The fixture
+reads no live Fleet data.
 
 ## Fleet page preview
 
@@ -157,10 +173,18 @@ scenarios and light/dark appearance. Query parameters:
 
 - `scenario=<id>`
 - `theme=light|dark`
-- `layout=both|phone|desktop`
+- `layout=both|phone|desktop|custom`
+- `width=320..3840&height=320..3840&pointer=touch` with `layout=custom` only
+  (defaults: 1280 × 800 with a mouse). A preset sets the pointer too; any other
+  size keeps the last one, and the line under the frame names it
 - `sidebar=paseo|kontor`
 - `hosts=1|2` (the studio defaults to 2, a single embed to 1)
 - `embed=1&pointer=coarse|fine` for a single standalone frame
+
+**Custom size** shows one frame at any size. Drag its right edge, bottom edge or
+corner, type a size or choose a preset; the page inside keeps its state. Arrow
+keys on a handle or size field step 10 px, with Shift 1 px, to find an exact
+breakpoint. **100%**, the default, scrolls; **Fit** scales the frame down to show all of it.
 
 ## Host substitutions
 
@@ -248,6 +272,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 | `integrated-offline` | Combined review: stale |
 | `native-desks` | Native desk grouping |
 | `status-lifecycle` | Status and retained history |
+| `archived-sessions` | Sessions with the Archived tile chosen: 12 archived sessions in two projects, one with an archived conflict |
 | `model-usage` | Models and token reports |
 | `model-usage-roles` | Models: Roles |
 | `model-usage-offline` | Models: host offline |

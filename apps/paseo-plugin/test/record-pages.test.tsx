@@ -223,7 +223,7 @@ describe("primary surfaces keep moved statements in labels and Source details", 
     model.open = true;
     const [openInbox, openSearch] = [render("Inbox", []), render("Search", [planRead])];
     model.open = false;
-    expect(openInbox.visible).toContain("Native needs-input, errors and attention in the current inventory. Opening a session uses Paseo’s own controls. Unseen routing is not captured.");
+    expect(openInbox.visible).toContain("Goal decisions, permission requests, errors and attention in the current inventory. Opening a session uses Paseo’s own controls. Unseen routing is not captured.");
     expect(openSearch.visible).toContain("Scope: available session and workspace names, configured plan text and canonical task records. No private transcript search.");
     const search = render("Search", [planRead]);
     const field = search.nodes.find((node) => node.type === "TextInput")!;

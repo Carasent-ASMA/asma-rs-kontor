@@ -9,7 +9,7 @@ vi.mock("react-native", () => ({ Platform: { get OS() { return fixture.native ? 
 vi.mock("../client/control-help", () => ({ useActionHelp: (text: string) => { fixture.helpTexts.push(text); return { bindings: {}, dismiss: fixture.dismiss, hold: fixture.hold }; } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 import { SessionLayoutControl } from "../client/session-layout-control";
-import { primaryInk } from "../client/session-status-ink";
+import { textPrimary } from "../client/session-status-ink";
 
 type Element = { type: unknown; props: Record<string, unknown> };
 const walk = (node: ReactNode): Element[] => Array.isArray(node) ? node.flatMap(walk)
@@ -44,13 +44,13 @@ describe("Grouped view toggle", () => {
     const { button, icon, look, press, onChange } = mount("grouped");
     expect(button.props).toMatchObject({ accessibilityLabel: "Grouped view", "aria-pressed": true, accessibilityState: { selected: true } });
     expect(fixture.helpTexts).toEqual(["Grouped view is on. Press to show sessions in one plain list again."]);
-    expect(look()).toMatchObject({ borderWidth: 1, borderColor: primaryInk(colors), minWidth: 40, minHeight: 40 });
+    expect(look()).toMatchObject({ borderWidth: 1, borderColor: textPrimary(colors), minWidth: 40, minHeight: 40 });
     // A click also focuses on the web: it adds nothing, and the browser rings keyboard focus itself. Native focus is keyboard-only.
     vi.stubGlobal("document", {});
     expect(look({ focused: true })).toEqual(look()); expect(look()).not.toHaveProperty("outlineWidth");
     vi.unstubAllGlobals();
     expect(look({ focused: true })).toMatchObject({ borderColor: colors.foreground });
-    expect(icon.props.color).toBe(primaryInk(colors));
+    expect(icon.props.color).toBe(textPrimary(colors));
     press();
     expect(onChange).toHaveBeenCalledExactlyOnceWith("flat");
   });

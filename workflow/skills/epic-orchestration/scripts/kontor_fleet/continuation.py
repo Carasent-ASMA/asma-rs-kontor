@@ -832,9 +832,30 @@ try {
         typeof sid!=="string" || !sid.trim() ||
         (runtimeSid!=null && runtimeSid!==sid) ||
         !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
-    console.log(JSON.stringify({parent:hash(JSON.stringify(
+    const owner=parent.labels?.["paseo.parent-agent-id"]??parent.parentAgentId??null;
+    if (parent.parentAgentId!=null && parent.parentAgentId!==owner) throw Error();
+    console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
+  } else if (operation?.step==="receive") {
+    if (!parent || process.env.PASEO_AGENT_ID!==id || parent.owner===id) throw Error();
+    const page=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+    const a=page.agent, sid=a?.persistence?.sessionId, inputs=page.entries.filter(isInput);
+    const now=await readDaemonInstance(home);
+    if (!now || !isSameDaemonInstance(instance,now) || page.agentId!==id || !page.epoch ||
+        page.error!==null || page.hasNewer!==false || page.retirements?.length!==0 ||
+        [page.gap,page.reset,page.staleCursor].some(v=>v!==false) ||
+        a?.id!==id || a.archivedAt || a.status!=="running" || a.lastError ||
+        a.pendingPermissions?.length!==0 || a.nextTurnPending || a.providerUnavailable ||
+        typeof sid!=="string" || !sid || a.runtimeInfo?.sessionId!==sid ||
+        a.persistence.provider!==a.provider || a.runtimeInfo.provider!==a.provider ||
+        inputs.length!==2 || !inputs[1].turnId || inputs[1].rejected ||
+        inputs[1].item.messageId!==parent.id || inputs[1].item.type!=="parent_input") throw Error();
+    console.log(JSON.stringify({
+      session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
+      prompt:hash(inputs[1].item.text),workspace:a.workspaceId,cwd:a.cwd,provider:a.provider,
+      model:a.model,mode:a.currentModeId,effort:a.effectiveThinkingOptionId??a.thinkingOptionId??null
+    }));
   } else if (operation?.step==="owner-notice") {
     const {session,messageId,text,gate}=operation, sending=gate!==undefined;
     const pageLimit=32, exhausted=Symbol();
@@ -1375,6 +1396,56 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
+  // Paseo unloads a finished session after a while. Both views must agree on that end.
+  // "finished" is also the unread mark, so the last entry must carry the completion marker.
+  const unloaded=a=>a?.status==="closed" && a.attentionReason==="finished" && !a.archivedAt && !a.internal &&
+    a.runtimeInfo?.sessionId===sid;
+  if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent) &&
+        typeof tail.turnId==="string" && !!tail.turnId.trim() &&
+        Array.isArray(tail.turnMetrics) && tail.turnMetrics.length>0) ||
+      agent.lastError || agent.providerUnavailable ||
+      (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0)) throw Error();
+  let inert=false;
+  if (operation?.step==="session" && operation?.requireIdle) {
+    const named=value=>typeof value==="string" && !!value.trim();
+    const acceptedAt=accepted ? interval.indexOf(accepted) : -1;
+    const acceptedTurn=accepted?.turnId;
+    const turnEnd=named(acceptedTurn)
+      ? interval.findLastIndex(e=>e.turnId===acceptedTurn) : -1;
+    const ended=turnEnd>=0 ? interval[turnEnd] : undefined;
+    const trailing=turnEnd>=0 ? interval.slice(turnEnd+1) : [];
+    const peer=item=>item.agentMessage!==undefined || item.name==="agent_message" ||
+      item.callId?.startsWith("paseo-agent-message:");
+    const priorTurns=new Set(interval.slice(0,turnEnd+1).map(e=>e.turnId));
+    // Claude's own notice names the accepted turn's command that ended. It is no new work.
+    const notice=({type,name,metadata:m,detail})=>type==="tool_call" && name==="task_notification" &&
+      detail?.type==="plain_text" && m?.synthetic===true && m.source==="claude_task_notification" &&
+      ["completed","failed","stopped"].includes(m.status) && named(m.toolUseId) &&
+      interval.slice(acceptedAt,turnEnd+1).some(({item:i})=>
+        i.type==="tool_call" && i.name==="Bash" && i.callId===m.toolUseId);
+    if (acceptedAt>=0 && acceptedAt<=turnEnd && ended &&
+        !interval.slice(0,acceptedAt).some(e=>e.turnId===acceptedTurn) &&
+        interval.slice(acceptedAt,turnEnd+1).every(e=>e.turnId===acceptedTurn) &&
+        interval.slice(acceptedAt,turnEnd).every(e=>e.turnMetrics===undefined) &&
+        ended.item.type==="assistant_message" && named(ended.item.text) &&
+        named(ended.item.messageId) && Array.isArray(ended.turnMetrics) &&
+        ended.turnMetrics.length>0 && !ended.rejected && trailing.length>0) {
+      let cursor=ended.seqEnd;
+      inert=Number.isSafeInteger(cursor) && trailing.every(e=>{
+        const item=e.item, contiguous=Number.isSafeInteger(e.seqStart) &&
+          Number.isSafeInteger(e.seqEnd) && e.seqStart===cursor+1 && e.seqStart<=e.seqEnd;
+        cursor=e.seqEnd;
+        return contiguous &&
+          (item.type==="reasoning" || item.type==="assistant_message" || notice(item)) &&
+          !["plugin","provider_switch"].includes(item.type) && named(e.turnId) &&
+          e.turnId!==acceptedTurn && !priorTurns.has(e.turnId) &&
+          e.provider===agent.provider && !e.rejected && !item.images?.length && !peer(item);
+      });
+      const final=trailing.at(-1);
+      inert=inert && final?.item.type==="assistant_message" &&
+        Array.isArray(final.turnMetrics) && final.turnMetrics.length>0;
+    }
+  }
   const anchor=reuse ? reuseBoundary(page,agent) : 0;
   const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
@@ -1390,6 +1461,7 @@ try {
       !e.rejected && !e.item.images?.length).map(e=>e.item.messageId),
     quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
+  if (operation?.step==="session" && operation?.requireIdle) evidence.inert=inert;
   if (operation?.step==="reply") {
     // The logs CLI omits native provider, turn and sequence provenance.
     const rows=interval, segment=rows.slice(rows.indexOf(accepted));
@@ -1417,11 +1489,12 @@ try {
           !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
             !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
-    // A closed snapshot may only confirm the original durable tail. Keep
+    // Closed replies require a durable tail for verdicts. A separate
+    // end marker can only support non-verdict retirement. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
     if (closed && (prefix || following || later || inputs.length!==2 ||
-        !operation.commit || operation.commit!==operation.inputs[1][1] ||
+        (!operation.reviewEnd && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
         !Array.isArray(queue.items))) throw Error();
     const settled=a=>closed ?
       a.status==="closed" && a.attentionReason==="finished" && !a.providerUnavailable &&
@@ -1444,29 +1517,58 @@ try {
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
     // A live foreground reply can contain a previously failed shell check.
     // Verify the exact CLI tool sequence and never pair overlapping attempts.
-    const {rechecked,intermediate}=operation;
+    const {rechecked,reviewEnd,reproduction}=operation;
+    if (reproduction) {
+      const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
+      if (!calls.length || calls.some(c=>c.status!=="completed" || c.error!=null) ||
+          pluginHash(calls)!==reproduction) throw Error();
+      evidence.reproduction=reproduction;
+    }
+    const intermediate=operation.intermediate ?? reviewEnd;
+    if (reviewEnd) {
+      if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
+          agent.provider!=="claude" || input.messageId!==parent.id ||
+          input.clientMessageId!=null || segment.some(e=>e.turnCompletionSha256!=null) ||
+          tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
+      // Only the absence of a verdict is recoverable from peer history.
+      evidence.reviewEnd=reviewEnd;
+      if (closed) evidence.attentionReason=agent.attentionReason;
+    }
     if (rechecked || intermediate) {
       const calls=segment.filter(e=>e.item.type==="tool_call");
       if (operation.reviewId || operation.commit || operation.through || operation.following) throw Error();
       if (intermediate) {
         // A parallel call finishing later does not prove that execution
         // continued after a failed lookup. Require a subsequent start.
-        const failed=calls.filter(e=>e.item.status==="failed");
-        if (!parent || parent.id!==input.messageId || rechecked || !failed.length ||
-            pluginHash(calls.map(e=>e.item))!==intermediate ||
+        // A notice about a background command is neither a failed lookup nor a subsequent start.
+        const started=calls.filter(e=>!(reviewEnd && e.item.name==="task_notification"));
+        const failed=started.filter(e=>e.item.status==="failed");
+        const activity=reviewEnd ? segment.filter(e=>["tool_call","compaction"].includes(e.item.type)) : calls;
+        if (!parent || parent.id!==input.messageId || rechecked || (!reviewEnd && !failed.length) ||
+            pluginHash(activity.map(e=>e.item))!==intermediate ||
             calls.some(e=>e.sourceSeqRanges.some((r,j,ranges)=>j && r.startSeq<=ranges[j-1].endSeq)) ||
-            !failed.every(f=>f.seqEnd<calls.at(-1).seqStart)) throw Error();
+            !failed.every(f=>f.seqEnd<started.at(-1).seqStart)) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
+    // Only a non-verdict may include compaction. Bind both markers to
+    // CLI activity above. Sorting spans alone cannot prove marker order.
     const spans=[];
+    let compacting=false, markerEnd=accepted.seqEnd;
     for (const e of segment) {
+      if (e.item.type==="compaction") {
+        if (!reviewEnd || e.item.status!==(compacting?"completed":"loading") ||
+            e.sourceSeqRanges?.length!==1 || e.seqStart!==e.seqEnd ||
+            e.seqStart<=markerEnd || (compacting && e.seqStart!==markerEnd+1)) throw Error();
+        markerEnd=e.seqEnd;
+        compacting=!compacting;
+      } else if (compacting) throw Error();
       const item=e.item, ranges=e.sourceSeqRanges;
       if (e.rejected || e.turnId!==accepted.turnId || e.provider!==agent.provider ||
           !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
           !ranges?.length || ranges[0].startSeq!==e.seqStart || ranges.at(-1).endSeq!==e.seqEnd ||
           (e!==tail && e.seqEnd>=tail.seqStart) ||
           (e!==accepted && e.seqStart<=accepted.seqEnd) ||
-          (e!==accepted && !["assistant_message","reasoning","tool_call","todo"].includes(item.type)) ||
+          (e!==accepted && !["assistant_message","reasoning","tool_call","todo","compaction"].includes(item.type)) ||
           (item.type==="tool_call" && item.status!=="completed" &&
             !((rechecked || intermediate) && item.status==="failed")))
         throw Error();

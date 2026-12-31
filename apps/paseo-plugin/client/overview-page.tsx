@@ -2,18 +2,20 @@ import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
+import { Effectiveness } from "./effectiveness";
 import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
 import { SourceDetails } from "./source-details";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
-import { readableInk } from "./session-status-ink";
+import { readableInk, textPrimary } from "./session-status-ink";
 import { kontordSentence } from "./kontord-copy";
 
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
 type Props = {
   capacity?: ReactNode;
+  qualityHost?: { id: string; online: boolean };
   desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery") => void;
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
   reads: Readonly<Record<string, SourceRead>>; query: string; setQuery: (query: string) => void;
@@ -104,6 +106,7 @@ export function OverviewPage(props: Props) {
   const rows = portfolioRows(props.entries, reads, !props.scoped);
   const filter = FILTERS.find((key) => key === props.query) ?? "all";
   const shown = rows.filter((row) => portfolioFilter(row, filter));
+  const epics = shown.flatMap(row => row.epicKey ? [row.epicKey] : []);
   const matching = (key: PortfolioFilter) => rows.filter((row) => portfolioFilter(row, key)).length;
   const undecided = rows.filter((row) => row.decisions === null).length;
   const readingDecisions = reads.some((read) => read.source.kind === "decisions" && sourceReadPending(read));
@@ -124,7 +127,8 @@ export function OverviewPage(props: Props) {
   const total = nativeSummary(props.entries);
   const decisions = recordedDecisions(reads);
   const inbox = inboxEntries(props.entries).length;
-  const waiting = props.entries.filter(entry => entry.needsInput && !entry.archivedAt);
+  const waiting = props.entries.filter(entry => (entry.needsInput || entry.goal?.question) && !entry.archivedAt);
+  const dependencies = props.entries.filter(entry => entry.goal?.waitingFor && !entry.archivedAt);
   const first = waiting.find(entry => entry.pendingPermissionCount > 0) ?? waiting[0];
   const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
   const portfolioOpen = props.scoped || FILTERS.some(key => props.query === key);
@@ -147,13 +151,12 @@ export function OverviewPage(props: Props) {
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 20 : 23, fontWeight: "600" }}>{props.contextLabel ?? "All projects"}</Text>
       <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     </View>
-    {props.capacity}
     {!props.scoped ? <>
       {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session waiting for input: ${first.title}`}
         onPress={() => props.onOpen(first)} style={{ gap: 3, minHeight: 48, justifyContent: "center", paddingLeft: 12,
           borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
         <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
-          {first.pendingPermissionCount ? "Permission requested" : "Input requested"} · {first.title} ›
+          {first.pendingPermissionCount ? "Permission requested" : first.goal?.question ? first.goal.label : "Input requested"} · {first.title} ›
         </Text>
         {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more waiting in Inbox</Copy> : null}
       </Pressable> : null}
@@ -163,6 +166,24 @@ export function OverviewPage(props: Props) {
         <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
       </View>
     </> : null}
+    {dependencies.length ? <View testID="goal-waits" style={{ gap: 4 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>Waiting on other chats</Text>
+      {dependencies.map(entry => {
+        const target = entry.goal!.waitingFor!;
+        const lead = props.entries.find(item => item.id === target.owner);
+        return <View key={entry.id} style={{ borderBottomWidth: 1, borderColor: colors.border, paddingVertical: 4 }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Open ${target.from}`} onPress={() => props.onOpen(entry)}
+            style={{ minHeight: 44, justifyContent: "center" }}>
+            <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{target.from} ›</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" disabled={!lead} accessibilityLabel={lead ? `Open ${target.key} for ${target.from}` : undefined}
+            onPress={() => { if (lead) props.onOpen(lead); }} style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12, borderLeftWidth: 2, borderColor: colors.border }}>
+            <Copy colors={colors} small>{`Waiting on ${target.key}${target.name ? " · " + target.name : ""}${lead ? " ›" : ""}`}</Copy>
+          </Pressable>
+        </View>;
+      })}
+    </View> : null}
+    {props.capacity}
     <ProjectSessions {...props} />
     {!props.scoped ? props.desk : null}
     {!props.scoped ?
@@ -180,6 +201,7 @@ export function OverviewPage(props: Props) {
         {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{qualifier}</Text> : null}
       </Pressable>)}
     </View>
+    {props.qualityHost && epics.length ? <Effectiveness host={props.qualityHost} epics={epics} wide={wide} colors={colors} /> : null}
     {sessionAttributionUnknown && (filter === "active" || filter === "review") ? <Copy colors={colors} muted small>Session attribution is unknown: shared catalog rows carry no labels, so this filter cannot say none match.</Copy> : null}
     {filter === "decisions" && undecided ? <Copy colors={colors} muted small>Decision records were not captured for {undecided} of these epics; they are shown as Unknown. This does not mean none are waiting.</Copy> : null}
     {filter === "delivered" ? <Copy colors={colors} muted small>Delivery confirmations were not captured, so every epic is shown as Unknown. Recorded pull requests and checks do not establish delivery.</Copy> : null}
@@ -243,7 +265,7 @@ function PortfolioItem({ row, last, wide, readingDecisions, readingDelivery, col
       <View style={{ width: `${Math.round(100 * row.tasks!.done / row.tasks!.total)}%`, height: "100%", backgroundColor: colors.accent }} />
     </View><Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{progress}</Text></> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Progress unavailable</Text>}
   </View>;
-  const ctaView = <Text style={{ width: wide ? 100 : undefined, textAlign: wide ? "right" : "left", color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "700" }}>{cta} →</Text>;
+  const ctaView = <Text style={{ width: wide ? 100 : undefined, textAlign: wide ? "right" : "left", color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "700" }}>{cta} →</Text>;
   return <View style={{ borderBottomWidth: last ? 0 : 1, borderColor: colors.border }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${row.title}. ${next}. ${stage}. ${progress ?? "Progress unavailable"}. ${cta}. ${signals}. ${records}. ${coverage}`} onPress={() => go(row.plans.length ? "Plan" : "Board")}
       style={{ flexDirection: wide ? "row" : "column", alignItems: wide ? "center" : "stretch", gap: wide ? 16 : 10, paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10 }}>

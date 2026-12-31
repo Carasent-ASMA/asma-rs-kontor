@@ -1,8 +1,9 @@
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { getPaseoClient } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   emptyDirectoryState,
+  isArchivedSession,
   SessionDirectory,
   type DirectoryState,
 } from "./session-directory";
@@ -29,6 +30,8 @@ type RetainedDirectory = {
   readonly hostId: string;
   readonly directory: SessionDirectory;
   readonly listeners: Set<DirectoryListener>;
+  /** One token per mount that asks for archived sessions: the shared read holds them while any mount asks. */
+  readonly archiveAsks: Set<object>;
   state: DirectoryState;
   /** The host status last applied to the directory; null before its first start. */
   appliedStatus: HostStatus | null;
@@ -133,6 +136,7 @@ function retain(hostId: string, includeArchived: boolean, claimOwner = true): Re
   const record: RetainedDirectory = {
     hostId,
     listeners,
+    archiveAsks: new Set(),
     state: emptyDirectoryState(includeArchived),
     appliedStatus: null,
     connection: null,
@@ -159,6 +163,12 @@ function retain(hostId: string, includeArchived: boolean, claimOwner = true): Re
   return record;
 }
 
+/** Applies the asks of every mount. A host that is away keeps its last rows, so its scope waits for the reconnect. */
+function applyArchiveScope(record: RetainedDirectory): void {
+  if (record.appliedStatus !== "online") return;
+  void record.directory.setIncludeArchived(record.archiveAsks.size > 0);
+}
+
 function applyHostStatus(
   record: RetainedDirectory,
   hostStatus: HostStatus,
@@ -182,7 +192,10 @@ function applyHostStatus(
       return;
     }
     record.appliedStatus = hostStatus;
+    // Leaving the archive out is local, so it goes before the read; adding it goes after, when the host counts as online.
+    if (record.archiveAsks.size === 0) applyArchiveScope(record);
     startConnection(record);
+    applyArchiveScope(record);
     return;
   }
   if (record.appliedStatus !== hostStatus) {
@@ -200,7 +213,9 @@ export function startHostDirectory(
   hostStatus: HostStatus = "online",
   includeArchived = false,
 ): void {
-  applyHostStatus(retain(hostId, includeArchived), hostStatus);
+  const record = retain(hostId, includeArchived);
+  if (includeArchived) record.archiveAsks.add(record);
+  applyHostStatus(record, hostStatus);
 }
 
 /**
@@ -244,7 +259,10 @@ export async function disposeRetainedDirectories(): Promise<void> {
 export function useSessionDirectory(input: {
   readonly hostId: string;
   readonly hostStatus: HostStatus;
-  /** Omit to read the shared directory as it is set, never changing another view's Archived choice. */
+  /**
+   * True asks for archived sessions while this mount lives; false reads ordinary sessions only, whatever another mount
+   * asks for; omit to read the shared directory as it is.
+   */
   readonly includeArchived?: boolean;
   readonly enabled?: boolean;
   /**
@@ -286,6 +304,19 @@ export function useSessionDirectory(input: {
     };
   }, [hostId, enabled, claimOwner]);
 
+  // Before the host status, so a first read already covers what this mount asks for.
+  useEffect(() => {
+    const record = directoryRef.current;
+    if (!record || includeArchived !== true) return;
+    const ask = {};
+    record.archiveAsks.add(ask);
+    applyArchiveScope(record);
+    return () => {
+      record.archiveAsks.delete(ask);
+      applyArchiveScope(record);
+    };
+  }, [includeArchived, hostId, enabled, claimOwner]);
+
   useEffect(() => {
     const record = directoryRef.current;
     if (!record) {
@@ -294,11 +325,6 @@ export function useSessionDirectory(input: {
     applyHostStatus(record, hostStatus);
   }, [hostId, hostStatus, enabled]);
 
-  useEffect(() => {
-    if (includeArchived === undefined) return;
-    void directoryRef.current?.directory.setIncludeArchived(includeArchived);
-  }, [includeArchived, hostId, enabled]);
-
   const refresh = useCallback(() => {
     void directoryRef.current?.directory.refresh("Refreshing at your request.");
   }, []);
@@ -306,5 +332,8 @@ export function useSessionDirectory(input: {
     void directoryRef.current?.directory.retry();
   }, []);
 
-  return { state, refresh, retry };
+  const shown = useMemo(() => includeArchived === false && state.includeArchived
+    ? { ...state, includeArchived: false, entries: state.entries.filter((entry) => !isArchivedSession(entry)) }
+    : state, [state, includeArchived]);
+  return { state: shown, refresh, retry };
 }

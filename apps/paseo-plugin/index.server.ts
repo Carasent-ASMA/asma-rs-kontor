@@ -19,10 +19,12 @@ import { contributePinnedPermissionDisposition } from "./server/pinned-permissio
 import { resolvePaseoHomeAuthority } from "./server/scoped-permission-goals";
 import { contributeSessionCreate } from "./server/session-create";
 import { contributeSessionPage } from "./server/session-page";
+import { contributeSessionSubagents } from "./server/session-subagents";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
 import { contributeLimitSwitch } from "./server/limit-switch";
 import { contributeFleet } from "./server/fleet";
+import { contributeGoals } from "./server/goals";
 import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -59,6 +61,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const settings = server.registerSettings(organizationSettings);
   server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
   contributeSessionPage(server);
+  contributeSessionSubagents(server);
   server.handle(readProjectFolder, async (input, { paseo }) => {
     if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
     if (input.action !== "verify") return inspectFolder(input.hostId, input.path, input.action);
@@ -82,6 +85,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
   const stopFleet = contributeFleet(server);
+  const goals = contributeGoals(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   const stopHostMonitor = contributeHostMonitor(server);
@@ -103,5 +107,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); goals.stop(); stopHostMonitor(); stopGoalOperations(); };
 }

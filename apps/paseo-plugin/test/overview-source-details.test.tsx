@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jiraHistorySchema, type CanonicalGraph, type SourceRead } from "../shared/read-sources";
 const model = vi.hoisted(() => ({ open: false }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useState: (initial: unknown) => [typeof initial === "number" ? initial : model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
+vi.mock("../client/effectiveness", () => ({ Effectiveness: ({ epics }: { epics: string[] }) => "Pilot scope " + epics.join(",") }));
 vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { SourceDetails } from "../client/source-details";
@@ -127,6 +128,16 @@ describe("native projects on Overview", () => {
   });
 });
 describe("compact Overview source evidence", () => {
+  it("reads pilot results only for open, filtered epics within the selected portfolio", () => {
+    const qualityHost = { id: "host-1", online: true };
+    const entries = [sessionEntry("running", { status: "running", labels: { epic: "ASMA-8538" } })];
+    const show = (query: string, scoped: boolean) => text(overview({ plan, jira: read }, { query, scoped, qualityHost, entries }));
+    expect(show("", false)).not.toContain("Pilot scope");
+    expect(show("completed", true)).not.toContain("Pilot scope");
+    expect(show("", true)).toContain("Pilot scope ASMA-8538,ASMA-8539");
+    expect(show("active", true)).toContain("Pilot scope ASMA-8538");
+    expect(show("active", true)).not.toContain("Pilot scope ASMA-8538,");
+  });
   it("presents the six prototype filters, keeps unsupported ones Unknown and stores the choice in the route query", () => {
     const setQuery = vi.fn(); const tree = overview({ plan, jira: read }, { setQuery, scoped: true });
     expect(["Epics", "In progress", "Needs attention", "Needs your decision", "Completed epics", "Delivered"].map((label) => String(tile(tree, label).props.accessibilityLabel)))

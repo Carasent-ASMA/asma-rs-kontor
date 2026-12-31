@@ -1,3 +1,5 @@
+import { goalRows } from "../client/goal-status";
+import type { Goal } from "../shared/goal";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerBlockedView, type ProviderRefusalReads } from "../client/provider-blocked-filter";
 import type { DirectoryEntry, DirectoryState } from "../client/session-directory";
@@ -27,7 +29,7 @@ describe("Start/switch status counts and destination identity", () => {
     const counts = startSwitchCounts(state, "Live", { reads });
     const expected: Partial<Record<StatusFilter, string[]>> = { running: ["running", "question"], needs_input: ["question", "blocked"], provider_blocked: ["blocked"], error: ["blocked", "error"] };
     for (const status of Object.keys(expected) as StatusFilter[]) {
-      const destination = { ...VIEW, ...switchViewPatch(VIEW, { status, query: "", membership: "sessions" }) };
+      const destination = { ...VIEW, ...switchViewPatch(VIEW, { status, query: "" }) };
       const rows = status === "provider_blocked" ? providerBlockedView({ state, includeArchived: false, candidates: entries, reads, freshness: "Live", blocked: null }).sessions
         : filterDirectoryEntries(entries, destination);
       expect(rows.map(entry => entry.id)).toEqual(expected[status]);
@@ -75,15 +77,59 @@ describe("Start/switch status counts and destination identity", () => {
     expect(counts.favorites).toMatchObject({ text: "0/1" });
   });
 
-  it("hands over exactly the switcher's state, search and membership, clearing other refinements and keeping presentation", () => {
-    const view: SessionViewState = { ...VIEW, status: "recent", query: "old search", membership: "archived", includeArchived: true,
+  it("counts Archived only over a read that covers it, and never adds archived sessions to another state", () => {
+    const ordinary = { ...state, entries: entries.filter((entry) => entry.archivedAt === null), includeArchived: false };
+    const narrow = startSwitchCounts(ordinary, "Live", { reads }), wide = startSwitchCounts(state, "Live", { reads });
+    expect(narrow.archived).toMatchObject({ text: "—", label: "Count unavailable: this read does not cover archived sessions" });
+    expect(wide.archived.text).toBe("1");
+    expect({ ...wide, archived: null }).toEqual({ ...narrow, archived: null });
+    expect(startSwitchCounts(state, "Live", { query: "question" }).archived.text).toBe("0/1");
+    expect(startSwitchCounts({ ...state, status: "loading", inventoryComplete: false }, "Reading").archived.text).toBe("…");
+  });
+
+  it("hands over exactly the switcher's state and search, clearing other refinements and keeping presentation", () => {
+    const view: SessionViewState = { ...VIEW, status: "recent", query: "old search",
       task: { jira: "ASMA-1", kontorId: null, label: "Task" }, epic: { kind: "known", key: "ASMA-2" }, streams: ["other"], shortcut: "other",
       assignment: "me", layout: "grouped", grouping: "role", sort: "title", sortDirection: "asc", peek: { sessionId: "old", resultsOffset: 8 } };
-    const patch = switchViewPatch(view, { status: "needs_input", query: "fix", membership: "sessions" });
-    expect({ ...view, ...patch }).toMatchObject({ status: "needs_input", query: "fix", membership: "sessions", includeArchived: false, work: "mine",
+    const patch = switchViewPatch(view, { status: "needs_input", query: "fix" });
+    expect({ ...view, ...patch }).toMatchObject({ status: "needs_input", query: "fix", work: "mine",
       task: null, epic: null, streams: null, shortcut: null, assignment: "any", peek: null, layout: "grouped", grouping: "role", sort: "title", sortDirection: "asc" });
     for (const key of ["layout", "grouping", "sort"]) expect(patch).not.toHaveProperty(key);
     expect(view.query).toBe("old search");
-    expect(switchViewPatch(VIEW, { status: "all", query: "x", membership: "archived" })).toMatchObject({ status: "all", query: "x", membership: "archived", includeArchived: true });
+    expect(switchViewPatch(VIEW, { status: "archived", query: "x" })).toMatchObject({ status: "archived", query: "x" });
+  });
+});
+
+describe("Goals in Questions", () => {
+  const lead = sessionEntry("lead", { workspaceId: "work", labels: { role: "LSA" }, status: "running" });
+  const current: Goal = { owner: lead.id, id: "g", version: 1, status: "working", name: "A goal", result: "A result", merge: false, release: false,
+    limit: null, now: "", epic: null, runs: 0, started: null, suggested: null, button: null, history: [] };
+  const rows = (patch: Partial<Goal>, source = [lead], local = true) => goalRows(source, new Map([[lead.id, { ...current, ...patch }]]), local);
+  it("counts the same lead once in both views, without creating or losing a native permission", () => {
+    for (const patch of [{ status: "start" }, { status: "needs" }, { suggested: { draft: current, why: "Extend" } }] as Partial<Goal>[]) {
+      const visible = rows(patch);
+      expect(visible[0]).toMatchObject({ status: "running", needsInput: false, pendingPermissionCount: 0, goal: { question: true } });
+      expect(startSwitchCounts({ ...state, entries: visible }, "Live").needs_input.text).toBe("1");
+      expect(filterDirectoryEntries(visible, { ...VIEW, status: "needs_input" })).toEqual(visible);
+      const native = { ...lead, needsInput: true, pendingPermissionCount: 1 };
+      for (const change of [patch, {}]) expect(startSwitchCounts({ ...state, entries: rows(change, [native]) }, "Live").needs_input.text).toBe("1");
+    }
+    const report = { now: "Waiting for goal TEST-12 to finish." };
+    const both = [...rows(report), { ...lead, id: "other", goal: { question: true, label: "Goal · Needs you", proposal: true } }];
+    expect(both[0]?.goal?.label).toBe("Goal · Waiting on TEST-12");
+    expect(startSwitchCounts({ ...state, entries: both }, "Live").needs_input.text).toBe("1");
+    expect(filterDirectoryEntries(both, { ...VIEW, status: "needs_input" }).map(entry => entry.id)).toEqual(["other"]);
+    expect(rows({})[0]?.goal?.label).toBe("Goal · Working");
+    expect(rows({ status: "needs", button: "resume" })[0]?.goal).toEqual({ label: "Goal · Waiting", question: false, proposal: false });
+    for (const status of ["working", "checking", "paused", "done", "stopped"] as const)
+      expect(filterDirectoryEntries(rows({ status }), { ...VIEW, status: "needs_input" })).toHaveLength(0);
+  });
+  it("leaves the directory, other hosts, workers, archives and catalog copies alone", () => {
+    expect(rows({ status: "needs" }, [lead], false)[0]).toBe(lead);
+    for (const patch of [{ labels: { role: "QA" } }, { parentAgentId: "parent" }, { archivedAt: "then" }, { catalogCopyAt: "then" }, { id: "other" }]) {
+      const other = { ...lead, ...patch };
+      expect(rows({ status: "needs" }, [other])[0]).toBe(other);
+    }
+    expect(lead.goal).toBeUndefined();
   });
 });

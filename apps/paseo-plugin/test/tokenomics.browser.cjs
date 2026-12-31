@@ -24,8 +24,9 @@ async function tab(width, height, theme) {
     // Every entry lands on Kontor's own Overview, after one frame of the scenario's tab; open the report from there, as a user would.
     async open() {
       const entry = (name) => `[...document.querySelectorAll('[role=button],[role=menuitem],[role=tab]')].filter(e=>e.getClientRects().length&&(e.getAttribute('aria-label')||e.textContent).trim().startsWith('${name}')).at(-1)`, shown = "document.querySelector('[data-testid=tokenomics-page]')";
-      await wait(`!${shown}&&${entry("More")}`);
-      await evaluate(`${entry("More")}.click()`); await wait(entry("Tokenomics")); await evaluate(`${entry("Tokenomics")}.click()`); await wait(shown);
+      await wait(`!${shown}&&(${entry("Tokenomics")}||${entry("More")})`);
+      // A desktop header with room for Tokenomics shows it as a tab; elsewhere it is in More.
+      if (!await evaluate(`Boolean(${entry("Tokenomics")})`)) { await evaluate(`${entry("More")}.click()`); await wait(entry("Tokenomics")); } await evaluate(`${entry("Tokenomics")}.click()`); await wait(shown);
     },
     async page(index) { if (await evaluate("Boolean(document.querySelector('[data-testid=report-mobile-bar]'))")) { await click("Pages:"); await wait("document.querySelectorAll('[role=dialog] [role=tab]').length===19"); await evaluate(`[...document.querySelectorAll('[role=dialog] [role=tab]')][${index}].click()`); } else await evaluate(`[...document.querySelectorAll('[data-testid=tokenomics-page] [role=tab]')][${index}].click()`); await ready(); },
     async key(key) { await call("Input.dispatchKeyEvent", { type: "keyDown", key, code: key }); await call("Input.dispatchKeyEvent", { type: "keyUp", key, code: key }); await pause(); },

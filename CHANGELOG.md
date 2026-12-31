@@ -7,6 +7,49 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Challenge complex plans before implementation, check correction evidence before QA and reassess repeated rejections. Epic Portfolio shows effectiveness with coverage for newly planned Direct work.
+
+- Each lead chat can have one visible goal in a chip above the message box, the same on phone and desktop. One tap on Start approves all of its work. The operator can change, pause or stop it there. The lead can suggest any change, such as a limit or the right to release, and each one waits for a tap. The goal names each place where the team may release, for example dev, stage, production or this Mac. An open goal reminds a quiet lead. Kontor saves the approval of a full Fleet delivery from this goal. The separate "trusted publisher" is gone, and a lead cannot start its own goal or give itself more rights.
+
+### Changed
+
+- Lead chats can start and stay free-form. Add a Goal when it helps. A plain question has a reply action and moves to Checking on a new chat reply. Goal changes and release approvals still require the card.
+- On desktop, Kontor's header keeps Back, the project control, Start or switch and the native status on one row, with the views as larger, underlined tabs below that do not move when another is chosen. The tabs show every view the width has room for, and More holds only the rest.
+- All green text in Kontor, with the icons and check marks that belong to it, has one readable color per theme: `#37C87F` in dark and `#00803F` in light. Before, some of it was too dark to read in the dark theme and some had no color there.
+- A session row says how many of its subagents are working, before the background tasks on the same line, with a spinner while any of that work runs. Details has the same count.
+- Tokenomics takes the primary color of the rest of Kontor in place of its own blue. In its charts, QA is now cyan, so it no longer looks like a second green.
+- Archived sessions have their own state tile, last after Favorites, in Sessions, the side panel and Start or switch. It replaces the Archived history switch: it lists archived sessions alone, newest archived first, with the time each was archived, and every other tile leaves them out (ASMA-9925).
+
+### Fixed
+
+- Fleet can confirm a lead-recorded failure reviewed by Claude or OpenCode through the exact single-quoted shell wrapper when the reviewer account's provider family stores command and output, refuses unknown families before starting a session with this host's capable routes, judges every review turn and treats each later message as a new one, counts a session error or usage limit as no answer, requires the exact closure, counts no failed or errored tool call, requires the owner to record before archiving, reports the plain expiry sentence on correction and confirmation, and allows one owner-recorded inconclusive review without proof plus exactly one successor review (ASMA-9932).
+
+- A completed builder turn can receive its first independent check and settlement when the runtime opens a later inert turn after a background job ends, and also when Paseo has unloaded its finished session. Its correction proof stays readable after such a turn. Later input, tools, queued or running work, a permission question or a changed seat still hold.
+
+- A builder that got a hint from its own lead can still receive its first independent check and be settled. Before, the hint counted as an unfinished order and every check was held. A message from anybody else, a new order or an open answer still holds it.
+
+- A lead can follow its running check and save the answer after a Kontor release changed the selected settings. The order keeps the settings it started with. A new route or message still needs the same model fleet, and an order without its input still needs the current settings.
+
+- A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check or audit that did not pass and was not corrected is told to the operator, who decides. An audit that answered must be recorded first, and one refusal names every missing receipt of an earlier check. A ticket belongs to one plan.
+
+- Text that the operator writes on the goal stays when the lead suggests a change meanwhile or when it could not be saved. The card says that the goal changed, so nobody replaces a suggestion unseen. The review in the chat stays open until the reason of a refused tap was read. When the goal changed or appeared while it was open, the first tap only asks to read it again, also when it is a double tap.
+
+- A finished review that also used reading, writing or search tools can be settled after its observer missed the end. Before, only shell commands were accepted. A command that moved to the background no longer holds the review once the runtime itself recorded that it ended, failed or was stopped. The same notice after a builder's last turn is no new work. Subagents, monitors, open background commands and other tools stay held, and a changed checkout still holds the review.
+
+- The server line of Kontor's sidebar keeps its height above a long list, so the list no longer jumps when another filter tile is chosen.
+
+- Fleet can independently confirm an owner-recorded writer failure using its original findings and a fresh supervised review. Contradictory reviews and older orders without enough proof remain held. Confirmation preserves the original rejection and limits.
+
+- A standalone correction reserved before readiness can survive a workflow-only update with the same operator decision, original IDs and current authority. Readiness checks retain a matching live route through the final release.
+
+- The original lead can preserve a finished adverse peer report when completion evidence is missing. The intervention settles the reservation without approving work or allowing a repeat review on the rejected revision.
+
+- A trusted operator can authorize one correction for a parked standalone ticket after checking the same worker, rejection chain, current supervision and remaining limits. Settled reviews and retired watches no longer prevent an eligible recovery.
+
+- Fleet can request a fresh independent check when the parent received a passing report but the observer missed its completion event. Finished peer sessions can be reconciled after closure and a complete context compaction. The original lead must preserve the report and record an inconclusive result. The report grants no approval.
+
 ## [0.4.1] - 2026-12-27
 
 ### Fixed

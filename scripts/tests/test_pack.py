@@ -1302,21 +1302,23 @@ class ConfigRefusalRenderTests(PackCase):
                 fleet_files = {
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
                     for name in (
-                        "__init__.py", "__main__.py", "apply.py", "continuation.py", "defaults.py",
+                        "__init__.py", "__main__.py", "apply.py", "confirmation.py",
+                        "continuation.py", "defaults.py", "delegation.py", "team.py",
                         "edit.py",
                         "project_checkpoint.py", "tpm_supervision.py",
                         "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "legacy.py", "project.py",
                         "notice.py", "release.py",
-                        "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
+                        "quality.py", "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
                         "plan_graph.py", "plan_graph_scope.py", "verified_qa.py",
-                        "delivery.py", "preflight.py", "reconciliation.py", "recovery_events.py",
+                        "delivery.py", "lifecycle.py", "preflight.py", "reconciliation.py", "recovery_events.py",
+                        "standalone.py",
                     )
                 }
                 additions = {
                     Path(name): (REPO_ROOT / "workflow/skills" / name).read_bytes()
                     for name in ("pr-review/scripts/review_evidence.py", "kontor-product-ux/SKILL.md")
                 }
-                expected_files = 51 + len(decisions) + len(fleet_files) + len(additions)
+                expected_files = 52 + len(decisions) + len(fleet_files) + len(additions)
                 self.assertIn(
                     Path(".pack/_docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
                     decisions,

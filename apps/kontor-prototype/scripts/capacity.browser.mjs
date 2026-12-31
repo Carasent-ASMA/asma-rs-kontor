@@ -48,6 +48,12 @@ async function open(width, theme, extra = "") {
   return page;
 }
 const tab = (page, name) => page.getByRole("tab", { name, exact: true }).click();
+// A wide header shows every view it has room for; the others are in More.
+async function view(page, name) {
+  if (await page.getByRole("tab", { name, exact: true }).count()) return tab(page, name);
+  await page.getByRole("button", { name: /^More Kontor views/ }).click();
+  await page.getByRole("menuitem", { name, exact: true }).click();
+}
 const card = page => page.getByTestId("ai-capacity");
 const trigger = page => card(page).getByRole("button", { name: /^AI capacity/ });
 const switcher = page => page.getByRole("button", { name: "Start or switch session", exact: true }).click();
@@ -203,8 +209,7 @@ try {
     await expect(card(page)).toContainText("1 session on restricted accounts");
     await trigger(page).click();
     await expect(card(page).getByTestId("capacity-breakdown")).toHaveCount(0);
-    await page.getByRole("button", { name: /^More Kontor views/ }).click();
-    await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
+    await view(page, "Settings");
     await trigger(page).click();
     await activate("OpenCode usage");
     await expect(card(page)).toContainText("API-equivalent cost");

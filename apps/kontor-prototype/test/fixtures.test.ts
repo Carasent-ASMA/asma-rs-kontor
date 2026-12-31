@@ -4,11 +4,12 @@ import { listReadSources, readSource, readSourceSummaries, readPlanAssociations 
 import { readResponsibility } from "../../paseo-plugin/shared/responsibility";
 import { readKontorStatus } from "../../paseo-plugin/shared/kontor-status";
 import { readCreateOptions, readCreateFeatures, executeCreate, checkCreate, type CreateFeature } from "../../paseo-plugin/shared/session-create";
-import type { FixtureAgent } from "../src/fixtures/sessions";
+import { baseSessions, type FixtureAgent } from "../src/fixtures/sessions";
 import { fixtureCreate } from "../src/host/session-create";
 import { callPluginRpc } from "paseo-sdk/host";
 import { recoverySessions } from "../src/fixtures/recovery";
 import { fixtureLifecycle } from "../src/host/session-lifecycle";
+import { archivedSessions } from "../src/fixtures/archived";
 import { hostEvents } from "../src/host/event-log";
 
 describe("current plugin contracts", () => {
@@ -205,5 +206,18 @@ describe("current plugin contracts", () => {
       .map(value => Math.round((Date.now() - Date.parse(value)) / 60_000));
     expect(new Set(ages).size).toBeGreaterThanOrEqual(5);
     expect(new Set(rows.map(row => row.project?.workspaceName).filter(Boolean)).size).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("archived sessions fixture", () => {
+  it("ages twelve archived sessions back from now, minutes to months, without touching the base inventory", async () => {
+    const now = Date.parse("2026-12-30T12:00:00Z"), rows = archivedSessions(now).filter(({ agent }) => agent.archivedAt);
+    const ages = rows.map(({ agent }) => now - Date.parse(agent.archivedAt!)).sort((a, b) => a - b);
+    expect(rows).toHaveLength(12);
+    expect(new Set(ages).size).toBe(12);
+    expect(ages[0]).toBeLessThan(3_600_000);
+    expect(ages.at(-1)).toBeGreaterThan(60 * 86_400_000);
+    expect(baseSessions().find(({ agent }) => agent.archivedAt)!.agent.archivedAt).not.toBe(rows.find(({ agent }) => agent.id === "agt_qa_99106")!.agent.archivedAt);
+    await expect(fixtureLifecycle(() => rows, vi.fn())("sessions.promotion-list", {})).resolves.toEqual([]);
   });
 });
