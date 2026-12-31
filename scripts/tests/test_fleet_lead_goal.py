@@ -1,6 +1,7 @@
 """One tap per goal: suggest, start, plan, grow, remind, pause, stop, finish. No lead can start its own goal."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,8 @@ from unittest.mock import Mock, patch
 import test_fleet_delegation as historical
 import test_fleet_lifecycle as fixture
 from kontor_fleet import delegation, delivery, dispatch, guidance, lead_goal, lifecycle, supervision, team, verified_qa
+
+from kontor_fleet import quality as q
 
 GRANT = "c" * 64
 DRAFT = dict(name="Synthetic change", result="The synthetic change works.", merge=False, release=False, limit=None)
@@ -99,7 +102,10 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
 
     def plan(self, order=None):
-        return lead_goal.submit("plan", order or self.order)
+        order = order or self.order
+        if "quality" not in order and isinstance(order.get("tasks"), dict):
+            order = dict(order, quality=dict.fromkeys(order["tasks"], "standard"))
+        return lead_goal.submit("plan", order)
 
     def remind(self, quiet=0, **options):
         return self.outside(lead_goal.remind, self.lead, self.watch, quiet=quiet, **options)
@@ -112,6 +118,46 @@ class LeadGoal(unittest.TestCase):
         other = self.h.root / name
         self.h.git_at(repo, "worktree", "add", "-qb", name.lower(), str(other))
         return {name: dict(self.terms["tasks"]["SYN-2"], cwd=str(other), workspace_id="wks_" + name)}
+
+    def test_quality_challenge(self):
+        self.begin()
+        missing = lead_goal.submit("plan", self.order)
+        self.assertEqual(missing["reason"], "review_preparation")
+        advisor = "aabbccdd-aaaa-4aaa-8aaa-000000000000"
+        task = next(iter(self.order["tasks"]))
+        plan = "Compare old exports with new ones, including an empty folder."
+        request = dict(advisor=advisor, response="Include the missing case.", plan=plan)
+        order = dict(self.order, quality={task: request})
+        binding = [self.order["epic"], task, self.order["tasks"][task]["baseline"], hashlib.sha256(plan.encode()).hexdigest()]
+        reply = dict(scope=binding, expected="exports", compatibility="old", edgeCases="empty", integration="import")
+        old = dispatch._paseo
+
+        def native(*args):
+            if args[1] != advisor:
+                return old(*args)
+            if args[0] == "inspect":
+                return dict(Id=advisor, ParentAgentId=self.lead, Status="idle")
+            return dict(agentId=advisor, items=[dict(type="assistant_message", text="Plan challenge: " + json.dumps(reply))])
+
+        with patch.object(dispatch, "_paseo", native):
+            request["plan"] += " Changed"
+            self.assertEqual(self.plan(order)["reason"], "review_preparation")
+            request["plan"] = plan
+            self.assertEqual(self.plan(order)["status"], "active")
+            self.assertEqual(self.plan(order)["status"], "active")
+            with self.assertRaisesRegex(ValueError, "challenged plan"):
+                self.case.start()
+
+    def test_quality_real_result_and_readback(self):
+        self.built()
+        self.checked("QA", "reject")
+        result = q.report(self.h.project)
+        self.assertEqual(result["status"], "ok")
+        row, = result["tasks"]
+        self.assertEqual((row["epic"], row["task"], row["firstPass"], row["rounds"]), ("SYN-1", "SYN-2", False, 1))
+        self.assertIsNone(row["costUsd"])
+        self.assertIsNone(row["confirmed"])
+        self.assertEqual(result, q.report(self.h.project))
 
     def test_one_tap_from_builder_to_done(self):
         self.assertTrue(self.propose(why="We agreed on it.")["card"])
@@ -1532,7 +1578,7 @@ class LeadGoal(unittest.TestCase):
         guide = Path(lead_goal.__file__).parents[2] / "references/fleet-selection.md"
         section = guide.read_text().split("#### Work under the goal of the lead chat", 1)[1].split("\n#### ", 1)[0]
         plan, audit = map(json.loads, re.findall(r"```json\n(.*?)```", section, re.S))
-        self.assertEqual(plan.keys(), {"epic", "project_id", "tasks"})
+        self.assertEqual(plan.keys(), {"epic", "project_id", "tasks", "quality"})
         self.assertEqual(next(iter(plan["tasks"].values())).keys(), delivery._TASK)
         self.assertEqual(audit["audit"].keys(), {"binding", "assignment", "placement"})
 

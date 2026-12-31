@@ -183,6 +183,109 @@ original delivery ID. The same live parent, watch grant, verified
 instructions, current policy, independent checks and P12 rules apply.
 A static preflight does not send work or prove available provider funds.
 
+#### Review cycles
+
+Apply this at planning, before each correction and before its QA handoff.
+It changes no authorization, release gate, hold or existing order. An AI
+lead owns these steps. Ask the operator only for a reserved decision.
+
+**Before coding.** Classify each new task. High-stakes work, cross-module
+contracts and unresolved risk need a separate, read-only plan challenge.
+A routine single-module change may use standard. Use the selected workflow's
+existing advisor or planning pair. Give the reviewer the baseline and the
+actual plan. Require examples of expected behaviour, compatibility with existing
+data, edge cases including recovery, and integration. Record how each finding
+changes the plan or why it does not apply. Recheck a changed plan. Advice
+never authorizes a launch or replaces independent QA or audit.
+
+**After rejection.** Keep the original ticket, rejected revision, evidence
+and correction chain. Use stable area IDs for module and acceptance criterion,
+and a stable finding ID per distinct defect. Never count a reminder, HOLD,
+network retry or test batch as another product rejection.
+
+| Rejections in the same area | Required before another attempt |
+| --- | --- |
+| One | Reproduce the failure, diagnose the cause and identify related paths and a regression test. |
+| Two | Interrupt coding. Lead and independent advisor challenge the design against the failed evidence. Record the lead's response. |
+| Three | Reassess architecture, approach and implementer suitability. Give reasons. Keep the original builder unless existing transfer rules allow a change. |
+| Four or more | Explain why a different strategy will work or justify continuing with new evidence. Preserve all stricter existing stops and strategy-change requirements. |
+
+The existing overall rejection count, parked state, advisor and follow-up
+budgets still apply. Use the existing episode consultation when applicable.
+Never spend a second consultation outside its limit. If evidence is incomplete
+use the stricter full correction chain. Continue unrelated work.
+
+**Before QA.** The implementer owns a failing example on the parent, root
+cause, adjacent cases, a regression test and observations before and after.
+For an intermittent failure include the trace and a deterministic substitute.
+The reviewer checks that evidence independently and adds their own cases.
+A passing test alone cannot close a rejected task.
+
+**Kontor-governed.** The TPM checks the plan challenge in the plan before
+admission and the proof in the normal handoff before requesting independent
+QA. Record the area, diagnosis, reassessment and next action in the existing
+rework episode and evidence. Keep the daemon's versioned gates, parking
+and recovery limits. Advisory output remains outside gate verdicts.
+Do not issue Direct orders for governed work.
+
+**Paseo-direct goal orders.** Supply a `quality` entry for every new ticket
+in `goal plan`. Existing tickets keep their original policy. The value is
+`"standard"` for routine work. For complex work use an object with `plan`
+(the exact task plan text, up to 2,000 characters), `advisor` (the full
+native ID of the lead's separate advisor) and `response` (disposition of
+the findings). Hash the exact UTF-8 plan text with SHA-256. In the advisor's
+final reply request a single line in this format, substituting real values.
+
+```text
+Plan challenge: {"scope":["KEY-100","KEY-101","baseline commit","plan digest"],"expected":"example","compatibility":"existing behaviour","edgeCases":"failure and recovery","integration":"caller checks"}
+```
+
+In the builder brief include one line `Challenged plan: {"plan":"exact task plan text"}`.
+The plan and advisor must match the approved delivery. In a correction brief
+also include the following line, adding fields at the indicated level.
+
+```text
+Correction plan: {"reproduce":"case","cause":"diagnosis","related":"other callers","test":"regression test"}
+```
+
+From two include `design` and at two include `advisor`. The advisor's own
+final reply must include a line in this form.
+
+```text
+Design challenge: {"scope":["KEY-100","KEY-101","failed evidence digest"],"risk":"remaining risk","recommendation":"alternative"}
+```
+
+From three include `architecture`, `approach` and `implementer`. From four
+add `strategyDecision` equal to `change` with `newStrategy` or `continue`
+with `justification`. Keep the existing recovery authorization separately.
+Ask the builder for one line in the final reply, using the assignment ID
+of the correction. Fleet reads this line directly and includes the proof
+as data in the QA order. Regenerate the order with `fleet cycle` on change.
+
+```text
+Correction proof: {"scope":["writer assignment","failed evidence digest","corrected commit"],"reproduction":"case","cause":"root cause","related":"adjacent results","test":"test name","before":"observed failure","after":"observed success"}
+```
+
+**Measurement.** In the final QA or audit answer include one line before
+the separate verdict. Use stable lowercase IDs, omit unknown measurements
+and use empty lists only for checked absence. An audit confirms only findings
+it reproduced on the same revision. Supply correction effort once per corrected
+revision from recorded work time and estimated usage cost in USD.
+
+```text
+Review data: {"areas":["settings/recovery"],"findings":["missing-folder"],"regressions":["missing-folder"],"seconds":75,"costUsd":0.24}
+Review data: {"areas":["settings/recovery"],"confirmed":["missing-folder"]}
+```
+
+The first example is QA and the second is audit. Read `kontor-fleet quality report`
+for the selected project. Portfolio uses recorded Direct reviews
+on newly planned tasks. No history is backfilled. Count first decisive QA,
+distinct rejected revisions, findings on multiple revisions, reported regressions,
+repeated checks per role and revision including sealed holds, and confirmed distinct QA findings.
+Missing coverage stays unknown. After the first five complex tasks compare
+rework with earlier delivery evidence before expanding the policy. Never
+rank implementers or choose a route using these numbers.
+
 #### Work under the goal of the lead chat
 
 Each lead chat of the operator has one visible goal in Kontor. The chip
@@ -242,6 +345,7 @@ requested outcome conflicts with a mandatory gate, explain the conflict
 and suggest an achievable result within the gate. Never treat a suggestion
 or a chat reply as approval.
 
+Use [review cycles](#review-cycles) for each new task.
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.
 
@@ -249,6 +353,7 @@ selected team and each `baseline` from the exact clean commit.
 {
   "epic": "KEY-100",
   "project_id": "project-from-paseo",
+  "quality": {"KEY-101": "standard"},
   "tasks": {
     "KEY-101": {
       "workspace_id": "workspace-from-paseo",

@@ -5,6 +5,8 @@ description: Use when work moves between seats — a normal phase handoff (hand 
 
 # Seat handoff
 
+Use [review cycles](../epic-orchestration/references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
+
 Moves **ownership of the next authorized phase** to an eligible receiver while
 preserving evidence. Distinguishes **handoff** (job done for this phase),
 **rework** (task-level rejection back to fix owner), and **remediation** (epic-level

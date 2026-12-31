@@ -1,6 +1,6 @@
 import captured from "captured:fleet";
 import { changedRoles, draftOf, fleetViewSchema, parseStep, stepsOf, vendorLabel,
-  type FleetApplied, type FleetApplyResult, type FleetDraft, type FleetRoomResult, type FleetView, type VendorRoom } from "../../../paseo-plugin/shared/fleet";
+  type PilotTask, type FleetApplied, type FleetApplyResult, type FleetDraft, type FleetRoomResult, type FleetView, type VendorRoom } from "../../../paseo-plugin/shared/fleet";
 
 /** Fictional fleet. KONTOR_PROTOTYPE_FLEET names an operator-local JSON file with the same shape, which stays outside Git. */
 const FICTIONAL: FleetView = {
@@ -58,8 +58,20 @@ let sequence = 0;
 const roomFor = (vendor: string): VendorRoom => baseRoom.find((entry) => entry.vendor === vendor)
   ?? { vendor, label: vendorLabel(vendor), state: "unknown", until: null };
 
-/** SIMULATED: the same four answers the host gives, including running while work continues. Nothing is written outside this page. */
+const pilot: PilotTask[] = [
+  { epic: "ASMA-99101", task: "ASMA-99103", firstPass: true, rounds: 0, recurring: 0, regressions: 0, repeats: 0, seconds: 0, costUsd: 0, confirmed: 0, findings: 0 },
+  { epic: "ASMA-99101", task: "ASMA-99104", firstPass: false, rounds: 2, recurring: 1, regressions: 0, repeats: 2, seconds: 1310, costUsd: 2.11, confirmed: 2, findings: 3 },
+  { epic: "ASMA-99102", task: "ASMA-99107", firstPass: false, rounds: 1, recurring: 0, regressions: 0, repeats: 0, seconds: 245, costUsd: null, confirmed: 1, findings: 1 },
+];
+
+/** SIMULATED: the same answers the host gives, including running while work continues. Nothing is written outside this page. */
 export async function fleetRpc(method: string, input: unknown): Promise<unknown> {
+  if (method === "fleet.quality") {
+    const quality = new URLSearchParams(globalThis.location.search).get("quality");
+    const { epics } = input as { epics: string[] };
+    if (quality === "unavailable") return { status: "unavailable" };
+    return { status: "ok", tasks: quality === "empty" ? [] : pilot.filter(row => epics.includes(row.epic)) };
+  }
   if (method === "fleet.read") return { ...view, room: [] };
   if (method === "fleet.room") {
     const { hostId, vendors } = input as { hostId: string; vendors: string[] };

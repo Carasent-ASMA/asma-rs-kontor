@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  applyFleet, checkFleet, draftKey, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
+  applyFleet, checkFleet, draftKey, familyForVendor, fleetChainsSchema, qualityReport, readFleet, readFleetRoom, readQuality, vendorLabel,
   type FleetApplied, type FleetCheck, type FleetDraft, type FleetView, type VendorRoom,
 } from "../shared/fleet";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
@@ -364,6 +364,17 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
   }
 
   server.handle(readFleet, async () => readView());
+  server.handle(readQuality, async ({ hostId, epics }, { paseo }) => {
+    const unavailable = { status: "unavailable" } as const;
+    try {
+      if ((await paseo.hosts.list()).self.serverId !== hostId) return unavailable;
+      const result = await runEdit(command, ["quality", "report"], "");
+      if (result.failure || result.code !== 0) return unavailable;
+      const report = qualityReport.parse(JSON.parse(result.stdout));
+      const selected = new Set(epics);
+      return { status: "ok" as const, tasks: report.tasks.filter(row => selected.has(row.epic)) };
+    } catch { return unavailable; }
+  });
   async function runCheck(input: { revision: string; draft: FleetDraft }): Promise<FleetCheck> {
     const outcome = await runEdit(command, ["edit", "--draft", "-"], JSON.stringify({
       revision: input.revision, chains: input.draft.chains, bindings: input.draft.bindings,
