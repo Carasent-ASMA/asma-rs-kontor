@@ -312,7 +312,13 @@ Use the supervised LSA procedure below with these epic fields.
   enrollment. A retry uses the identical order. If the plan changes
   before enrollment, use a fresh consultation with a distinct topic,
   checkout and order. Enroll only the latest settled plan for that task.
-  Enrolled plans stay fixed. An earlier builder must have received the
+  Enrolled plans stay fixed. When a new approved Goal continues the
+  epic or the approved result changes, submit the enrolled tasks again
+  with fresh supervised challenges for the same plans and baselines.
+  Use a distinct consultation checkout and order for each. Previous
+  advice cannot authorize the new Goal. Reconcile disputes and any
+  earlier builder outside the epic separately before continuing.
+  An earlier builder must have received the
   exact plan after acknowledgment of its challenge.
 - Keep separate lead, advisor, builder, QA and audit identities. Require
   both checks on the same revision. Reassessment holds that task and

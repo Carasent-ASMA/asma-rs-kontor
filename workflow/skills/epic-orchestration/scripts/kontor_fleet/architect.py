@@ -298,6 +298,27 @@ def _answer(scope, text):
     return answer
 
 
+def renewal(db, terms, task, old, new, job, authorization):
+    """Reapprove the same plan after a Goal or result change. Never rewrite earlier orders."""
+    from . import lead_goal
+
+    _check(old.get("challenge") and new.get("challenge") and old["plan"] == new["plan"]
+           and authorization == lead_goal._authorization(job), "Preserve the enrolled task and plan.")
+    row = db.execute("""
+        SELECT prior.body FROM dispatch prior JOIN pins p ON prior.goal=p.goal_id
+        JOIN results r USING(assignment_id) LEFT JOIN reassessments a USING(assignment_id)
+        JOIN dispatch fresh ON fresh.rowid > prior.rowid JOIN pins q ON q.goal_id=fresh.goal
+        WHERE p.assignment_id=? AND q.assignment_id=? AND r.outcome='received' AND a.assignment_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM dispatch later WHERE later.rowid>fresh.rowid
+              AND json_extract(later.body,'$.plan_challenge.task')=?)
+    """, (old["challenge"], new["challenge"], task)).fetchone()
+    scope = json.loads(row[0])["plan_challenge"] if row else None
+    _check(scope and _scope_matches(terms, task, scope) and scope["owner"] == terms["owner"]
+           and scope["plan"] == old["plan"] and (scope["goal"] != job["id"]
+           or scope["result"] != guidance._hash([job["result"], job["mark"]])),
+           "Use the latest independent review only after an approved Goal or result change.")
+
+
 def reserved_scope(db, terms, task, policy, extension):
     """An unchanged sibling still owns its workspace, even when its advice is disputed."""
     from . import lead_goal

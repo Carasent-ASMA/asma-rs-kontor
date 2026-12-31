@@ -847,7 +847,7 @@ class Architect(unittest.TestCase):
         h, f = self.h, self.f
         epic = f.order["epic"]
         key = order
-        topic = TOPIC if order != "revised" else "Review revised compatibility"
+        topic = TOPIC if order not in {"revised", "changed", "renewed"} else f"Review {order} compatibility"
         root = self.asw
         pin = dict(self.raw)
         del pin["ticket_topic"]
@@ -978,6 +978,80 @@ class Architect(unittest.TestCase):
             self.assertIn("reason", f.plan(dict(f.order, tasks=extra, initial_qa=check)))
             self.assertEqual(f.saved(result["delivery_id"]), saved)
         self.assertEqual(f.plan(dict(f.order, tasks=extra))["status"], "active")
+
+    def test_epic_challenge_renewed_only_for_a_new_approval(self):
+        f = self.f
+        first = self.epic_order()
+        result = f.plan(first)
+        self.assertEqual(result.get("status"), "active", result)
+        key = result["delivery_id"]
+        f.tap("stop")
+        f.begin(name="Another approved Goal", limit={"runs": 5})
+        self.raw["lead_goal"] = f.goal()["id"]
+        self.assertIn("reason", f.plan(first))
+        second = self.epic_order(order="revised")
+        before = delivery._raw(key)
+        self.assertIn("reason", f.plan(dict(second, quality={TASK: "standard"})))
+        self.assertEqual(delivery._raw(key), before)
+        self.assertEqual(f.plan(second).get("delivery_id"), key)
+        self.assertEqual(f.plan(second).get("delivery_id"), key)
+        self.assertIn("reason", f.plan(first))
+        self.assertNotEqual(delivery._raw(key)["lifecycle"]["quality"], before["lifecycle"]["quality"])
+
+    def test_epic_result_change_requires_fresh_review_of_the_same_plan(self):
+        f = self.f
+        first = self.epic_order()
+        self.assertEqual(f.plan(first).get("status"), "active")
+        other = self.epic_order(order="revised")
+        self.assertIn("reason", f.plan(other))
+        f.tap("save", draft=dict(fixture.DRAFT, result="Verify compatibility against both public interfaces.",
+                                  limit=dict(runs=5)))
+        self.assertIn("reason", f.plan(first))
+        self.assertIn("reason", f.plan(other))
+        wrong = self.epic_order(order="changed", plan="An alternative implementation.")
+        self.assertIn("reason", f.plan(wrong))
+        current = self.epic_order(order="renewed")
+        self.assertEqual(f.plan(current).get("status"), "active")
+
+    def test_epic_retries_exclude_only_unused_readiness_attempts(self):
+        from contextlib import closing
+        import sqlite3
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("CREATE TABLE dispatch(goal,body); CREATE TABLE results(assignment_id,outcome);"
+                             "CREATE TABLE pins(assignment_id,goal_id);")
+            db.execute("INSERT INTO pins VALUES('final','consult')")
+            db.execute("INSERT INTO results VALUES('final','received')")
+            accepted = dict(work_key=["LSA", TASK], assignment_id="final", accepted_id="sent")
+            earlier = dict(work_key=["LSA", TASK], assignment_id="unused", agent_id="first", prompt_hash="hash")
+            scope = dict(task=TASK, project_id="project", goal="goal", owner="lead")
+            for topic in ({}, {"epic": "SYN-1"}):
+                def ordered(attempt):
+                    db.execute("DELETE FROM dispatch")
+                    body = dict(plan_challenge=dict(scope, **topic), attempts=[attempt, accepted])
+                    db.execute("INSERT INTO dispatch VALUES('consult',?)", (json.dumps(body),))
+                    return team._ordered(db, topic.get("epic"), {TASK: {}}, {TASK: dict(challenge="final")})
+
+                for marker in ("refusal_id", "stopped_id"):
+                    refused = dict(earlier, **{marker: "native"})
+                    self.assertEqual(ordered(refused), set())
+                    for change in ({"accepted_id": "sent"}, {"send_expiry": "set"}, {marker: ""}):
+                        with self.assertRaisesRegex(ValueError, "existing_order"):
+                            ordered(dict(refused, **change))
+                with self.assertRaisesRegex(ValueError, "existing_order"):
+                    ordered(earlier)
+
+    def test_settled_unenrolled_epic_review_cannot_bind_next_goal(self):
+        f = self.f
+        first = self.epic_order()
+        f.tap("stop")
+        f.begin(name="Fresh independent plan", limit={"runs": 5})
+        self.raw["lead_goal"] = f.goal()["id"]
+        self.assertIn("reason", f.plan(first))
+        fresh = self.epic_order(order="revised")
+        result = f.plan(fresh)
+        self.assertEqual(result.get("status"), "active", result)
+        self.assertEqual(result["started_before"], [])
 
     def test_superseded_epic_advice_only_allows_newer_challenge(self):
         f = self.f

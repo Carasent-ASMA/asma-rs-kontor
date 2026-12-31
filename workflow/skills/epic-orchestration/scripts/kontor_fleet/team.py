@@ -212,14 +212,20 @@ def _ordered(db, epic, tasks, quality):
            WHERE (json_extract(a.value,'$.writer_epic')=?
                   OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?)))
              AND NOT EXISTS (
-               SELECT 1 FROM selected s JOIN results r ON r.assignment_id=json_extract(a.value,'$.assignment_id')
+               SELECT 1 FROM selected s JOIN results r
+                 ON r.assignment_id=json_extract(d.body,'$.attempts[#-1].assignment_id')
                WHERE s.task=json_extract(a.value,'$.work_key[1]') AND json_extract(a.value,'$.work_key[0]')='LSA'
                  AND r.outcome='received' AND d.rowid<=s.latest
                  AND (d.rowid=s.latest OR json_extract(d.body,'$.plan_challenge.epic') IS NOT NULL)
                  AND json_extract(d.body,'$.plan_challenge.project_id')=json_extract(s.chosen,'$.plan_challenge.project_id')
-                 AND json_extract(d.body,'$.plan_challenge.goal')=json_extract(s.chosen,'$.plan_challenge.goal')
+                 AND json_extract(d.body,'$.plan_challenge.task')=s.task
                  AND json_extract(d.body,'$.plan_challenge.epic') IS json_extract(s.chosen,'$.plan_challenge.epic')
-                 AND json_extract(d.body,'$.plan_challenge.owner')=json_extract(s.chosen,'$.plan_challenge.owner')
+                 AND (r.assignment_id=json_extract(a.value,'$.assignment_id')
+                      OR (json_type(a.value,'$.accepted_id') IS NULL AND json_type(a.value,'$.send_expiry') IS NULL
+                          AND length(json_extract(a.value,'$.agent_id'))>0
+                          AND length(json_extract(a.value,'$.prompt_hash'))>0
+                          AND coalesce(nullif(json_extract(a.value,'$.stopped_id'),''),
+                                       nullif(json_extract(a.value,'$.refusal_id'),'')) IS NOT NULL))
              )""", (json.dumps(challenges), epic, json.dumps(tasks))):
         # A prior builder for this same key can never account for a missing or newer challenge.
         d._require(not consultation or name not in tasks, "existing_order")
@@ -261,10 +267,14 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     extension = dict(pinned, terms_hash=guidance._hash(grown), authorization=guidance._sha(authorization),
                      parent_proof=supervision.parent_identity(grown["owner"]),
                      reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
+    previous = pinned.get("quality", {})
+    renewed = set()
     if quality:
-        previous = pinned.get("quality", {})
-        d._require(previous.items() <= quality.items() and all(
+        d._require(previous.keys() <= quality.keys() and all(
             not item or name in previous or "challenge" in item for name, item in quality.items()), "goal_changed")
+        renewed = {key for key in previous if previous[key] != quality[key]}
+        d._require(not renewed or (approved_goal and "ticket_topic" not in old
+                   and renewed <= terms["tasks"].keys() and renewed.isdisjoint(prior)), "goal_changed")
         extension["quality"] = quality
     if prior:
         extension["prior_writers"] = prior
@@ -285,7 +295,12 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(held, "publisher_busy")
         with guidance._history(grown["project"], wait=False) as db:
             added = tasks.keys() - old["tasks"].keys()
-            unchanged = old["tasks"] if added and record["status"] == "active" and "ticket_topic" not in old else ()
+            if renewed:
+                from . import architect
+                for key in renewed:
+                    architect.renewal(db, old, key, previous[key], quality[key], approved_goal, authorization)
+            unchanged = (old["tasks"].keys() - renewed if added and record["status"] == "active"
+                         and "ticket_topic" not in old and pinned["authorization"] == authorization else ())
             d.check_challenge(db, grown, extension, unchanged=unchanged)
             d._require(_ordered(db, None, dict.fromkeys(added), quality) == new_prior.keys(), "existing_order")
             for key, other, names in _others(grown["project"], identity) if added else ():
