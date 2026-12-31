@@ -288,7 +288,7 @@ def _reader(project, inspection):
     except FileNotFoundError:
         yield None
         return
-    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.6)) as db:
         db.execute("BEGIN")
         yield db
 
@@ -713,13 +713,18 @@ def _snapshot(project):
     except FileNotFoundError:
         yield None
         return
-    if any(Path(str(file) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
-        raise Hold("ledger_busy", "Retry after the active transaction.")
+    # Wait only before opening a read snapshot. Never replay the caller or read through a journal.
+    for delay in (0.04, 0.08, 0.16, 0.32, None):
+        if not any(Path(str(file) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            break
+        if delay is None:
+            raise Hold("ledger_busy", "Retry after the active transaction.")
+        time.sleep(delay)
     with file.open("rb") as stream:
         header = stream.read(20)
         if header and header[18:] != bytes([1, 1]):
             raise Hold("ledger_busy", "Retry with a clean rollback-journal snapshot.")
-    with closing(sqlite3.connect(file.as_uri()+"?mode=ro", uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(file.as_uri()+"?mode=ro", uri=True, timeout=0.6)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         yield db

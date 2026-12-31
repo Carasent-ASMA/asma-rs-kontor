@@ -27,6 +27,33 @@ struct Options {
     state_root: Option<String>,
 }
 
+fn fleet_publication(facts: &PullRequestFacts) -> bool {
+    let mut command = std::process::Command::new("kontor-fleet");
+    command.args([
+        "goal",
+        "publication",
+        "--title",
+        &facts.title,
+        "--revision",
+        &facts.head_sha,
+    ]);
+    let result = runner::run_program(command, std::time::Duration::from_secs(45), false);
+    let answer = serde_json::from_str::<serde_json::Value>(&result.stdout).unwrap_or_default();
+    if result.success()
+        && !result.timed_out
+        && matches!(answer["status"].as_str(), Some("verified" | "unmanaged"))
+        && answer["revision"].as_str() == Some(facts.head_sha.as_str())
+        && answer["destination"].is_null()
+    {
+        return true;
+    }
+    let reason = answer["action"]
+        .as_str()
+        .unwrap_or("Check the installed Kontor Fleet and the independent review receipts.");
+    commit::error(format!("Fleet held the merge. {}", gh::safe_text(reason)));
+    false
+}
+
 fn option(matches: &ArgMatches, name: &str) -> Option<String> {
     matches.try_get_one::<String>(name).ok().flatten().cloned()
 }
@@ -332,6 +359,9 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         ));
         commit::say("Dry run: Kontor publication attestation was not requested or checked");
         return ExitClass::Success;
+    }
+    if std::env::var_os("PASEO_AGENT_ID").is_some() && !fleet_publication(&facts) {
+        return ExitClass::Code(1);
     }
     if runner::interrupted() {
         commit::error("Merge interrupted before any change");

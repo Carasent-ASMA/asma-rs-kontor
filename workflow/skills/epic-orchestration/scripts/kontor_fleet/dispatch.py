@@ -3845,7 +3845,7 @@ def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
     """Return the closed seat holding the newest job in this workspace."""
     slot = guidance._hash([place["project_id"], place["workspace_id"]])
     path = guidance._state_file(project, create=False)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         rows = db.execute(
             "SELECT json_extract(body,'$.attempts[#-1].agent_id') FROM dispatch "
             "WHERE json_extract(body,'$.slot')=? ORDER BY rowid DESC",
@@ -7124,7 +7124,7 @@ def _dispatch(
                     place, validated, proof, seat, fields, owner, retry_proof, reserved_ids)
                 require(
                     state.get("correction_proof") in (None, proof),
-                    "Correction predecessor changed.",
+                    "Correction predecessor changed. Reconcile the reserved command before a new order. Settle a confirmed failure with its evidence.",
                 )
                 explicit_validated = validated
                 explicit_proof = proof

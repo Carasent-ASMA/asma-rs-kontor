@@ -4685,6 +4685,69 @@ class SupervisedCorrectionTests(unittest.TestCase):
             re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
         )
 
+    def test_operator_id_must_match_exactly(self):
+        for identity in (WORKER_STOP_ID + "!", WORKER_STOP_ID + "\n", "x" + WORKER_STOP_ID):
+            with self.subTest(identity=identity):
+                self.assertIsNone(d._operator_text(dict(type="user_message", text="stop",
+                                                        messageId=identity, clientMessageId=identity)))
+
+    def test_operator_unicode_punctuation(self):
+        for text in ("…stop", "— stop", "«stop»", "„stopp“", "¡Stop!", "• stop", "\u00a0stop"):
+            self.assertTrue(d._operator_stop(text), text)
+
+    def test_operator_typed_copy_native(self):
+        self.worker_tap()
+        case = self.make_native_case(hints=(), terminal="Stopped.")
+        self.world.worker_message(case["worker"], case["failed"]["prepared"]["prompt"],
+                                  WORKER_STOP_ID, turn="operator-turn")
+        self.world.write()
+        self.assert_refusal(case["assignment"], case["placement"], case["correction_goal"],
+                            "Original engineer has a later unverified input")
+
+    def test_operator_typed_copy_ledger(self):
+        self.worker_tap()
+        original = self.world.worker_message
+
+        def copy(worker, text, identity, **options):
+            prompt = self.world.agents[worker]["messages"][-1]["text"]
+            original(worker, prompt, identity, **options)
+
+        with patch.object(self.world, "worker_message", side_effect=copy):
+            assignment, placement, goal = self.ledger_stop_case()
+        self.assert_refusal(assignment, placement, goal, "Unconfirmed worker history proof")
+
+    def _stop_at_final_check(self, prepare):
+        # The host has answered READY. This is the subscription immediately before
+        # the final order reconciliation, after earlier checks already succeeded.
+        self.worker_tap()
+        assignment, placement, goal = prepare()
+        before = len(self.world.requests())
+        seen = []
+
+        def stop(owner, worker):
+            seen.append((owner, self.world.agents[worker]["messages"][-1]["kind"]))
+            self.world.operator_message(LEAD, "…stop", "msg_1798689999999_newstop1")
+            return True
+
+        with patch.object(d.follow, "subscribe", side_effect=stop):
+            # The release error conceals identifiers. Observe the actual late
+            # stop and the retained reservation as well as the public refusal.
+            with self.assertRaisesRegex(ValueError, "nothing was sent"):
+                self.deliver(assignment, placement)
+        self.assertEqual(seen, [(LEAD, "ready")])
+        self.assertEqual(d._worker_allowed.call_args.args[-1][-1][2], "…stop")
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.assertEqual(self.state(goal)["phase"], "placing")
+        # A chat reply still cannot lift this new interruption.
+        self.world.operator_message(LEAD, "continue", "msg_1798699999999_later")
+        self.assert_refusal(assignment, placement, goal, "Only Resume worker", check_reserved=False)
+
+    def test_stop_at_final_check_native(self):
+        self._stop_at_final_check(self.native_stop_case)
+
+    def test_stop_at_final_check_ledger(self):
+        self._stop_at_final_check(self.ledger_stop_case)
+
     def test_new_stop_between_first_read_and_last_check_refused(self):
         self.worker_tap()
         world = self.world
@@ -4747,7 +4810,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             hook=mutate_after_proof_read,
         )
         before_requests = len(self.world.requests())
-        with self.assertRaisesRegex(ValueError, "Changed lead hint history proof"):
+        with self.assertRaisesRegex(ValueError, "Only Resume worker"):
             self.deliver(assignment, placement)
         self.assertEqual(len(self.world.requests()), before_requests)
 

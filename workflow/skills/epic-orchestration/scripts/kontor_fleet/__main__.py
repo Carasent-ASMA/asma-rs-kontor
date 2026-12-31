@@ -125,6 +125,16 @@ def _commands() -> argparse.ArgumentParser:
     finish.add_argument("--check", type=Path, action="append", metavar="RECEIPT",
                         help="Receipt of an independent QA or audit PASS. Repeat it for each ticket and role. "
                              "Without it the operator confirms.")
+    publication = steps.add_parser("publication", help="Publication tools only. Check the actual head or installed plugin.")
+    source = publication.add_mutually_exclusive_group(required=True)
+    source.add_argument("--title", action=_Once)
+    source.add_argument("--plugin", action=_Once)
+    publication.add_argument("--revision", action=_Once)
+    gate = steps.add_parser("release-check", help="Verify the exact reviewed commit before merge or release.")
+    gate.add_argument("--task", required=True, action=_Once)
+    gate.add_argument("--revision", required=True, action=_Once)
+    gate.add_argument("--check", required=True, action="append", metavar="RECEIPT")
+    gate.add_argument("--destination", action=_Once, help="Exact approved destination. Omit only for merge.")
     restart = steps.add_parser("resume-worker", help="Request the operator’s decision about a worker interruption.")
     restart.add_argument("--worker", required=True, action=_Once)
     restart.add_argument("--task", required=True, action=_Once)
@@ -550,6 +560,11 @@ def run(args: argparse.Namespace):
         if not setting:
             raise ValueError("Require a registered project and its selected watcher.")
         owner = _watch_owner(machine, *setting)
+        if args.step == "publication":
+            from . import publication
+            return publication.check(owner, args.title, args.revision, args.plugin)
+        if args.step == "release-check":
+            return lead_goal.release_check(owner, args.task, args.revision, args.check, args.destination)
         if args.step == "status":
             return lead_goal.status(owner, args.epic, args.task)
         if args.step == "run":

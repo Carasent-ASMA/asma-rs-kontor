@@ -670,7 +670,33 @@ def _answered(db, state):
     return db.execute("SELECT sequence FROM results WHERE assignment_id=?", (state["attempts"][-1]["assignment_id"],)).fetchone()[0]
 
 
-def _prove(db, goal, identity, receipts):
+def release_check(supervisor, task, revision, receipts, destination=None):
+    """Read the approved goal and verified reviews again at each publication boundary."""
+    owner, project = _lead(), _project(supervisor)
+    d._require(re.fullmatch("[0-9a-f]{40}", revision) and _KEY.fullmatch(task), "goal_invalid")
+    with _custody(owner) as root, d._reader(project, False) as db:
+        goal = _working(root, owner)
+        d._require(goal["status"] in ("working", "checking") and not goal.get("waiting")
+                   and not goal["halted"] and not goal["suggested"] and not goal["button"], "goal_waiting")
+        d._require(goal["epic"] and db, "missing_history")
+        if destination is None:
+            d._require(goal["merge"] is True, "merge_not_approved")
+        else:
+            d._require(goal["release"] and destination in goal["release"].split(", "), "release_not_approved")
+        # A release consumes no Fleet run, but a time bound still applies.
+        d._require(not _used(goal, -1), "goal_expired")
+        identity, expected = d._enrolled(db, project, goal["epic"], task)
+        d._require(identity, "outside_goal")
+        record = d._read(identity, expected=expected, envelope=True)
+        d._require(_belongs(record, goal) and record["terms"]["owner"] == owner
+                   and task in {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}, "outside_goal")
+        _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
+        if doubt:
+            raise _hold("check_unproven", f"Reconcile {doubt} before publication.")
+        return dict(status="verified", task=task, revision=revision, destination=destination, version=goal["version"])
+
+
+def _prove(db, goal, identity, receipts, *, release=None):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
@@ -679,6 +705,8 @@ def _prove(db, goal, identity, receipts):
     """
     def need(value, what):
         if not value:
+            if release:
+                raise _hold("check_unproven", f"{what} Hold publication. Supply the sealed receipts or repeat the independent check.")
             raise _hold("check_unproven", f"{what} Finish without --check to ask the operator instead.")
 
     records = _records(goal)
@@ -697,7 +725,7 @@ def _prove(db, goal, identity, receipts):
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
         except (KeyError, TypeError, ValueError, OSError):
             need(False, f"--check takes the receipt file that settled the review, not {str(path)[:200]}.")
-    for task in {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}:
+    for task in ([release[0]] if release else {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}):
         try:
             writer = lifecycle._writer(db, identity, task)[0]
         except d.Hold:
@@ -708,6 +736,16 @@ def _prove(db, goal, identity, receipts):
         reviews = {state["delivery"]["review"]["role"]: (order, state) for order, state in orders
                    if state["delivery"]["review"]["writer"] == writer}
         need(reviews, f"Nobody checked the newest builder result of {task}.")
+        if release:
+            required = {"QA"} | {state["delivery"]["review"]["role"] for _, state in orders}
+            if task in record["lifecycle"].get("prior_writers", {}):
+                required.add("AUD")
+            need(required <= reviews.keys(), f"Missing {', '.join(sorted(required - reviews.keys()))} for {task}.")
+            for role, (_, state) in reviews.items():
+                review = state["delivery"]["review"]
+                need(review["revision"] == release[1], f"{role} reviewed a different revision of {task}.")
+                need(state["attempts"][-1]["agent_id"] not in (goal["owner"], review["builder"]),
+                     f"{role} must be independent of the lead and builder.")
         newest = {order: state["delivery"]["review"]["revision"] for order, state in reviews.values()}
         for role, (order, state) in reviews.items():
             missing = _unproven(db, state, given)

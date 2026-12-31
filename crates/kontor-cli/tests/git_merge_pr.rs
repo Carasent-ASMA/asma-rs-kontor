@@ -517,3 +517,43 @@ fn missing_slug_selector_and_unreadable_pr_refuse_before_merge() {
         assert!(merge_calls(&gh).is_empty(), "{:?}", merge_calls(&gh));
     }
 }
+
+#[test]
+fn a_lead_cannot_merge_on_an_unconfirmed_or_different_head() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fixture, gh, module, sha) = fixture_with_gh();
+    let script = gh.bin.join("kontor-fleet");
+    let good = facts(
+        60,
+        "EXM-60 Merge me",
+        BRANCH,
+        &sha,
+        "master",
+        "OPEN",
+        false,
+        "reviewed",
+    );
+    for (status, revision, code) in [
+        ("held", &sha, 1),
+        ("verified", &"b".repeat(40), 1),
+        ("verified", &sha, 0),
+    ] {
+        view_ok(&fixture, &gh, good.clone());
+        gh.set_command("pr merge", json!([{"exit":0}]));
+        let response = json!({"revision":revision,"status":status,"destination":null});
+        std::fs::write(&script, format!("#!/bin/sh\n[ \"$*\" = 'goal publication --title EXM-60 Merge me --revision {sha}' ] || exit 2\necho '{response}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = gh
+            .command(&fixture, &module)
+            .env("PASEO_AGENT_ID", "lead")
+            .args(["git", "merge-pr", "--repo", "shared/one", "--config-dir"])
+            .arg(&fixture.config)
+            .arg("--project-root")
+            .arg(&fixture.root)
+            .args(["--pr", "60"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{}", combined(&output));
+        assert_eq!(merge_calls(&gh).len(), usize::from(code == 0));
+    }
+}

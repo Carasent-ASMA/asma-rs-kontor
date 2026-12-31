@@ -119,6 +119,76 @@ class LeadGoal(unittest.TestCase):
         self.h.git_at(repo, "worktree", "add", "-qb", name.lower(), str(other))
         return {name: dict(self.terms["tasks"]["SYN-2"], cwd=str(other), workspace_id="wks_" + name)}
 
+    def test_publication_refuses_unsealed_result(self):
+        from kontor_fleet import publication
+        self.begin(merge=True)
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        def check():
+            return publication.check(self.watch, "SYN-2 current change", self.suite.commit)
+        with patch.dict(os.environ, KONTOR_RELEASE_CHECKS=json.dumps([str(qa)])):
+            self.assertEqual(check()["status"], "verified")
+            path = guidance._state_file(lead_goal._project(self.watch), create=False)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                assignment = json.loads(qa.read_text())["assignment_id"]
+                db.execute("UPDATE results SET outcome='inconclusive' WHERE assignment_id=?", (assignment,))
+                db.commit()
+            with self.assertRaises(ValueError):
+                check()
+
+    def test_transient_read_busy(self):
+        project = lead_goal._project(self.watch)
+        path = guidance._state_file(project, create=True)
+        journal = Path(str(path) + "-journal")
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE tmp_test(data)")
+        journal.touch()
+        with patch.object(delivery.time, "sleep", side_effect=lambda _: journal.unlink()) as slept:
+            with delivery._snapshot(project) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM tmp_test").fetchone(), (0,))
+            slept.assert_called_once()
+        journal.touch()
+        with patch.object(delivery.time, "sleep"), self.assertRaises(delivery.Hold):
+            with delivery._snapshot(project):
+                self.fail("read through journal")
+        journal.unlink()
+
+    def test_release_check(self):
+        self.begin(merge=True, release="this Mac")
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        def check(*paths, revision=None, where=None):
+            return lead_goal.release_check(self.watch, "SYN-2", revision or self.suite.commit,
+                                           list(map(str, paths)), where)
+        with self.assertRaises(ValueError):
+            check()
+        qa = self.checked("QA")
+        self.assertEqual(check(qa)["status"], "verified")
+        self.assertEqual(check(qa, where="this Mac")["status"], "verified")
+        with self.assertRaises(ValueError):
+            check(qa, where="production")
+        with self.assertRaises(ValueError):
+            check(qa, revision="0" * 40)
+        with self.assertRaises(ValueError):
+            check()
+        aud = self.checked("AUD")
+        with self.assertRaises(ValueError):
+            check(qa)
+        self.assertEqual(check(qa, aud)["status"], "verified")
+        self.tap("pause")
+        with self.assertRaises(ValueError):
+            check(qa, aud)
+
+    def test_release_check_without_permission(self):
+        self.built()
+        qa = self.checked("QA")
+        for place in (None, "this Mac"):
+            with self.assertRaises(ValueError):
+                lead_goal.release_check(self.watch, "SYN-2", self.suite.commit, [str(qa)], place)
+
     def test_worker_resume(self):
         from kontor_fleet import dispatch, worker_resume
         self.begin()

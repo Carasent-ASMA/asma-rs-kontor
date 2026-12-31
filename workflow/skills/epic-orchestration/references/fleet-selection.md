@@ -349,6 +349,25 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 
 **When a setting prevents completion**
 
+For managed publication, keep the goal open until installation finishes.
+Before merge use `kontor-fleet goal release-check --task KEY --revision SHA --check QA_RECEIPT`.
+Repeat `--check` for all required audits and earlier verdicts. Before each
+install, repeat the check with `--destination "this Mac"` or the exact approved
+place. Require a verified result at the boundary. The supported merge commands
+read the ticket from the title and the current head from GitHub. Set
+`KONTOR_RELEASE_CHECKS` to a JSON array of those receipt paths. For a staged
+plugin install also set `KONTOR_RELEASE_SOURCE` to its source checkout and
+`KONTOR_RELEASE_REVISION` to the independently reviewed commit. The installer
+compares the staged files with that commit. Never reuse one ticket’s proof
+for another commit, including a separate catalog change. A build, verbal PASS,
+manual closure or inconclusive result cannot authorize publication. Repeat
+an inconclusive check independently. Keep the original result in the ledger.
+
+If the worker changes after a readiness probe, keep the placement reservation
+and recheck it before sending. If the predecessor changed, reconcile the
+reserved attempt. Record a confirmed failure with its evidence before opening
+a new order. Never erase a reservation to make a retry pass.
+
 The lead checks `kontor-fleet goal status` at planning time and whenever
 the next required step changes. Recheck stale advice against current
 evidence. Retry transient failures and continue when the required checks
