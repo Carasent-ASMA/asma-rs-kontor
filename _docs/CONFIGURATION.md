@@ -120,10 +120,26 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   reused only when it points to the same physical retained pin across
   equivalent state-root spellings, preserving the stored selector spelling; a
   selector naming another root, altered or malformed content or a link is
-  refused. Applying an edit that fails after selector publication rolls back
-  the fleet and distinguishes an unconfirmed selector flush from an invalid
-  configuration folder. A committed Direct owner checkpoint whose post-commit
-  selector flush fails still returns its saved receipt with
+  refused. A tracked refresh may rebuild only a missing final release folder
+  from the verified existing enrollment and Git objects; the release root,
+  selector and `releases/follow.json` must already be valid private state.
+  Sync, direct refresh, repeat bind and rebind rebuild the exact snapshot
+  while keeping the selector spelling, record and every tracking setting
+  (`consumer`, `targets`, `realm_id`, `state_root`, `kontor`, revision and
+  checked metadata except the normal forward revision advance for a newer
+  upstream). A modified or otherwise unsafe release snapshot is preserved in
+  place; after the owner moves it aside, the next refresh rebuilds it. Offline
+  non-forced reads may rebuild from local Git objects, while forced sync and
+  new assignments still require fresh upstream evidence. Recovery refuses
+  links including dangling links, traversal, another state root or
+  non-revision release name, changed origin, unsafe permissions and malformed
+  selector or `follow.json` state without deleting or resetting them, and a
+  refresh rechecks the release root and links again under the selector lock.
+  Never delete `selected`, drop a revision or reset `follow.json` to repair a
+  missing release. Applying an edit that fails after selector publication rolls
+  back the fleet and distinguishes an unconfirmed selector flush from an
+  invalid configuration folder. A committed Direct owner checkpoint whose
+  post-commit selector flush fails still returns its saved receipt with
   `project_selection: unconfirmed` and `delivery_effects_allowed: false`.
   Rebinding moves an existing project. It never transfers
   ownership of a folder to a different project. After a change to the key
@@ -158,6 +174,13 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   For a local project, check the surviving binding or repeat the intended
   bind. For a followed release, keep the existing release pin and verify
   `fleet selection` and the task dry-run inside its repository.
+  For a tracked project whose final release folder is missing, keep the
+  record, `selected` selector and `releases/follow.json` intact and run sync,
+  direct refresh, repeat bind or rebind from the verified enrollment so the
+  exact release is rebuilt without resetting tracking metadata. If the release
+  folder was modified, preserve it in place and move it aside only after
+  inspection; the next refresh rebuilds a clean copy. Do not delete `selected`
+  or reset `follow.json` as a workaround.
   Verify every registered workspace before resuming. If the results
   differ, put the saved file back at its original path without overwriting
   anything and keep consumers stopped until ownership is reconciled.
@@ -3658,7 +3681,8 @@ note does not return.
 
 Before running the first `bind` with a changed workflow pack, finish or
 reconcile pending supervised work with the matching old worker, stop that
-worker and save the matching `source.json`, `selected` selector, installed
+worker and save the matching `source.json`, `selected` selector, tracked
+`releases/` snapshots and `releases/follow.json` tracking metadata, installed
 runtime, installed job definition and existing `DIRECT-SUPERVISION.json`
 amendment for rollback. Confirm any surviving local grant's origin matches the
 saved record and stable local binding, including its verified retained legacy
@@ -3671,8 +3695,9 @@ amendment: an existing standing directory keeps its one installed amendment and
 a new amendment never overwrites it. Qualify the newly installed job and
 runtime and obtain separate operator authorization before resuming supervision;
 grants tied to the changed code do not survive. To roll back, stop consumers
-and restore the saved record, selector, runtime, job definition and existing
-amendment in its standing directory without overwriting unrelated state.
+and restore the saved record, selector, release snapshots and tracking
+metadata, runtime, job definition and existing amendment in its standing
+directory without overwriting unrelated state.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.

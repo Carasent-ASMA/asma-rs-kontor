@@ -665,7 +665,9 @@ class Project:
             try:
                 if repo:
                     tracker = self.tracker()
-                    if not tracker.selector.exists():
+                    if not os.path.lexists(tracker.selector) and not os.path.lexists(
+                        self.state / "releases/follow.json"
+                    ):
                         return tracker.follow(repo, self.config)
                     return self.current(force=True, _from_bind=True)
                 return self.current(force=True, _from_bind=True)
@@ -776,23 +778,8 @@ class Project:
         source = self._profile()
         if source["source"] == "tracked":
             tracker = self.tracker(before_select=before_select)
-            if self.selector.is_symlink() or not self.selector.is_file():
-                raise SelectionError("Missing tracked selector.")
-            try:
-                text = _regular(self.selector).decode("utf-8")
-            except UnicodeError:
-                raise SelectionError("Invalid tracked selector.") from None
-            if not text.endswith("\n") or "\n" in text[:-1] or "\r" in text:
-                raise SelectionError("Invalid tracked selector.")
-            saved = tracking._selector_target(text[:-1])
-            normalized = (
-                tracking._selection_under(saved, tracker._root())
-                if saved is not None
-                else None
-            )
-            if normalized is None:
-                raise SelectionError("Invalid tracked selector.")
-            return tracker.refresh(normalized, force=force)
+            saved = tracker.saved_selection(tracker._root())
+            return tracker.refresh(saved, force=force)
         if source["source"] != "local":
             raise SelectionError("Unknown configuration source.")
         lock = contextlib.nullcontext() if _locked else tracking.selection_lock(self.selector)

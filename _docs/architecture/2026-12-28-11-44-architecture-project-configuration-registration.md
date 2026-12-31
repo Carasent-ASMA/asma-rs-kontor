@@ -56,8 +56,24 @@ selector ownership and CLI and watcher snapshot comparisons compare physical
 folders across equivalent state-root and snapshot spellings, so a physical
 snapshot remains recognised as its owner's without rewriting stored paths or
 accepting links or true separate copies. A selector is reused only when it is a
-valid unchanged physical target for the retained pin; the stored spelling is
-preserved, and another root, altered or malformed content or a link is refused.
+valid unchanged physical target for the retained pin; the strict existing-leaf
+check stays in place for unchanged detection, the stored spelling is preserved,
+and another root, altered or malformed content or a link is refused. A tracked
+refresh may rebuild only a missing final release folder from the verified
+existing tracked enrollment and local Git objects, after strictly parsing the
+stored selector under the verified release root; the release root itself,
+`releases/follow.json`, the selector file, record and tracking settings are
+never deleted or reset. Sync, direct refresh, repeat bind, rebind, replica sync
+and consumer reads keep the record, selector spelling and every setting
+(`consumer`, `targets`, `realm_id`, `state_root`, `kontor`, revision and checked
+except the normal forward revision advance for a newer upstream commit). A
+modified or unsafe snapshot is preserved in place and is rebuilt only after the
+owner moves it aside; offline non-forced reads may rebuild from local Git
+objects, while forced sync and new assignments still require fresh upstream
+evidence. Links including dangling links, traversal, wrong roots or revision
+names, changed origin, unsafe permissions and malformed selector or
+`releases/follow.json` state are refused, and refresh rechecks the release root
+and links again under the selector lock.
 Selector replacements are atomic and flushed with their parent; an unchanged
 selector skips replacement but still flushes the parent, which also works on a
 read-only selector folder, while a changed selector still requires a successful
@@ -129,16 +145,19 @@ allowing a malformed migration note to be repaired.
 schema version 1. Repeating the same binding is idempotent and upgrades a legacy
 unversioned record to version 1. Before the first upgrade with a changed
 workflow pack, finish or reconcile pending supervised work with the matching old
-worker, stop it, and save the matching `source.json`, `selected` selector and
+worker, stop it, and save the matching `source.json`, `selected` selector,
+tracked `releases/` snapshots and `releases/follow.json` tracking metadata, and
 installed runtime for rollback. Older binaries can inspect an upgraded canonical
 record but may reject a repeat bind. An old grant origin that hashed the whole
 record, an alias-spelled old worker whose recorded folder changed, and every
 job-bound grant whose pack code digest changed no longer match after the bind.
 Qualify the newly installed job and runtime and obtain separate operator
 authorization before resuming supervision; grants tied to changed code do not
-survive. Stop consumers and restore the saved record, selector and runtime
-without overwriting unrelated state to roll back. A changed local folder or
-shared fleet requires explicit `--rebind` (`bind(rebind=True)`). Source type,
+survive. Stop consumers and restore the saved record, selector, release
+snapshots and tracking metadata, runtime, job definition and existing amendment
+in its standing directory without overwriting unrelated state to roll back. A
+changed local folder or shared fleet requires explicit `--rebind`
+(`bind(rebind=True)`). Source type,
 tracked repository and branch changes are refused. Preserve the existing
 enrollment. Local binding validates a retained snapshot before replacing
 `source.json` with the new folder and its snapshot in one operation. An
@@ -190,13 +209,15 @@ grant use the canonical origin.
 
 Before the first bind with changed workflow pack files, reconcile pending
 supervised work with the old worker, stop it, and save the matching record,
-selector, runtime, installed job definition and existing amendment for
+selector, tracked `releases/` snapshots and `releases/follow.json` tracking
+metadata, runtime, installed job definition and existing amendment for
 rollback. A new job-bound amendment requires a fresh standing directory and an
 origin matching the current record; an existing standing directory keeps its
 one amendment. Qualify the new job and runtime and obtain separate operator
 authorization before resuming supervision. Rollback restores the saved record,
-selector, runtime, job definition and existing amendment in its standing
-directory without overwriting unrelated state.
+selector, release snapshots and tracking metadata, runtime, job definition and
+existing amendment in its standing directory without overwriting unrelated
+state.
 
 `watcher.py` keeps scheduled job identity strict: the installed command must
 use the exact canonical on-disk `--config-dir` spelling, and its digest covers
@@ -284,7 +305,7 @@ identity, symlink refusal and workspace selection as `kontor-config`.
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/registration.py`, `project.py`, `__main__.py` | Install-time `bind`, schema v1 writes/legacy migration, explicit rebind, verified `enrolled()` selection, Python CLI registered resolution and interactive bind | ASMA-9860; tests `test_fleet_registration.py`, `test_fleet_project.py`, `test_fleet_apply.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/tracking.py`, `apply.py`, `defaults.py` | Tracked-branch refresh, service activation/apply and compatible default updates; selected folder and existing pins/grants stay with their owners | ASMA-9563 / ASMA-9782; behavior unchanged; tests `test_fleet_tracking.py`, `test_fleet_apply.py`, `test_fleet_defaults.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/dispatch.py` | Launches a worker with an explicit `--env KONTOR_CONFIG_DIR=<pin>` for its own snapshot; never changes the operator registration | Existing dispatch behavior; tests `test_fleet_dispatch.py`, `test_fleet_commands.py` |
-| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation | ASMA-9563 / ASMA-9797 / ASMA-9782; behavior unchanged; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
+| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. A verified tracked enrollment may rebuild only a missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged snapshots stay in place until moved aside | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
 | `crates/kontor-cli/src/local/project_init*`, `config/examples/` | Starter files and optional walkthrough; creates no registration, credentials, services or activation | ASMA-9692; unchanged |
 | `scripts/kontor_project.py` | Publication/branch config reader; explicit `--config-dir`, `--config-file` and environment only | Existing public script; no registered fallback; unchanged |
 | `scripts/pack.py` | Workflow pack render/check reader; explicit folder selection only | Existing public pack; no registered fallback; unchanged |
@@ -368,7 +389,13 @@ directories:
   hosts, all before service effects.
 - `scripts/tests/test_fleet_tracking.py` covers tracked selector directory
   flush diagnostics and repeat reflush plus physical `_git_origin` snapshot
-  comparisons.
+  comparisons. `scripts/tests/test_fleet_tracked_recovery.py` covers rebuilding
+  a missing or moved-aside tracked release through sync, direct refresh, repeat
+  bind, rebind, offline non-forced refresh, newer upstream, mixed state-root
+  spellings, replica/realm/consumer settings preservation, fault recovery,
+  unchanged read-only inspection, override isolation, strict rejection of
+  links/traversal/wrong roots/revision names/changed origin/permissions/
+  malformed state, and release-root rechecks under the selector lock.
 - `scripts/tests/test_fleet_watcher.py` covers strict installed tick argv for a
   canonical folder, refusal of an alias-spelled job, job bytes and pack module
   code digests in the scheduled job identity.

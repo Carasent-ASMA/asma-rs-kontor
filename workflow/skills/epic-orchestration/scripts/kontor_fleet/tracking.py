@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -31,20 +32,37 @@ _SELECTION_UNFLUSHED = (
 )
 
 
-def _selector_target(text: str) -> Path | None:
-    """Accept only an absolute, lexical, unlinked existing path spelling."""
+_REVISION = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
+
+
+def _selector_syntax(text: str) -> Path | None:
+    """Parse one strict absolute lexical path spelling without resolving it."""
     if not text or "\x00" in text or "\n" in text or "\r" in text:
+        return None
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
         return None
     candidate = Path(text)
     if (
         not candidate.is_absolute()
+        or text.startswith("//")
         or str(candidate) != text
         or ".." in candidate.parts
         or "." in candidate.parts
+        or len(candidate.parts) < 2
     ):
         return None
+    return candidate
+
+
+def _selector_target(text: str) -> Path | None:
+    """Accept only an absolute, lexical, unlinked existing path spelling."""
+    candidate = _selector_syntax(text)
+    if candidate is None:
+        return None
     try:
-        if candidate.resolve(strict=True) != candidate:
+        if candidate.resolve(strict=True) != candidate or candidate.is_symlink():
             return None
     except (OSError, ValueError, RuntimeError):
         return None
@@ -59,18 +77,29 @@ def _same_selector(left: Path, right: Path) -> bool:
         return False
 
 
-def _selection_under(path: Path, root: Path) -> Path | None:
-    """Normalize a valid selector path under root without changing stored spelling."""
-    candidate = _selector_target(str(path))
-    if candidate is None:
+def _selection_under_text(text: str, root: Path) -> Path | None:
+    """Validate a release selector under root; only its final revision folder may be missing."""
+    candidate = _selector_syntax(text)
+    if candidate is None or not _REVISION.fullmatch(candidate.name):
         return None
-    if candidate.parent != root and not _same_selector(candidate.parent, root):
+    try:
+        parent = candidate.parent
+        if parent.resolve(strict=True) != parent or candidate.is_symlink():
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not _same_selector(parent, root):
         return None
     return root / candidate.name
 
 
-def _stored_selection(target: Path) -> Path | None:
-    """Return the valid unchanged physical target stored in a selector file."""
+def _selection_under(path: Path, root: Path) -> Path | None:
+    """Normalize a valid selector path under root without changing stored spelling."""
+    return _selection_under_text(str(path), root)
+
+
+def _selector_text(target: Path) -> str | None:
+    """Read one private strict selector file and return its single stored path line."""
     try:
         info = target.lstat()
         if (
@@ -78,6 +107,7 @@ def _stored_selection(target: Path) -> Path | None:
             or info.st_uid != os.getuid()
             or info.st_nlink != 1
             or info.st_mode & 0o077
+            or info.st_size > 4 * 1024 * 1024
         ):
             return None
         raw = target.read_bytes()
@@ -89,7 +119,15 @@ def _stored_selection(target: Path) -> Path | None:
         return None
     if not text.endswith("\n") or "\n" in text[:-1] or "\r" in text:
         return None
-    return _selector_target(text[:-1])
+    return text[:-1]
+
+
+def _stored_selection(target: Path) -> Path | None:
+    """Return the valid unchanged physical target stored in a selector file."""
+    text = _selector_text(target)
+    if text is None:
+        return None
+    return _selector_target(text)
 
 
 class FetchError(SelectionError):
@@ -210,17 +248,50 @@ def _save(path: Path, value: dict[str, object]) -> None:
 def _profile(root: Path) -> dict[str, str]:
     """Load only a private enrollment created by the machine owner."""
     path = root / "follow.json"
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise SelectionError("unsafe master binding")
-    value = json.loads(path.read_bytes())
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise SelectionError("unsafe master binding")
+        raw = path.read_bytes()
+    except SelectionError:
+        raise
+    except OSError:
+        raise SelectionError("invalid master binding") from None
+    try:
+        value = json.loads(raw)
+    except (UnicodeError, ValueError):
+        raise SelectionError("invalid master binding") from None
     if (
         not isinstance(value, dict)
         or not {"repo", "origin", "project", "revision", "checked"} <= value.keys()
-        or not all(isinstance(v, str) for v in value.values())
-        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value["revision"])
+        or not all(isinstance(v, str) and v for v in value.values())
+        or not re.fullmatch(r"[0-9a-f]{64}", value["origin"])
+        or not _REVISION.fullmatch(value["revision"])
         or ("realm_id" in value and not {"targets", "state_root", "kontor"} <= value.keys())
     ):
+        raise SelectionError("invalid master binding")
+    try:
+        checked = float(value["checked"])
+    except ValueError:
+        raise SelectionError("invalid master binding") from None
+    if not math.isfinite(checked) or checked < 0:
+        raise SelectionError("invalid master binding")
+    if "targets" in value:
+        try:
+            targets = json.loads(value["targets"])
+        except (TypeError, ValueError):
+            raise SelectionError("invalid master binding") from None
+        if not isinstance(targets, list) or any(
+            not isinstance(target, str) or _selector_syntax(target) is None
+            for target in targets
+        ):
+            raise SelectionError("invalid master binding")
+    if "consumer" in value and _selector_syntax(value["consumer"]) is None:
         raise SelectionError("invalid master binding")
     return value
 
@@ -248,6 +319,39 @@ class Tracker:
             ):
                 raise SelectionError("Tracked source drifted.")
         return profile
+
+    def saved_selection(self, root: Path) -> Path:
+        """Read the private selector strictly; permit only a missing final revision folder."""
+        try:
+            self.selector.lstat()
+        except FileNotFoundError:
+            raise SelectionError("Missing tracked selector.") from None
+        except OSError:
+            raise SelectionError("Invalid tracked selector.") from None
+        text = _selector_text(self.selector)
+        if text is None:
+            raise SelectionError("Invalid tracked selector.")
+        candidate = _selection_under_text(text, root)
+        if candidate is None:
+            raise SelectionError("Invalid tracked selector.")
+        return candidate
+
+    def _verify_saved_revision(self, saved: Path, profile: dict[str, str]) -> None:
+        """Prove a selected tree belongs to the enrolled revision or an earlier release."""
+        repo = Path(profile["repo"])
+        revision = profile["revision"]
+        if saved.name == self.tree(repo, revision):
+            return
+        commits = _git(
+            repo, "log", "--format=%H", revision, "--", self.config_path
+        ).decode().split()
+        for commit in commits:
+            try:
+                if saved.name == self.tree(repo, commit):
+                    return
+            except SelectionError:
+                continue
+        raise SelectionError("unproven upstream snapshot")
 
     @property
     def ref(self) -> str:
@@ -278,28 +382,62 @@ class Tracker:
         tree = self.tree(repo, revision)
         dest = root / tree
         files = _blobs(repo, tree)
-        if not dest.exists():
-            with tempfile.TemporaryDirectory(dir=root) as tmp:
-                draft = Path(tmp) / "config"
-                for name, data in files.items():
-                    file = draft / name
-                    file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    file.write_bytes(data)
-                    file.chmod(0o400)
-                if self.project_key(draft) != project:
-                    raise SelectionError("upstream project mismatch")
-                draft.rename(dest)
+        if os.path.lexists(dest):
+            self.verify_snapshot(dest, files, project)
+            return dest
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            draft = Path(tmp) / "config"
+            for name, data in files.items():
+                file = draft / name
+                file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                file.write_bytes(data)
+                file.chmod(0o400)
+            if self.project_key(draft) != project:
+                raise SelectionError("upstream project mismatch")
+            if os.path.lexists(dest):
+                raise SelectionError("upstream snapshot appeared during rebuild")
+            draft.rename(dest)
         self.verify_snapshot(dest, files, project)
         return dest
 
     def verify_snapshot(self, dest: Path, files: dict[Path, bytes], project: str) -> None:
         """Verify a retained tree without fetching, creating or selecting anything."""
-        if dest.is_symlink() or not dest.is_dir():
+        try:
+            info = dest.lstat()
+        except OSError:
+            raise SelectionError("invalid snapshot directory") from None
+        if (
+            dest.is_symlink()
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+        ):
             raise SelectionError("invalid snapshot directory")
-        entries = list(dest.rglob("*"))
-        if any(f.is_symlink() or not (f.is_dir() or f.is_file()) for f in entries):
-            raise SelectionError("unsafe upstream snapshot")
-        observed = {f.relative_to(dest): f.read_bytes() for f in entries if f.is_file()}
+        try:
+            entries = list(dest.rglob("*"))
+        except OSError:
+            raise SelectionError("unsafe upstream snapshot") from None
+        observed = {}
+        for entry in entries:
+            try:
+                entry_info = entry.lstat()
+            except OSError:
+                raise SelectionError("unsafe upstream snapshot") from None
+            if (
+                entry.is_symlink()
+                or not (
+                    stat.S_ISDIR(entry_info.st_mode)
+                    or stat.S_ISREG(entry_info.st_mode)
+                )
+                or entry_info.st_uid != os.getuid()
+                or entry_info.st_mode & 0o022
+            ):
+                raise SelectionError("unsafe upstream snapshot")
+            if stat.S_ISREG(entry_info.st_mode):
+                try:
+                    observed[entry.relative_to(dest)] = entry.read_bytes()
+                except OSError:
+                    raise SelectionError("unsafe upstream snapshot") from None
         if observed != files:
             raise SelectionError(f"modified upstream snapshot preserved at {dest}")
 
@@ -312,17 +450,33 @@ class Tracker:
 
     def _check_root(self, root: Path) -> None:
         """Refuse unsafe state locations, including linked directories."""
-        info = root.lstat()
+        try:
+            info = root.lstat()
+            parent = self.selector.parent
+            parent_info = parent.lstat()
+            parent_ok = (
+                stat.S_ISDIR(parent_info.st_mode)
+                and parent_info.st_uid == os.getuid()
+                and parent_info.st_mode & 0o500 == 0o500
+                and parent_info.st_mode & 0o022 == 0
+                and parent.resolve(strict=True) == parent
+            )
+            selector_link = self.selector.is_symlink()
+        except (OSError, ValueError, RuntimeError):
+            raise SelectionError("unsafe upstream installation") from None
         if (
             not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid()
             or info.st_mode & 0o077
-            or self.selector.is_symlink()
+            or info.st_mode & 0o500 != 0o500
+            or not parent_ok
+            or selector_link
         ):
             raise SelectionError("unsafe upstream installation")
 
     def _update(self, root: Path, profile: dict[str, str], *, fetch: bool) -> Path:
         """Publish a whole validated version at one atomic selection boundary."""
+        self._check_root(root)
         repo = Path(profile["repo"])
         _git(repo, "check-ref-format", "refs/heads/" + self.branch)
         if (
@@ -384,15 +538,17 @@ class Tracker:
     def consumer_fleet_dir(self, config_dir: Path) -> Path:
         """A registered installation consumes fleet files from the same snapshot."""
         root = self._root()
-        if not (root / "follow.json").is_file():
+        if os.path.lexists(root):
+            self._check_root(root)
+        if not os.path.lexists(root / "follow.json"):
             return config_dir
-        self._check_root(root)
         profile = self.bound_profile(root)
         if profile.get("consumer") != str(config_dir.resolve()):
             return config_dir
-        saved = _selection_under(Path(self.selector.read_text().strip()), root)
-        if saved is None:
-            raise SelectionError("enrolled consumer lost upstream selection")
+        try:
+            saved = self.saved_selection(root)
+        except SelectionError as exc:
+            raise SelectionError("enrolled consumer lost upstream selection") from exc
         selected = self.refresh(saved)
         if self.project_key(selected) != self.project_key(config_dir):
             raise SelectionError("consumer project mismatch")
@@ -429,18 +585,41 @@ class Tracker:
         if selected.parent != root:
             normalized = _selection_under(selected, root)
             if normalized is None:
+                try:
+                    matches_root = (
+                        selected.parent.resolve(strict=True) == selected.parent
+                        and _same_selector(selected.parent, root)
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    matches_root = False
+                if matches_root:
+                    raise SelectionError("invalid upstream snapshot name")
                 return selected
             selected = normalized
-        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", selected.name):
+        if not _REVISION.fullmatch(selected.name):
             raise SelectionError("invalid upstream snapshot name")
         self._check_root(root)
+        parent_stat = self.selector.parent.lstat()
+        root_stat = root.lstat()
         with selection_lock(self.selector):
-            saved = _selection_under(Path(self.selector.read_text().strip()), root)
-            if saved is None or not re.fullmatch(
-                r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved.name
-            ):
-                raise SelectionError("machine selection changed")
+            self._check_root(root)
+            try:
+                unchanged_place = (
+                    os.path.samestat(parent_stat, self.selector.parent.lstat())
+                    and os.path.samestat(root_stat, root.lstat())
+                )
+                current_root = self._root()
+            except (OSError, ValueError, RuntimeError):
+                unchanged_place = False
+                current_root = None
+            if not unchanged_place or current_root != root:
+                raise SelectionError("unsafe upstream installation")
+            try:
+                saved = self.saved_selection(root)
+            except SelectionError:
+                raise SelectionError("machine selection changed") from None
             profile = self.bound_profile(root)
+            self._verify_saved_revision(saved, profile)
             age = time.time() - float(profile["checked"])
             fetch = force or not 0 <= age < _MAX_AGE
             try:
@@ -474,7 +653,10 @@ class Tracker:
         selected_under = _selection_under(selected, root)
         if automatic and selected_under is not None:
             profile = self.bound_profile(root)
-            saved = _selection_under(Path(self.selector.read_text().strip()), root)
+            try:
+                saved = self.saved_selection(root)
+            except SelectionError:
+                saved = None
             if saved is None or not _same_selector(saved, selected_under):
                 raise SelectionError("selection advanced during handoff")
             result.update(
@@ -497,7 +679,10 @@ class Tracker:
         repo, revision = Path(profile["repo"]), profile["revision"]
         selector = self.selector.lstat()
         selected_under = _selection_under(selected, root)
-        saved = _selection_under(Path(self.selector.read_text().strip()), root)
+        try:
+            saved = self.saved_selection(root)
+        except SelectionError:
+            saved = None
         # A read may keep an old snapshot after a fetch failure. A fresh
         # operation must meet the normal automatic selection age limit.
         if (
@@ -525,7 +710,10 @@ class Tracker:
         # selection after that work, evaluating its freshness last.
         self._check_root(root)
         latest = self.selector.lstat()
-        latest_saved = _selection_under(Path(self.selector.read_text().strip()), root)
+        try:
+            latest_saved = self.saved_selection(root)
+        except SelectionError:
+            latest_saved = None
         if (
             self.bound_profile(root) != profile
             or _origin(repo) != profile["origin"]
@@ -549,7 +737,10 @@ class Tracker:
         self._check_root(root)
         with selection_lock(self.selector):
             selected_under = _selection_under(selected, root)
-            saved = _selection_under(Path(self.selector.read_text().strip()), root)
+            try:
+                saved = self.saved_selection(root)
+            except SelectionError:
+                saved = None
             if (
                 selected_under is None
                 or saved is None

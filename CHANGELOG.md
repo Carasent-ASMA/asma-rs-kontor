@@ -29,9 +29,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or interrupted publication, but a job-bound grant or any grant across changed
   workflow pack files still needs fresh authorization. Before the first
   upgraded bind, reconcile pending supervised work with the matching old worker
-  and save the record, selector, runtime, installed job definition and existing
-  amendment for rollback; the contract documents old-reader limits, matching
-  origins, fresh standing directories and new-job qualification. The workflow
+  and save the record, selector, tracked `releases/` snapshots and
+  `releases/follow.json` tracking metadata, runtime, installed job definition
+  and existing amendment for rollback; the contract documents old-reader
+  limits, matching origins, fresh standing directories and new-job
+  qualification. The workflow
   program and Python registration reader require an explicit `XDG_STATE_HOME` to
   already name an existing readable directory: a missing, non-directory or
   unreadable explicit state root is refused by path without creating it and
@@ -74,8 +76,20 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   altered or malformed content or a link, and keeps changed-selector write
   failures as failures. A tracked bind whose record replacement or selector
   publication already committed reports active without rolling back durable
-  state. Python and Rust readers agree on rejecting NUL and lone surrogates and
-  on `./~` expansion, and an explicit local bind can drop an invalid migration
+  state. A tracked project may again rebuild a missing final release folder
+  from its verified existing enrollment and Git objects through sync, direct
+  refresh, repeat bind and rebind, including offline non-forced reads and a
+  newer upstream selection, while preserving the selector spelling, record,
+  revision and all `follow.json` tracking settings such as consumer, replica
+  targets and realm metadata. A modified or unsafe snapshot is preserved in
+  place and rebuilt only after the owner moves it aside; links including
+  dangling links, traversal, wrong roots or revision names, changed origin,
+  unsafe permissions and malformed selector or follow state are refused, and
+  refresh rechecks the release root and links under the selector lock. Never
+  delete `selected` or reset `follow.json` to repair a missing release.
+  Recovery and rollback documentation now includes `releases/` and tracking
+  metadata. Python and Rust readers agree on rejecting NUL and lone surrogates
+  and on `./~` expansion, and an explicit local bind can drop an invalid migration
   note while still validating every other field. The alias-watcher
   legacy-spelling test now exercises a real composed/decomposed pair, and a
   shipped test protects the watcher live-leadership physical comparison
