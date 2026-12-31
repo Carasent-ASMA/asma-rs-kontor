@@ -1313,6 +1313,40 @@ describe("separate work offers", () => {
     expect(f.value().creates).toHaveLength(0);
   });
 
+  function receiverPage<T extends { epoch: string; startCursor: { seq: number } | null; entries: object[] }>(row: T, index: number) {
+    const start = row.startCursor?.seq ?? 1;
+    return { ...row, direction: index === 0 ? "tail" : "before",
+      window: { minSeq: 1, maxSeq: 200, nextSeq: 201 }, startCursor: { epoch: row.epoch, seq: start },
+      endCursor: { epoch: row.epoch, seq: 200 - index },
+      entries: row.entries.map((entry, pos) => ({ ...entry, seqStart: start + pos, seqEnd: start + pos })) };
+  }
+
+  it.each(["gap", "changed provider", "wrong epoch", "wrong cursor"])("never resends across a receiver page with %s", async fault => {
+    const f = await fixture();
+    const existing = { id: "existing-lead", title: "LSA • EXA-123 • Existing work", workspaceId: "w2", cwd: "/fixture", provider: "codex",
+      model: "gpt", background: false, archivedAt: null, status: "idle", labels: { role: "LSA", "jira.issue": "EXA-123" } };
+    f.agents.set(existing.id, existing);
+    const offer = await f.offer({ key: "EXA-123" });
+    const refetch = vi.fn(async ({ direction }: { direction: string }) => {
+      const tail = direction === "tail";
+      const row = receiverPage({ agentId: existing.id, agent: { ...existing }, projection: "canonical", epoch: "epoch",
+        gap: false, reset: false, staleCursor: false, hasNewer: !tail, hasOlder: tail, error: null,
+        startCursor: tail ? { seq: 200 } : null, entries: [assistant("Current")] }, tail ? 0 : 1);
+      if (!tail) {
+        if (fault === "gap") row.gap = true;
+        if (fault === "changed provider") row.agent.provider = "another";
+        if (fault === "wrong epoch") row.epoch = "another";
+        if (fault === "wrong cursor") row.endCursor.seq = 198;
+      }
+      return row;
+    });
+    f.paseo.agents.ref(existing.id).timeline.refetch = refetch;
+    expect((await f.rpc(offer, "start")).state).toBe("refused");
+    expect(refetch).toHaveBeenCalledTimes(2);
+    expect(f.value().sends).toHaveLength(0);
+    expect(f.value().creates).toHaveLength(0);
+  });
+
   it("stops the summary timeline scan at the first page older than the card without reading further pages", async () => {
     const f = await fixture();
     const existing = { id: "existing-lead", title: "LSA • EXA-123 • Existing work", workspaceId: "w2", cwd: "/fixture", provider: "codex",
@@ -1336,7 +1370,7 @@ describe("separate work offers", () => {
     const refetch = vi.fn(async (_options: Record<string, unknown>) => {
       const index = refetch.mock.calls.length - 1;
       if (index >= 2) throw new Error("read past the card's time");
-      return pages[index];
+      return receiverPage(pages[index]!, index);
     });
     f.paseo.agents.ref(existing.id).timeline.refetch = refetch as never;
     expect((await f.rpc(offer, "start")).state).toBe("sent");
@@ -1369,7 +1403,7 @@ describe("separate work offers", () => {
     const refetch = vi.fn(async (_options: Record<string, unknown>) => {
       const index = refetch.mock.calls.length - 1;
       if (index >= 2) throw new Error("read past the matching page");
-      return pages[index];
+      return receiverPage(pages[index]!, index);
     });
     f.paseo.agents.ref(existing.id).timeline.refetch = refetch as never;
     expect((await f.rpc(offer, "start")).state).toBe("sent");
@@ -1403,7 +1437,7 @@ describe("separate work offers", () => {
     const refetch = vi.fn(async (_options: Record<string, unknown>) => {
       const index = refetch.mock.calls.length - 1;
       if (index >= 2) throw new Error("read past the matching page");
-      return pages[index];
+      return receiverPage(pages[index]!, index);
     });
     f.paseo.agents.ref(existing.id).timeline.refetch = refetch as never;
     expect((await f.rpc(offer, "start")).state).toBe("sent");
