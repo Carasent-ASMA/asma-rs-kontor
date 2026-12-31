@@ -15,7 +15,7 @@ class PriorWriter(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         self.h = h = f.h
         if started:
-            f.begin(epic="SYN-1")
+            f.begin(epic="SYN-1", merge=True, release="this Mac")
         self.state = f.case.start()
         self.assignment = self.state["attempts"][-1]["assignment_id"]
         h.finish(f.case.worker, "Ready for review")
@@ -23,12 +23,18 @@ class PriorWriter(unittest.TestCase):
         self.frozen = h.root / "frozen"
         h.git_at(h.cwd, "worktree", "add", "-qb", "verify", str(self.frozen), self.commit)
         if not started:
-            f.begin(epic="SYN-1")
+            f.begin(epic="SYN-1", merge=True, release="this Mac")
         self.order = dict(f.order, initial_qa={"SYN-2": dict(cwd=str(self.frozen), workspace_id="w2")})
         self.enterContext(patch.object(team, "_supervisor", return_value=f.watch))
 
     def test_check_then_audit(self):
-        self.prepare()
+        self.check_then_audit(started=False)
+
+    def test_direct_between_start_and_plan_can_reach_release(self):
+        self.check_then_audit(started=True)
+
+    def check_then_audit(self, started):
+        self.prepare(started=started)
         f, h, frozen, commit = self.f, self.h, self.frozen, self.commit
         result = f.plan(self.order)
         self.assertEqual(result["status"], "active", result)
@@ -84,7 +90,12 @@ class PriorWriter(unittest.TestCase):
         f.suite.writer = f.case.root
         f.suite.receipt = h.root / (f.case.root + ".evidence.json")
         f.suite.commit = commit
+        with self.assertRaises(ValueError):
+            fixture.lead_goal.release_check(f.watch, "SYN-2", commit, [str(qa)])
         audit = f.checked("AUD")
+        for place in (None, "this Mac"):
+            approval = fixture.lead_goal.release_check(f.watch, "SYN-2", commit, [str(qa), str(audit)], place)
+            self.assertEqual(approval["status"], "verified")
         self.assertEqual(f.finish(qa, audit)["status"], "done")
 
     def test_extend_after_direct_order_under_this_goal(self):

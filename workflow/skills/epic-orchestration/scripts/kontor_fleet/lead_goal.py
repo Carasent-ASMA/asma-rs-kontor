@@ -881,7 +881,11 @@ def _prove(db, goal, identity, receipts, *, release=None):
     need(not unshown, "Add --check with the receipt of " + ", ".join(unshown) + ".")
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
-          AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()
+          AND json_extract(body,'$.delivery.id') IS NOT ?
+          AND NOT EXISTS (SELECT 1 FROM json_each(?) prior
+                          WHERE prior.key=json_extract(a.value,'$.work_key[1]')
+                            AND json_extract(prior.value,'$.assignment')=json_extract(a.value,'$.assignment_id'))""",
+                       (goal["id"], identity, json.dumps(record["lifecycle"].get("prior_writers", {})))).fetchone()
     need(not apart, f"A builder also worked on {apart and apart[0]} outside the plan of this goal.")
     return proven, " and ".join(dict.fromkeys(earlier))
 
