@@ -1,0 +1,226 @@
+"""Exercise the ASW and the separate Tickets desk TSW on a disposable native host."""
+import hashlib
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import test_fleet_lead_goal as fixture
+import test_fleet_supervised_corrections as host
+from kontor_fleet import delegation, delivery, dispatch, lifecycle, verified_qa
+
+ADVISOR = "advisor/00000000-0000-7000-8000-00000000ad01"
+TASK = "SYN-2"
+TOPIC = "Prove contract compatibility"
+PLAN = "Verify the service contract against the pinned public schema."
+DIGEST = hashlib.sha256(PLAN.encode()).hexdigest()
+
+
+class Architect(unittest.TestCase):
+    def setUp(self):
+        f = self.f = fixture.LeadGoal()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        h = self.h = f.h
+        policy = h.config / "fleet.yml"
+        policy.write_text(policy.read_text().replace("rules:", f"  {ADVISOR}: chain-claude\nrules:")
+                          .replace("claude-model@high", "claude-model@xhigh")
+                          .replace("vendor: claude, efforts: [high]", "vendor: claude, efforts: [xhigh]"))
+        h.host.write_text(h.host.read_text().replace("efforts: [high]", "efforts: [high,xhigh]"))
+        tool = h.config / "tooling.yml"
+        tool.write_text(tool.read_text().replace("direct_delivery:", f"direct_delivery:\n  roles: {{{ADVISOR}: LSA}}"))
+        self.asw = h.root / "consultation"
+        h.git_at(h.cwd, "worktree", "add", "-q", "-b", "consult", str(self.asw), h.original_commit)
+        bundle = h.root / "architect-bundle"
+        host.write_swe_bundle(bundle, cwd=self.asw, commit=h.original_commit, workspace=h.workspace,
+                              workspace_commit=h.workspace_commit, workspace_digest="1"*64, module_digest="2"*64)
+        doc = (bundle / "SWE.md").rename(bundle / "LSA.md")
+        doc.write_text(doc.read_text().replace("Verified SWE", "Verified LSA"))
+        self.bundle = bundle
+        digest = verified_qa.pin(bundle, self.asw, h.original_commit, role="LSA")
+        directive = verified_qa.directive(bundle, digest, role="LSA")
+        self.scope = ["ticket", TASK, h.original_commit, DIGEST]
+        self.answer = "Plan challenge: " + json.dumps(dict(scope=self.scope, expected="Result", compatibility="Old client",
+                                                             edgeCases="Timeout", integration="Caller"))
+        self.job = h.write_assignment("consult", "LSA", "plan-challenge", "consequential",
+                                      f"LSA • {TASK} • {TOPIC}\nReview {h.original_commit} {DIGEST}\n"
+                                      f"Challenged plan: {json.dumps(dict(plan=PLAN))}\n{directive}")
+        self.place = h.root / "consult.place"
+        f.begin(limit={"runs": 5})
+        self.raw = dict(task=TASK, ticket_topic=TOPIC, workspace_id="a", project_id="p", cwd=str(self.asw),
+                        commit=h.original_commit, lsa_bundle=str(bundle), lsa_digest=digest,
+                        plan_digest=DIGEST, lead_goal=f.goal()["id"], expires_at=f.case.hard)
+        self.place.write_text(json.dumps(self.raw))
+        self.project = "DESK • TICKETS"
+        self.mode = "Plan Mode"
+        query = dispatch.direct._query
+
+        def read(args, *rest, **options):
+            if args[:3] == ["paseo", "inspect", f.lead]:
+                return dict(Id=f.lead, Provider="codex", Model="model-r", Archived=False)
+            result = query(args, *rest, **options)
+            if args[:3] == ["paseo", "provider", "ls"]:
+                for item in result:
+                    if item["provider"] == "claude":
+                        item["modes"] = self.mode
+            if args[:4] == ["paseo", "provider", "models", "claude"]:
+                result[0]["thinkingOptionIds"] = ["xhigh"]
+            if args[:2] == ["paseo", "inspect"]:
+                result["AvailableModes"] = [dict(id="plan", label=self.mode)]
+            if args[:3] == ["paseo", "project", "ls"]:
+                return [dict(name=self.project, projectId="p")]
+            if args[:3] == ["paseo", "workspace", "ls"]:
+                return [dict(name=f"{kind} • {TASK} • {TOPIC}", project=self.project, workspaceId=key,
+                             isolation="worktree", cwd=str(path)) for kind, key, path in
+                        [("ASW", "a", self.asw), ("TSW", "w", h.cwd)]]
+            return result
+
+        self.enterContext(patch.object(dispatch.direct, "_query", side_effect=read))
+
+    def send(self):
+        return self.h.deliver(self.job, self.place, binding=ADVISOR, excluded=("red",))
+
+    def test_rejects_before_start(self):
+        for change in ({"task": "SYN-9"}, {"ticket_topic": "Different"}, {"lead_goal": "old"},
+                       {"plan_digest": "b"*64}, {"lsa_digest": "a"*64}, {"workspace_id": "w"},
+                       {"expires_at": "2020-01-01T00:00:00Z"}, {"epic": "SYN-1"}):
+            self.place.write_text(json.dumps(dict(self.raw, **change)))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.send()
+        self.place.write_text(json.dumps(self.raw))
+        original = self.job.read_bytes()
+        self.job.write_text(json.dumps(dict(json.loads(original), role="SWE")))
+        with self.assertRaises(ValueError):
+            self.send()
+        self.job.write_bytes(original)
+        with self.assertRaises(ValueError):
+            self.h.deliver(self.job, self.place, binding=ADVISOR, excluded=("red",), supervise=False)
+        self.mode = ""
+        with self.assertRaisesRegex(ValueError, "Plan Mode"):
+            self.send()
+        self.mode = "Plan Mode"
+        self.f.tap("pause")
+        with self.assertRaises(ValueError):
+            self.send()
+        self.f.tap("resume")
+        (self.bundle / "LSA.md").unlink()
+        with self.assertRaises(ValueError):
+            self.send()
+        self.assertFalse(self.h.world.agents)
+
+    def test_only_the_original_read_only_seat_can_receive(self):
+        self.assertEqual(self.send()["status"], "accepted")
+        h = self.h
+        h.world.process_requests()
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+
+        def receive():
+            return delegation.accept(h.root, "consult", self.f.watch)
+
+        with self.assertRaises(ValueError):
+            receive()
+        with patch.dict(os.environ, PASEO_AGENT_ID=worker):
+            proof = receive()
+            self.assertTrue(proof["read_only"])
+            self.assertEqual(proof["remaining"], {"runs": 4})
+            self.assertEqual(proof["plan_digest"], DIGEST)
+            self.assertNotIn("delivery_id", proof)
+            h.world.agents[worker]["mode"] = "auto"
+            with self.assertRaises(ValueError):
+                receive()
+            h.world.agents[worker]["mode"] = "plan"
+            self.f.watch.registration.return_value = "e"*64
+            with self.assertRaises(ValueError):
+                receive()
+            self.f.watch.registration.return_value = fixture.GRANT
+            self.f.tap("pause")
+            with self.assertRaises(ValueError):
+                receive()
+
+    def test_placement(self):
+        self.assertEqual(self.send()["status"], "accepted")
+        self.assertEqual(self.send()["status"], "accepted")
+        self.assertEqual(len(self.h.world.agents), 1)
+        first = self.h.state("consult")["attempts"][0]
+        self.assertEqual(first["mode"], "plan")
+        agent = self.h.world.agents[first["agent_id"]]
+        agent["mode"] = "auto"
+        with self.assertRaises(ValueError):
+            self.send()
+        self.assertEqual(len(self.h.world.agents), 1)
+        agent["mode"] = "plan"
+        self.f.tap("stop")
+        with self.assertRaises(ValueError):
+            self.send()
+        self.assertEqual(len(self.h.world.agents), 1)
+
+    def enroll(self):
+        h, f = self.h, self.f
+        self.assertEqual(self.send()["status"], "accepted")
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        request = dict(plan=PLAN, advisor=worker, challenge="consult", response="Add a timeout check.")
+        order = dict(tasks=f.terms["tasks"], project_id="p", ticket_topic=TOPIC, quality={TASK: request})
+        self.assertIn("reason", f.plan(order))
+        sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
+        original = sdk.read_bytes()
+
+        def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
+            h.terminal_event(worker, self.answer)
+            return f.suite.wait(state, attempt, labels, rows, 8)
+
+        try:
+            with patch.object(dispatch.reply, "wait", new=complete):
+                self.assertEqual(self.send()["status"], "reply_observed")
+        finally:
+            sdk.write_bytes(original)
+        h.record("consult", outcome="verified", executor=worker, evidence={"revision": h.original_commit})
+        self.assertEqual(h.git_at(self.asw, "status", "--porcelain"), "")
+        self.assertEqual(h.git_at(h.cwd, "status", "--porcelain"), "")
+        for invalid in [dict(request, advisor=f.lead), dict(request, plan="Different"), "standard"]:
+            self.assertIn("reason", f.plan(dict(order, quality={TASK: invalid})))
+        self.assertIn("reason", f.plan(dict(order, ticket_topic="Wrong")))
+        self.assertIn("reason", f.plan(dict(order, tasks={TASK: f.terms["tasks"][TASK], "SYN-3": f.terms["tasks"][TASK]})))
+        result = f.plan(order)
+        self.assertEqual(result.get("status"), "active", result)
+        self.assertEqual(result["ticket"], TASK)
+        self.assertIsNone(f.goal()["epic"])
+        place = json.loads(f.case.place.read_text())
+        del place["epic"]
+        f.case.place.write_text(json.dumps(dict(place, ticket_topic=TOPIC)))
+        job = json.loads(f.case.job.read_text())
+        job["brief"] = job["brief"].replace("\n", "\nChallenged plan: " + json.dumps(dict(plan=PLAN)) + "\n", 1)
+        f.case.job.write_text(json.dumps(job))
+        return worker
+
+    def test_reassessment_stops_builder(self):
+        self.enroll()
+        self.h.reassess("consult")
+        with self.assertRaisesRegex(ValueError, "architect challenge"):
+            self.f.case.deliver()
+        self.assertEqual(len(self.h.world.agents), 1)
+
+    def test_matching_proof_enrolls_one_ticket_with_independent_qa(self):
+        h, f = self.h, self.f
+        worker = self.enroll()
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        f.case.worker = h.state(f.case.root)["attempts"][-1]["agent_id"]
+        self.assertNotEqual(worker, f.case.worker)
+        h.world.process_requests()
+        with patch.dict(os.environ, PASEO_AGENT_ID=f.case.worker):
+            proof = delegation.accept(h.root, f.case.root, f.watch)
+            self.assertEqual(proof["ticket_topic"], TOPIC)
+            self.assertNotIn("epic", proof)
+        f.suite.settle(f.case.root, 0)
+        original_cycle = lifecycle.cycle
+
+        def standalone_cycle(pin, epic, *args, **kwargs):
+            response = original_cycle(pin, delivery.ticket_scope(TASK), *args, **kwargs)
+            self.assertNotIn("epic", response["placement"])
+            self.assertEqual(response["placement"]["ticket_topic"], TOPIC)
+            return response
+
+        with patch.object(lifecycle, "cycle", standalone_cycle):
+            qa = f.checked("QA")
+            audit = f.checked("AUD")
+        self.assertEqual(f.finish(qa, audit)["status"], "done")

@@ -111,8 +111,18 @@ _TASK = {"workspace_id", "cwd", "binding", "baseline", "role", "operation"}
 _ROUTE = {"account", "provider", "model", "effort", "mode"}
 
 
+def ticket_scope(task):
+    """Private delivery namespace. Never exposed as an epic key on a native seat."""
+    return "ticket:" + guidance._text(task)
+
+
 def _validate_goal(terms):
-    _require(terms.keys() == _GOAL and isinstance(terms["tasks"], dict) and terms["tasks"])
+    _require(terms.keys() in (_GOAL, _GOAL | {"ticket_topic"}) and isinstance(terms["tasks"], dict) and terms["tasks"])
+    if "ticket_topic" in terms:
+        _require(len(terms["tasks"]) == 1 and terms["epic"] == ticket_scope(next(iter(terms["tasks"])))
+                 and guidance._text(terms["ticket_topic"]).isprintable())
+    else:
+        _require(not guidance._text(terms["epic"]).startswith("ticket:"))
     for key in ("project", "project_id", "epic", "owner", "grant"):
         guidance._text(terms[key])
     for name, task in terms["tasks"].items():
@@ -233,6 +243,12 @@ def _time(ceiling):
 
 def _enrolled(db, project, epic, task):
     """Use the original receipts even if the private goal goes missing."""
+    if epic is None and task:
+        epic = ticket_scope(task)
+    elif task and epic != ticket_scope(task):
+        # An enrolled standalone ticket remains reserved even before its first order.
+        _require(not (_folder() / (goal_id(project, ticket_scope(task)) + ".json")).exists(),
+                 "overlapping_goals")
     identity = goal_id(project, epic)
     candidate = None
     if epic:
@@ -333,7 +349,9 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False,
     _require(raw.setdefault("delivery_id", identity) == identity, "mandate_mismatch")
     record = _read(identity, expected=expected, envelope=True)
     terms = record["terms"]
-    _require(terms["project"] == project and terms["epic"] == raw.get("epic")
+    scope = ticket_scope(raw["task"]) if "ticket_topic" in raw else raw.get("epic")
+    _require(terms.get("ticket_topic") == raw.get("ticket_topic")
+             and terms["project"] == project and terms["epic"] == scope
              and (raw["task"] in terms["tasks"] or raw["task"] in record.get("lifecycle", {}).get("planned", {})))
     if intent is None and "expires_at" not in raw and role not in lifecycle.OPERATIONS:
         # Fresh builders inherit the approved date (open-ended by default).
@@ -479,6 +497,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
 
 def _binding(terms, project, binding, owner, place, fields):
     _require(terms["project"] == project and terms["binding"] == binding and terms["owner"] == owner
+             and terms.get("ticket_topic") == place.get("ticket_topic")
              and all(terms[k] == place.get(k) for k in _SCOPE)
              and all(terms[k] == fields[k] for k in _ORDER))
     _require(_utc(place["expires_at"]) <= _utc(terms["deadline"] or _NO_DEADLINE))

@@ -20,7 +20,8 @@ from pathlib import Path
 
 AUD_VERSION = "Verified AUD v1"
 SWE_VERSION = "Verified SWE v1"
-_VERSIONS = {"QA": "Verified QA v1", "AUD": AUD_VERSION, "SWE": SWE_VERSION}
+LSA_VERSION = "Verified LSA v1"
+_VERSIONS = {"LSA": LSA_VERSION, "QA": "Verified QA v1", "AUD": AUD_VERSION, "SWE": SWE_VERSION}
 _MAX_LINKS = 4096
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -203,7 +204,7 @@ def bundle_role(place: dict) -> str | None:
     """Identify the bundle family even when one of its fields is missing."""
     families = [
         role
-        for role in ("QA", "AUD", "SWE")
+        for role in _VERSIONS
         if f"{role.lower()}_bundle" in place or f"{role.lower()}_digest" in place
     ]
     if len(families) > 1 or (families and "instruction_digest" in place):
@@ -829,58 +830,62 @@ def _swe_workspace(
     return workspace
 
 
-def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None, *, resume: bool = False) -> dict[str, str]:
-    """Read and pin the role-specific SWE.md layout metadata without executing it."""
-    actual = pin(Path(bundle), Path(cwd), commit, role="SWE")
+def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None, *, resume: bool = False, role: str = "SWE") -> dict[str, str]:
+    """Check both pinned instruction trees for a writer or a read-only architect."""
+    if role not in ("SWE", "LSA") or (role == "LSA" and resume):
+        raise ValueError("Unsupported instruction role or writer resume.")
+    document = f"{role}.md"
+    version = _version(role)
+    actual = pin(Path(bundle), Path(cwd), commit, role=role)
     if digest is not None and actual != digest:
-        raise ValueError("Verified SWE bundle does not match its owner pin.")
+        raise ValueError(f"Verified {role} bundle does not match its owner pin.")
     bundle_path, bundle_info = _bundle_root(Path(bundle))
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         root_fd = os.open(bundle_path, flags | os.O_DIRECTORY)
     except OSError:
-        raise ValueError("Verified SWE bundle cannot be opened.") from None
+        raise ValueError(f"Verified {role} bundle cannot be opened.") from None
     try:
         if _identity(os.fstat(root_fd)) != _identity(bundle_info):
-            raise ValueError("Verified SWE bundle changed.")
-        info = os.stat("SWE.md", dir_fd=root_fd, follow_symlinks=False)
+            raise ValueError(f"Verified {role} bundle changed.")
+        info = os.stat(document, dir_fd=root_fd, follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-            raise ValueError("Verified SWE SWE.md must be an owned regular file.")
+            raise ValueError(f"Verified {role} {document} must be an owned regular file.")
         try:
-            fd = os.open("SWE.md", flags, dir_fd=root_fd)
+            fd = os.open(document, flags, dir_fd=root_fd)
         except OSError:
-            raise ValueError("Verified SWE SWE.md cannot be opened.") from None
+            raise ValueError(f"Verified {role} {document} cannot be opened.") from None
         try:
             opened = os.fstat(fd)
             if _identity(opened) != _identity(info):
-                raise ValueError("Verified SWE SWE.md changed.")
+                raise ValueError(f"Verified {role} {document} changed.")
             raw = _read_fd(fd, opened)
             if _identity(os.fstat(fd)) != _identity(info):
-                raise ValueError("Verified SWE SWE.md changed.")
+                raise ValueError(f"Verified {role} {document} changed.")
         finally:
             os.close(fd)
-        if _identity(os.stat("SWE.md", dir_fd=root_fd, follow_symlinks=False)) != _identity(info):
-            raise ValueError("Verified SWE SWE.md changed.")
+        if _identity(os.stat(document, dir_fd=root_fd, follow_symlinks=False)) != _identity(info):
+            raise ValueError(f"Verified {role} {document} changed.")
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            raise ValueError("Verified SWE SWE.md must be UTF-8.") from None
+            raise ValueError(f"Verified {role} {document} must be UTF-8.") from None
     finally:
         os.close(root_fd)
     lines = text.splitlines()
-    if len(lines) < 3 or lines[0] != SWE_VERSION:
-        raise ValueError("Verified SWE SWE.md header does not match the checkout.")
+    if len(lines) < 3 or lines[0] != version:
+        raise ValueError(f"Verified {role} {document} header does not match the checkout.")
     metadata, body_start = _swe_metadata_lines(text)
     if (
         metadata.get("Checkout") != str(Path(cwd))
         or metadata.get("Commit") != commit
         or not text.startswith(
-            f"{SWE_VERSION}\nCheckout: {Path(cwd)}\nCommit: {commit}\n"
+            f"{version}\nCheckout: {Path(cwd)}\nCommit: {commit}\n"
         )
     ):
-        raise ValueError("Verified SWE SWE.md header does not match the checkout.")
+        raise ValueError(f"Verified {role} {document} header does not match the checkout.")
     if metadata["Layout"] not in ("tracked", "materialized"):
-        raise ValueError("Verified SWE SWE.md layout is invalid.")
+        raise ValueError(f"Verified {role} {document} layout is invalid.")
     source_commit = metadata.get("Materialization-Source-Commit")
     manifest = metadata.get("Manifest-SHA256")
     if metadata["Layout"] == "materialized":
@@ -890,15 +895,17 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
             or not isinstance(manifest, str)
             or not _DIGEST.fullmatch(manifest)
         ):
-            raise ValueError("Verified SWE materialized bundle metadata is incomplete.")
+            raise ValueError(f"Verified {role} materialized bundle metadata is incomplete.")
     elif source_commit is not None or manifest is not None:
         raise ValueError("Tracked SWE bundle cannot bind materialization metadata.")
     for key in ("Workspace-Guidance-Digest", "Module-Guidance-Digest"):
         if not _DIGEST.fullmatch(metadata[key]):
-            raise ValueError("Verified SWE guidance digest is invalid.")
+            raise ValueError(f"Verified {role} guidance digest is invalid.")
     baseline = metadata.get("Instruction-Baseline-Commit")
+    if role == "LSA" and baseline is not None:
+        raise ValueError("A plan challenge must use the exact current commit.")
     if baseline is not None and not _COMMIT.fullmatch(baseline):
-        raise ValueError("Verified SWE instruction baseline is invalid.")
+        raise ValueError(f"Verified {role} instruction baseline is invalid.")
     workspace = _swe_workspace(
         metadata["Workspace"],
         metadata["Workspace-Commit"],
@@ -908,28 +915,28 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
     )
     checkout_path, _ = _checkout_root(Path(cwd))
     if workspace == checkout_path:
-        raise ValueError("Verified SWE workspace and target must differ.")
+        raise ValueError(f"Verified {role} workspace and target must differ.")
     head = _swe_git(checkout_path, "rev-parse", "HEAD").decode().strip()
     if head != commit:
         if not resume:
-            raise ValueError("Verified SWE target checkout is not at the pinned commit.")
+            raise ValueError(f"Verified {role} target checkout is not at the pinned commit.")
         writer_checkout(checkout_path, commit, allow_work_changes=True,
                         baseline=metadata.get("Instruction-Baseline-Commit") or commit)
     manifest_ref = f"{commit}:.github/agentic-config.lock.json"
     has_manifest = _swe_git_ok(checkout_path, "cat-file", "-e", manifest_ref)
     if (metadata["Layout"] == "materialized") != has_manifest:
-        raise ValueError("Verified SWE layout does not match the target checkout.")
+        raise ValueError(f"Verified {role} layout does not match the target checkout.")
     if has_manifest:
         data = _swe_git(checkout_path, "cat-file", "blob", manifest_ref)
         if hashlib.sha256(data).hexdigest() != manifest:
-            raise ValueError("Verified SWE manifest does not match the pinned commit.")
+            raise ValueError(f"Verified {role} manifest does not match the pinned commit.")
     links = bundle_path / "links"
     try:
         names = sorted(entry.name for entry in os.scandir(links))
     except OSError:
-        raise ValueError("Verified SWE links cannot be opened.") from None
+        raise ValueError(f"Verified {role} links cannot be opened.") from None
     if names != [f"{index:04d}" for index in range(1, len(names) + 1)]:
-        raise ValueError("Verified SWE links must be contiguous flat names.")
+        raise ValueError(f"Verified {role} links must be contiguous flat names.")
     targets: dict[str, tuple[Path, str]] = {}
     for name in names:
         try:
@@ -937,18 +944,18 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
             target_text = os.readlink(link)
             target = link.resolve(strict=True)
         except (OSError, RuntimeError):
-            raise ValueError("Verified SWE link target is missing.") from None
+            raise ValueError(f"Verified {role} link target is missing.") from None
         if os.path.isabs(target_text) or target.resolve(strict=True) != target:
-            raise ValueError("Verified SWE link target is invalid.")
+            raise ValueError(f"Verified {role} link target is invalid.")
         if not (
             target.is_relative_to(workspace) or target.is_relative_to(checkout_path)
         ):
-            raise ValueError("Verified SWE link target escaped the bound checkouts.")
+            raise ValueError(f"Verified {role} link target escaped the bound checkouts.")
         if ".git" in target.parts:
-            raise ValueError("Verified SWE link target cannot use Git metadata.")
+            raise ValueError(f"Verified {role} link target cannot use Git metadata.")
         target_info, _, target_sha = _hash_file(target)
         if not stat.S_ISREG(target_info.st_mode) or target_info.st_mode & 0o111:
-            raise ValueError("Verified SWE link target must be a non-executable regular file.")
+            raise ValueError(f"Verified {role} link target must be a non-executable regular file.")
         targets[name] = (target, target_sha)
     scopes = {"Workspace": workspace, "Project": checkout_path}
     seen_links: set[str] = set()
@@ -960,14 +967,14 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
         if scope:
             kind, label = scope.groups()
             if kind in seen_scopes or label != str(scopes[kind]):
-                raise ValueError("Verified SWE instruction scope is invalid.")
+                raise ValueError(f"Verified {role} instruction scope is invalid.")
             seen_scopes.add(kind)
             current_scope = kind
             continue
         bullet = _SWE_LINK_LINE.fullmatch(line)
         if not bullet:
             if "links/" in line:
-                raise ValueError("Verified SWE link reference is malformed.")
+                raise ValueError(f"Verified {role} link reference is malformed.")
             continue
         name, relative, listed_sha = bullet.groups()
         if (
@@ -980,7 +987,7 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
             or ".." in relative.split("/")
             or listed_sha != targets[name][1]
         ):
-            raise ValueError("Verified SWE link entry does not match its target.")
+            raise ValueError(f"Verified {role} link entry does not match its target.")
         root = scopes[current_scope]
         target, _ = targets[name]
         try:
@@ -988,11 +995,11 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
             if not target.is_relative_to(root) or source.resolve(strict=True) != target:
                 raise ValueError
         except (OSError, RuntimeError, ValueError):
-            raise ValueError("Verified SWE link entry does not match its checkout.") from None
+            raise ValueError(f"Verified {role} link entry does not match its checkout.") from None
         seen_links.add(name)
         linked_scopes.add(current_scope)
     if seen_links != set(names) or linked_scopes != set(scopes):
-        raise ValueError("Verified SWE links do not match the recorded guidance.")
+        raise ValueError(f"Verified {role} links do not match the recorded guidance.")
     return metadata
 
 

@@ -22,6 +22,8 @@ def validate(terms, extension):
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
+    if "ticket_topic" in terms:
+        d._require("quality" in extension and not extension.get("planned"), "goal_changed")
     if "quality" in extension:
         from . import quality
         quality.validate(terms, extension["quality"])
@@ -696,6 +698,9 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
                  cwd=str(root), commit=commit, delivery_id=identity,
                  expires_at=expires)
+    if "ticket_topic" in terms:
+        del place["epic"]
+        place["ticket_topic"] = terms["ticket_topic"]
     if pending_writer:
         place["pending_writer"] = pending_writer
     else:

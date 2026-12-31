@@ -120,7 +120,7 @@ def _commands() -> argparse.ArgumentParser:
         epilog="The guide epic-orchestration/references/fleet-selection.md, section \"Work under the goal of the lead chat\", "
                "has a complete example of the file. Repeat the command with more tickets when the work grows.",
     ).add_argument("--order", type=Path, required=True, action=_Once,
-                   help="Private JSON file with epic, project_id and tasks, or with audit for one check of older work.")
+                   help="Private JSON file with epic or ticket_topic, project_id, tasks and quality, or with audit for one older check.")
     finish = steps.add_parser("finish", help="Lead: the result is reached.")
     finish.add_argument("--result", required=True, action=_Once, help="One sentence: what is true now.")
     finish.add_argument("--check", type=Path, action="append", metavar="RECEIPT",
@@ -153,13 +153,16 @@ def _commands() -> argparse.ArgumentParser:
     for step in (tap, ping, work):
         step.add_argument("--lead", required=True, action=_Once)
     roles = commands.add_parser("team", allow_abbrev=False, help="Inspect the original goal’s delegated roles and remaining allocation.")
-    for name in ("epic", "task"):
-        roles.add_argument("--" + name, required=True, action=_Once)
+    def target_scope(command):
+        group = command.add_mutually_exclusive_group(required=True)
+        group.add_argument("--epic", action=_Once)
+        group.add_argument("--standalone", action="store_true", help="Use only the enrolled standalone ticket.")
+        command.add_argument("--task", required=True, action=_Once)
+    target_scope(roles)
     accept = commands.add_parser("accept", allow_abbrev=False, help="Validate this child's supervised delivery.")
     accept.add_argument("--goal", required=True, action=_Once)
     cycle = commands.add_parser("cycle", allow_abbrev=False, help="Prepare a delegated review without sending.")
-    for name in ("epic", "task"):
-        cycle.add_argument("--" + name, required=True, action=_Once)
+    target_scope(cycle)
     cycle.add_argument("--role", choices=("QA", "AUD"), required=True, action=_Once)
     for name in ("brief", "bundle"):
         cycle.add_argument("--" + name, type=Path, required=True, action=_Once)
@@ -580,6 +583,9 @@ def run(args: argparse.Namespace):
                                     handoff=json.load(sys.stdin) if args.handoff else None)
         return lead_goal.act(args.lead, args.tap, owner, version=args.version,
                              draft=json.load(sys.stdin) if args.draft else None)
+    if args.action in ("team", "cycle") and args.standalone:
+        from .delivery import ticket_scope
+        args.epic = ticket_scope(args.task)
     if args.action in ("accept", "team"):
         from .delegation import accept
 

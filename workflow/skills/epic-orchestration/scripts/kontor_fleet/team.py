@@ -153,7 +153,13 @@ def publish(
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
                 )
-            before = _ordered(db, epic, terms["tasks"]) | audited
+            challenge = None
+            if "ticket_topic" in terms:
+                from . import architect
+                policy, = quality.values()
+                architect.current(db, terms["owner"], policy)
+                challenge = policy["challenge"]
+            before = _ordered(db, epic, terms["tasks"], challenge=challenge) | audited
             prior = prior_writers or {}
             d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys()
                        and audited.isdisjoint(prior), "existing_order")
@@ -183,15 +189,16 @@ def _others(project, identity):
                               *prior.get("lifecycle", {}).get("planned", {})}
 
 
-def _ordered(db, epic, tasks):
+def _ordered(db, epic, tasks, *, challenge=None):
     """Tasks that already have an order in this epic, or under one of these names anywhere."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return set()
     return {name for (name,) in db.execute(
         """SELECT DISTINCT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
-            WHERE json_extract(a.value,'$.writer_epic')=?
-               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?))""",
-        (epic, json.dumps(tasks))) if name}
+            WHERE (json_type(body,'$.plan_challenge') IS NULL OR json_extract(a.value,'$.assignment_id') IS NOT ?)
+              AND (json_extract(a.value,'$.writer_epic')=?
+               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?)))""",
+        (challenge, epic, json.dumps(tasks))) if name}
 
 
 def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
@@ -205,6 +212,7 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     record = d._read(identity, envelope=True, publisher_status=d._raw(identity)["status"])
     d._require(record["status"] not in ("revoked", "cancelled"), record["status"])
     old, pinned = record["terms"], record["lifecycle"]
+    d._require(old.get("ticket_topic") == terms.get("ticket_topic"), "goal_changed")
     tasks = json.loads(json.dumps({**terms["tasks"], **old["tasks"]}))
     d._require(all(tasks[name] == task for name, task in terms["tasks"].items()), "task_fixed")
     new_prior = prior_writers or {}
@@ -298,7 +306,7 @@ def inspect(pin, epic, task, supervisor):
         proposal_only=True,
         native_actuation_authorized=False,
         delivery_id=identity,
-        epic=epic,
+        **({"ticket_topic": terms["ticket_topic"]} if "ticket_topic" in terms else {"epic": epic}),
         task=task,
         bindings=roles if task in extension.get("prior_writers", {}) else {writer["role"]: writer["binding"], **roles},
         initial_qa=extension.get("initial_qa", {}).get(task),

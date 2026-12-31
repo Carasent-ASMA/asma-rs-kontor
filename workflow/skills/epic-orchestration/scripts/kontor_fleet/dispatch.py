@@ -25,7 +25,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, standalone, supervision, verified_qa
+from . import architect, confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, standalone, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -420,6 +420,7 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         ticket | {"aud_bundle", "aud_digest"},
         epic | {"swe_bundle", "swe_digest"},
         ticket | {"swe_bundle", "swe_digest"},
+        ticket | {"lsa_bundle", "lsa_digest", "plan_digest", "lead_goal"},
     ]
     if "supervisor_predecessor" in fields:
         guidance._sha(fields["supervisor_predecessor"])
@@ -433,7 +434,7 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
             base = [item | {"writer_receipt"} for item in reviews]
             if role == "QA" and "pending_writer" in fields:
                 guidance._sha(fields["pending_writer"])
-                base = [item | {"pending_writer"} for item in reviews if "epic" in item]
+                base = [item | {"pending_writer"} for item in reviews]
             if role == "AUD" and not intents and "tasks" not in delivery._read(fields["delivery_id"]):
                 base = [item for item in reviews if "epic" in item]
                 if "verification_of" in fields:
@@ -443,6 +444,10 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         base = [item | {"failure_receipt"} for item in base]
     if set(fields) not in [set(variant) for variant in base]:
         raise guidance.GuidanceError("Unexpected or missing guidance fields.")
+    if "lsa_bundle" in fields:
+        require(role == "LSA" and not intents and "delivery_id" not in fields, "Invalid plan challenge placement.")
+    if "ticket_topic" in fields and "delivery_id" in fields:
+        fields["epic"] = delivery.ticket_scope(fields["task"])
     if intents:
         fields["correction"] = json.dumps(
             intents[0], sort_keys=True, separators=(",", ":"), ensure_ascii=True
@@ -499,6 +504,9 @@ def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
         return None
     try:
         digest = verified_qa.require_pin(place)
+        if role == "LSA":
+            architect.instructions(place)
+            return None
         if role != "SWE":
             verified_qa.checkout(
                 Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
@@ -1715,7 +1723,7 @@ def _original_worker_seat(
             if labels.get(label) != expected:
                 raise DispatchError("Original engineer labels do not match the placement.")
         epic = labels.get("epic")
-        if epic != place.get("epic"):
+        if epic != (None if "ticket_topic" in place else place.get("epic")):
             raise DispatchError("Original engineer epic label changed.")
     else:
         if labels.get("role") != fields["role"] or labels.get("task") != place["task"]:
@@ -3249,7 +3257,7 @@ def _native_place(place: dict) -> dict:
 def _workspace(place: dict) -> None:
     topic = place.get("ticket_topic")
     project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
-    space = "TSW • " + place["task"]
+    space = ("ASW • " if "lsa_bundle" in place else "TSW • ") + place["task"]
     if "pending_writer" in place:
         space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
@@ -3262,7 +3270,8 @@ def _workspace(place: dict) -> None:
         r
         for r in _listed("workspace", "ls")
         if r.get("project") == project and (
-            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
+            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • ")
+            and not ("lsa_bundle" in place and str(r["name"]).startswith(space + " • INITIAL QA • ")))
         )
     ]
     require(
@@ -4110,6 +4119,9 @@ def _inspect(
         and all(info.get(key.title()) == attempt[key] for key in ("provider", "model", "mode"))
         and info.get("Thinking") == attempt["effort"]
     )
+    if "lsa_bundle" in place:
+        architect.check_mode(info)
+        require(ready and info.get("ParentAgentId") == owner, "Original architect or parent changed.")
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
@@ -4714,7 +4726,7 @@ def _supervise(
             _save(project, goal, state, "accepted")
         if new_assignment and not side_work:
             try:
-                _session_key(place["epic"] if "epic" in place else place["task"])
+                _session_key(place["task"] if "ticket_topic" in place else place["epic"])
             except Exception:
                 pass
 
@@ -5835,8 +5847,15 @@ def _dispatch(
     explicit_correction = intent is not None
     initial_identity = None
     bundle_directive = None
+    challenge = bundle_role == "LSA"
+    if fields["operation"] == "plan-challenge":
+        require(challenge, "A plan challenge needs verified external LSA instructions.")
     if bundle_role:
-        if bundle_role == "AUD":
+        if challenge:
+            require(binding.startswith("advisor/") and role == "LSA"
+                    and fields["operation"] == "plan-challenge" and fields["risk"] == "consequential"
+                    and not side_work, "Require a supervised independent architect plan challenge.")
+        elif bundle_role == "AUD":
             require(
                 role == "AUD" and fields["operation"] == "evidence-audit"
                 and binding.startswith("team/")
@@ -5867,7 +5886,9 @@ def _dispatch(
             line = verified_qa.directive(
                 Path(declared[f"{bundle_role.lower()}_bundle"]), digest, role=bundle_role
             )
-            if bundle_role != "SWE":
+            if challenge:
+                architect.instructions(declared)
+            elif bundle_role != "SWE":
                 verified_qa.checkout(
                     Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
                 )
@@ -5975,7 +5996,7 @@ def _dispatch(
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
     independent = direct._mapping(rules.get("independent_of", {}))
-    if bundle_role == "AUD" or binding in independent:
+    if bundle_role in ("AUD", "LSA") or binding in independent:
         require(
             direct._names(excluded),
             "Exclude all contributor vendors for independent work.",
@@ -6003,6 +6024,11 @@ def _dispatch(
         role in ("SWE", "DEV") or "writer_receipt" in place) else None
 
     def check_inputs(*, strict=False):
+        if challenge and not observe:
+            require(architect.claim(place, fields, binding, owner, watch) == state["plan_challenge"],
+                    "The authorized plan challenge has changed.")
+            architect.instructions(place)
+            _workspace(place)
         require(
             guidance._config(path)[0] == project
             and _policy(path, binding, role, live=live) == settings
@@ -6121,6 +6147,11 @@ def _dispatch(
     if initial_identity is not None:
         scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
     state = _read_state(project, goal, observe)
+    if challenge:
+        if not observe:
+            claim = architect.claim(place, fields, binding, owner, watch)
+            require(state.setdefault("plan_challenge", claim) == claim, "Plan challenge changed.")
+        scope_fields.append(["kontor/plan-challenge@1", state["plan_challenge"], place["expires_at"]])
     adverse_only = False
     delegated_team = False
     if "delivery_id" in place or "delivery" in state:
@@ -6153,7 +6184,7 @@ def _dispatch(
         require(state.setdefault("supervisor_predecessor", supervisor) == supervisor,
                 "Changed supervisor predecessor.")
     if "supervisor_scope" in state or (
-            not state["revision"] and role in ("LSA", "TPM") and consequential
+            not state["revision"] and role in ("LSA", "TPM") and consequential and not challenge
             and owner and watch and not bind_review and not review_target):
         if not observe:
             context = guidance._hash([
@@ -6487,7 +6518,7 @@ def _dispatch(
         operation=goal,
         fleet=policy_hash,
     )
-    if "epic" in place:
+    if "epic" in place and "ticket_topic" not in place:
         labels["epic"] = place["epic"]
 
     def retain(proof, *, checkpoint=None):
@@ -6659,6 +6690,9 @@ def _dispatch(
                 path, host, binding, unavailable_accounts=tuple(sorted(rejected)),
                 excluded_vendors=excluded,
             )
+            if challenge:
+                require(not switching and active["mode"] == architect.route_mode(
+                    proposal, host_data, definition, owner, excluded), "Keep the original read-only architect route.")
             if switching:
                 selected = direct._mapping(proposal["receipt"]["body"].get("selected"))
                 require(guidance._text(selected.get("vendor")) not in excluded,
@@ -7290,9 +7324,10 @@ def _dispatch(
                 + (", ".join(routes) if routes else "none configured")
                 + ".",
             )
-        mode = modes.get(route["provider"])
+        mode = (architect.route_mode(route, host_data, definition, owner, excluded)
+                if challenge else modes.get(route["provider"]))
         require(
-            mode in {"auto", "auto-review", "build", "default"},
+            mode == "plan" if challenge else mode in {"auto", "auto-review", "build", "default"},
             "No eligible native permission mode for this provider.",
         )
         pins = []
@@ -7574,6 +7609,10 @@ def _dispatch(
                         supervision.check_supervisor(project, goal, state, place, role)
                         guard()
                         _deadline(place)
+                    if challenge:
+                        check_inputs(strict=True)
+                        architect.route_mode(route, host_data, definition, owner, excluded)
+                        _deadline({"expires_at": route_window["valid_until"]}, _CHECKS_EXPIRED)
                     delivery.check(state, release=True)
                     _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)

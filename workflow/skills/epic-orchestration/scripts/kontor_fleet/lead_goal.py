@@ -464,7 +464,7 @@ def _propose(root, owner, body, supervisor):
                     "Continue planning. Kontor writes here after the tap.")
     moved = bool(epic) and epic != goal["epic"]
     if moved:
-        if goal["status"] != "start" or _records(goal):
+        if goal["status"] != "start" or goal.get("ticket") or _records(goal):
             raise _hold("epic_fixed", f"This goal works in {goal['epic']}." if goal["epic"]
                         else f"Name the epic of a started goal with `{COMMAND}plan`.")
         goal.update(epic=epic, version=goal["version"] + 1)
@@ -649,7 +649,8 @@ def _finish(root, owner, body, supervisor):
         return _ask(root, goal, f"{text} Close without independent proof?"
                     + (" This stops audits for " + ", ".join(tasks) + "." if tasks else ""))
     with d._reader(_project(supervisor), False) as db:
-        proven, doubt = _prove(db, goal, d.goal_id(_project(supervisor), goal["epic"] or ""), body["check"])
+        scope = d.ticket_scope(goal["ticket"]) if goal.get("ticket") else goal["epic"] or ""
+        proven, doubt = _prove(db, goal, d.goal_id(_project(supervisor), scope), body["check"])
         goal["runs"] = _count(db, goal)
         goal["verified"] = _activity(db, goal["id"])[2]
     if doubt:  # Only the operator can overrule an earlier verdict.
@@ -895,13 +896,25 @@ def _plan(root, owner, body, supervisor):
     pin = supervisor._selected()
     base = dict(project=guidance._config(pin)[0], owner=owner, grant=supervisor.read_grant()[1], lease_seconds=LEASE)
     if "audit" in body:
+        d._require(not goal.get("ticket"), "outside_goal")
         return _audit(root, goal, body, base, pin, supervisor)
     options = {"routes", "excluded_vendors", "initial_qa", "quality"}
-    d._require({"epic", "project_id", "tasks"} <= body.keys() <= {"epic", "project_id", "tasks"} | options, "goal_invalid")
-    d._require(_KEY.fullmatch(guidance._text(body["epic"])), "goal_invalid")
-    if goal["epic"] not in (None, body["epic"]):
+    standalone = "ticket_topic" in body
+    required = {"ticket_topic" if standalone else "epic", "project_id", "tasks"}
+    d._require(required <= body.keys() <= required | options, "goal_invalid")
+    if standalone:
+        d._require(isinstance(body["tasks"], dict) and len(body["tasks"]) == 1, "goal_invalid")
+        ticket, = body["tasks"]
+        d._require(_KEY.fullmatch(ticket) and goal.get("ticket") in (None, ticket)
+                   and goal["epic"] is None and not goal["audits"], "outside_goal")
+        scope = d.ticket_scope(ticket)
+        base["ticket_topic"] = _line(body["ticket_topic"], 120)
+    else:
+        scope = guidance._text(body["epic"])
+        d._require(not goal.get("ticket") and _KEY.fullmatch(scope), "goal_invalid")
+    if goal["epic"] not in (None, scope):
         raise _hold("epic_fixed", f"This goal works in {goal['epic']}.", human=True)
-    terms = dict(base, schema="kontor/goal@1", project_id=body["project_id"], epic=body["epic"], tasks=body["tasks"],
+    terms = dict(base, schema="kontor/goal@1", project_id=body["project_id"], epic=scope, tasks=body["tasks"],
                  deadline=None, limits=dict(financial=UNLIMITED, compute=UNLIMITED), replacement=True)
     d._validate_goal(terms)
     # Work after an unproven checkpoint keeps its own reviewed procedure.
@@ -923,11 +936,16 @@ def _plan(root, owner, body, supervisor):
             _log(other, "Another approved goal continues this epic.")
             _write(path, other)
     record = d._read(identity, envelope=True)
-    if goal["epic"] is None:
+    if standalone:
+        goal["ticket"] = ticket
+    elif goal["epic"] is None:
         goal["epic"] = body["epic"]
         _log(goal, f"The lead linked {body['epic']}.")
     _save(root, goal, "The lead planned: " + ", ".join(sorted(record["terms"]["tasks"])) + "."
           if raw is None or len(raw["terms"]["tasks"]) != len(record["terms"]["tasks"]) else None)
+    if standalone:
+        return dict(status="active", delivery_id=identity, ticket=ticket, ticket_topic=terms["ticket_topic"],
+                    tasks=[ticket], action="Keep ticket_topic and task on the Tickets desk. Omit expires_at to inherit the Goal date.")
     return dict(status="active", delivery_id=identity, epic=terms["epic"], tasks=sorted(record["terms"]["tasks"]),
                 started_before=record["lifecycle"].get("before", []),
                 action="For earlier builders with initial_qa, use cycle --role QA --pending-writer. "
@@ -1329,6 +1347,8 @@ def status(supervisor, epic=None, task=None):
                   **({} if running else {"recovery": RESTORE}))
     state = goal and goal["status"]
     used = None
+    if goal and goal.get("ticket"):
+        answer["goal"]["ticket"] = goal["ticket"]
     if goal and state == "done":
         answer["goal"]["proven"] = goal.get("proven")
     if state in OPEN:

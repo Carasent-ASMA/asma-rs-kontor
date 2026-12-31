@@ -249,6 +249,47 @@ final reply request a single line in this format, substituting real values.
 Plan challenge: {"scope":["KEY-100","KEY-101","baseline commit","plan digest"],"expected":"example","compatibility":"existing behaviour","edgeCases":"failure and recovery","integration":"caller checks"}
 ```
 
+**One standalone ticket.** Use an operator-started Goal without an epic.
+The owner opens a separate linked worktree on the Tickets desk at the
+exact module commit. Use `ASW • KEY-101 • Topic` for the consultation and
+`TSW • KEY-101 • Topic` for delivery. The project ID and topic must agree.
+Consult only the configured `advisor/<UUID>` with effective role `LSA`.
+The project checker must support `--lsa-bundle` and the selected pack
+must support Verified LSA v1. Pin the catalog and module independently.
+Use `--check` to recheck the external bundle. Never install instructions
+in the checkout under review.
+
+Use supervised dispatch, exclude the lead's vendor and all other
+contributors, and keep the exact approved host and watcher. A qualified
+Claude xhigh route must advertise Plan Mode and confirm the effective
+mode and parent before receiving work. Stop if no such route exists.
+Do not substitute a scope specialist or change the provider to recover.
+Use risk `consequential` and operation `plan-challenge`. Keep a unique
+order ID. The placement contains `project_id`, `workspace_id`, `cwd`,
+`commit`, `task`, `ticket_topic`, `expires_at`, `lead_goal` (the ID
+from goal status), `plan_digest`, `lsa_bundle` and `lsa_digest`.
+Begin the brief with `LSA • KEY-101 • Topic`, include the full commit
+and digest and the same challenged plan line as the builder. Request
+the reply above with the literal `"ticket"` in place of the epic key.
+End with the exact bundle directive. The receiving advisor runs
+`python -I -B -m kontor_fleet accept --goal "$GOAL"` and requires
+`read_only`, `mode=plan`, the exact task, parent, revision and plan digest.
+If the adapter cannot perform the check, stop. Reconcile interrupted
+delivery by repeating the same supervised order. Preserve the original limits.
+
+Record the actual supervised result. For `goal plan` replace `epic`
+with `ticket_topic`, include one task, and add `challenge` (the order
+ID) to that task's quality object alongside `plan`, `advisor` and
+`response`. Enrollment verifies the native sealed final reply and
+refuses a reassessed result. Advice gives no implementation, merge or
+release authority. The original Goal and mandatory gates still apply.
+Use the same ticket topic on the builder placement, and pass
+`--standalone --task KEY-101` to `team` and `cycle`. Keep all independent
+QA, audit and correction requirements. Before adopting the format
+update all readers together. To roll back before first use, restore
+the previous catalog pin and matching readers. After enrollment keep
+a compatible reader until settlement. Never rewrite existing records.
+
 In the builder brief include one line `Challenged plan: {"plan":"exact task plan text"}`.
 The plan and advisor must match the approved delivery. In a correction brief
 also include the following line, adding fields at the indicated level.
@@ -1009,7 +1050,8 @@ effect. Require coverage of the entire goal, including episodes that
 have yet to reach a fourth rejection. Adoption delegates recovery
 of prior count-based holds within that scope. It does not settle them,
 lift an operator stop or remove a decision reserved for the human team.
-A standalone ticket has no epic goal or delivery record to adopt. Its
+A standalone ticket assigned outside Goal enrollment has no delivery
+record to adopt. Its
 fourth and later rejection hold uses the separate trusted operator
 disposition below and never creates an epic or delivery ID.
 

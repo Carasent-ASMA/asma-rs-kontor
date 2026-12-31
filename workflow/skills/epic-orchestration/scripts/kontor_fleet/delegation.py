@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from . import (
+    architect,
     confirmation,
     continuation,
     delivery,
@@ -29,14 +30,16 @@ def _read(db, project, goal, child):
         state and state.get("phase") == "accepted" and state.get("parent_delivery")
     )
     token = state.get("delivery")
-    _require(token and token.get("goal") == goal and state.get("attempts"))
+    consultation = "plan_challenge" in state
+    _require(state.get("attempts") and (
+        "delivery" not in state if consultation else token and token.get("goal") == goal
+    ))
     request = reply._registered(db, goal, state["watch_intent"])
     recovery = state.get("recovery") or {}
     _require(
         recovery.get("watch") == state["watch_intent"] and not recovery.get("attempts")
     )
     dispatch._check_reservation(db, goal, state["slot"], state)
-    delivery.check_notice(project, goal, state, request)
     attempt = state["attempts"][-1]
     parent = request["parent"]
     _require(
@@ -55,6 +58,9 @@ def _read(db, project, goal, child):
         ).fetchone()
         == (goal, attempt["prompt_hash"])
     )
+    if consultation:
+        return state, request, architect.balance(db, state, request)
+    delivery.check_notice(project, goal, state, request)
     terms = delivery._current(project, goal, state)
     _require(
         token["effect"] == guidance._hash([goal, ["place", attempt["nonce"]]])
@@ -122,7 +128,12 @@ def accept(pin: Path, goal: str, watcher) -> dict:
         and state["slot"]
         == guidance._hash([place["project_id"], place["workspace_id"]])
     )
-    delivery.bind(project, fields, place, binding, request, state, observe=False)
+    consultation = "plan_challenge" in state
+    if consultation:
+        _require("lsa_bundle" in place and binding in settings.get("watch_bindings", []))
+        architect.receive(pin, fields, place, state, request)
+    else:
+        delivery.bind(project, fields, place, binding, request, state, observe=False)
     dispatch._require_clean_checkout(place)
     _native(attempt, state["recovery"], dispatch._writer_session(place))
     _require(supervision.parent_identity(request["parent"]) == request["parent_proof"])
@@ -155,6 +166,12 @@ def accept(pin: Path, goal: str, watcher) -> dict:
                 _target(db, target, place, request["parent"], child, request)
                 == (qa, seal)
             )
+    if consultation:
+        return dict(status="accepted", goal_id=goal, lead_goal=place["lead_goal"], role=role,
+                    task=place["task"], ticket_topic=place["ticket_topic"], revision=place["commit"],
+                    assignment_id=attempt["assignment_id"], parent=request["parent"], executor=child,
+                    deadline=place["expires_at"], remaining=remaining, prompt_hash=attempt["prompt_hash"],
+                    operation="plan-challenge", mode="plan", plan_digest=place["plan_digest"], read_only=True)
     token = state["delivery"]
     if before := (token.get("review") or {}).get("predecessor"):
         extra["predecessor"] = before
@@ -164,7 +181,7 @@ def accept(pin: Path, goal: str, watcher) -> dict:
         delivery_id=token["id"],
         role=role,
         task=place["task"],
-        epic=place["epic"],
+        **({"ticket_topic": place["ticket_topic"]} if "ticket_topic" in place else {"epic": place["epic"]}),
         revision=place["commit"],
         assignment_id=attempt["assignment_id"],
         parent=request["parent"],
