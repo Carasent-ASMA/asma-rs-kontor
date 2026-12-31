@@ -325,7 +325,12 @@ ID) to that task's quality object alongside `plan`, `advisor` and
 refuses a reassessed result. Advice gives no implementation, merge or
 release authority. The original Goal and mandatory gates still apply.
 Use the same ticket topic on the builder placement, and pass
-`--standalone --task KEY-101` to `team` and `cycle`. Keep all independent
+`--standalone --task KEY-101` to `team` and `cycle`. Inspect the mandate with
+`kontor-fleet goal status --standalone --task KEY-101`. To follow a check use
+`kontor-fleet goal say --waiting "Check the contract" --standalone --task KEY-101 --role QA`
+or specify `--role AUD`. The wait follows that exact owner, delivery and role.
+In `kontor-fleet quality report` the ticket key groups its own reviews.
+Keep all independent
 QA, audit and correction requirements. Before adopting the format
 update all readers together. To roll back before first use, restore
 the previous catalog pin and matching readers. After enrollment keep

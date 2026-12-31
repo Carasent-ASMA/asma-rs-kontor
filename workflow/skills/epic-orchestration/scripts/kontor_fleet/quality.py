@@ -504,6 +504,9 @@ def report(project):
                 SELECT m.epic,m.task,m.role,m.revision,m.verdict,m.details,a.assignment_id
                 FROM review_measures m JOIN results r USING(assignment_id)
                 LEFT JOIN reassessments a USING(assignment_id) ORDER BY r.sequence"""):
+                # The public grouping key on the Tickets desk is the ticket itself.
+                if epic == d.ticket_scope(task):
+                    epic = task
                 if not (_KEY.fullmatch(epic) and _KEY.fullmatch(task)):
                     continue
                 data = {} if revised else json.loads(details)

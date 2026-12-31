@@ -4,7 +4,7 @@ import json
 import os
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_fleet_lead_goal as fixture
 import test_fleet_supervised_corrections as host
@@ -220,6 +220,35 @@ class Architect(unittest.TestCase):
         f.case.job.write_text(json.dumps(job))
         return worker
 
+    def test_standalone_status_and_wait(self):
+        from kontor_fleet import __main__ as program, lead_goal
+
+        self.enroll()
+        def run(*args):
+            return program.run(program._commands().parse_args(["goal", *args]))
+
+        with patch.object(program, "_target", return_value=(Mock(), True, self.h.root)), \
+                patch.object(program, "enrolled", return_value=self.h.root), \
+                patch.object(program, "watcher_setting", return_value=("label", "schema")), \
+                patch.object(program, "_watch_owner", return_value=self.f.watch):
+            scope = ["--standalone", "--task", TASK]
+            mandate = run("status", *scope)["mandate"]
+            self.assertTrue(mandate["yours"])
+            for invalid in (["status", *scope, "--epic", "SYN-1"], ["status", "--standalone"],
+                            ["status", "--epic", delivery.ticket_scope(TASK), "--task", TASK],
+                            ["say", "--now", "Working", *scope]):
+                with self.assertRaises(ValueError):
+                    run(*invalid)
+            bad = dict(kind="waiting", text="Verify", epic=delivery.ticket_scope("SYN-3"), task=TASK, role="QA")
+            self.assertEqual(lead_goal.submit("say", bad)["reason"], "goal_invalid")
+            for role in ("QA", "AUD"):
+                result = run("say", "--waiting", "Verify", *scope, "--role", role)
+                self.assertEqual(result.get("status"), "waiting", result)
+                wait = self.f.goal()["waiting"]
+                self.assertEqual((wait["delivery"], wait["role"], wait["epic"]), (mandate["delivery_id"], role, TASK))
+                self.assertTrue(wait["standalone"])
+                self.assertNotIn("ticket:", wait["text"])
+
     def reassess_report(self):
         h = self.h
         path = h.root / "consult.evidence.json"
@@ -300,6 +329,9 @@ class Architect(unittest.TestCase):
             self.assertEqual(f.finish(qa)["reason"], "check_unproven")
             self.assertNotEqual(f.goal()["status"], "done")
             audit = f.checked("AUD")
+        from kontor_fleet import quality
+        rows = quality.report(h.project)["tasks"]
+        self.assertEqual([(row["epic"], row["task"]) for row in rows], [(TASK, TASK)])
         if reassess:
             self.reassess_report()
             self.assertEqual(f.finish(qa, audit)["reason"], "review_preparation")
