@@ -236,7 +236,10 @@ def _target(config: Path) -> tuple[Project | None, bool, Path]:
         return None, False, folder
     owner = Project.snapshot_owner(physical)
     if owner is not None:
-        return owner, False, physical
+        # Physical identity finds the owner. Consumers need the verified
+        # owner's retained spelling of this exact revision, including older
+        # snapshots; never substitute the latest selection.
+        return owner, False, owner.retained(physical.name)
     try:
         project = Project(physical, create_state=False)
     except FileNotFoundError:

@@ -1383,6 +1383,9 @@ def _state_alias_world(tmp_path, monkeypatch, variant):
     write_watcher(config, label="example.watcher")
     machine = Project(config)
     pin = machine.bind()
+    settings = machine.state / "defaults.json"
+    settings.write_text('{"schema_version": 1}\n')
+    settings.chmod(0o600)
     return root, normal, alias, config, machine, pin
 
 
@@ -1405,18 +1408,23 @@ def test_target_recognises_retained_snapshot_typed_in_physical_alias(
         pytest.skip(f"filesystem does not expose the {variant} alias")
     record_before = machine.record.read_bytes()
     selector_before = machine.selector.read_bytes()
+    config_before = tree(machine.config)
+    state_before = tree(machine.state)
     owner, own, folder = _target(typed)
     assert owner is not None and not own
-    assert folder == pin and folder.samefile(pin)
+    expected = owner.retained(pin.name)
+    assert folder == expected and folder.samefile(pin)
     code, out, err = invoke(
         monkeypatch, capsys, "--config-dir", str(typed), "show"
     )
     assert code == 0, err
     shown = json.loads(out)
-    assert shown["source"] == "override" and shown["config_dir"] == str(pin)
+    assert shown["source"] == "override" and shown["config_dir"] == str(expected)
     assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
     assert machine.record.read_bytes() == record_before
     assert machine.selector.read_bytes() == selector_before
+    assert tree(machine.config) == config_before
+    assert tree(machine.state) == state_before
 
 
 @pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
@@ -1431,6 +1439,7 @@ def test_state_root_alias_recognises_snapshot_owner_and_routes_recover_and_dispa
     )
     record_before = machine.record.read_bytes()
     selector_before = machine.selector.read_bytes()
+    config_before = tree(machine.config)
     state_before = tree(machine.state)
     monkeypatch.setenv("XDG_STATE_HOME", str(alias_root))
     typed = alias_root / pin.relative_to(normal) if snapshot_spelling == "alias" else pin
@@ -1438,21 +1447,26 @@ def test_state_root_alias_recognises_snapshot_owner_and_routes_recover_and_dispa
         assert typed != pin and typed.samefile(pin)
     owner, own, folder = _target(typed)
     assert owner is not None and not own
-    assert folder == pin and folder.samefile(pin)
+    expected = owner.retained(pin.name)
+    assert folder == expected and folder.samefile(pin)
     assert owner.state == alias_root / "kontor/projects" / machine.identity
     assert owner.selector == alias_root / "kontor/projects" / machine.identity / "selected"
     assert owner.record.samefile(machine.record)
     assert owner.selector.samefile(machine.selector)
     assert owner.config == config
 
-    code, out, err = invoke(
-        monkeypatch, capsys, "--config-dir", str(typed), "show"
-    )
-    assert code == 0, err
-    shown = json.loads(out)
-    assert shown["source"] == "override"
-    assert shown["config_dir"] == str(pin) and shown["project"] == machine.identity
-    assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+    for _ in range(2):
+        code, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(typed), "show"
+        )
+        assert code == 0, err
+        shown = json.loads(out)
+        assert shown["source"] == "override"
+        assert shown["config_dir"] == str(expected) and shown["project"] == machine.identity
+        assert shown["snapshot"] is None
+        assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+        assert _target(typed)[2] == expected
+    assert tree(machine.config) == config_before
     assert tree(machine.state) == state_before
 
     recovered = []
@@ -1480,7 +1494,8 @@ def test_state_root_alias_recognises_snapshot_owner_and_routes_recover_and_dispa
     trained_config, trained_selector, label, schema, selected, got = recovered[-1]
     assert trained_config == config and trained_selector.samefile(machine.selector)
     assert label == "example.watcher" and got == digest
-    assert selected == pin and selected.samefile(pin)
+    assert selected == expected and selected.samefile(pin)
+    assert tree(machine.config) == config_before
     assert tree(machine.state) == state_before
 
     assignment, placement = inputs(root)
@@ -1510,14 +1525,123 @@ def test_state_root_alias_recognises_snapshot_owner_and_routes_recover_and_dispa
     )
     assert code == 0, err
     selected_path, host, binding, kwargs = delivered[-1]
-    assert selected_path == pin and selected_path.samefile(pin)
+    assert selected_path == expected and selected_path.samefile(pin)
     assert host == config / "host.yml"
     assert binding == BINDING and not kwargs["supervise"]
     answer = json.loads(out)
-    assert answer["snapshot"] == pin.name and answer["config_dir"] == str(pin)
+    assert answer["snapshot"] == pin.name and answer["config_dir"] == str(expected)
+    assert tree(machine.config) == config_before
     assert tree(machine.state) == state_before
     assert machine.record.read_bytes() == record_before
     assert machine.selector.read_bytes() == selector_before
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+@pytest.mark.parametrize("variant", ["normal", "case", "volume", "composed", "decomposed"])
+def test_explicit_snapshot_flag_env_routes_older_and_current_without_writes(
+    tmp_path, monkeypatch, capsys, selector, variant
+):
+    from kontor_fleet.__main__ import _target
+    from test_fleet_registration import _state_alias
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias))
+    config = configure(root / "Work/config", "ONE").resolve()
+    write_host(config)
+    write_watcher(config, label="example.watcher")
+    machine = Project(config)
+    prior = machine.bind()
+    fleet = config / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# changed settings\n")
+    current = machine.current(force=True)
+    assert current != prior
+    defaults = machine.state / "defaults.json"
+    defaults.write_text('{"schema_version": 1, "setting": true}\n')
+    defaults.chmod(0o600)
+    record_before = machine.record.read_bytes()
+    selector_before = machine.selector.read_bytes()
+    host_before = (config / "host.yml").read_bytes()
+    tooling_before = (config / "orchestration/tooling.yml").read_bytes()
+    config_before = tree(config)
+    state_before = tree(machine.state)
+    assignment, placement = inputs(root)
+    recovered, delivered = [], []
+
+    def recover(self, selected, digest):
+        recovered.append((self.tracker.config, self.standing.label, selected, digest))
+        return [{"status": "ok"}]
+
+    def observe(
+        selected_path, host, binding, assignment_path, placement_path,
+        unavailable, excluded, check, **kwargs
+    ):
+        delivered.append((selected_path, host, binding, kwargs))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    monkeypatch.setattr(dispatch, "dispatch", observe)
+    for pin in (prior, current):
+        expected = Project(config).retained(pin.name)
+        assert expected.samefile(pin)
+        explicit_paths = [pin]
+        if alias != normal or pin == prior:
+            canonical = normal / pin.relative_to(alias)
+            if canonical != pin:
+                explicit_paths.append(canonical)
+        for explicit in explicit_paths:
+            assert explicit.exists() and explicit.samefile(pin)
+            owner, own, folder = _target(explicit)
+            assert owner is not None and not own
+            assert folder == expected and folder.samefile(pin)
+            for _ in range(2):
+                code, out, err = _selected_alias_invoke(
+                    monkeypatch, capsys, selector, explicit, "show"
+                )
+                assert code == 0, err
+                shown = json.loads(out)
+                assert shown["source"] == "override"
+                assert shown["config_dir"] == str(expected)
+                assert shown["snapshot"] is None
+                assert shown["policy_hash"] == sha(
+                    (expected / "orchestration/fleet.yml").read_bytes()
+                )
+                assert _target(explicit)[2] == expected
+            code, out, err = _selected_alias_invoke(
+                monkeypatch, capsys, selector, explicit, "recover",
+                "--digest", "d" * 64,
+            )
+            assert code == 0, err
+            assert json.loads(out) == [{"status": "ok"}]
+            assert recovered[-1] == (config, "example.watcher", expected, "d" * 64)
+            assert recovered[-1][2] == expected and recovered[-1][2].samefile(pin)
+            code, out, err = _selected_alias_invoke(
+                monkeypatch, capsys, selector, explicit, "dispatch",
+                "--binding-key", BINDING,
+                "--assignment", str(assignment),
+                "--placement", str(placement),
+                "--no-supervise",
+            )
+            assert code == 0, err
+            selected_path, host, binding, kwargs = delivered[-1]
+            assert selected_path == expected and selected_path.samefile(pin)
+            assert host == config / "host.yml"
+            assert binding == BINDING and not kwargs["supervise"]
+            answer = json.loads(out)
+            assert answer["snapshot"] == pin.name and answer["config_dir"] == str(expected)
+            assert machine.record.read_bytes() == record_before
+            assert machine.selector.read_bytes() == selector_before
+            assert (config / "host.yml").read_bytes() == host_before
+            assert (config / "orchestration/tooling.yml").read_bytes() == tooling_before
+            assert defaults.read_bytes() == b'{"schema_version": 1, "setting": true}\n'
+            assert tree(config) == config_before
+            assert tree(machine.state) == state_before
+    assert machine.bind() == current
+    assert machine.selected() == current
+    assert machine.record.read_bytes() == record_before
+    assert machine.selector.read_bytes() == selector_before
+    assert tree(config) == config_before
+    assert tree(machine.state) == state_before
 
 
 @pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])

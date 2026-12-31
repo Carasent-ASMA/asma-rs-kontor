@@ -140,7 +140,19 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   or release.
   New release and selector directories created by bind, rebind, sync or
   tracked refresh are explicitly private (`0700`) regardless of the process
-  umask, without changing the calling process umask. An existing release
+  umask, without changing the calling process umask. New local snapshot
+  directories under `history/` and their nested folders and files are likewise
+  created privately (`0700` directories and `0400` files) by local bind, sync,
+  rebind, current and apply regardless of the process umask, without changing
+  the calling process umask. Existing history checks stay strict with no
+  automatic chmod, replacement or deletion. An existing local snapshot folder
+  with unsafe permissions or modified contents is preserved unchanged and
+  refused with its path and move-aside advice; after the owner moves it aside
+  to a new private backup, the next bind or sync rebuilds a clean private copy
+  at the same digest path while keeping the registration record, earlier
+  snapshots, settings and existing supervision origin unchanged. Unrelated
+  faults such as a non-private `history/` folder keep their own refusal and
+  are not described as a move-aside snapshot. An existing release
   snapshot with unsafe permissions or modified contents is preserved unchanged
   and refused with its preserved path and advice to inspect it and move it
   aside before retrying; no command tightens or rewrites existing release
@@ -178,7 +190,13 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   snapshot ownership, state exclusion, selector ownership and CLI/watcher path
   comparisons compare physical folders across equivalent case, Unicode and
   supported macOS data-volume spellings while still rejecting links and true
-  separate copies.
+  separate copies. Snapshot ownership matches only the exact physically
+  equivalent `kontor/projects` prefix; an explicit `--config-dir` or
+  `KONTOR_CONFIG_DIR` naming a saved snapshot resolves through its verified
+  owner and uses that owner's retained path for the exact requested digest,
+  including older snapshots, never substituting the latest selection. The
+  record, selector, state and settings stay unchanged, while links, traversal,
+  foreign roots, final snapshot links and swapped roots are refused.
   The direct workflow CLI treats a verified case, Unicode or supported macOS
   data-volume spelling of a registered folder as that project's own folder and
   uses its machine selection without following a final link.
@@ -200,8 +218,17 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   existing selector, history and backups. If the file or ownership evidence
   is missing, leave those records intact and ask the owner to reconcile them.
   For a local project, check the surviving binding or repeat the intended
-  bind. For a followed release, keep the existing release pin and verify
-  `fleet selection` and the task dry-run inside its repository.
+  bind. If a local snapshot folder was modified or has unsafe permissions,
+  preserve it in place and move it aside only after inspection; the moved-aside
+  original remains untouched for rollback and the next bind or sync rebuilds a
+  clean private copy at the same digest path while keeping the registration
+  record, earlier snapshots, settings and existing supervision origin intact.
+  To roll back a changed local configuration or workflow pack, restore the
+  saved record, selector, local `history/` snapshots (including any moved-aside
+  unsafe original), defaults or other project settings and the existing
+  supervision amendment without overwriting unrelated state. For a followed
+  release, keep the existing release pin and verify `fleet selection` and the
+  task dry-run inside its repository.
   For a tracked project whose final release folder or selector file is
   missing, keep the record, `releases/follow.json` and any surviving selector
   intact and run sync, direct refresh, repeat bind, rebind or forced selection

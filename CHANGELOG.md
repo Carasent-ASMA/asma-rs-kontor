@@ -29,7 +29,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or interrupted publication, but a job-bound grant or any grant across changed
   workflow pack files still needs fresh authorization. Before the first
   upgraded bind, reconcile pending supervised work with the matching old worker
-  and save the record, selector, tracked `releases/` snapshots and
+  and save the record, selector, local `history/` snapshots (including any
+  moved-aside unsafe original), tracked `releases/` snapshots and
   `releases/follow.json` tracking metadata, runtime, installed job definition
   and existing amendment for rollback; the contract documents old-reader
   limits, matching origins, fresh standing directories and new-job
@@ -99,9 +100,26 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   selector ancestor while project-bound/final-link/wrong-root/switched-ancestor
   controls stay refused, and interrupted publication recovery proves merged
   history with `--full-history` while unrelated revisions remain refused. Never
-  delete `selected` or reset `follow.json` to repair a missing release.
-  Recovery and rollback documentation now includes `releases/` (including
-  moved-aside unsafe release originals) and tracking metadata. Python and Rust readers agree on rejecting NUL and lone surrogates
+  delete `selected` or reset `follow.json` to repair a missing release. New
+  local snapshot directories under `history/` and their nested folders and files
+  are created privately (`0700` directories and `0400` files) by local bind,
+  sync, rebind, current and apply at any process umask without changing it.
+  Existing history checks remain strict; modified or unsafe local snapshot
+  folders stay unchanged with preserved-path move-aside advice, and after the
+  owner moves the original aside the next bind or sync rebuilds a private copy
+  at the same digest path keeping registration, earlier pins, settings and the
+  existing supervision origin. Explicit `--config-dir` or `KONTOR_CONFIG_DIR`
+  saved-snapshot routing resolves through the verified owner using equivalent
+  state-root spellings and returns the owner's retained path for the exact
+  digest including older snapshots, never substituting the latest, while
+  leaving record, state and settings unchanged and refusing links, traversal,
+  foreign roots, final snapshot links and swapped roots. Tests cover the local
+  writer and isolated fake-service apply at umask 022/002/000 and a damaged
+  release with absent selector and newer upstream refused without reset across
+  content, link and group-writable damage and all explicit repair commands.
+  Recovery and rollback documentation now includes local `history/` snapshots
+  and `releases/` (including moved-aside unsafe originals), selector use and
+  tracking metadata. Python and Rust readers agree on rejecting NUL and lone surrogates
   and on `./~` expansion, and an explicit local bind can drop an invalid migration
   note while still validating every other field. The alias-watcher
   legacy-spelling test now exercises a real composed/decomposed pair, and a

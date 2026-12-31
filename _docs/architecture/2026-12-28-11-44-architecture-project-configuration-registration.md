@@ -55,7 +55,14 @@ existing grants. Snapshot ownership, state exclusion during bind and rebind,
 selector ownership and CLI and watcher snapshot comparisons compare physical
 folders across equivalent state-root and snapshot spellings, so a physical
 snapshot remains recognised as its owner's without rewriting stored paths or
-accepting links or true separate copies. A selector is reused only when it is a
+accepting links or true separate copies. Snapshot ownership matches only the
+exact physically equivalent `kontor/projects` prefix and refuses links,
+traversal, foreign roots, final snapshot links and swapped roots. An explicit
+`--config-dir` or `KONTOR_CONFIG_DIR` naming a saved snapshot resolves through
+its verified owner and returns that owner's retained path for the exact
+requested digest, including older snapshots, never silently substituting the
+latest selection; record, selector, state and settings stay unchanged. A
+selector is reused only when it is a
 valid unchanged physical target for the retained pin; the strict existing-leaf
 check stays in place for unchanged detection, the stored spelling is preserved,
 and another root, altered or malformed content or a link is refused. A tracked
@@ -74,11 +81,17 @@ malformed, linked, dangling, ambiguous, wrong-root or mismatched selector,
 enrollment or release is refused without healing; inspection, retained-pin
 reads and temporary overrides never repair or write tracked state. New release
 and selector directories are created explicitly private (`0700`) regardless of
-the process umask without changing that umask. A modified or unsafe snapshot is
-preserved unchanged and refused with its preserved path and move-aside advice;
-no existing release permissions are tightened automatically, and the snapshot
-is rebuilt only after the owner moves it aside, keeping the moved original and
-the enrollment, including after a failed first bind. Offline non-forced reads
+the process umask without changing that umask. New local snapshot directories
+under `history/`, including nested folders, are created privately (`0700`
+directories and `0400` files) by local bind, sync, rebind, current and apply
+regardless of the process umask without changing that umask; existing history
+checks stay strict with no automatic chmod, replacement or deletion. A modified
+or unsafe snapshot is preserved unchanged and refused with its preserved path
+and move-aside advice; no existing release or local snapshot permissions are
+tightened automatically, and the snapshot is rebuilt only after the owner moves
+it aside, keeping the moved original and the enrollment, earlier snapshots,
+settings and supervision origin, including after a failed first bind. Unrelated
+faults such as a non-private `history/` folder keep their own refusal. Offline non-forced reads
 may rebuild from local Git objects, while forced sync and new assignments still
 require fresh upstream evidence. Links including dangling links, traversal,
 wrong roots or revision names, changed origin, unsafe permissions and malformed
@@ -326,7 +339,7 @@ identity, symlink refusal and workspace selection as `kontor-config`.
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/registration.py`, `project.py`, `__main__.py` | Install-time `bind`, schema v1 writes/legacy migration, explicit rebind, verified `enrolled()` selection, Python CLI registered resolution and interactive bind | ASMA-9860; tests `test_fleet_registration.py`, `test_fleet_project.py`, `test_fleet_apply.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/tracking.py`, `apply.py`, `defaults.py` | Tracked-branch refresh, service activation/apply and compatible default updates; selected folder and existing pins/grants stay with their owners | ASMA-9563 / ASMA-9782; behavior unchanged; tests `test_fleet_tracking.py`, `test_fleet_apply.py`, `test_fleet_defaults.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/dispatch.py` | Launches a worker with an explicit `--env KONTOR_CONFIG_DIR=<pin>` for its own snapshot; never changes the operator registration | Existing dispatch behavior; tests `test_fleet_dispatch.py`, `test_fleet_commands.py` |
-| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. A verified tracked enrollment may rebuild a genuinely absent selector and missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged or unsafe snapshots stay unchanged until moved aside and are rebuilt privately after move-aside | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
+| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. New local history and tracked release directories are private under any umask without changing it. A verified tracked enrollment may rebuild a genuinely absent selector and missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged or unsafe snapshots stay unchanged until moved aside and are rebuilt privately after move-aside; explicit saved-snapshot routing returns the verified owner's retained spelling for the exact digest including older snapshots | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_apply.py`, `test_fleet_registration.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
 | `crates/kontor-cli/src/local/project_init*`, `config/examples/` | Starter files and optional walkthrough; creates no registration, credentials, services or activation | ASMA-9692; unchanged |
 | `scripts/kontor_project.py` | Publication/branch config reader; explicit `--config-dir`, `--config-file` and environment only | Existing public script; no registered fallback; unchanged |
 | `scripts/pack.py` | Workflow pack render/check reader; explicit folder selection only | Existing public pack; no registered fallback; unchanged |
@@ -395,19 +408,33 @@ directories:
   missing-folder naming, workspace choice, `HOME` and `~`/`./~` refusal parity,
   read-only `show` overrides with explicit `--sync`, interrupted publication
   with retained snapshots and a second project, relative Python bind,
-  registered `show`/`plan`, and interactive/non-interactive bind.
+  registered `show`/`plan`, interactive/non-interactive bind, explicit
+  saved-snapshot routing to the verified owner's retained spelling for older
+  and current digests across normal, case, Unicode and volume spellings, and
+  physical snapshot-owner controls for links, traversal, foreign and swapped
+  roots.
 - `scripts/tests/test_fleet_commands.py` covers direct CLI alias routing for
   `show`, `show --sync`, retained pins, `dispatch`, `dispatch --observe`,
   `tick`, `recover` and `authorize-recovery` through both `--config-dir` and
   `KONTOR_CONFIG_DIR` across case, Unicode and macOS volume spellings, plus
   physical state-root snapshot ownership and recover/dispatch routing,
-  `_target` alias snapshot recognition, `_selection_changed` physical
-  comparison, linked, missing, malformed, copy-override, other-project and
-  second-owner controls.
+  `_target` alias snapshot recognition, explicit snapshot routing through both
+  `--config-dir` and `KONTOR_CONFIG_DIR` across normal, case, Unicode and
+  volume spellings for older and current snapshots with unchanged record,
+  state and settings, retries and changed settings, `_selection_changed`
+  physical comparison, linked, missing, malformed, copy-override,
+  other-project and second-owner controls.
+- `scripts/tests/test_fleet_project.py` covers local bind, edit refresh,
+  unchanged reads, retries and isolated fake-service apply at umask 022/002/000
+  with private snapshot directories and no process-umask change, strict
+  existing-history checks, preserved unsafe and modified snapshots, move-aside
+  recovery keeping registration, earlier pins, settings and supervision origin,
+  failed-first-bind recovery and unrelated history faults.
 - `scripts/tests/test_fleet_apply.py` covers the service own-copy guard across
   service/project alias positions and true separate copies, service-folder link
-  refusal, and older `host.yml` job alias refusal for service and project
-  hosts, all before service effects.
+  refusal, older `host.yml` job alias refusal for service and project hosts, and
+  isolated fake-service local apply and unchanged reads at umask 022/002/000
+  with private snapshots, all before service effects.
 - `scripts/tests/test_fleet_tracking.py` covers tracked selector directory
   flush diagnostics and repeat reflush plus physical `_git_origin` snapshot
   comparisons. `scripts/tests/test_fleet_tracked_recovery.py` covers rebuilding
@@ -418,9 +445,12 @@ directories:
   unchanged read-only inspection, override isolation, strict rejection of
   links/traversal/wrong roots/revision names/changed origin/permissions/
   malformed state, under-lock rechecks, private release directory creation at
-  umask 022/002/000, unsafe existing release preservation and move-aside
-  rebuild, benign stored path spellings, direct Tracker linked-parent controls
-  and full-history merge recovery with unrelated revisions refused.
+  umask 022/002/000, damaged release with absent selector and newer upstream
+  refused without reset across content/link/group-writable damage and all
+  explicit repair commands, unsafe existing release preservation and
+  move-aside rebuild, benign stored path spellings, direct Tracker
+  linked-parent controls and full-history merge recovery with unrelated
+  revisions refused.
 - `scripts/tests/test_fleet_watcher.py` covers strict installed tick argv for a
   canonical folder, refusal of an alias-spelled job, job bytes and pack module
   code digests in the scheduled job identity.

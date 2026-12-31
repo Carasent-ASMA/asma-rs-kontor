@@ -2453,3 +2453,121 @@ def test_interrupted_publication_keeps_retained_snapshots_and_second_project(
     monkeypatch.chdir(b_ws)
     assert enrolled() == b_config and other.selected() == other_pin
     assert other.retained(other_pin.name) == other_pin
+
+
+@pytest.mark.parametrize("variant", ["normal", "case", "volume", "composed", "decomposed"])
+def test_explicit_snapshot_uses_registered_pin_spelling(tmp_path, monkeypatch, variant):
+    """An explicit saved snapshot must reach consumers as the owner's exact pin."""
+    from kontor_fleet.__main__ import _target
+
+    root, alias = _state_alias(tmp_path.resolve(), variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias))
+    project = Project(configure(tmp_path.resolve() / "config", "ONE"))
+    prior = project.bind()
+    with (project.config / "orchestration/fleet.yml").open("a") as stream:
+        stream.write("\n# revised policy\n")
+    current = project.current(force=True)
+    assert current != prior
+    selector = project.selector.read_bytes()
+    record = project.record.read_bytes()
+    for pin in (prior, current):
+        for explicit in (pin, root / pin.relative_to(alias)):
+            owner, own, path = _target(explicit)
+            assert not own and owner.identity == project.identity
+            assert path == pin == owner.retained(pin.name)
+            assert path.parent == owner.history
+    assert project.selected() == current
+    assert project.selector.read_bytes() == selector
+    assert project.record.read_bytes() == record
+
+
+@pytest.mark.parametrize("variant", ["normal", "case", "volume", "composed", "decomposed"])
+def test_snapshot_owner_matches_equivalent_spelling_and_refuses_foreign_or_linked_root(
+    tmp_path, monkeypatch, variant
+):
+    from kontor_fleet.__main__ import _target
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    config = configure(root / "Work/config", "ONE").resolve()
+    project = Project(config)
+    prior = project.bind()
+    with (config / "orchestration/fleet.yml").open("a") as stream:
+        stream.write("\n# changed settings\n")
+    current = project.current(force=True)
+    assert current != prior
+    record = project.record.read_bytes()
+    selector = project.selector.read_bytes()
+    typed_alias = alias / prior.relative_to(normal) if alias != normal else prior
+
+    for spelling in (normal, alias):
+        monkeypatch.setenv("XDG_STATE_HOME", str(spelling))
+        expected = Project(config).retained(prior.name)
+        assert expected.samefile(prior)
+        for explicit in {prior, typed_alias}:
+            if not explicit.exists() or not explicit.samefile(prior):
+                continue
+            owner = Project.snapshot_owner(explicit)
+            assert owner is not None and owner.identity == project.identity
+            assert owner.retained(prior.name) == expected
+            scanned, own, path = _target(explicit)
+            assert not own and scanned.identity == project.identity
+            assert path == expected and path.samefile(prior)
+        assert Project(config).selected().samefile(current)
+        assert project.selector.read_bytes() == selector
+        assert project.record.read_bytes() == record
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    expected = Project(config).retained(prior.name)
+    foreign = root / "foreign-state"
+    shutil.copytree(normal, foreign)
+    foreign_snapshot = foreign / prior.relative_to(normal)
+    assert Project.snapshot_owner(foreign_snapshot) is None
+    scanned, own, path = _target(foreign_snapshot)
+    assert scanned is None and not own and path == foreign_snapshot
+    linked = root / "snapshot-link"
+    linked.symlink_to(prior, target_is_directory=True)
+    with pytest.raises(SelectionError):
+        _target(linked)
+    mounted = root / "state-mount"
+    mounted.symlink_to(normal, target_is_directory=True)
+    with pytest.raises(SelectionError):
+        Project.snapshot_owner(mounted / prior.relative_to(normal))
+    with pytest.raises(SelectionError):
+        _target(mounted / prior.relative_to(normal))
+    traversal = prior.parent / ".." / "history" / prior.name
+    with pytest.raises(SelectionError):
+        Project.snapshot_owner(traversal)
+    with pytest.raises(SelectionError):
+        _target(traversal)
+    linked_history = project.history / ("f" * 64)
+    linked_history.symlink_to(prior, target_is_directory=True)
+    with pytest.raises(SelectionError):
+        Project.snapshot_owner(linked_history)
+    assert Project.snapshot_owner(prior) is not None
+    assert project.selector.read_bytes() == selector
+    assert project.record.read_bytes() == record
+
+
+def test_snapshot_owner_refuses_a_swapped_state_root(tmp_path, monkeypatch):
+    from kontor_fleet.__main__ import _target
+
+    root = tmp_path.resolve()
+    state = root / "State"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "Work/config", "ONE").resolve()
+    project = Project(config)
+    pin = project.bind()
+    selector = project.selector.read_bytes()
+    record = project.record.read_bytes()
+    real = root / "real-state"
+    state.rename(real)
+    state.symlink_to(real, target_is_directory=True)
+    with pytest.raises(SelectionError):
+        Project.snapshot_owner(pin)
+    with pytest.raises(SelectionError):
+        _target(pin)
+    assert project.selector.read_bytes() == selector
+    assert project.record.read_bytes() == record

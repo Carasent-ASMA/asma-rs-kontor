@@ -19,7 +19,11 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from test_fleet_project import configure
+from test_fleet_project import (
+    assert_private_local_pin,
+    configure,
+    fixed_umask,
+)
 from test_fleet_replica import DOMAIN, REALM, activation, digest, manifest
 from kontor_fleet import apply, direct, watcher
 from kontor_fleet.__main__ import main
@@ -228,6 +232,36 @@ def kontor(tmp_path, monkeypatch):
     monkeypatch.setattr(direct, "resolve_direct", service.resolve)
     monkeypatch.setattr(subprocess, "run", service.run)
     return service
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_local_fake_service_apply_and_unchanged_read_under_umask(
+    tmp_path, monkeypatch, mask
+):
+    home = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / "xdg"))
+    (home / "xdg").mkdir()
+    with fixed_umask(mask):
+        service = Kontor(home)
+        clock = SimpleNamespace(monotonic=lambda: service.now, sleep=service.sleep)
+        monkeypatch.setattr(apply, "time", clock)
+        monkeypatch.setattr(watcher, "_job_report", service.report)
+        monkeypatch.setattr(direct, "resolve_direct", service.resolve)
+        monkeypatch.setattr(subprocess, "run", service.run)
+        first = service.project.selected()
+        assert_private_local_pin(first)
+        fleet = service.edit()
+        result, _ = change(service)
+        assert result["status"] == "applied" and result["roles"] == 1
+        assert service.runs(fleet)
+        refreshed = service.project.selected()
+        assert refreshed != first
+        assert_private_local_pin(first)
+        assert_private_local_pin(refreshed)
+        untouched, text = change(service)
+        assert untouched == {"status": "unchanged"} and "nothing to apply" in text
+        assert service.project.selected() == refreshed
 
 
 @contextlib.contextmanager

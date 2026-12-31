@@ -1,9 +1,12 @@
 """Standalone operation, independent project roots and immutable recovery inputs."""
 
 from pathlib import Path
+import contextlib
 import hashlib
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -64,6 +67,338 @@ def projects(tmp_path, monkeypatch):
         configure(tmp_path / "one" / "configs", "ONE"),
         configure(tmp_path / "elsewhere" / "policy", "TWO"),
     )
+
+
+@contextlib.contextmanager
+def fixed_umask(mask: int):
+    real = os.umask
+    previous = real(mask)
+
+    def forbidden(_):
+        raise AssertionError("the process umask must not change")
+
+    os.umask = forbidden
+    try:
+        yield
+    finally:
+        os.umask = real
+        real(previous)
+
+
+def assert_private_local_pin(pin: Path) -> None:
+    history = pin.parent
+    assert history.name == "history" and history.is_dir() and not history.is_symlink()
+    assert stat.S_IMODE(history.lstat().st_mode) == 0o700
+    assert pin.is_dir() and not pin.is_symlink()
+    for entry in [pin, *pin.rglob("*")]:
+        info = entry.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            assert stat.S_IMODE(info.st_mode) == 0o700, (entry, oct(info.st_mode))
+        elif stat.S_ISREG(info.st_mode):
+            assert stat.S_IMODE(info.st_mode) == 0o400, (entry, oct(info.st_mode))
+        else:
+            raise AssertionError((entry, oct(info.st_mode)))
+
+
+def _local_state(root: Path) -> dict:
+    rows = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        if path.is_symlink():
+            kind, body = "link", os.readlink(path)
+        elif stat.S_ISDIR(info.st_mode):
+            kind, body = "dir", None
+        else:
+            kind, body = "file", path.read_bytes()
+        rows[str(path.relative_to(root))] = (kind, stat.S_IMODE(info.st_mode), body)
+    return rows
+
+
+def _local_invoke(monkeypatch, capsys, *argv):
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", *map(str, argv)])
+    code = main()
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_local_bind_edit_reads_and_retry_create_private_snapshots_under_umask(
+    tmp_path, monkeypatch, capsys, mask
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    with fixed_umask(mask):
+        code, out, err = _local_invoke(monkeypatch, capsys, "--config-dir", config, "bind")
+        assert code == 0, (out, err)
+        pin = Path(json.loads(out)["config_dir"])
+        assert json.loads(out)["snapshot"] == pin.name
+        project = Project(config)
+        assert project.selected() == pin and project.current() == pin
+        assert_private_local_pin(pin)
+        before = _local_state(state)
+        code, out, err = _local_invoke(monkeypatch, capsys, "--config-dir", config, "show")
+        assert code == 0, (out, err)
+        shown = json.loads(out)
+        assert shown["config_dir"] == str(pin) and shown["snapshot"] == pin.name
+        assert project.selected() == pin
+        assert _local_state(state) == before
+
+        fleet = config / "orchestration/fleet.yml"
+        fleet.write_text(fleet.read_text() + "\n# edited\n")
+        code, out, err = _local_invoke(
+            monkeypatch, capsys, "--config-dir", config, "show", "--sync"
+        )
+        assert code == 0, (out, err)
+        newest = json.loads(out)
+        new_pin = Path(newest["config_dir"])
+        assert new_pin != pin and newest["snapshot"] == new_pin.name
+        assert project.selected() == new_pin
+        assert project.retained(pin.name) == pin
+        assert_private_local_pin(pin)
+        assert_private_local_pin(new_pin)
+
+        code, out, err = _local_invoke(monkeypatch, capsys, "--config-dir", config, "bind")
+        assert code == 0, (out, err)
+        assert Path(json.loads(out)["config_dir"]) == new_pin
+        assert_private_local_pin(new_pin)
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        (0o002, 0o022),
+        (0o022, 0o002),
+        (0o022, 0o000),
+        (0o002, 0o000),
+        (0o000, 0o022),
+    ],
+    ids=["002-022", "022-002", "022-000", "002-000", "000-022"],
+)
+def test_local_snapshot_retry_across_umasks_keeps_prior_pin_and_modes(
+    tmp_path, monkeypatch, capsys, first, later
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    with fixed_umask(first):
+        code, out, err = _local_invoke(monkeypatch, capsys, "--config-dir", config, "bind")
+        assert code == 0, (out, err)
+        old = Path(json.loads(out)["config_dir"])
+        assert_private_local_pin(old)
+    fleet = config / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# edited\n")
+    with fixed_umask(later):
+        code, out, err = _local_invoke(
+            monkeypatch, capsys, "--config-dir", config, "show", "--sync"
+        )
+        assert code == 0, (out, err)
+        new = Path(json.loads(out)["config_dir"])
+        assert new != old and Project(config).selected() == new
+        assert_private_local_pin(old)
+        assert_private_local_pin(new)
+        before = _local_state(state)
+        code, out, err = _local_invoke(monkeypatch, capsys, "--config-dir", config, "show")
+        assert code == 0, (out, err)
+        assert json.loads(out)["config_dir"] == str(new)
+        assert _local_state(state) == before
+    with fixed_umask(0o022):
+        code, out, err = _local_invoke(monkeypatch, capsys, "--config-dir", config, "bind")
+        assert code == 0, (out, err)
+        assert Path(json.loads(out)["config_dir"]) == new
+    assert Project(config).retained(old.name) == old
+    assert_private_local_pin(old)
+    assert_private_local_pin(new)
+
+
+def test_unsafe_local_snapshot_is_preserved_and_rebuilt_after_move_aside(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    old = project.bind()
+    fleet = config / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# edited\n")
+    unsafe = project.current(force=True)
+    assert unsafe != old
+    defaults = project.state / "defaults.json"
+    defaults.write_text('{"schema_version": 1}\n')
+    defaults.chmod(0o600)
+    proof = root / "proof"
+    proof.mkdir(mode=0o700)
+    amendment = proof / "DIRECT-SUPERVISION.json"
+    amendment.write_text('{"status": "active"}\n')
+    amendment.chmod(0o600)
+    origin = project.local_watch_origin(unsafe, retained=False)
+    for entry in [unsafe, *unsafe.rglob("*")]:
+        if entry.is_dir():
+            entry.chmod(0o775)
+    record = project.record.read_bytes()
+    selector = project.selector.read_bytes()
+    old_tree = _local_state(old)
+    unsafe_tree = _local_state(unsafe)
+    entries = sorted(path.name for path in project.history.iterdir())
+    for action in (
+        project.selected,
+        lambda: project.retained(unsafe.name),
+        project.current,
+        project.bind,
+    ):
+        with pytest.raises(SelectionError, match="Unsafe saved snapshot preserved at") as raised:
+            action()
+        assert str(unsafe) in str(raised.value)
+        assert "move it aside" in str(raised.value)
+    assert stat.S_IMODE(unsafe.lstat().st_mode) == 0o775
+    assert _local_state(unsafe) == unsafe_tree
+    assert _local_state(old) == old_tree
+    assert project.record.read_bytes() == record
+    assert project.selector.read_bytes() == selector
+    assert defaults.read_bytes() == b'{"schema_version": 1}\n'
+    assert amendment.read_bytes() == b'{"status": "active"}\n'
+    with pytest.raises(SelectionError, match="Unsafe saved snapshot preserved at"):
+        project.local_watch_origin(unsafe, retained=False)
+
+    aside = root / "aside"
+    aside.mkdir(mode=0o700)
+    unsafe.rename(aside / unsafe.name)
+    with fixed_umask(0o002):
+        rebuilt = project.bind()
+    assert rebuilt == unsafe
+    assert _local_state(aside / unsafe.name) == unsafe_tree
+    assert_private_local_pin(rebuilt)
+    assert _local_state(old) == old_tree
+    assert project.record.read_bytes() == record
+    assert project.selector.read_bytes() == selector
+    assert project.retained(old.name) == old
+    assert defaults.read_bytes() == b'{"schema_version": 1}\n'
+    assert amendment.read_bytes() == b'{"status": "active"}\n'
+    assert project.local_watch_origin(rebuilt, retained=False) == origin
+    assert sorted(path.name for path in project.history.iterdir()) == entries
+
+
+def test_local_sync_after_edit_rebuilds_moved_aside_unsafe_snapshot(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    old = project.bind()
+    fleet = config / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# edited\n")
+    unsafe = project.current(force=True)
+    assert unsafe != old
+    origin = project.local_watch_origin(unsafe, retained=False)
+    record = project.record.read_bytes()
+    selector = project.selector.read_bytes()
+    old_tree = _local_state(old)
+    for entry in [unsafe, *unsafe.rglob("*")]:
+        if entry.is_dir():
+            entry.chmod(0o775)
+    unsafe_tree = _local_state(unsafe)
+    code, out, err = _local_invoke(
+        monkeypatch, capsys, "--config-dir", config, "show", "--sync"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "Unsafe saved snapshot preserved at" in err and "move it aside" in err
+    assert _local_state(unsafe) == unsafe_tree
+    assert project.record.read_bytes() == record
+    assert project.selector.read_bytes() == selector
+    aside = root / "aside"
+    aside.mkdir(mode=0o700)
+    unsafe.rename(aside / unsafe.name)
+    with fixed_umask(0o002):
+        code, out, err = _local_invoke(
+            monkeypatch, capsys, "--config-dir", config, "show", "--sync"
+        )
+        assert code == 0, (out, err)
+        shown = json.loads(out)
+        assert Path(shown["config_dir"]) == unsafe and shown["snapshot"] == unsafe.name
+        assert_private_local_pin(unsafe)
+        assert project.selected() == unsafe
+        assert project.record.read_bytes() == record
+        assert project.selector.read_bytes() == selector
+        assert _local_state(old) == old_tree
+        assert _local_state(aside / unsafe.name) == unsafe_tree
+        assert project.local_watch_origin(unsafe, retained=False) == origin
+
+
+def test_failed_first_bind_unsafe_local_snapshot_moves_aside_and_rebuilds(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    pin = project.bind()
+    pin.chmod(0o775)
+    project.record.unlink()
+    project.selector.unlink()
+    unsafe_tree = _local_state(pin)
+    with pytest.raises(SelectionError, match="Unsafe saved snapshot preserved at"):
+        project.bind()
+    assert not project.record.exists() and not project.selector.exists()
+    assert stat.S_IMODE(pin.lstat().st_mode) == 0o775
+    assert _local_state(pin) == unsafe_tree
+    aside = root / "left-by-failed-first-bind"
+    aside.mkdir(mode=0o700)
+    pin.rename(aside / pin.name)
+    with fixed_umask(0o002):
+        rebuilt = project.bind()
+    assert rebuilt == pin and project.selected() == pin
+    assert _local_state(aside / pin.name) == unsafe_tree
+    assert_private_local_pin(rebuilt)
+    assert project.retained(rebuilt.name) == rebuilt
+
+
+@pytest.mark.parametrize("damage", ["history-mode", "modified-content"])
+def test_local_history_strict_checks_and_unrelated_faults_stay_refused(
+    tmp_path, monkeypatch, damage
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    pin = project.bind()
+    record = project.record.read_bytes()
+    selector = project.selector.read_bytes()
+    if damage == "history-mode":
+        project.history.chmod(0o775)
+        expected = "Expected private project state."
+    else:
+        target = pin / "orchestration/fleet.yml"
+        target.chmod(0o600)
+        target.write_text("damaged: true\n")
+        expected = "Modified configuration history preserved at"
+    pin_tree = _local_state(pin)
+    for action in (project.selected, project.current, project.bind):
+        with pytest.raises(SelectionError, match=expected) as raised:
+            action()
+        if damage == "modified-content":
+            assert str(pin) in str(raised.value)
+            assert "move it aside" in str(raised.value)
+        else:
+            assert "move it aside" not in str(raised.value)
+    if damage == "history-mode":
+        assert stat.S_IMODE(project.history.lstat().st_mode) == 0o775
+    else:
+        assert _local_state(pin) == pin_tree
+    assert project.record.read_bytes() == record
+    assert project.selector.read_bytes() == selector
 
 
 def test_separate_projects_and_selective_sharing(projects, tmp_path):

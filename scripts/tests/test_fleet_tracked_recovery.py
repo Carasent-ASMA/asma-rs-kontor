@@ -1453,6 +1453,72 @@ def test_missing_selector_repair_refuses_unverified_state_without_writes(
         assert stat.S_IMODE(root.lstat().st_mode) == 0o755
 
 
+@pytest.mark.parametrize(
+    "command", ["sync", "current-force", "refresh-force-none", "repeat-bind", "rebind"]
+)
+@pytest.mark.parametrize("damage", ["content", "link", "group-writable"])
+def test_damaged_release_missing_selector_and_newer_upstream_is_refused_without_reset(
+    tmp_path, monkeypatch, damage, command
+):
+    world = _enrollment(tmp_path, monkeypatch, "targets")
+    project, pin = world["project"], world["pin"]
+    fleet = world["config"] / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# newer\n")
+    git(world["repo"], "commit", "--quiet", "-am", "newer")
+    git(world["repo"], "push", "--quiet", "origin", f"HEAD:{world['branch']}")
+    project.selector.unlink()
+    for entry in [pin, *pin.rglob("*")]:
+        entry.chmod(0o700 if entry.is_dir() else 0o600)
+    target = pin / "orchestration/fleet.yml"
+    if damage == "content":
+        target.write_text("damaged: true\n")
+    elif damage == "link":
+        (pin / "extra").symlink_to(world["top"])
+    else:
+        pin.chmod(0o775)
+
+    def state_view():
+        rows = {}
+        for path in sorted(project.state.rglob("*")):
+            info = path.lstat()
+            if path.is_symlink():
+                body = ("link", os.readlink(path))
+            elif path.is_dir():
+                body = ("dir", None)
+            else:
+                body = ("file", path.read_bytes())
+            rows[str(path.relative_to(project.state))] = (info.st_mode, body)
+        return rows
+
+    record_before = project.record.read_bytes()
+    follow_before = _follow_path(project).read_bytes()
+    state_before = state_view()
+    if command == "sync":
+        code, out, err = _run_cli("--config-dir", world["config"], "show", "--sync")
+    elif command in {"repeat-bind", "rebind"}:
+        code, out, err = _run_command(world, command)
+    elif command == "current-force":
+        with pytest.raises(SelectionError):
+            project.current(force=True)
+        code = None
+    else:
+        with pytest.raises(SelectionError):
+            project.tracker().refresh(force=True)
+        code = None
+    if code is not None:
+        assert code != 0, (out, err)
+    assert not os.path.lexists(project.selector)
+    assert project.record.read_bytes() == record_before
+    assert _follow_path(project).read_bytes() == follow_before
+    assert state_view() == state_before
+    if damage == "content":
+        assert target.read_text() == "damaged: true\n"
+    elif damage == "link":
+        assert (pin / "extra").is_symlink()
+    else:
+        assert stat.S_IMODE(pin.lstat().st_mode) == 0o775
+
+
 @pytest.mark.parametrize("damage", ["root-link", "follow-branch"])
 def test_missing_selector_repair_rechecks_state_under_lock(
     tmp_path, monkeypatch, damage

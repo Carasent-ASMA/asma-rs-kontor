@@ -495,7 +495,20 @@ class Project:
             return None
         projects = physical_folder(root) / "kontor/projects"
         if not folder.is_relative_to(projects):
-            return None
+            # A pin can keep a different but equivalent spelling of the same
+            # state root (case, Unicode form or macOS data volume). Match only
+            # that exact projects prefix physically, never a link or another root.
+            if not folder.is_absolute() or folder.parts[-5:-3] != ("kontor", "projects"):
+                return None
+            supplied = folder.parents[2]
+            try:
+                if not supplied.samefile(projects):
+                    return None
+            except OSError:
+                return None
+            _folder(folder)
+            folder = projects / folder.relative_to(supplied)
+            _folder(folder)
         relative = folder.relative_to(projects)
         if len(relative.parts) != 3 or relative.parts[1] not in ("history", "releases"):
             raise SelectionError("Keep project state outside the configuration.")
@@ -826,15 +839,16 @@ class Project:
         shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
         files = _read_local(self.config, shared)
         digest = _digest(files)
-        self.history.mkdir(mode=0o700, exist_ok=True)
+        tracking._private_makedirs(self.history)
         _private(self.history)
         pin = self.history / digest
         if not os.path.lexists(pin):
             with tempfile.TemporaryDirectory(dir=self.history) as tmp:
                 stage = Path(tmp) / "config"
+                tracking._private_makedirs(stage)
                 for rel, raw in files.items():
                     dest = stage / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    tracking._private_makedirs(dest.parent)
                     dest.write_bytes(raw)
                     dest.chmod(0o400)
                 if _identity(stage) != self.identity:
@@ -894,12 +908,20 @@ class Project:
             pin = self.history / digest
             _private(self.history)
             if _digest(_read_local(pin, None)) != digest or _identity(pin) != self.identity:
-                raise SelectionError("Modified configuration history.")
+                raise SelectionError(
+                    f"Modified configuration history preserved at {pin}. "
+                    "Inspect it and move it aside before retrying; registration and "
+                    "earlier snapshots are kept."
+                )
         else:
             raise SelectionError("Unknown configuration source.")
         info = pin.lstat()
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise SelectionError("Unsafe saved snapshot.")
+            raise SelectionError(
+                f"Unsafe saved snapshot preserved at {pin}. "
+                "Inspect it and move it aside before retrying; registration, earlier "
+                "snapshots and settings are kept."
+            )
         return pin
 
     def check_watch_state(self) -> None:
