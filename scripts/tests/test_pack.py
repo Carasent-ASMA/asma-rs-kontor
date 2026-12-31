@@ -300,6 +300,27 @@ class RenderTests(PackCase):
                 resource,
             )
 
+    def test_task_review_route_for_lead_and_builder(self) -> None:
+        """Follow the project entry point into both rendered skill trees."""
+        config = self.config()
+        project = self.project(config)
+        template = REPO_ROOT / "workflow/templates/AGENTS.md"
+        entry = pack._render_text(
+            template.read_text(), pack.load_config(config).project, "AGENTS.md"
+        )
+        path = "skills/epic-orchestration/references/fleet-selection.md"
+        self.assertIn(f"(.agents/{path}#review-cycles)", entry)
+        guide = project / ".agents" / path
+        self.assertEqual(guide.read_bytes(), (project / ".github" / path).read_bytes())
+        section = guide.read_text().split("#### Review cycles\n")[1].split("\n#### ")[0]
+        rules = " ".join(section.lower().split())
+        for duty in (
+            "before the first handoff", "same cause", "rejected revision",
+            "different wording", "changed inputs", "low severity",
+            "mandatory checks", "mutation", "independent verdict",
+        ):
+            self.assertIn(duty, rules)
+
     def test_render_accepts_the_asma_team_yaml_shapes(self) -> None:
         config = self.config()
         (config / "orchestration" / "team-shapes.yml").write_text(

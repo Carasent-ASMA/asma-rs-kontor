@@ -198,10 +198,21 @@ data, edge cases including recovery, and integration. Record how each finding
 changes the plan or why it does not apply. Recheck a changed plan. Advice
 never authorizes a launch or replaces independent QA or audit.
 
+**Before the first handoff.** The lead supplies the agreed outcome and target
+constraints. Where integration is at risk, the builder tests a representative
+journey early in isolation with realistic caller inputs and target conditions.
+For example, check both a supported path through a linked directory and
+an alias that must still be refused. Keep final installation checks.
+
 **After rejection.** Keep the original ticket, rejected revision, evidence
 and correction chain. Use stable area IDs for module and acceptance criterion,
 and a stable finding ID per distinct defect. Never count a reminder, HOLD,
 network retry or test batch as another product rejection.
+
+The lead groups confirmed findings with the same cause. The fix owner
+checks other paths through that mechanism and corrects them together
+where safe. Keep each finding visible. Similar symptoms alone do not
+establish a common cause.
 
 | Rejections in the same area | Required before another attempt |
 | --- | --- |
@@ -209,20 +220,46 @@ network retry or test batch as another product rejection.
 | Two | Interrupt coding. Lead and independent advisor challenge the design against the failed evidence. Record the lead's response. |
 | Three | Reassess architecture, approach and implementer suitability. Give reasons. Keep the original builder unless existing transfer rules allow a change. |
 
-**From the fourth rejection overall**, even across different areas, explain
-the new strategy or justify continuing with new evidence. This applies in
-addition to the same-area checks and never relaxes a stricter stop.
+**On recurrence**, the lead checks why the last repair missed the failure
+before authorizing another attempt. Compare the proposed change with the
+failed approach and name the test that would distinguish them. Different
+wording or another review alone shows no progress. From the fourth rejection
+overall, even across areas, explain the new strategy or justify continuing
+with new evidence where policy permits. For delegated lifecycle recovery,
+show fresh evidence and a changed repair strategy. Keeping the design
+can still mean replacing a failing migration step.
 
 The existing overall rejection count, parked state, advisor and follow-up
 budgets still apply. Use the existing episode consultation when applicable.
-Never spend a second consultation outside its limit. If evidence is incomplete
-use the stricter full correction chain. Continue unrelated work.
+Never spend a second consultation outside its limit. Keep work parked if a
+required consultation is unavailable. With incomplete area evidence use
+the stricter full correction chain. Hold for missing rejection history.
+Never reset a count by relabelling. Continue unrelated work.
 
-**Before QA.** The implementer owns a failing example on the parent, root
-cause, adjacent cases, a regression test and observations before and after.
-For an intermittent failure include the trace and a deterministic substitute.
-The reviewer checks that evidence independently and adds their own cases.
-A passing test alone cannot close a rejected task.
+**Before QA of a correction.** The implementer owns a failing example on
+the rejected revision, root cause, adjacent cases, a regression test and
+observations before and after. For an intermittent failure include the
+trace and a deterministic substitute.
+Resolve missing proof with the builder before handoff. Give each reviewer
+the original criteria, target, exact revision, prior open findings and
+permitted evidence. Keep sealed reviews independent.
+
+**Task QA and audit.** Independently verify claims and add your own cases.
+Check the change, affected callers and contracts, unresolved findings,
+credible regressions and relevant integration. Reuse prior evidence only
+for the scope it still proves. Trace changed inputs, including the base,
+dependencies, configuration, target, criteria and policy. Repeat affected
+or uncertain checks. A new revision alone need not restart unrelated
+tests. Each required gate needs a fresh independent verdict on the exact
+revision. Keep mandatory checks, including security, release and required
+mutation reruns on the accepted tree. Missing required evidence stays pending.
+
+Give evidence of the violated requirement, defect, regression or concrete
+risk for each blocker. Protect security and data integrity. If the intended
+target cannot use the result, block delivery even at low severity. Separate
+unrelated debt, optional improvements and cosmetic preferences from required fixes.
+The lead challenges unnecessary work against the original outcome without
+waiving defects or expanding scope.
 
 **Kontor-governed.** The TPM checks the plan challenge in the plan before
 admission and the proof in the normal handoff before requesting independent

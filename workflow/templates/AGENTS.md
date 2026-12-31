@@ -38,16 +38,16 @@ Select the surface in the plan. Never switch silently.
 
 ## Epic and task workflow
 
-Use mini-project kickoff for a new backlog and epic-orchestration to
-deliver a scoped epic. Keep scope, dependencies, holds and evidence in
-the owning plan or tracker item.
+Use mini-project kickoff for a new backlog and epic-orchestration for
+a scoped epic. Keep scope, dependencies, holds and evidence in the
+owning plan or ticket.
 
-Keep the approved goal through worker changes and rejection. Use
+Keep the approved goal across workers and rejections. Follow
 [goal delegation](.agents/skills/epic-orchestration/references/fleet-selection.md#delegate-from-one-approved-goal)
-for supervised direct writers and independent verification cycles.
-Reconcile uncertain effects before retry. Recheck each correction on its
-exact revision. A completed audit can still reject the change.
-Keep independent checks and explicit stops in force.
+on Direct and [task review cycles](.agents/skills/epic-orchestration/references/fleet-selection.md#review-cycles)
+on both surfaces.
+Reconcile uncertain effects before retry. Honor stops. Independently
+recheck fixes at their exact revision. A completed audit may reject a fix.
 
 Agreed work goes to the Kontor AI team by default: a builder makes the change and
 an independent tester checks it; the lead architect (LSA) does it personally

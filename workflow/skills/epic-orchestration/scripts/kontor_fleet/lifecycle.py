@@ -659,6 +659,10 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             """, (pending_writer,)).fetchone()
         else:
             review = anchor(db, identity, task, role, commit, evidence)
+        goal = child_id(identity, review)
+        pinned = db.execute(
+            "SELECT DISTINCT brief_hash FROM pins WHERE goal_id=?", (goal,)
+        ).fetchall()
         note = notice(db, review)
         vendors = contributors(db, pin, identity, task)
         d._time(review["ceiling"])
@@ -671,7 +675,6 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     line = verified_qa.directive(bundle, digest, role=role)
     body = guidance._read_bytes(brief, 96 * 1024).decode().rstrip()
     d._require(body.startswith(f"{role} • {task} • "))
-    goal = child_id(identity, review)
     title, _, instructions = body.partition("\n")
     body = (f"{title}\nBefore review, use the trusted project interpreter to run "
             f"python -I -B -m kontor_fleet accept --goal {goal} with the assigned config. "
@@ -688,10 +691,22 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
                     if role == "QA" else "Report areas and confirmed QA finding IDs for this revision."))
     if note:
         body += "\n" + note
-    body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
-             "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
+    ending = ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
+              "If unable to review, return only HOLD. Do not issue a verdict for another revision."
+              f"\nReviewed revision: {commit}\n{line}")
+    # Preserve an exact pre-upgrade brief on replay. Admission still checks both hashes.
+    if not pinned or pinned != [(guidance._hash(body + ending),)]:
+        body += (
+            "\nIndependently check the agreed criteria on this revision. "
+            "Cover the change, affected callers and contracts, unresolved findings, "
+            "credible regressions and target integration. Reuse evidence only for "
+            "unchanged inputs within its scope. Never carry over a verdict or skip "
+            "mandatory checks. Group findings by cause. Show concrete impact or risk "
+            "for each blocker, including security, data integrity and target failures "
+            "even at low severity. Separate unrelated debt, improvements and preferences."
+        )
     job = dict(goal_id=goal, role=role, risk="consequential",
-               operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
+               operation=OPERATIONS[role], brief=body + ending)
     from . import lead_goal
     expires = lead_goal.review_expiry(record, review["ceiling"])
     d._time(expires)
