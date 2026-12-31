@@ -843,7 +843,7 @@ class Architect(unittest.TestCase):
         request.write_text(json.dumps(dict(fields, original_evidence_path=str(path), evidence_path=str(counter))))
         self.assertTrue(guidance.record(h.root, request)["recorded"])
 
-    def epic_order(self, task=TASK, *, idle=False, order="consult", plan=PLAN, receive=True):
+    def epic_order(self, task=TASK, *, idle=False, order="consult", plan=PLAN, receive=True, attempts=1):
         h, f = self.h, self.f
         epic = f.order["epic"]
         key = order
@@ -902,12 +902,22 @@ class Architect(unittest.TestCase):
         self.assertEqual(result["status"], "reply_observed", result)
         proof = result["reply_proof"]
         self.assertEqual(self.send()["reply_proof"], proof)
-        self.assertEqual(len(h.state(order)["attempts"]), 1)
+        self.assertEqual(len(h.state(order)["attempts"]), attempts)
         request = dict(plan=plan, advisor=worker, challenge=order, response="Check timeout.")
         body = dict(f.order, tasks={task: target}, quality={task: request})
         self.assertIn("reason", f.plan(body))
         if not receive:
             return body
+        if attempts > 1:
+            from kontor_fleet import architect
+
+            state = h.state(order)
+            prior, last = state["attempts"]
+            with guidance._history(h.project) as db:
+                for change in (dict(assignment_id="missing"), dict(prompt_hash="different")):
+                    altered = dict(state, attempts=[dict(prior, **change), last])
+                    with self.assertRaisesRegex(ValueError, "prior readiness pin"):
+                        architect.balance(db, altered, state["plan_challenge"]["watch"], acknowledging=True)
         payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=digest,
                        result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
         with patch.object(team, "_supervisor", return_value=f.watch):
@@ -1014,6 +1024,51 @@ class Architect(unittest.TestCase):
         self.assertIn("reason", f.plan(wrong))
         current = self.epic_order(order="renewed")
         self.assertEqual(f.plan(current).get("status"), "active")
+
+    def test_idle_epic_reply_after_unused_readiness(self):
+        from kontor_fleet import architect, archive_check
+
+        inspect = dispatch._inspect
+        stopped = []
+
+        def disconnect(*args, **kwargs):
+            info, rows = inspect(*args, **kwargs)
+            if not stopped:
+                stopped.append(info["Id"])
+                worker = self.h.world.agents[info["Id"]]
+                worker["status"] = "error"
+                worker["entries"][-1]["item"]["text"] = "[System Error] Connection reset by peer"
+                self.h.world.write()
+            if info["Id"] == stopped[0]:
+                self.assertEqual(len(rows), 2)
+                info = dict(info, Status="error")
+                rows = [rows[0], dict(rows[1], text="[System Error] Connection reset by peer")]
+            return info, rows
+
+        with patch.object(dispatch, "_inspect", side_effect=disconnect), patch.object(dispatch.continuation, "QUIET", 0):
+            body = self.epic_order(idle=True, attempts=2)
+        state = self.h.state("consult")
+        before, final = state["attempts"]
+        self.assertIn("stopped_id", before)
+        self.assertIn("plan_end_turn_sha256", state["reply_proof"])
+        self.assertEqual(before["assignment_id"], final["assignment_id"])
+        self.assertTrue(archive_check._turn("consult", state, final, plan=True))
+        self.assertFalse(architect.original(state, before))
+        refused = dict(before, refusal_id=before["stopped_id"])
+        del refused["stopped_id"]
+        self.assertTrue(architect.original(dict(state, attempts=[refused, final]), final))
+        for change in (dict(accepted_id="sent"), dict(send_expiry="reserved"), dict(stopped_id=""),
+                       dict(parent_input={}), dict(parent_probe=False), dict(brief_hash="other"),
+                       dict(work_key=["LSA", "SYN-3"]), dict(prompt_hash="other"), dict(goal_run="other"),
+                       dict(agent_id=final["agent_id"]), dict(reuse={}), dict(mode="auto")):
+            damaged = dict(state, attempts=[dict(before, **change), final])
+            with self.subTest(change=change):
+                self.assertFalse(architect.original(damaged, final))
+                self.assertIsNone(archive_check._turn("consult", damaged, final, plan=True))
+        result = self.f.plan(body)
+        self.assertEqual(result.get("status"), "active", result)
+        self.assertEqual(self.f.plan(body), result)
+        self.assertEqual(self.h.state("consult"), state)
 
     def test_epic_retries_exclude_only_unused_readiness_attempts(self):
         from contextlib import closing
