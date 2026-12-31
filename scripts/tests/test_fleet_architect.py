@@ -1019,8 +1019,8 @@ class Architect(unittest.TestCase):
 
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("CREATE TABLE dispatch(goal,body); CREATE TABLE results(assignment_id,outcome);"
-                             "CREATE TABLE pins(assignment_id,goal_id);")
-            db.execute("INSERT INTO pins VALUES('final','consult')")
+                             "CREATE TABLE pins(assignment_id,goal_id,prompt_hash);")
+            db.execute("INSERT INTO pins VALUES('final','consult','hash'),('unused','consult','hash')")
             db.execute("INSERT INTO results VALUES('final','received')")
             accepted = dict(work_key=["LSA", TASK], assignment_id="final", accepted_id="sent")
             earlier = dict(work_key=["LSA", TASK], assignment_id="unused", agent_id="first", prompt_hash="hash")
@@ -1035,7 +1035,10 @@ class Architect(unittest.TestCase):
                 for marker in ("refusal_id", "stopped_id"):
                     refused = dict(earlier, **{marker: "native"})
                     self.assertEqual(ordered(refused), set())
-                    for change in ({"accepted_id": "sent"}, {"send_expiry": "set"}, {marker: ""}):
+                    self.assertEqual(ordered(dict(refused, assignment_id="final")), set())
+                    for change in ({"accepted_id": "sent"}, {"send_expiry": "set"}, {marker: ""},
+                                   {marker: " "}, {marker: 1}, {marker: []}, {"prompt_hash": "other"},
+                                   {"assignment_id": "unknown"}, {"assignment_id": "final", "accepted_id": "sent"}):
                         with self.assertRaisesRegex(ValueError, "existing_order"):
                             ordered(dict(refused, **change))
                 with self.assertRaisesRegex(ValueError, "existing_order"):

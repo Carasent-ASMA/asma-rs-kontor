@@ -302,6 +302,9 @@ Use the supervised LSA procedure below with these epic fields.
   `TSW • KEY-101` separate from the linked, clean consultation worktree
   `ASW • KEY-101 • Topic` at the task baseline. Each task needs its own
   consultation workspace, branch, external LSA bundle and order.
+  This path requires the standard epic project name, the original
+  parent session and its watch grant. Enroll promptly while the advisor
+  is idle. If the host unloads it first, obtain another review.
 - Replace `ticket_topic` on the consultation placement with
   `"epic":"KEY-100","topic":"Topic"`. Keep the task key in the title.
   Check the epic, task and topic at intake. Use the real epic key in
@@ -569,6 +572,10 @@ authorized installation, readback and recovery procedure. Follow the
 workstation release guard in `operations/DEPLOY-READBACK-ROLLBACK.md`.
 If another session is releasing or the baseline changed, reconcile its
 result, preserve newer work and qualify the remaining changes before retrying.
+
+Changing the wanted result invalidates enrolled complex epic reviews.
+Obtain fresh reviews of the pinned plans before resuming those tasks.
+Omit unchanged legacy entries from the quality map when extending an epic.
 
 Changing the wanted result of an enrolled standalone ticket invalidates
 its original challenge. For a different result start a separately authorized

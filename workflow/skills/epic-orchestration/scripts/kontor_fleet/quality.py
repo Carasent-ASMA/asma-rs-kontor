@@ -119,7 +119,8 @@ def plan(terms, requests, previous=None, *, supervisor=None):
             _require_notes(request, ("advisor", "response", "plan"))
             need(
                 set(request) == {"plan", "advisor", "response", "challenge"},
-                "Supply plan, advisor, response and the supervised challenge order.",
+                "Supply plan, advisor, response and the supervised challenge order. "
+                "Omit existing legacy epic tasks from the quality entries.",
             )
             digest = hashlib.sha256(request["plan"].encode()).hexdigest()
             binding = [terms["epic"], key, task["baseline"], digest]
