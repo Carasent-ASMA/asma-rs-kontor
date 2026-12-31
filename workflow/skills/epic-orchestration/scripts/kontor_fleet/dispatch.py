@@ -14,6 +14,7 @@ import re
 import shlex
 import sqlite3
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -1611,6 +1612,76 @@ def _structured_parent_text(row: dict) -> tuple[str, str, str] | None:
     return sender["id"], message["text"], match[1]
 
 
+_OPERATOR_MESSAGE_ID = re.compile(r"msg_[0-9]{13}_[a-z0-9]+")
+_OPERATOR_STOPS = frozenset({"stop", "stopp", "halt"})
+_OPERATOR_PUNCTUATION = string.whitespace + string.punctuation + "“”‘’"
+
+
+def _operator_text(row: dict) -> tuple[str, int, str] | None:
+    """Identify one message the operator typed, with the time in its client ID."""
+    if row.get("type") != "user_message" or "agentMessage" in row:
+        return None
+    identity = row.get("messageId")
+    text = row.get("text")
+    if not (
+        isinstance(identity, str)
+        and identity == row.get("clientMessageId")
+        and _OPERATOR_MESSAGE_ID.fullmatch(identity)
+        and isinstance(text, str)
+    ):
+        return None
+    return identity, int(identity[4:17]), text
+
+
+def _operator_stop(text: str) -> bool:
+    """A text whose first word is a stop word holds the stop."""
+    word = re.match(r"[^\W\d_]+", text.strip(_OPERATOR_PUNCTUATION).casefold())
+    return bool(word and word.group(0) in _OPERATOR_STOPS)
+
+
+def _operator_refusal(typed: tuple[str, int, str]) -> str:
+    when = datetime.fromtimestamp(typed[1] / 1000).strftime("%Y-%m-%d %H:%M")
+    return (
+        f'The operator wrote "{typed[2][:40]}" in this worker\'s chat at {when} '
+        "(local time). Ask in this lead chat whether the work may continue. "
+        "After the answer, repeat the same command."
+    )
+
+
+def _operator_lift(owner: str) -> tuple[str, int, str] | None:
+    """Read the owner chat once and return its newest operator-typed message."""
+    rows = _worker_timeline(owner)["items"]
+    typed = [
+        item
+        for row in rows
+        if (item := _operator_text(direct._mapping(row))) is not None
+    ]
+    if not typed:
+        return None
+    return max(enumerate(typed), key=lambda pair: (pair[1][1], pair[0]))[1]
+
+
+def _operator_lifted(
+    lift: tuple[str, int, str] | None, typed: tuple[str, int, str]
+) -> bool:
+    return bool(lift is not None and not _operator_stop(lift[2]) and lift[1] > typed[1])
+
+
+def _order_recorded(db, identity: str | None) -> bool:
+    if not identity or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='results'"
+    ).fetchone():
+        return False
+    row = db.execute(
+        "SELECT outcome FROM results WHERE assignment_id=?", (identity,)
+    ).fetchone()
+    return bool(row and isinstance(row[0], str) and row[0])
+
+
+def _order_settled(project: str, identity: str | None) -> bool:
+    return _ledger_read(project, lambda db: _order_recorded(db, identity))
+
+
 def _original_worker_seat(
     place: dict,
     validated: dict,
@@ -2018,6 +2089,8 @@ def _native_predecessor(
         raise DispatchError("Original engineer timeline is missing.")
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
+    operator = [item for row in rows if (item := _operator_text(row)) is not None]
+    lift = _operator_lift(owner) if operator else None
     from .reconciliation import reviewed_inputs
 
     context = reviewed_inputs(rows, owner, validated.get("fresh_checkpoint"))
@@ -2029,6 +2102,7 @@ def _native_predecessor(
     prior_failures = []
     prior_prompts = []
     prior_active = False
+    last_order = None
     ready = set()
     for index, row in enumerate(rows):
         if index and index - 1 in ready:
@@ -2052,6 +2126,7 @@ def _native_predecessor(
             if sender == owner:
                 if _sha(text) == pin["prompt_hash"]:
                     matches.append((index, row))
+                    last_order = validated["failed_assignment_id"]
                     continue
                 if matches:
                     require(_prior_native_order(project, text, place["task"]) is None
@@ -2064,6 +2139,7 @@ def _native_predecessor(
                     prior = _prior_native_order(project, text, place["task"])
                     if prior:
                         identity, goal, evidence, outcome, separate = prior
+                        last_order = identity
                         prior_active = text.splitlines()[0]
                         related = not separate and _same_work(text, fields["role"], place["task"], outcome)
                         if not related:
@@ -2089,6 +2165,16 @@ def _native_predecessor(
                 raise DispatchError("Original engineer has ambiguous ownership inputs.")
             continue
         if row.get("type") == "user_message":
+            typed = _operator_text(row)
+            if typed is not None:
+                require(last_order and _order_settled(project, last_order),
+                        "Original engineer has a later unverified input.")
+                require(_operator_lifted(lift, typed), _operator_refusal(typed))
+                require(_prior_native_order(project, row["text"], place["task"]) is None,
+                        "Original engineer has a later unverified input.")
+                (hints if matches else before_prompt).append(
+                    guidance._hash([row["messageId"], row["text"]]))
+                continue
             require((matches or prior_active) and row.get("messageId")
                     and _continuation_input(rows, index, validated["provider"] if matches else None)
                     and _prior_native_order(project, row["text"], place["task"]) is None,
@@ -2652,11 +2738,17 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         if attempt.get("work_key", [role, task]) == [role, task] and attempt["assignment_id"] not in completed:
             require(attempt["agent_id"] in agents, "Missing dispatched worker history proof.")
     timelines = {}
+    operator = []
     for agent in sorted(agents):
         rows = _worker_timeline(agent)["items"]
         # settle() coalesces identical tool events, which would conceal
         # a duplicate accepted delivery. Inspect every raw input instead.
         timelines[agent] = [direct._mapping(row) for row in rows if row.get("type") != "reasoning"]
+        operator.extend(
+            item for row in timelines[agent]
+            if (item := _operator_text(row)) is not None
+        )
+    lift = _operator_lift(owner) if operator else None
 
     def read(db):
         if not db.in_transaction:
@@ -2742,8 +2834,16 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                                     and recoveries.pop(message) == _sha(guidance._text(item.get("text"))),
                                     "Unconfirmed worker history proof.")
                         else:
-                            require(active and _continuation_input(rows, index, provider)
-                                    and not _pinned_order(db, item["text"]),
+                            typed = _operator_text(item)
+                            if typed is not None:
+                                require(active and _order_recorded(db, active),
+                                        "Unconfirmed worker history proof.")
+                                require(_operator_lifted(lift, typed),
+                                        _operator_refusal(typed))
+                            else:
+                                require(active and _continuation_input(rows, index, provider),
+                                        "Unconfirmed worker history proof.")
+                            require(not _pinned_order(db, item["text"]),
                                     "Unconfirmed worker history proof.")
                             hints.append([agent, active, message, _sha(item["text"])])
                         messages.add(message)
