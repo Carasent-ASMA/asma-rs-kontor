@@ -960,11 +960,59 @@ an idle review only after both histories confirm the reserved parent
 message and the exact answer and notices. A passive read cannot do this.
 
 Fleet checks explicit background operators and common launch commands.
-It checks visible command operands for `sh`, `bash`, `dash`, `zsh` and `ksh`,
-including nested commands and literal `trap` actions. It recognizes
+At the top level and inside a literal `bash -c` command, it checks
+Bash operators and literal `trap` actions. For `sh`, `dash`, `zsh` and
+`ksh`, keep the `-c` operand to a simple command with plain words, such
+as `sh -c 'rg screen apps'`. Operators such as `&>` and `|&` may start
+background work in another shell. Use `$(...)` for data instead of
+backticks. A heredoc delimiter must end its command line. Put any output
+redirect before the delimiter and keep the entire body in the same group.
+Quote the delimiter if the body contains line continuations.
+Avoid override redirects such as `>!` and `>|`. Fleet holds
+ambiguous syntax on both verification and retirement. It recognizes
 `builtin`, `command`, `exec`, `env`, `sudo`, `time` and `timeout` with
 supported options. Unknown options on these
 wrappers or an executable shell reading from stdin can hold the review.
+
+Fleet checks interpreter options before the script or command. It
+recognizes short flags with a `-` or `+` prefix and stops at `--`. A
+standalone `--help` or `--version` also qualifies. Script arguments are
+outside this check.
+
+- Bash short flags can combine letters from `abcefhiklmnoprtuvxBCDEHOPT`.
+  Each `o` or `O` takes a separate plain option name. Supported long flags
+  are `--login`, `--noediting`, `--noprofile`, `--norc`, `--posix`,
+  `--restricted` and `--verbose`. Both `--rcfile` and `--init-file` take
+  a literal path.
+- For `sh`, `zsh`, `dash` and `ksh`, short flags can combine letters from
+  `cefilnuvx`. A single `o` can appear last, with a separate name as in
+  `sh -euo pipefail scripts/verify.sh`. The check also accepts `--login`
+  for `sh` and `zsh`, and `--no-rcs` for `zsh`. Unknown options, attached
+  names and mode switches such as `zsh --emulate sh` hold the review.
+
+Fleet checks the commands after `if`, `elif` and `do`, inside subshells
+and after loop headers, including Zsh `repeat`. It recognizes the Zsh
+prefixes `nocorrect` and `noglob`. Keep loops simple, with one variable
+and a separate `do` body. Fleet holds `case` statements and shell function
+definitions (both `name()` and `function name`) because it cannot verify
+all their command boundaries. Empty array assignments such as `a=()`
+remain supported.
+A shell exit cannot confirm that children started by process substitution
+(`<(...)` or `>(...)`) ended. Either form holds the review, including
+retirement. For verifiable checks, run the commands in the foreground
+first and compare their output files. Ordinary redirection and command
+substitution (`$(...)`) remain supported.
+Use literal executable paths, wrapper options and shell or trap operands.
+A quoted environment value such as `env HOME="$tmp" cargo test` is
+supported. Parameter and filename expansions, including `~` and Zsh
+`=name`, cannot identify an executable for a verdict. Complex arithmetic,
+array expansions and compound `[[ ... ]]` tests can hold a review when
+an operand looks like a command. Prefer separate tests, for example
+`[ "$a" = x ] && [ "$b" = y ]`.
+A completed OpenCode foreground probe can still retire without a verdict
+when it has an ordinary exit and directly calls a quoted loop variable
+over absolute paths. Only file tests and display of the loop value may
+intervene. Launch commands, shell names and unresolved work still hold.
 This check does not inspect scripts, resolve aliases or infer what
 other wrappers or subprocesses do. A promoted shell
 needs an exact terminal record from the runtime. Claude's task notice

@@ -534,9 +534,19 @@ _LOCAL_TOOLS = dict(shell="shell", bash="shell", exec="shell", read="read", writ
 _BROWSER_TOOLS = {"browser_snapshot", "browser_resize", "browser_click", "browser_evaluate",
                   "browser_screenshot", "browser_wait", "browser_navigate", "browser_close_tab"}
 _DETACH = {"nohup", "disown", "setsid", "daemonize", "tmux", "screen", "bg", "coproc"}
-_HERE = re.compile(r"""<<(-?)[ \t]*(['"]?)([\w.-]+)\2(?=[\s;|&)]|$)""")
+_HERE = re.compile(r"""<<(-?)[ \t]*(['"]?)([\w.-]+)\2[ \t]*\n""")
+_LITERAL = re.compile(r"[a-zA-Z0-9_./%+,=:@ -]+")
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_BASH_FLAGS = re.compile(r"[-+][abcefhiklmnoprtuvxBCDEHOPT]+")
+_OTHER_FLAGS = re.compile(r"[-+](?:[cefilnuvx]+o?|o)")
+_LONG_FLAGS = {
+    "bash": {"--login", "--noediting", "--noprofile", "--norc", "--posix", "--restricted", "--verbose"},
+    "sh": {"--login"},
+    "zsh": {"--login", "--no-rcs"},
+}
 _FD = re.compile(r"\d+(?=[<>])")
+_GROUP_END = re.compile(r"(?:\]\]|\})(?=[\s;|&)]|$)")
+_ENV_VALUE = re.compile(r'="\$([a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})(?:/[a-zA-Z0-9_./-]*)?"(?=[\s;|&)]|$)')
 _REDIRECT = re.compile(r"<<<|[<>]&|&>>?|<>|>>|>\||[<>]")
 # Supported wrappers only. An unknown option may consume a command word.
 _WRAPPERS = {
@@ -551,9 +561,36 @@ _WRAPPERS = {
 }
 
 
-def _check_command(part, depth, heredoc):
+def _iteration_call(scope, words, text):
+    """Recognize one direct path probe for retirement only, never for proof."""
+    bound = scope.pop("bound", None)
+    if len(words) > 3 and words[0] == "for" and words[2] == "in" and re.fullmatch(r"[a-zA-Z_]\w*", words[1]):
+        # A loop over absolute paths may include directory stars or a
+        # suffix glob. Disallow any possible launch, shell or wrapper name.
+        excluded = _DETACH | _SHELLS | _WRAPPERS.keys() | {"eval", "trap"}
+        for path in words[3:]:
+            if (not re.fullmatch(r"/(?:(?:[\w.+-]+|\*)/)*[\w.+-]+\*?", path)
+                    or any(name.startswith(path.rsplit("/", 1)[-1].rstrip("*")) for name in excluded)):
+                return False
+        scope["bound"] = "\x01" + words[1]
+    elif bound and words:
+        # Only tests and display of the loop value may intervene. Any
+        # assignment, wrapper or other command loses this one-use binding.
+        body = words[1:] if words[0] == "do" else words
+        if body and body[0] in ("test", "[", "echo") and all(
+                arg == "]" or _LITERAL.fullmatch(arg.replace(bound, "v"))
+                or re.fullmatch(r"[a-zA-Z_]\w*=\x01\x02" + bound[1:], arg) for arg in body[1:]):
+            scope["bound"] = bound
+        elif body and body[0] == bound and text.strip().removeprefix("do ").lstrip().startswith('"' + bound + '"'):
+            scope["retire"] = True
+            return True
+    return False
+
+
+def _check_command(part, depth, heredoc=False, scope=None):
     # Only an unquoted operator can have introduced the NUL token.
-    raw = iter(shlex.split("".join(part)))
+    text = "".join(part)
+    raw = iter(shlex.split(text))
     words = []
     for word in raw:
         if word.startswith("\0"):
@@ -563,9 +600,17 @@ def _check_command(part, depth, heredoc):
                 raise ValueError
         else:
             words.append(word)
+    if scope is not None and _iteration_call(scope, words, text):
+        return
     wrapper = None
     operand = False
     for index, word in enumerate(words):
+        if wrapper == "env" and not operand and re.fullmatch(r"[a-zA-Z_]\w*=\x01\x02[a-zA-Z_]\w*", word):
+            continue  # one quoted scalar assignment, never an option or executable
+        if word.startswith("="):
+            raise ValueError  # Zsh can expand =name to an executable path
+        if (operand or wrapper) and not _LITERAL.fullmatch(word):
+            raise ValueError
         if operand:
             operand = False
             continue
@@ -590,8 +635,8 @@ def _check_command(part, depth, heredoc):
             continue
         if re.match(r"[A-Za-z_]\w*(?:\[[^\]]+\])?\+?=", word):
             continue
-        if "\x01" in word:
-            raise ValueError  # dollar-quoted executable, never decode it
+        if word not in ("!", "{", "[", "[[") and not _LITERAL.fullmatch(word):
+            raise ValueError  # executable names must be literal paths or words
         name = word.rsplit("/", 1)[-1]
         if name in _WRAPPERS:
             wrapper = name
@@ -603,7 +648,7 @@ def _check_command(part, depth, heredoc):
             if args and args[0] == "--":
                 args = args[1:]
             if args and args[0] not in ("-p", "-l", "-"):
-                if args[0].lstrip().startswith("$"):
+                if "\x01" in args[0] or args[0].lstrip().startswith("$"):
                     raise ValueError
                 _check_shell(args[0], depth + 1)
             break
@@ -621,43 +666,77 @@ def _check_command(part, depth, heredoc):
                 if flag == "--":
                     pos += 1
                     break
-                if re.fullmatch(r"[-+][a-zA-Z]+", flag):
-                    if flag.startswith("-") and "s" in flag:
-                        raise ValueError  # script on stdin
-                    command |= flag.startswith("-") and "c" in flag
-                    pos += 1 + int(flag.endswith(("o", "O")))
-                elif flag.startswith("--"):
-                    pos += 1 + int(flag in ("--rcfile", "--init-file"))
-                else:
+                if not flag.startswith(("-", "+")):
                     break
-            if pos >= len(words) or words[pos] in ("-", "/dev/stdin", "/dev/fd/0"):
-                raise ValueError  # no visible script or command operand
-            if command:
-                if "\x01" in words[pos]:
+                if flag in _LONG_FLAGS.get(name, ()):
+                    pos += 1
+                    continue
+                if name == "bash" and flag in ("--rcfile", "--init-file"):
+                    pos += 2
+                    continue
+                # Only Bash clusters can contain multiple option names.
+                # Elsewhere require a single final o with a separate name.
+                if not (_BASH_FLAGS if name == "bash" else _OTHER_FLAGS).fullmatch(flag):
                     raise ValueError
-                _check_shell(words[pos], depth + 1)
+                command |= "c" in flag
+                after = pos + 1 + flag.count("o") + flag.count("O")
+                if any(not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]*", opt) for opt in words[pos + 1:after]):
+                    raise ValueError
+                pos = after
+            if (pos >= len(words) or words[pos] in ("-", "/dev/stdin", "/dev/fd/0")
+                    or not all(_LITERAL.fullmatch(arg) for arg in words[index + 1:pos])
+                    or not command and not _LITERAL.fullmatch(words[pos])):
+                raise ValueError  # options and script paths must be literal
+            if command:
+                script = words[pos]
+                if "\x01" in script or script.lstrip().startswith("$"):
+                    raise ValueError
+                # Other shells disagree on operator semantics (including
+                # &> and |&). Only check a simple literal command there.
+                if name != "bash" and not re.fullmatch(r"[a-zA-Z0-9_./%+,=:@ \t-]+", script):
+                    raise ValueError
+                _check_shell(script, depth + 1)
             break
-        if name in ("then", "else", "do", "if", "while", "until", "!", "{"):
+        if name in ("case", "function"):
+            raise ValueError  # these command boundaries require a grammar
+        if name in ("for", "select", "repeat"):
+            # An "in" list is data up to the next separator. Otherwise
+            # skip the variable or repeat count, then check the body.
+            if name != "repeat" and len(words) > index + 2:
+                if words[index + 2] == "in":
+                    break
+                if words[index + 2] not in ("do", "{"):
+                    raise ValueError
+            operand = True
+            continue
+        if name in ("then", "elif", "else", "do", "if", "while", "until", "!", "{",
+                    "always", "nocorrect", "noglob", "-"):
             continue
         break
 
 
-def _check_shell(text, depth=0, pos=0, end=""):
+def _check_shell(text, depth=0, pos=0, end="", *, scope=None):
     """Check explicit detach syntax only. Never expand words, source files or run commands."""
-    if depth > 8 or "\0" in text:
+    if depth > 8 or "\0" in text or not depth and ("\x01" in text or "\x02" in text):
         raise ValueError
     part = []
     quote = False
-    here = None
     while pos < len(text):
         c = text[pos]
         pos += 1
         if c == "\\":
             if pos == len(text):
                 raise ValueError
-            if text[pos] != "\n":
+            # shlex keeps these escapes inside double quotes. The outer
+            # shell removes them before a literal script or trap is read.
+            if quote and text[pos] in "$`":
+                part.append(text[pos])
+            elif text[pos] != "\n":
                 part.append(text[pos - 1:pos + 1])
             pos += 1
+        elif not quote and c == "=" and (value := _ENV_VALUE.match(text, pos - 1)):
+            part.append("=\x01\x02" + value[1].strip("{}"))  # retain the displayed variable name
+            pos = value.end()
         elif not quote and text.startswith(("$'", '$"'), pos - 1):
             if text[pos] == "'" and text[text.index("'", pos + 1) - 1] == "\\":
                 raise ValueError  # ambiguous ANSI-C quote boundary
@@ -666,14 +745,36 @@ def _check_shell(text, depth=0, pos=0, end=""):
             quote = not quote
             part.append(c)
         elif not quote and c == end:
-            _check_command(part, depth, here)
+            _check_command(part, depth)
             return pos
         elif not quote and text.startswith(("<(", ">("), pos - 1):
+            # The provider attests the parent shell, not an asynchronous
+            # process-substitution child that can outlive it.
+            raise ValueError
+        elif c == "`":
+            raise ValueError  # legacy substitution has its own escaping rules
+        elif text.startswith("$(", pos - 1):
             pos = _check_shell(text, depth + 1, pos + 1, ")")
-            part.append("$operand")
-        elif c == "`" or text.startswith("$(", pos - 1) or not quote and c == "(":
-            pos = _check_shell(text, depth + 1, pos + int(c == "$"), "`" if c == "`" else ")")
-            part.append(" " if c == "(" else "$value")
+            part.append("\x01")
+        elif c == "$":
+            part.append("\x01")  # expansion may supply data, never executable text
+        elif not quote and c == "(":
+            # A bare group can introduce a fresh command position. Never
+            # flatten a function signature into its first body command.
+            if re.match(r"\s*\)", text[pos:]) and not (part and part[-1] == "="):
+                raise ValueError
+            if scope is not None:
+                scope.pop("bound", None)
+            _check_command(part, depth)
+            part.clear()
+            pos = _check_shell(text, depth + 1, pos, ")")
+        elif not quote and (not part or part[-1].isspace()) and (close := _GROUP_END.match(text, pos - 1)):
+            # Zsh permits an adjacent body after a test or brace group.
+            if scope is not None:
+                scope.pop("bound", None)
+            _check_command(part, depth)
+            part.clear()
+            pos = close.end()
         elif quote:
             part.append(c)
         elif c == "'":
@@ -688,13 +789,23 @@ def _check_shell(text, depth=0, pos=0, end=""):
                 fd := _FD.match(text, pos - 1)):
             pos = fd.end()
         elif text.startswith("<<", pos - 1) and not text.startswith("<<<", pos - 1):
-            match = _HERE.match(text, pos - 1)
-            if here or not match:
+            # Consume a single literal header and body together. No
+            # pending delimiter can cross a group or command boundary.
+            here = _HERE.match(text, pos - 1)
+            if not here or not part:
                 raise ValueError
-            here = match
-            pos = match.end()
-            part.append(" ")
+            if scope is not None:
+                scope.pop("bound", None)
+            _check_command(part, depth, heredoc=True)
+            part.clear()
+            tabs = r"\t*" if here[1] else ""
+            stop = re.compile("^" + tabs + re.escape(here[3]) + "$", re.M).search(text, here.end())
+            if not stop or not here[2] and re.search(r"\$\(|`|\\\n", text[here.end():stop.start()]):
+                raise ValueError
+            pos = stop.end()
         elif redirect := _REDIRECT.match(text, pos - 1):
+            if redirect[0] == ">|" or text.startswith(("!", "|", "\\\n"), redirect.end()):
+                raise ValueError  # ambiguous redirect modifier or continuation
             part.append(" \0" + redirect[0] + " ")
             pos = redirect.end()
         elif c in "&|;\n":
@@ -702,27 +813,18 @@ def _check_shell(text, depth=0, pos=0, end=""):
                 pos += 1
             elif c == "&":
                 raise ValueError
-            _check_command(part, depth, here)
+            _check_command(part, depth, scope=scope)
             part.clear()
-            if c == "\n" and here:
-                # The body is data. An unquoted delimiter still permits
-                # command substitutions, so hold that ambiguous form.
-                tabs = r"\t*" if here[1] else ""
-                stop = re.compile("^" + tabs + re.escape(here[3]) + "$", re.M).search(text, pos)
-                if not stop or not here[2] and re.search(r"\$\(|`", text[pos:stop.start()]):
-                    raise ValueError
-                pos = stop.end()
-                here = None
         else:
             part.append(c)
-    if quote or end or here:
+    if quote or end:
         raise ValueError
-    _check_command(part, depth, here)
+    _check_command(part, depth, scope=scope)
 
 
-def _detached(command: str) -> bool:
+def _detached(command: str, *, scope=None) -> bool:
     try:
-        _check_shell(command)
+        _check_shell(command, scope={} if scope is None else scope)
     except ValueError:
         return True
     return False
@@ -767,7 +869,8 @@ def _review_shell(row, provider):
             and error == {"type": "permission.rejected", "message": "Permission denied: shell"}
             and set(detail) == {"type", "command"} and not meta):
         return  # A rejected request never ran.
-    if ("…[truncated " in command or _detached(command)
+    scope = {}
+    if ("…[truncated " in command or _detached(command, scope=scope)
             or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
                    for obj in (meta, detail))
             or meta.get("status") not in (None, "completed", "running")
@@ -776,6 +879,9 @@ def _review_shell(row, provider):
                 and meta.get("shellID") and type(meta.get("pid")) is int
                 and "exit" not in meta and "exitCode" not in detail)):
         raise ReviewRefusal("Review command may still be running. Check the original session.")
+    if scope.get("retire") and not (provider == "opencode" and row["status"] == "completed"
+                                    and error is None and meta.get("status") == "completed"):
+        raise ReviewRefusal("An indirect review command needs an independent foreground exit.")
     if provider == "opencode" and meta.get("status") == "completed":
         code = meta.get("exit")
         if (not _ordinary_exit(code) or not _ordinary_exit(detail.get("exitCode", code))
@@ -788,7 +894,7 @@ def _review_shell(row, provider):
                 or provider == "codex" and type(code) is not int
                 or code is not None and not _ordinary_exit(code)):
             raise ReviewRefusal("Missing or interrupted review command exit status.")
-        return
+        return scope.get("retire", False)
     if row["status"] == "failed" and provider == "codex" and _ordinary_exit(code) and code != 0:
         # The native exit field is authoritative. Depending on the adapter,
         # error can be absent, a generic exit message or the command's stderr.
@@ -876,7 +982,8 @@ def _review_activity(rows, provider, *, witnessed=False):
         if not kind or kind != detail["type"] or row.get("mcp"):
             raise ReviewRefusal("Unknown review tool. Check for outstanding work in the original session.")
         if kind == "shell":
-            _review_shell(row, provider)
+            if _review_shell(row, provider):
+                retire_only = True
         elif row["status"] != "completed" or row.get("error") is not None:
             if provider == "opencode" and _denied_local(row):
                 continue

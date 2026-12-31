@@ -775,9 +775,16 @@ class NativeEvent(unittest.TestCase):
     def test_shell_arguments_are_data_in_both_routes(self):
         for command in ("rg -n '&self' crates", "rg screen apps", 'curl "https://example.invalid/?a=1&b=2"',
                         r"printf \& && rg nohup src 2>&1", "cargo test |& tail", "# don't rerun\ncargo test",
-                        "diff <(git show A:f) <(git show B:f)", "diff f <(git show B:f)",
-                        "tee >(cat)", "command -v tmux", "command -V nohup",
+                        "gi\\\nt status", "[ -f Cargo.toml ] || { echo missing; exit 1; }; cargo test",
+                        'env HOME="$tmp" cargo test', 'env CARGO_TARGET_DIR="$PWD/target" cargo test',
+                        'env -u DEBUG HOME="${tmp}/home" cargo test', "bash -euoc pipefail 'cargo test'",
+                        "git show A:f > left && git show B:f > right && diff left right",
+                        "printf '%s' 'case x in x) tmux ;; esac' '<(git show A:f)'", 'echo ">(cat)"',
+                        "if false; then true; elif rg screen apps; then true; fi",
+                        "cat <<'EOF'\n>(sleep 1)\nEOF", "command -v tmux", "command -V nohup",
                         """trap 'rm -rf "$tmp"' EXIT""", "trap - EXIT", "builtin command -v tmux",
+                        "zsh --login -c 'cargo test'", "zsh --no-rcs -c 'cargo test'",
+                        "sh -euo pipefail scripts/verify.sh", "zsh -o pipefail -c 'cargo test'",
                         "bash --version", "bash --help", "timeout 60 bash -c 'cargo test | tee log'",
                         "timeout --signal=TERM -k 5s 2m sh -c 'rg screen apps'",
                         "bash scripts/verify.sh --check", "python3 - <<'PY'\nprint(6 & 3)\nPY",
@@ -788,7 +795,26 @@ class NativeEvent(unittest.TestCase):
                 self.observed = self.event("claude", "ordinary", command=command)
                 self.assertEqual(self.scan()[0]["status"], "reply_observed")
                 self.assertEqual(self.scan(witnessed=False)[0]["status"], "review_unconfirmed")
-        for command in ("server &", "nohup server", "command screen -dm test", "rg data; /bin/setsid server",
+        for command in ("if false; then true; elif tmux new-session -d 'server'; then true; fi",
+                        "cat <<'EOF' | (cat\na\nEOF\n)\ntmux new-session -d server\ncat <<'EOF'\ndone\nEOF",
+                        r'bash -c "echo \"\$(sleep 600 >/dev/null 2>&1 &)\""',
+                        r'bash -c "echo \`tmux new-session -d server\`"',
+                        "a=tmux; $a new-session -d server", 'a=tmux; "$a" new-session -d server',
+                        "bash -euoc pipefail 'sleep 600 >/dev/null 2>&1 &'",
+                        "zsh --emulate sh -c 'tmux new-session -d server'",
+                        "zsh -opipefail -c 'tmux new-session -d server'",
+                        "zsh -oerrexit -c 'tmux new-session -d server'",
+                        "=tmux new-session -d server", "command =tmux new-session -d server",
+                        "cat <<EOF\nEO\\\nF\ntmux new -d\nEOF",
+                        "ksh -c 'sleep 600 |&'", "dash -c 'sleep 600 &>/dev/null'",
+                        "(cat <<'EOF')\ndon't wait\nEOF\ntmux new-session -d server # don't wait",
+                        r"echo `echo \`tmux new-session -d server\``", ">! /dev/null tmux new-session -d server",
+                        "f() { tmux new-session -d 'server'; }; f", "function f { nohup server; }; f",
+                        "case x in x) nohup server ;; esac", "case x in (x|y) setsid server ;; esac",
+                        "bash -c 'case x in x) tmux new -d ;; esac'",
+                        ": >(sleep 600 >/dev/null 2>&1)", "cat < <(sleep 600 >/dev/null 2>&1)",
+                        "diff <(git show A:f) <(git show B:f)", "diff f <(git show B:f)", "tee >(cat)",
+                        'echo "$(cat <(sleep 600))"', "server &", "nohup server", "command screen -dm test", "rg data; /bin/setsid server",
                         "trap 'sleep 600 &' EXIT", "builtin eval 'sleep 600 &'", "builtin trap -- 'nohup srv' EXIT",
                         "bash --norc", "timeout 60 bash -c 'server >/dev/null 2>&1 &'",
                         "timeout --foreground -s TERM --kill-after=5s 1m sh -c 'server &'",
@@ -806,6 +832,112 @@ class NativeEvent(unittest.TestCase):
                 self.observed = self.event("claude", "ordinary", command=command)
                 for witnessed in (False, True):
                     self.assertEqual(self.scan(witnessed=witnessed)[0]["status"], "history_unconfirmed")
+
+    def test_literal_executable_boundaries(self):
+        ordinary = ("python3 - <<'PY'\nprint('ok')\nPY", "cat > result <<EOF\ndata\nEOF", "cat > $file <<'END'\nx\nEND",
+                    "(cat <<'EOF'\nhello\nEOF\n)", "echo \"$(cat <<'EOF'\nhello\nEOF\n)\"",
+                    "rg '$needle' *.rs", "rg \"$needle\" src", "PATH=$HOME/bin:$PATH cargo test",
+                    "env -u X /bin/bash -o pipefail -c 'cargo test | tee log'",
+                    r"""bash -c "awk '{print \$1}' f" """, """trap 'rm -rf "$tmp"' EXIT""",
+                    "[ -f file ] && ./tools/check", "'/path with spaces/check' --version")
+        held = ("env HOME=$tmp cargo test", 'env HOME="$tmp" "$cmd"', 'env HOME="$tmp" tmux new',
+                'env -u "$var" echo ok', 'env EDITOR="$(echo x)" cargo test',
+                "bash -eOoc extglob pipefail 'server &'", "env =tmux new", "env =printf ok",
+                "cat <<EOF | (cat)\nx\nEOF", "cat <<EOF; echo x\nx\nEOF",
+                "cat <<EOF > \"$(mktemp)\"\nx\nEOF", "cat <<EOF && echo ok\nx\nEOF",
+                "cat <<EOF $(echo\nx\nEOF\n)\nx\nEOF", "(cat <<EOF)\nx\nEOF",
+                "cat <<EOF\nx\nEOF\n$a new", "a=tmux; command $a new", "env XYZ=1 $a new",
+                "a=tmux; sudo \"$a\" new", "X=1 env -u A /usr/bin/${tool} new",
+                "/usr/bin/tm*x new", "t?ux new", "t[mu]ux new", "{tm,tm}ux new", "t$((1))mux new",
+                "command \"$opt\" tmux new", "env -u \"$var\" true", "sudo -u $account true",
+                "timeout --signal=$sig 5 true", "sh \"$flag\" 'tmux new'", "bash -o $option -c 'true'",
+                'bash --rcfile "$startup" -c true', "bash \"$script\"", 'bash -c "echo $payload"', 'trap "echo $payload" EXIT',
+                r'trap "echo \`tmux new\`" EXIT', r'trap "echo \$(sleep 1 &)" EXIT')
+        for command in ordinary + held:
+            with self.subTest(command=command):
+                self.assertEqual(dispatch.reply._detached(command), command in held)
+
+    def test_indirect_probe_needs_ordinary_exit_and_can_only_retire(self):
+        cmd = 'for exe in /opt/*/tool*; do [ -x "$exe" ] && echo "$exe" && "$exe" --version; done'
+        row = dict(type="tool_call", callId="probe", name="shell", status="completed", error=None,
+                   detail=dict(type="shell", command=cmd), metadata=dict(status="completed", exit=1))
+        display = 'for exe in /opt/*/tool*; do echo path="$exe"; "$exe" --version; done'
+        for verdict, command in (("PASS", cmd), ("REJECT", cmd), ("PASS", display), ("REJECT", display)):
+            call = dict(row, detail=dict(row["detail"], command=command))
+            self.observed = self.event("opencode", "ordinary", verdict=verdict, failure_row=call)
+            for closed in (False, True):
+                for witnessed in (True, False):
+                    receipt, state = self.scan(witnessed=witnessed, closed=closed)
+                    self.assertEqual(receipt["status"], "review_unconfirmed", receipt.get("note"))
+                    self.assertEqual(bool(state["review_end"].get("adverse")), verdict == "REJECT")
+                    self.assertNotIn("reply_proof", state)
+                    with self.assertRaises(ValueError):
+                        lifecycle.verify_reply(state, self.case.attempt, dict(verdict=verdict.lower(), answer="Review\n"+verdict))
+        with self.assertRaises(ValueError):
+            dispatch.reply._review_shell(dict(row, name="Bash", metadata={}), "claude")
+        for wrong in (dict(status="running", shellID="sh_123456789abc", pid=52),
+                      dict(status="completed"), dict(status="completed", exit=124),
+                      dict(status="completed", exit=1, signal="SIGTERM")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                dispatch.reply._review_shell(dict(row, metadata=wrong), "opencode")
+        for unsafe in (display.replace('path="$exe"', 'path="$other"'),
+                       display.replace('path="$exe"', 'path="$exe2"'),
+                       cmd.replace("tool*", "tm*"), cmd.replace("tool*", "bash"),
+                       cmd.replace("echo", "exe=tmux; echo"), cmd.replace("echo", "read exe; echo"),
+                       cmd.replace("--version", "--version & echo ok"), cmd + "; nohup server",
+                       cmd.replace('&& "$exe"', '&& env "$exe"')):
+            with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
+                dispatch.reply._review_shell(dict(row, detail=dict(row["detail"], command=unsafe)), "opencode")
+
+    def test_shell_dialect_boundary(self):
+        ordinary = ("zsh --login -lc 'cargo test'", "zsh -f -o pipefail -c 'cargo test'",
+                    "sh -euo pipefail scripts/verify.sh", "sh scripts/verify.sh -o out",
+                    "zsh --no-rcs --login -c 'rg screen src'", "bash --rcfile startup -c 'rg screen src'",
+                    "bash --noprofile --norc -euoc pipefail 'cargo test'", "bash -eOoc extglob pipefail 'cargo test'",
+                    "cargo test |& tail", "cargo test &> report", "cargo test 2>&1",
+                    "bash -c 'cargo test |& tail'", "bash -lc -- 'cargo test &>> report'",
+                    "cat <<'EOF'\n`tmux` >!\nEOF", "printf '%s' '`echo hi`' '>!'",
+                    "echo \"$(git status)\"", "(cat <<'EOF'\nhello\nEOF\n)")
+        held = ("zsh --emulate sh -c 'tmux new'", "env zsh --unknown value -c 'tmux new'",
+                "bash --unknown value -c 'tmux new'", "zsh -o -c 'tmux new'",
+                "sh -euo pipefail -c 'tmux new'", "zsh -o pipefail -c 'server &'",
+                "zsh -f -opipefail -c 'tmux new'", "zsh +oerrexit -c 'tmux new'",
+                "env -u X /bin/zsh -oPIPE_FAIL -c 'tmux new'", "ksh -Oname -c 'tmux new'",
+                "echo `git status`", 'echo "$(cat <<EOF)"\nhello\nEOF',
+                "env -u X timeout 60 bash -c \"dash -c 'sleep 1 &>log'\"",
+                "env -u X ksh -o pipefail -c 'sleep 1 |&'", "bash -c \"$(printf data)\"",
+                "bash -c \"$cmd\"", ">\\\n! /dev/null tmux new", ">| file rg test")
+        for shell in ("bash", "sh", "dash", "ksh", "zsh"):
+            for flag in ("+c", "+ec"):
+                ordinary += (f"{shell} {flag} 'cargo test'",)
+                held += (f"{shell} {flag} 'tmux new-session -d server'",)
+        for shell in ("sh", "dash", "ksh", "zsh"):
+            ordinary += (f"{shell} -c 'rg screen apps'",)
+            for operator in ("|&", "&>log", "&>>log"):
+                held += (f"{shell} -c 'sleep 1 {operator}'",)
+        for operator in (">!", ">>!", ">&!", ">>&!", "&>!", "&>>!", ">|", ">>|", ">&|", ">>&|"):
+            held += (operator + " /dev/null tmux new -d",)
+        for command in ordinary + held:
+            with self.subTest(command=command):
+                self.assertEqual(dispatch.reply._detached(command), command in held)
+
+    def test_compound_shell_command_positions(self):
+        ordinary = ("{ echo ok; }; git status", "{ echo ok; }| cat", "({ echo ok; })",
+                    "{ echo ok; }&& git status", "a=(); (rg screen apps)", 'a=(); echo "$(git status)"',
+                    "printf '%s' 'f() { tmux new; }' 'function' 'repeat' 'case'",
+                    "for i in tmux nohup; do echo \"$i\"; done", "select i in tmux; do echo ok; done",
+                    "for ((i=0; i<2; i++)); do rg nohup src; done", "time -p (cargo test)",
+                    "repeat 2 rg screen apps", "if [[ -n $x ]]; then rg tmux apps; fi")
+        held = ("function f { echo ok }", "f() { tmux new -d; }; f", "function f { nohup server; }; f",
+                "f ( ) { setsid server; }; f", "bash -c 'f(){ tmux new -d; }; f'",
+                "time -p tmux new", "coproc NAME { sleep 1; }", "select i do nohup server; done",
+                "for i do setsid server; done", "for i in a; do tmux new; done",
+                "for ((i=0; i<2; i++)) do nohup server; done", "foreach i (a) tmux new; end",
+                "repeat 2 nohup server", "nocorrect noglob tmux new", "if [[ -n $x ]] { tmux new; }",
+                "{ true } always { setsid server; }", "(tmux new -d)", "a=(); tmux new")
+        for command in ordinary + held:
+            with self.subTest(command=command):
+                self.assertEqual(dispatch.reply._detached(command), command in held)
 
     def test_command_position_after_redirects_and_wrapper_options(self):
         check = dispatch.reply._review_shell
