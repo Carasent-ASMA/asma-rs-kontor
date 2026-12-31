@@ -263,6 +263,36 @@ def current(db, owner, policy):
            "Reconcile the architect challenge for the current goal before assigning work.")
 
 
+def retained_config(pin, watch):
+    """Only a workflow revision bump within this registered local project can bridge a receipt."""
+    from .project import Project, _read_local
+    from .standalone import _pack_revision_only
+
+    retained = Path(watch["config"])
+    if str(pin) == watch["config"]:
+        return pin
+    project = Project.snapshot_owner(pin)
+    _check(project and project.history == pin.parent == retained.parent and str(retained) == watch["config"]
+           and project.selected() == pin and project.retained(retained.name) == retained,
+           "The selected project has changed.")
+
+    def snapshot(folder):
+        data = _read_local(folder, None)
+        _check(data.keys() == {p.relative_to(folder) for p in folder.rglob("*") if not p.is_dir()},
+               "The selected project has changed.")
+        return data
+
+    def revisions(data):
+        pack = data[Path("orchestration/workflow-pack.yml")]
+        return [n for n, line in enumerate(pack.split(b"\n")) if line.startswith(b"revision:")]
+
+    previous, current = snapshot(retained), snapshot(pin)
+    _check(_pack_revision_only(previous, current)
+           and len(revisions(previous)) == 1 and revisions(previous) == revisions(current),
+           "Only the workflow pack revision may change during a consultation.")
+    return retained
+
+
 def witness(pin, project, fields, payload):
     """Only the original native lead can acknowledge receipt of independent advice."""
     from . import archive_check, dispatch, lead_goal, reply, team
@@ -293,7 +323,8 @@ def witness(pin, project, fields, payload):
         balance(db, state, watch, acknowledging=True)
     supervisor = team._supervisor(pin)
     binding = watch["binding"]
-    _check(pin == supervisor._selected() and str(pin) == watch["config"], "The selected project has changed.")
+    _check(pin == supervisor._selected(), "The selected project has changed.")
+    retained = retained_config(pin, watch)
     settings = dispatch._policy(pin, binding, "LSA")
     job = guidance._fields(Path(watch["assignment"]), guidance._ASSIGNMENT)
     place = dispatch._resolved_place(Path(watch["placement"]), settings, project=project, role="LSA", observed=state)
@@ -301,16 +332,21 @@ def witness(pin, project, fields, payload):
            and binding in settings.get("watch_bindings", []), "The consultation has changed.")
     receive(pin, job, place, state, watch)
     _report(state)
-    _check(supervisor.registration(pin, binding, Path(watch["host"]), retained=True) == scope["grant"],
+    host = Path(watch["host"])
+    _check(supervisor.registration(retained, binding, host, retained=True) == scope["grant"]
+           and (retained == pin or supervisor.registration(pin, binding, host) == scope["grant"])
+           and supervisor._selected() == pin,
            "The original supervised assignment is no longer registered.")
-    return order, state, watch
+    return order, state, watch, pin
 
 
 def acknowledge(db, witness):
     from . import dispatch, reply
 
     _check(witness, "Require live evidence of delivery.")
-    order, state, watch = witness
+    order, state, watch, pin = witness
+    # Revalidate both immutable snapshots and the selector after the native reads.
+    retained_config(pin, watch)
     dispatch._check_reservation(db, order, state["slot"], state)
     _check(reply._registered(db, order, state["watch_intent"]) == watch, "The consultation watch has changed.")
     balance(db, state, watch, acknowledging=True)

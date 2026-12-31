@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import unittest
 import uuid
 from copy import deepcopy
@@ -190,6 +191,77 @@ class Architect(unittest.TestCase):
             export const getSessionMessages = () => JSON.parse(fs.readFileSync("provider.json","utf8"));
         """)
         return h.cli / "provider.json", history
+
+    def test_receipt_across_pack_revision_only(self):
+        from pathlib import Path
+        from kontor_fleet import architect
+        from kontor_fleet.project import Project
+
+        h, watch = self.h, self.f.watch
+        source = h.root / "published"
+        shutil.copytree(h.config, source / "orchestration")
+        pack = source / "orchestration/workflow-pack.yml"
+        old = "# revision: example\nrepository: example/pack\nrevision: " + "a"*40 + "\n\n"
+        new = old.replace("a"*40, "b"*40)
+        pack.write_text(old)
+        project = Project(source)
+        previous = project.bind()
+        watch._selected.side_effect = project.selected
+        with patch.object(h, "root", previous):
+            self.assertEqual(self.send()["status"], "accepted")
+            attempt = h.state("consult")["attempts"][-1]
+            worker = attempt["agent_id"]
+            h.world.process_requests()
+            path, history = self.provider_history(worker)
+            path.write_text(json.dumps(history))
+            self.assertEqual(self.send()["status"], "reply_observed")
+        saved = h.state("consult")
+        proof = saved["reply_proof"]
+        fields = dict(assignment_id=attempt["assignment_id"], executor=worker, verifier=self.f.lead, outcome="received")
+        payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=DIGEST,
+                       result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
+        receipt, request = h.root / "receipt.json", h.root / "request.json"
+        receipt.write_text(json.dumps(dict(fields, evidence=payload)))
+        request.write_text(json.dumps(dict(fields, evidence_path=str(receipt))))
+        self.enterContext(patch.object(team, "_supervisor", return_value=watch))
+        for bad in (new + "extra: true\n", new + "revision: " + "d"*40 + "\n", new.replace("b"*40, "bad"),
+                    new.replace("pack\nrevision", "pack\n\nrevision")[:-1]):
+            pack.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "workflow pack"):
+                guidance.record(project.current(), request)
+        pack.write_text(new)
+        other = source / "orchestration/other.yml"
+        other.write_text("extra: true\n")
+        with self.assertRaisesRegex(ValueError, "workflow pack"):
+            guidance.record(project.current(), request)
+        other.unlink()
+        current = project.current()
+        with self.assertRaisesRegex(ValueError, "selected project"):
+            guidance.record(previous, request)
+        for denied in (previous, current):
+            watch.registration.side_effect = lambda pin, *_args, **_kw: None if pin == denied else fixture.GRANT
+            with self.assertRaisesRegex(ValueError, "no longer registered"):
+                guidance.record(current, request)
+        watch.registration.side_effect = None
+        witness = architect.witness
+
+        def moved(*args):
+            observation = witness(*args)
+            pack.write_text(old)
+            project.current()
+            return observation
+
+        with patch.object(architect, "witness", side_effect=moved), self.assertRaisesRegex(ValueError, "selected project"):
+            guidance.record(current, request)
+        self.assertEqual(h.state("consult"), saved)
+        pack.write_text(new)
+        self.assertEqual(project.current(), current)
+        watch.registration.reset_mock()
+        host = Path(dispatch.reply._registration(h.project, "consult", saved["watch_intent"])["host"])
+        self.assertTrue(guidance.record(current, request)["recorded"])
+        watch.registration.assert_any_call(previous, ADVISOR, host, retained=True)
+        watch.registration.assert_any_call(current, ADVISOR, host)
+        self.assertFalse(guidance.record(current, request)["recorded"])
 
     def test_idle_plan_requires_an_exact_native_end(self):
         h = self.h
