@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,9 @@ PROBE_SUFFIX = lead.PROBE_SUFFIX
 LEAD = lead.LEAD
 GRANT = lead.GRANT
 BINDING_SWE = "team/example/implement"
+LEAD_STOP_ID = "msg_1798688021563_khh27hbgg"
+WORKER_STOP_ID = "msg_1798688039648_l4l5kf2jg"
+LEAD_CONTINUE_ID = "msg_1798689316398_ljqu1gbar"
 
 
 def sha_text(text: str) -> str:
@@ -704,6 +709,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         mode: str = "auto-review",
         effort: str = "high",
         identity: str | None = None,
+        operator: tuple[str, str] | None = None,
     ) -> str:
         identity = identity or str(uuid.uuid4())
         self.world.worker(
@@ -726,6 +732,18 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.world.add_entry(
             agent, self.world.peer(LEAD, prompt, prompt_id), "original-turn"
         )
+        if operator is not None:
+            message_id, text = operator
+            self.world.add_entry(
+                agent,
+                dict(
+                    type="user_message",
+                    messageId=message_id,
+                    clientMessageId=message_id,
+                    text=text,
+                ),
+                "operator-turn",
+            )
         self.world.add_entry(
             agent,
             dict(
@@ -868,6 +886,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         rejected_name: str = "rejected.txt",
         rejected_text: str = "rejected work\n",
         message_id: str | None = None,
+        operator: tuple[str, str] | None = None,
     ) -> dict:
         worker = str(uuid.uuid4())
         route = self.route()
@@ -903,6 +922,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             mode=self.mode(route["provider"]),
             effort=route["effort"],
             identity=worker,
+            operator=operator,
         )
         history = [
             {
@@ -4198,6 +4218,665 @@ class SupervisedCorrectionTests(unittest.TestCase):
         )
         self.assertTrue(recorded["recorded"])
         self.assertEqual(len(self.world.agents), 1)
+
+    def ledger_order_stop_case(
+        self,
+        *,
+        worker_text: str = "stop",
+        worker_id: str = WORKER_STOP_ID,
+        worker_client: str | None = None,
+        worker_texts: tuple[tuple[str, str, str | None], ...] | None = None,
+        lead_messages: tuple[tuple[str, str, str], ...] = (),
+    ):
+        original_goal = "asma-9866-writer-instructions-01"
+        first = "asma-9866-writer-instructions-02"
+        second = "asma-9866-writer-instructions-03"
+        worker = str(uuid.uuid4())
+        route = self.route()
+        title = "SWE • SYN-2 • Supervised corrections"
+        rejected1 = self.commit_file("rejected1.txt", "first rejected\n")
+        failed = self.record_failed_guidance(
+            original_goal,
+            role="SWE",
+            operation="implementation",
+            risk="consequential",
+            brief=f"{title}\nOriginal implementation.",
+            route=route,
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"check": "initial", "revision": rejected1},
+        )
+        self.native_worker(
+            title=title,
+            prompt=failed["prepared"]["prompt"],
+            terminal="Initial implementation.",
+            provider=route["provider"],
+            model=route["model"],
+            mode=self.mode(route["provider"]),
+            effort=route["effort"],
+            identity=worker,
+        )
+        findings1 = "B1 staged workspace entries"
+        history1 = [
+            {
+                "assignment_id": failed["assignment_id"],
+                "goal_id": original_goal,
+                "evidence": failed["evidence_hash"],
+                "rejected_commit": rejected1,
+                "findings": findings1,
+                "round": 1,
+            }
+        ]
+        assignment1, placement1, intent1 = self.native_bundle_and_intent(
+            goal=first,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected1,
+            original_commit=self.original_commit,
+            findings=findings1,
+            title="SWE • SYN-2 • Correct findings",
+            history=history1,
+        )
+        for owner, text, message_id in lead_messages:
+            self.world.operator_message(owner, text, message_id)
+        self.assertEqual(self.deliver(assignment1, placement1)["status"], "accepted")
+        texts = worker_texts if worker_texts is not None else (
+            (worker_text, worker_id, worker_client),
+        )
+        for text, identity, client in texts:
+            self.world.worker_message(worker, text, identity, client=client)
+        self.finish(worker, "Stopped.")
+        rejected2 = self.commit_file("rejected2.txt", "second rejected\n")
+        recorded, evidence_hash = self.record(
+            first,
+            outcome="failed",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": rejected2, "findings": "B1 still fails"},
+        )
+        self.assertTrue(recorded["recorded"])
+        findings2 = "B1 still fails when staged instructions are nested"
+        history2 = [
+            dict(history1[0], evidence_path=intent1["evidence_path"]),
+            {
+                "assignment_id": self.state(first)["attempts"][-1]["assignment_id"],
+                "goal_id": first,
+                "evidence": evidence_hash,
+                "rejected_commit": rejected2,
+                "findings": findings2,
+                "round": 2,
+            },
+        ]
+        assignment2, placement2, intent2 = self.native_bundle_and_intent(
+            goal=second,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected2,
+            original_commit=self.original_commit,
+            findings=findings2,
+            title="SWE • SYN-2 • Correct remaining findings",
+            history=history2,
+            round_number=2,
+            expires_seconds=1200,
+            remaining_budget=1200,
+            failed_goal_id=first,
+            original_expires_at=intent1["original_expires_at"],
+        )
+        return dict(
+            worker=worker,
+            first=first,
+            second=second,
+            assignment=assignment2,
+            placement=placement2,
+            intent=intent2,
+        )
+
+    def test_operator_stop_after_ledger_order_is_lifted_by_later_lead_message(self):
+        case = self.ledger_order_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),)
+        )
+        self.world.operator_message(LEAD, "continue", LEAD_CONTINUE_ID)
+        self.world.write()
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[case["worker"]]["messages"][-2:]],
+            ["ready", "order"],
+        )
+
+    def test_operator_stop_after_native_order_is_lifted_by_later_lead_message(self):
+        self.world.operator_message(LEAD, "stop", LEAD_STOP_ID)
+        self.world.operator_message(LEAD, "continue", LEAD_CONTINUE_ID)
+        case = self.make_native_case(
+            hints=(),
+            terminal="Stopped.",
+            operator=(WORKER_STOP_ID, "stop"),
+        )
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[case["worker"]]["messages"][-2:]],
+            ["ready", "order"],
+        )
+        self.assertEqual(
+            self.state(case["correction_goal"])["correction_proof"]["hints"],
+            d.guidance._hash(
+                [d.guidance._hash([WORKER_STOP_ID, "stop"])]
+            ),
+        )
+
+    @staticmethod
+    def stop_refusal_text(text: str, message_id: str) -> str:
+        when = datetime.fromtimestamp(int(message_id[4:17]) / 1000).strftime(
+            "%Y-%m-%d %H:%M"
+        )
+        return (
+            f'The operator wrote "{text[:40]}" in this worker\'s chat at {when} '
+            "(local time). Ask in this lead chat whether the work may continue. "
+            "After the answer, repeat the same command."
+        )
+
+    def native_stop_case(
+        self,
+        *,
+        lead_messages: tuple[tuple[str, str, str], ...] = (),
+        lead_rows: tuple[dict, ...] = (),
+        worker_texts: tuple[tuple[str, str, str | None], ...] = (
+            ("stop", WORKER_STOP_ID, None),
+        ),
+        hook=None,
+    ):
+        for owner, text, message_id in lead_messages:
+            self.world.operator_message(owner, text, message_id)
+        case = self.make_native_case(hints=(), terminal="Stopped.")
+        for text, message_id, client in worker_texts:
+            self.world.worker_message(
+                case["worker"], text, message_id, client=client, turn="operator-turn"
+            )
+        for row in lead_rows:
+            self.world.lead_chats.setdefault(LEAD, []).append(deepcopy(row))
+        if hook is not None:
+            self.world.log_hooks[LEAD] = hook
+        self.world.write()
+        return case["assignment"], case["placement"], case["correction_goal"]
+
+    def ledger_stop_case(self, **kwargs):
+        case = self.ledger_order_stop_case(**kwargs)
+        return case["assignment"], case["placement"], case["second"]
+
+    def assert_refusal(
+        self,
+        assignment: Path,
+        placement: Path,
+        goal: str,
+        expected: str,
+        *,
+        check_reserved: bool = True,
+    ) -> ValueError:
+        before_requests = len(self.world.requests())
+        before_agents = set(self.world.agents)
+        before_messages = {
+            identity: len(agent["messages"])
+            for identity, agent in self.world.agents.items()
+        }
+        with self.assertRaisesRegex(ValueError, expected) as caught:
+            self.deliver(assignment, placement)
+        self.assertEqual(len(self.world.requests()), before_requests)
+        self.assertEqual(set(self.world.agents), before_agents)
+        for identity, count in before_messages.items():
+            self.assertEqual(len(self.world.agents[identity]["messages"]), count)
+        if check_reserved:
+            with d.guidance._history(self.project) as db:
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM dispatch WHERE goal=?", (goal,)).fetchone()
+                )
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM pins WHERE goal_id=?", (goal,)).fetchone()
+                )
+        return caught.exception
+
+    def test_operator_stop_refused_without_later_lead_message(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),)
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_without_any_lead_message(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=()
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_without_later_lead_message_ledger_walk(self):
+        assignment, placement, goal = self.ledger_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),)
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_later_lead_message_is_only_stop(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=(
+                (LEAD, "stop", LEAD_STOP_ID),
+                (LEAD, "  Stop.  ", LEAD_CONTINUE_ID),
+            )
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_later_lead_message_begins_with_stop(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=(
+                (LEAD, "stop", LEAD_STOP_ID),
+                (LEAD, "Stop everything, please", LEAD_CONTINUE_ID),
+            )
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_only_later_input_is_kontor_notice(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=(
+                (LEAD, "stop", LEAD_STOP_ID),
+                (LEAD, "Goal notice", "kontor-goal-synthetic-1"),
+            )
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_only_later_input_is_another_agent(self):
+        other = str(uuid.uuid4())
+        peer = self.world.peer(other, "continue", str(uuid.uuid4()))
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),),
+            lead_rows=(peer,),
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refusal_shortens_the_quoted_text_to_40_characters(self):
+        long_text = "This is a much longer operator message that keeps going past forty characters."
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),),
+            worker_texts=((long_text, WORKER_STOP_ID, None),),
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text(long_text, WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_lead_message_is_earlier(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=(
+                (LEAD, "continue", "msg_1798688000001_early01"),
+            )
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_later_message_is_in_another_lead_chat(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=(
+                (LEAD, "stop", LEAD_STOP_ID),
+                (lead.LEAD_OTHER, "continue", LEAD_CONTINUE_ID),
+            )
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_with_other_id_form(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            worker_texts=(
+                ("stop", "msg_1798688039648_ABC123", None),
+            ),
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            "Original engineer has a later unverified input",
+        )
+
+    def test_operator_stop_refused_when_message_and_client_ids_differ(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            worker_texts=(
+                ("stop", WORKER_STOP_ID, "msg_1798688039649_other01"),
+            ),
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            "Original engineer has a later unverified input",
+        )
+
+    def test_operator_stop_refused_while_order_is_not_settled(self):
+        self.world.operator_message(LEAD, "continue", LEAD_CONTINUE_ID)
+        case = self.make_native_case(hints=(), terminal="Stopped.")
+        self.world.worker_message(
+            case["worker"], "stop", WORKER_STOP_ID, turn="operator-turn"
+        )
+        self.world.write()
+        with patch.object(d, "_order_settled", return_value=False):
+            self.assert_refusal(
+                case["assignment"],
+                case["placement"],
+                case["correction_goal"],
+                "Original engineer has a later unverified input",
+            )
+        with d.guidance._history(self.project) as db:
+            self.assertTrue(d._order_recorded(db, case["failed"]["assignment_id"]))
+
+    def test_operator_stop_refused_while_order_is_not_settled_ledger_walk(self):
+        assignment, placement, goal = self.ledger_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),)
+        )
+        with patch.object(d, "_order_recorded", return_value=False):
+            self.assert_refusal(
+                assignment,
+                placement,
+                goal,
+                "Unconfirmed worker history proof",
+            )
+
+    def test_operator_stop_word_rule(self):
+        for text in (
+            "stop",
+            "  Stop.  ",
+            "“STOP!”",
+            "stopp",
+            "HALT!",
+            "  halt ",
+            "stop please",
+            "Stop everything!",
+            "stop, do not continue",
+            "Stop everything, please",
+            "stop now",
+        ):
+            self.assertTrue(d._operator_stop(text), text)
+        for text in ("please stop", "please continue", "continue", "stopped", ""):
+            self.assertFalse(d._operator_stop(text), text)
+
+    def test_operator_stop_refused_when_later_input_is_another_row_type(self):
+        row = dict(
+            type="assistant_message",
+            messageId=LEAD_CONTINUE_ID,
+            clientMessageId=LEAD_CONTINUE_ID,
+            text="continue",
+        )
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),),
+            lead_rows=(row,),
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_operator_stop_refused_when_later_input_is_quoted_agent_text(self):
+        row = dict(
+            type="user_message",
+            messageId=LEAD_CONTINUE_ID,
+            clientMessageId=LEAD_CONTINUE_ID,
+            text="continue",
+            agentMessage=dict(event="message"),
+        )
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "stop", LEAD_STOP_ID),),
+            lead_rows=(row,),
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_new_stop_between_first_read_and_last_check_refused(self):
+        world = self.world
+
+        def stop_later():
+            world.operator_message(
+                LEAD, "stop", "msg_1798689999999_newstop1"
+            )
+
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            hook=stop_later,
+        )
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+        )
+
+    def test_new_stop_between_first_read_and_last_check_refused_ledger_walk(self):
+        assignment, placement, goal = self.ledger_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),)
+        )
+
+        def stop_later():
+            self.world.operator_message(
+                LEAD, "stop", "msg_1798689999999_newstop1"
+            )
+
+        self.world.log_hooks[LEAD] = stop_later
+        # A stop found at the send guard keeps the existing placing reservation
+        # for the retry instruction, like the other checks before sending.
+        self.assert_refusal(
+            assignment,
+            placement,
+            goal,
+            re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
+            check_reserved=False,
+        )
+
+    def test_changed_worker_text_between_reads_is_refused(self):
+        world = self.world
+        reads = [0]
+
+        def mutate_after_proof_read():
+            reads[0] += 1
+            if reads[0] == 1:
+                world.log_hooks[LEAD] = mutate_after_proof_read
+                return
+            for agent in world.agents.values():
+                for entry in agent["entries"]:
+                    if entry["item"].get("messageId") == WORKER_STOP_ID:
+                        entry["item"]["text"] = "stop now"
+
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            hook=mutate_after_proof_read,
+        )
+        before_requests = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "Changed lead hint history proof"):
+            self.deliver(assignment, placement)
+        self.assertEqual(len(self.world.requests()), before_requests)
+
+    def test_lead_chat_is_not_read_without_typed_text(self):
+        def forbidden():
+            raise AssertionError("lead chat should not be read")
+
+        self.world.log_hooks[LEAD] = forbidden
+        case = self.make_native_case(hints=())
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+
+    def test_lead_chat_is_not_read_without_typed_text_ledger_walk(self):
+        assignment, placement, goal = self.ledger_stop_case(worker_texts=())
+
+        def forbidden():
+            raise AssertionError("lead chat should not be read")
+
+        self.world.log_hooks[LEAD] = forbidden
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+
+    def test_order_recorded_requires_results_table_and_outcome(self):
+        db = sqlite3.connect(":memory:")
+        try:
+            self.assertFalse(d._order_recorded(db, "a"))
+            db.execute("CREATE TABLE results (assignment_id TEXT, outcome TEXT)")
+            db.execute(
+                "INSERT INTO results VALUES ('failed', 'failed'), ('open', NULL)"
+            )
+            self.assertTrue(d._order_recorded(db, "failed"))
+            self.assertFalse(d._order_recorded(db, "open"))
+            self.assertFalse(d._order_recorded(db, "missing"))
+            self.assertFalse(d._order_recorded(db, None))
+        finally:
+            db.close()
+
+    def test_two_typed_texts_and_one_later_message_are_accepted(self):
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            worker_texts=(
+                ("stop", WORKER_STOP_ID, None),
+                ("halt", "msg_1798688039700_second2", None),
+            ),
+        )
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+
+    def test_two_typed_texts_and_one_later_message_are_accepted_ledger_walk(self):
+        assignment, placement, goal = self.ledger_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            worker_texts=(
+                ("stop", WORKER_STOP_ID, None),
+                ("halt", "msg_1798688039700_second2", None),
+            ),
+        )
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+
+    def test_ordinary_lead_message_between_reads_does_not_refuse(self):
+        world = self.world
+
+        def ordinary_later():
+            world.operator_message(
+                LEAD, "continue with the correction",
+                "msg_1798689400000_ordinary1",
+            )
+
+        assignment, placement, goal = self.native_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
+            hook=ordinary_later,
+        )
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+
+    def test_ordinary_lead_message_between_reads_does_not_refuse_ledger_walk(self):
+        assignment, placement, goal = self.ledger_stop_case(
+            lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),)
+        )
+
+        def ordinary_later():
+            self.world.operator_message(
+                LEAD, "continue with the correction",
+                "msg_1798689400000_ordinary1",
+            )
+
+        self.world.log_hooks[LEAD] = ordinary_later
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+
+    def stop_recovery_case(self, mode):
+        self.world.operator_message(LEAD, "stop", LEAD_STOP_ID)
+        self.world.operator_message(LEAD, "continue", LEAD_CONTINUE_ID)
+        case = self.make_native_case(
+            hints=(),
+            terminal="Stopped.",
+            operator=(WORKER_STOP_ID, "stop"),
+        )
+        original = case["worker"]
+        seat = self.world.agents[original]
+        self.world.archive_worker(original)
+        if mode == "idle":
+            target = str(uuid.uuid4())
+            self.world.worker(
+                target,
+                seat["title"],
+                seat["labels"],
+                parent=LEAD,
+                **{k: seat[k] for k in ("provider", "model", "effort", "mode")},
+            )
+            self.world.write()
+        place = json.loads(case["placement"].read_text())
+        intent = place["correction"]
+        intent.pop("message_id")
+        intent["recovery_authorization"] = dict(
+            owner=LEAD,
+            worker="auto",
+            goal=case["correction_goal"],
+            evidence=intent["evidence"],
+            reason="Use existing authority on terminal unavailability.",
+        )
+        case["placement"].write_text(json.dumps(place))
+        return case, original
+
+    def test_operator_stop_lift_reaches_reused_worker(self):
+        case, original = self.stop_recovery_case("idle")
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        target = self.state(case["correction_goal"])["attempts"][-1]["agent_id"]
+        self.assertEqual(set(self.world.agents) - {original}, {target})
+        self.assertIn("order", [m["kind"] for m in self.world.agents[target]["messages"]])
+
+    def test_operator_stop_lift_reaches_replaced_worker(self):
+        case, original = self.stop_recovery_case("fresh")
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        target = self.state(case["correction_goal"])["attempts"][-1]["agent_id"]
+        self.assertEqual(set(self.world.agents) - {original}, {target})
+        self.assertIn("order", [m["kind"] for m in self.world.agents[target]["messages"]])
 
 
 if __name__ == "__main__":

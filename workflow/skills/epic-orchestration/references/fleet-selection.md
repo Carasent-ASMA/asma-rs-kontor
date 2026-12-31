@@ -1202,6 +1202,11 @@ Fleet restores the exact parent link its ledger proves when both Paseo
 parent labels are missing after a lead chat is archived and reopened.
 It sends nothing and changes no order, cost or deadline; another parent,
 a changed lead session or a refused update stays refused.
+An operator message typed in a worker chat after its settled order is
+accepted as history only when a later message typed by the operator in
+the owning lead chat that does not begin with stop lifts it. A stop
+still holds until the operator lifts it, and Fleet sends nothing until
+the repeated command passes the usual checks.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`

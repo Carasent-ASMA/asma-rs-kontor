@@ -251,6 +251,8 @@ class World:
             LEAD: self.parent(LEAD, "lead-session"),
             LEAD_OTHER: self.parent(LEAD_OTHER, "other-lead-session"),
         }
+        self.lead_chats: dict[str, list[dict]] = {}
+        self.log_hooks: dict[str, object] = {}
         self.processed = 0
         self.switch_processed = 0
         self.switch_calls: list[dict] = []
@@ -611,6 +613,12 @@ class World:
             self.process_requests()
             agent = self.agents.get(args[1])
             if agent is None:
+                if args[1] in self.parents:
+                    items = deepcopy(self.lead_chats.get(args[1], []))
+                    hook = self.log_hooks.pop(args[1], None)
+                    if hook is not None:
+                        hook()
+                    return done(dict(agentId=args[1], items=items))
                 return done({"status": 404}, 1)
             if self.empty_logs_once == args[1]:
                 self.empty_logs_once = None
@@ -1177,6 +1185,40 @@ class World:
         agent["labels"].pop("paseo.parent-agent-id", None)
         agent["labels"].pop("paseo.parent-server-id", None)
         agent["parentAgentId"] = None
+        self.write()
+
+    def operator_message(
+        self, owner: str, text: str, identity: str, *, client: str | None = None
+    ) -> None:
+        self.lead_chats.setdefault(owner, []).append(
+            dict(
+                type="user_message",
+                messageId=identity,
+                clientMessageId=identity if client is None else client,
+                text=text,
+            )
+        )
+
+    def worker_message(
+        self,
+        identity: str,
+        text: str,
+        message_id: str,
+        *,
+        client: str | None = None,
+        turn: str | None = None,
+    ) -> None:
+        agent = self.agents[identity]
+        self.add_entry(
+            agent,
+            dict(
+                type="user_message",
+                messageId=message_id,
+                clientMessageId=message_id if client is None else client,
+                text=text,
+            ),
+            agent.get("current_turn") if turn is None else turn,
+        )
         self.write()
 
     def arm_checkout_change(self) -> None:
