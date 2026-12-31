@@ -11,7 +11,7 @@ from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
-from . import continuation, guidance
+from . import continuation, direct, guidance
 
 INPUT_TYPES = ("user_message", "parent_input")
 
@@ -287,7 +287,7 @@ def _ended_commands(calls: list[dict]) -> list[dict]:
         detail, name = row["detail"], row["name"]
         if name == "task_notification":
             # Paseo writes this entry when a command of Claude ended. It names the call that started it.
-            meta = row.get("metadata") or {}
+            meta = direct._mapping(row.get("metadata"))
             if (meta.get("synthetic") is not True or meta.get("source") != "claude_task_notification"
                     or meta.get("status") not in ("completed", "failed", "stopped") or detail["type"] != "plain_text"
                     or meta.get("toolUseId") not in commands):
@@ -296,9 +296,11 @@ def _ended_commands(calls: list[dict]) -> list[dict]:
                 waiting.discard(meta.get("taskId"))
             continue
         others.append(row)
+        output = detail.get("output")
         if name == "Bash":
             commands[row["callId"]] = None
-        output = detail.get("output")
+            if output is not None and not isinstance(output, str):
+                raise ValueError("Unknown review activity.")
         moved = _BACKGROUND.findall(output) if isinstance(output, str) else ()
         if moved:
             task = re.search(_BACKGROUND.pattern + r".*?\bID: (\w+)", output)
@@ -306,7 +308,7 @@ def _ended_commands(calls: list[dict]) -> list[dict]:
                 raise ValueError("Background review activity.")
             commands[row["callId"]] = task[3]
             waiting.add(task[3])
-        if name == "TaskStop" and (detail.get("input") or {}).get("task_id") not in set(commands.values()) - {None}:
+        if name == "TaskStop" and direct._mapping(detail.get("input")).get("task_id") not in set(commands.values()) - {None}:
             raise ValueError("Background review activity.")
     if waiting:
         raise ValueError("Background review activity.")

@@ -392,6 +392,10 @@ class SessionRead(unittest.TestCase):
         ).items():
             with self.subTest(name):
                 self.assert_refused(entries=with_notice(**changes))
+        with self.subTest("subagent of the accepted turn"):
+            rows = with_notice()
+            rows[3]["item"]["name"] = "Agent"
+            self.assert_refused(entries=rows)
         with self.subTest("notice is the last entry"):
             self.assert_refused(entries=with_notice()[:6])
         with self.subTest("command of an earlier turn"):
@@ -492,6 +496,7 @@ class SessionRead(unittest.TestCase):
         cases = dict(
             cut_off=dict(agent=closed, entries=cut_off),
             running=dict(agent=dict(closed, status="running")),
+            empty_marker=dict(agent=closed, entries=[*cut_off[:3], dict(cut_off[3], turnMetrics=[])]),
             timeline_archived=dict(
                 agent=closed, page=dict(agent=dict(closed, archivedAt="2026-01-01T00:01:00.000Z"))),
             stopped=dict(agent=dict(closed, attentionReason=None)),

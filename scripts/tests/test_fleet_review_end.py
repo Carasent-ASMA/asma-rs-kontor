@@ -220,8 +220,9 @@ class ReviewEnd(unittest.TestCase):
             return dict(type="tool_call", name="TaskStop", callId="toolu_stop", status="completed", error=None,
                         detail=dict(type="unknown", input=dict(task_id=task), output=dict(output=dict(message="stopped"))))
 
-        def end(*rows):
-            native.NativeReply.write(self, *rows, success(), native.answer("Report\nREJECT"))
+        def end(*rows, first=False):
+            rows = (success(), *rows) if first else (*rows, success())
+            native.NativeReply.write(self, *rows, native.answer("Report\nREJECT"))
             rows = [dispatch._parent_input(r, PARENT) if reply.peer(r) else r for r in self.a["rows"]]
             return reply.review_end(self.state, self.attempt, self.place, self.title, self.labels, rows)
 
@@ -234,17 +235,19 @@ class ReviewEnd(unittest.TestCase):
         ):
             with self.subTest(rows=rows):
                 self.assertTrue(end(*rows)["adverse"])
+                self.assertTrue(end(*rows, first=True)["adverse"])
         for rows in (
             (moved(),), (moved(), stop()), (notice(), moved()), (moved(), notice("b2")), (moved(), notice(call="toolu_two")),
             (moved(), dict(foreground, callId="toolu_two"), notice(call="toolu_two")),
             (moved(), moved("b2", "toolu_two"), notice()), (moved(), moved("b1", "toolu_two"), notice()),
             (moved(), notice(status="running")), (moved(), notice(synthetic=False)), (moved(), notice(source="other")),
+            (dict(moved(), detail=dict(type="shell", output=["done"])), notice()), (moved(), dict(notice(), metadata=["b1"])),
             (moved(), notice(detail="shell")), (moved(), notice(), stop("b9")), (stop(),), (notice(),),
             (moved(text="Command was moved to the background (%s)"), notice()),
             (moved(text="Command running in background with ID: %s\nCommand running in background with ID: b7"), notice()),
             (dict(moved(), name="Read", detail=dict(type="read", output="Command running in background with ID: b1")), notice()),
         ):
-            with self.subTest(held=rows), self.assertRaises((ValueError, KeyError, TypeError)):
+            with self.subTest(held=rows), self.assertRaises(ValueError):
                 end(*rows)
 
     def test_registered_watcher_retains_no_verdict(self):

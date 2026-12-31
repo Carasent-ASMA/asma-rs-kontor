@@ -1539,7 +1539,9 @@ try {
       if (intermediate) {
         // A parallel call finishing later does not prove that execution
         // continued after a failed lookup. Require a subsequent start.
-        const failed=calls.filter(e=>e.item.status==="failed");
+        // The notice that a background command failed is no failed lookup.
+        const failed=calls.filter(e=>e.item.status==="failed" &&
+          !(reviewEnd && e.item.name==="task_notification"));
         const activity=reviewEnd ? segment.filter(e=>["tool_call","compaction"].includes(e.item.type)) : calls;
         if (!parent || parent.id!==input.messageId || rechecked || (!reviewEnd && !failed.length) ||
             pluginHash(activity.map(e=>e.item))!==intermediate ||
