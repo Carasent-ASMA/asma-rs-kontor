@@ -47,9 +47,12 @@ class _Once(argparse.Action):
 
 def _commands() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply, goal and plan.")
+    parser.add_argument("--config-dir", type=Path, action=_Once, help="Optional for apply, edit, goal, plan, quality and archive-check.")
     parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
+    archive = commands.add_parser("archive-check", allow_abbrev=False, help="Check Fleet obligations without archiving any session.")
+    archive.add_argument("--lead", required=True, action=_Once)
+    archive.add_argument("--agent", required=True, action="append")
     measures = commands.add_parser("quality", allow_abbrev=False, help="Read review effectiveness for this project.")
     measures.add_argument("view", choices=("report",))
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
@@ -419,6 +422,9 @@ def run(args: argparse.Namespace):
     guessed = args.config_dir is None
     if guessed:
         args.config_dir = enrolled()
+    if args.action == "archive-check":
+        from . import archive_check
+        return archive_check.report(guidance._config(args.config_dir)[0], args.lead, args.agent)
     if args.action == "quality":
         from . import quality
         return quality.report(guidance._config(args.config_dir)[0])
@@ -782,7 +788,7 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal", "quality"):
+    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal", "quality", "archive-check"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
         try:

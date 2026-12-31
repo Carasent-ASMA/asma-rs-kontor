@@ -2955,7 +2955,13 @@ The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
 and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
-label, and `offer_new_lsa` to every active LSA lead chat (keyed or not).
+label, and both `offer_new_lsa` and `archive_finished_roles` to interactive LSA chats
+with or without a key. A lead can archive its own finished direct roles by exact
+session IDs, individually or together. Each must be an inactive leaf with no
+queued work, pending permissions or scheduled wakes. Fleet must confirm verified
+closure, or no assignment for a readiness-only role with a settled ready reply.
+Blocked roles stay visible. Each outcome is recorded separately from manual
+reviews. Archive preserves history and does not close a Goal or approve work.
 Each eligible open adds the free-form and Goal instructions, including
 when a previous chat reopens. A running turn keeps its existing instructions.
 Only chats with the rename tool receive the naming rule. The topic tool
