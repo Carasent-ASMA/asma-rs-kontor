@@ -384,22 +384,28 @@ def pending(db, identity, task, assignment, revision):
     return lifecycle._next(db, identity, review)
 
 
-def _hinted(agent, owner, accepted, latest):
+def _hinted(attempt, owner, accepted, latest):
     """Whether the lead's own hints are the only inputs after the accepted one."""
     from . import dispatch
 
-    inputs = []
-    for row in dispatch._worker_timeline(agent)["items"]:
+    title, later = None, None
+    for row in dispatch._worker_timeline(attempt["agent_id"])["items"]:
         if row.get("type") == "user_message":
-            inputs.append((None, row.get("text"), row.get("messageId")))
+            message = (None, row.get("text"), row.get("messageId"))
         elif str(row.get("callId", "")).startswith("paseo-agent-message:"):
+            # Notices and messages of earlier work are no part of this order.
+            if later is None and row["callId"].split(":")[1] not in (attempt["accepted_id"], accepted):
+                continue
             message = dispatch._structured_parent_text(row)
             d._require(message, "writer_unsettled")
-            if message[0] != agent:  # Its own outgoing message is no input.
-                inputs.append(message)
-    start = [row[2] for row in inputs].index(accepted)
-    title = inputs[start][1].splitlines()[0]
-    later = inputs[start + 1 :]
+        else:
+            continue
+        if message[2] == attempt["accepted_id"]:
+            title = message[1].splitlines()[0]
+        if later is None:
+            later = [] if message[2] == accepted else None
+        elif message[0] != attempt["agent_id"]:  # Its own outgoing message is no input.
+            later.append(message)
     return (
         bool(later)
         and later[-1][2] == latest
@@ -428,9 +434,7 @@ def idle(state, terms):
         and proof.get("session") == guidance._sha(recovery["session"])
         and (
             proof.get("input") == guidance._text(last["accepted_id"])
-            or _hinted(
-                attempt["agent_id"], terms["owner"], last["accepted_id"], proof.get("input")
-            )
+            or _hinted(attempt, terms["owner"], last["accepted_id"], proof.get("input"))
         )
         and proof.get("workspace_id")
         == terms["tasks"][state["delivery"]["task"]]["workspace_id"]

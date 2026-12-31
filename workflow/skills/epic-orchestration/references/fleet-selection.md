@@ -917,8 +917,10 @@ Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
 job is open. Write it as plain text or start it with your own title, never
-with the title of an order. After the builder answered it, the first check can start. A
-message from another chat or a person holds that check. A new goal does not reset a rejection counter. Both DEV and SWE
+with the title of an order. After the builder answered it, the first check
+can start. A message from another chat or a person holds that check. After
+you ordered it, a hint must not lead to a new commit.
+A new goal does not reset a rejection counter. Both DEV and SWE
 require an explicit correction object after failure. Ordinary follow-up
 requires independently verified completion and the same owner.
 A failed, inconclusive or unresolved writer cannot be replaced by archiving

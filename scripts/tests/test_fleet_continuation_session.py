@@ -510,18 +510,31 @@ class SessionRead(unittest.TestCase):
                 rows += [self.entry(1, f"turn-{n}", item), self.entry(1, f"turn-{n}", answer, metrics=self.metrics)]
             return self.renumber(rows)
 
-        def check(rows, logged=None):
+        def check(rows, logged=None, **options):
             log = dict(agentId=self.worker, items=[row["item"] for row in logged or rows])
             with patch.object(dispatch, "_paseo", return_value=log):
-                self.idle(entries=rows)
+                self.idle(entries=rows, **options)
 
         hint = said(self.owner, "Please add the proof line.")
         titled = said(self.owner, order + "\nHint only: use the exact form.")
         check(history(hint))
         check(history(titled, hint))
-        check(history(said(self.owner, "LSA • SYN-1 • Lead topic\nPlease continue your open order.")))
+        signed = said(self.owner, "LSA • SYN-1 • Lead topic\nPlease continue your open order.")
+        check(history(signed))
         report = self.renumber([*history(hint), self.entry(1, "turn-1", said(self.worker, "I am done."))])
         check(history(hint), report)  # The builder's own message to somebody is no input.
+        notice = said(str(uuid.uuid4()), "Agent finished.")
+        notice["agentMessage"]["event"] = "finished"
+        check(self.renumber([self.entry(1, "turn-old", notice), *history(hint)]))  # Of earlier work.
+        with self.assertRaises(ValueError):
+            check(history(notice, hint))
+        # After a resume the hint still belongs to the order, not to the text of the resume.
+        resume = said(self.owner, "Continue your work.")
+        resumed = [dict(self.attempt(), accepted_id=resume["callId"].split(":")[1])]
+        for later in (titled, signed):
+            check(history(resume, later), recovered=resumed)
+        with self.assertRaises(ValueError):
+            check(history(hint, resume), recovered=[dict(self.attempt(), accepted_id=str(uuid.uuid4()))])
         self.agent.update(status="closed", attentionReason="finished")
         check(history(hint))
         refused = dict(
