@@ -43,8 +43,9 @@ UNLIMITED = [1_000_000, 0, 1]
 LEASE = 300
 NOTICE = "Automatic Kontor notice, not from a person. "
 COMMAND = "kontor-fleet goal "
-RESTORE = ("Kontor may have just restarted. Repeat the same command in two minutes. If it still fails, open Paseo on any device "
-           "or run on this Mac: paseo plugin reload kontor.")
+RESTORE = ("Kontor may have just restarted. It answers again after the next message in any chat or when somebody opens Paseo on "
+           "any device. Repeat the same command in two minutes. If it still fails after that, run on this Mac: paseo plugin reload kontor. "
+           "Then write one message in any chat.")
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Characters that a screen does not show. The operator must see everything that a tap approves.
@@ -632,11 +633,12 @@ def _outcome(db, state):
     return row and row[0]
 
 
-def _passed(db, state, given, need, what):
+def _passed(db, state, given, unshown, what):
     """Was this earlier answer a PASS? The lead first shows its receipt. Only a proven answer reaches the operator."""
-    if _outcome(db, state) == "verified":
-        name = state["attempts"][-1]["assignment_id"]
-        need(name in given, f"There is {what}. Add --check with the receipt of assignment {name}.")
+    name = state["attempts"][-1]["assignment_id"]
+    if name not in given and _outcome(db, state) == "verified":
+        unshown.append(f"{what} (assignment {name})")
+        return True
     try:
         return not _unproven(db, state, given)
     except ValueError:
@@ -668,7 +670,7 @@ def _prove(db, goal, identity, receipts):
           AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
                        (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
     need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
-    given, fresh, mark, earlier = {}, False, goal["mark"], []
+    given, fresh, mark, earlier, unshown = {}, False, goal["mark"], [], []
     for path in receipts:
         try:
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
@@ -697,7 +699,7 @@ def _prove(db, goal, identity, receipts):
         for order, state in orders:
             what = f"an earlier {state['delivery']['review']['role']} check of the same version of {task}"
             if (order not in newest and state["delivery"]["review"]["revision"] in newest.values()
-                    and _outcome(db, state) in ("verified", "reassessed") and not _passed(db, state, given, need, what)):
+                    and _outcome(db, state) in ("verified", "reassessed") and not _passed(db, state, given, unshown, what)):
                 earlier.append(what)
     need(fresh, "No check is newer than the wanted result.")
     # One-time audits read older work. Each one of this epic counts, also from an earlier goal.
@@ -706,11 +708,12 @@ def _prove(db, goal, identity, receipts):
     proven, audits, latest = {identity}, {}, {}
     for order, name, body in db.execute("""SELECT rowid, goal, body FROM dispatch
             WHERE json_extract(body,'$.attempts[#-1].work_key[0]')='AUD' AND json_extract(body,'$.attempts[#-1].writer_epic')=?
-              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL
-              AND json_type(body,'$.separation_review') IS NULL ORDER BY rowid""",
+              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL ORDER BY rowid""",
                                         (goal["epic"],)):
-        if name not in done:
-            state = json.loads(body)
+        state = json.loads(body)
+        if state.get("separation_review"):  # It has a fixed answer. Only that answer is recorded as verified.
+            done.update([name] if _outcome(db, state) == "verified" else [])
+        elif name not in done:
             audits.setdefault(state["attempts"][-1]["work_key"][1], []).append((order, state))
     for key in goal["audits"]:  # The newest audit of a ticket replaces its earlier ones.
         raw = records.get(key)
@@ -729,12 +732,16 @@ def _prove(db, goal, identity, receipts):
         passed, what = None, f"an earlier audit of {task}"
         for _, state in reversed(orders):  # A PASS settles the rejections of older versions, never one of its own version.
             commit = state["attempts"][-1].get("placement_commit")
-            if not _outcome(db, state) or (passed and commit != passed[0]):
+            if passed and commit != passed[0]:
                 continue
-            if _passed(db, state, given, need, what):
+            if not _outcome(db, state):
+                need("reply_proof" not in state, f"The auditor answered {what}, but nobody recorded it. "
+                     f"Record the result of assignment {state['attempts'][-1]['assignment_id']} first.")
+            elif _passed(db, state, given, unshown, what):
                 passed = passed or (commit,)
             else:
                 earlier.append(what)
+    need(not unshown, "Add --check with the receipt of " + ", ".join(unshown) + ".")
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()
