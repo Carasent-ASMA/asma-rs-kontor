@@ -633,23 +633,39 @@ def check_notice(project, goal, state, request):
              and state["watch_intent"] == guidance._hash(request))
 
 
+def _checkout_key(cwd):
+    """Compare directories, including linked aliases and case-insensitive filesystems."""
+    try:
+        info = os.stat(cwd)
+    except FileNotFoundError:
+        # A future initial QA checkout may not have been created yet.
+        return os.path.realpath(cwd)
+    return info.st_dev, info.st_ino
+
+
 def check_challenge(db, terms, extension, task=None, *, unchanged=()):
     """Check the affected task for admission, or every challenge for whole-Goal closure."""
     from . import architect
 
     # Check every QA reservation, including siblings, before locking in an epic plan.
-    checks = (extension or {}).get("initial_qa", {}) if task is None and "ticket_topic" not in terms else {}
+    policies = (extension or {}).get("quality", {})
+    enrolling = task is None and "ticket_topic" not in terms and any("challenge" in p for p in policies.values())
+    checks = extension.get("initial_qa", {}) if enrolling else {}
     spaces = {check["workspace_id"] for check in checks.values()}
-    roots = {check["cwd"] for check in checks.values()}
-    for name, policy in (extension or {}).get("quality", {}).items():
+    roots = {_checkout_key(check["cwd"]) for check in checks.values()}
+    if enrolling:
+        roots.update(_checkout_key(t["cwd"]) for t in terms["tasks"].values())
+    for name, policy in policies.items():
         if "challenge" in policy and (task is None or name == task):
             if name in unchanged:
                 scope = architect.reserved_scope(db, terms, name, policy, extension)
             else:
                 scope = architect.current(db, terms["owner"], policy, terms=terms, task=name)
-            _require(scope["workspace_id"] not in spaces and scope["cwd"] not in roots, "checkout_owner_changed")
-            spaces.add(scope["workspace_id"])
-            roots.add(scope["cwd"])
+            if enrolling:
+                root = _checkout_key(scope["cwd"])
+                _require(scope["workspace_id"] not in spaces and root not in roots, "checkout_owner_changed")
+                spaces.add(scope["workspace_id"])
+                roots.add(root)
 
 
 def check(state, *, release=False):

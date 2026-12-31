@@ -969,8 +969,14 @@ class Architect(unittest.TestCase):
                 delivery.check_challenge(db, saved["terms"], saved["lifecycle"])
         self.assertEqual(len(h.world.agents), 2)
         extra = f.second_task("SYN-4")
-        occupied = dict(extra["SYN-4"], cwd=str(self.asw))
-        self.assertIn("reason", f.plan(dict(f.order, tasks={"SYN-4": occupied})))
+        alias = h.root / "consultation-alias"
+        alias.symlink_to(self.asw, target_is_directory=True)
+        for cwd in (str(self.asw), str(self.asw) + "/", str(self.asw) + "/.", str(alias)):
+            occupied = dict(extra["SYN-4"], cwd=cwd)
+            self.assertIn("reason", f.plan(dict(f.order, tasks={"SYN-4": occupied})))
+            check = {"SYN-4": dict(cwd=cwd, workspace_id="qa")}
+            self.assertIn("reason", f.plan(dict(f.order, tasks=extra, initial_qa=check)))
+            self.assertEqual(f.saved(result["delivery_id"]), saved)
         self.assertEqual(f.plan(dict(f.order, tasks=extra))["status"], "active")
 
     def test_superseded_epic_advice_only_allows_newer_challenge(self):
