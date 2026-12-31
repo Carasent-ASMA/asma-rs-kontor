@@ -1918,65 +1918,196 @@ class FailureConfirmationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "adverse"):
                 self.record_inconclusive_owner(qa)
 
-    def test_turn_answers_ignore_comments_and_background_notices(self):
-        title = "QA • SYN-2 • Independently confirm the rejected failure"
+    def test_every_later_input_starts_a_turn_and_session_errors_are_no_answer(self):
         challenge = "CONFIRM-FAILURE-V1 " + "1" * 64
-        accepted = dict(
-            type="parent_input", messageId="accepted", text="order"
-        )
-        final = dict(
-            type="assistant_message", messageId="answer", text=challenge
-        )
-        notice = dict(
-            type="tool_call",
-            name="task_notification",
-            callId="notice",
+        limit = "You've hit your limit · resets 3pm (Europe/Oslo)"
+
+        def say(text):
+            return dict(type="assistant_message", messageId=str(uuid.uuid4()), text=text)
+
+        def user(text):
+            return dict(type="user_message", messageId=str(uuid.uuid4()), text=text)
+
+        def tool(name):
+            return dict(
+                type="tool_call",
+                name=name,
+                callId=str(uuid.uuid4()),
+                status="completed",
+                error=None,
+                detail=dict(type="shell", command="true", output=""),
+            )
+
+        peer = self.host.world.peer(fixture.LEAD, "Hint only: go on.", str(uuid.uuid4()))
+        title = "QA • SYN-2 • Independently confirm the rejected failure"
+        adverse = "NOT CONFIRMED. The test passes."
+        for name, provider, rows, expected in (
+            ("notice after the answer", "claude", [say(challenge), tool("task_notification")], [challenge]),
+            ("comment before a command", "claude", [say(challenge), tool("shell")], [None]),
+            ("typed input", "claude", [say(challenge), user("Again."), say(challenge)], [challenge] * 2),
+            ("hint", "claude", [say(adverse), user(title + "\nHint only: go on."), say(challenge)], [adverse, challenge]),
+            ("lead message", "claude", [say(adverse), peer, say(challenge)], [adverse, challenge]),
+            ("unanswered input", "claude", [say(challenge), user("Thanks.")], [challenge, None]),
+            ("session error", "opencode", [tool("shell"), say("[System Error] Connection reset")], [None]),
+            ("limit", "claude", [tool("shell"), say(limit)], [None]),
+            ("limit words of another provider", "opencode", [say(limit)], [limit]),
+            ("limit with more words", "claude", [say(adverse + "\n\n---\n\n" + limit)], [adverse + "\n\n---\n\n" + limit]),
+            ("adverse answer before an error", "claude", [say(adverse), say("[System Error] exited")], [adverse]),
+            ("proven answer before an error", "claude", [say(challenge), say("[System Error] exited")], [challenge]),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(
+                    confirmation._confirmation_turn_answers([user("order"), *rows], 0, provider),
+                    expected,
+                )
+
+    def test_sealing_needs_the_exact_last_answer_without_later_input(self):
+        cwd = str(self.host.cwd)
+        challenge = "CONFIRM-FAILURE-V1 " + "0" * 64
+        digest = hashlib.sha256(challenge.encode()).hexdigest()
+        order = dict(type="user_message", messageId="accepted", text="order")
+        call = self.qa_tool(
             status="completed",
-            error=None,
-            detail=dict(type="text", text="background notice"),
+            exit_code=0,
+            command=self.shell_reproduction_command("run-it"),
+            output="diag\nexit=1",
+            native=False,
         )
-        real_tool = dict(
-            type="tool_call",
-            name="shell",
-            callId="tool",
-            status="completed",
-            error=None,
-            detail=dict(type="shell", command="true", output=""),
+        final = dict(type="assistant_message", messageId="final", text=challenge)
+        typed = dict(type="user_message", messageId="typed", text="Again.")
+        peer = self.host.world.peer(fixture.LEAD, "Again.", str(uuid.uuid4()))
+        for name, rows, allowed in (
+            ("exact", [order, call, final], True),
+            ("typed input", [order, typed, call, final], False),
+            ("lead message", [order, peer, call, final], False),
+            ("last row is no answer", [order, call, dict(final, type="reasoning")], False),
+            ("other answer", [order, call, dict(final, text="NOT CONFIRMED.")], False),
+            ("other order", [dict(order, messageId="other"), call, final], False),
+        ):
+            with self.subTest(case=name):
+                self.assertIs(
+                    reply.confirmation_proof_derivable(rows, cwd, "accepted", digest), allowed
+                )
+
+    def past_review_deadline(self):
+        """After the review order's own deadline, before the original one."""
+        future = datetime.now(timezone.utc) + timedelta(seconds=2100)
+
+        class Future(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return future
+
+        return patch.object(confirmation, "datetime", Future)
+
+    def assert_broken_review_keeps_a_next_step(self, fail, *, proven=False) -> None:
+        ctx = self.legacy_failure_fixture(goal="swe-broken")
+        qa = self.start_qa(ctx, goal="qa-broken")
+        self.host.world.process_requests()
+        seat = self.host.world.agents[qa["worker"]]
+        rows = [
+            self.qa_tool(
+                status="completed",
+                exit_code=0,
+                command=self.shell_reproduction_command("run-it"),
+                output="diag\nexit=1",
+                native=False,
+            )
+        ]
+        if proven:
+            rows.append(
+                dict(type="assistant_message", messageId=str(uuid.uuid4()), text=qa["marker"])
+            )
+        for row in rows:
+            self.host.world.add_entry(seat, row, seat["current_turn"])
+        fail(qa["worker"])
+        self.host.world.write()
+        self.assertEqual(seat["status"], "error")
+        if proven:
+            self.assertTrue(self.record_inconclusive_owner(qa)[0]["recorded"])
+        else:
+            with self.assertRaisesRegex(ValueError, "Ask the reviewer to finish"):
+                self.record_inconclusive_owner(qa)
+            with self.past_review_deadline():
+                self.assertTrue(self.record_inconclusive_owner(qa)[0]["recorded"])
+        # The guide lets the owner archive the broken session once it is recorded.
+        seat.update(status="closed", archivedAt="2026-12-31T00:00:00Z")
+        self.host.world.write()
+        again = self.start_qa(ctx, goal="qa-broken-again")
+        self.assertNotEqual(again["worker"], qa["worker"])
+
+    def test_review_ended_by_a_session_error_keeps_a_next_step(self):
+        self.assert_broken_review_keeps_a_next_step(
+            lambda worker: self.host.world.fail_turn(worker, "[System Error] Connection reset")
         )
-        self.assertEqual(
-            confirmation._confirmation_turn_answers(
-                [accepted, final, notice], 0, title
+
+    def test_review_ended_by_a_usage_limit_keeps_a_next_step(self):
+        self.assert_broken_review_keeps_a_next_step(self.host.world.usage_limit)
+
+    def test_session_error_after_a_proven_answer_keeps_a_next_step(self):
+        self.assert_broken_review_keeps_a_next_step(
+            lambda worker: self.host.world.agents[worker].update(
+                status="error", lastError="Provider process exited"
             ),
-            [challenge],
+            proven=True,
         )
-        self.assertEqual(
-            confirmation._confirmation_turn_answers(
-                [accepted, final, real_tool], 0, title
-            ),
-            [None],
+
+    def test_hint_cannot_hide_an_adverse_answer(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f3-hint")
+        qa = self.unobserved_review(
+            ctx,
+            "qa-f3-hint",
+            "NOT CONFIRMED. The test passes.",
+            "PROMPT:Hint only: reply with line two.",
+            "{m}",
         )
-        prompt = dict(
-            type="user_message", messageId="prompt", text="Reply with line two."
-        )
-        self.assertEqual(
-            confirmation._confirmation_turn_answers(
-                [accepted, final, prompt, dict(final, messageId="second")],
-                0,
-                title,
-            ),
-            [challenge, challenge],
-        )
-        hint = dict(
-            type="user_message",
-            messageId="hint",
-            text=title + "\nHint only: try again.",
-        )
-        self.assertEqual(
-            confirmation._confirmation_turn_answers(
-                [accepted, hint, final], 0, title
-            ),
-            [challenge],
-        )
+        with self.assertRaisesRegex(ValueError, "adverse.*needs a new ticket"):
+            self.record_inconclusive_owner(qa)
+
+    def test_unfinished_and_successor_reviews_and_other_verifiers_are_refused(self):
+        ctx = self.legacy_failure_fixture(goal="swe-f5-table")
+        qa = self.start_qa(ctx, goal="qa-f5-table")
+        self.seal_qa(qa, tools=[])
+        real_rows = d._rows
+        for change in (
+            dict(waitingOn=1),
+            dict(background=True),
+            dict(backgroundWork=[{"id": "work"}]),
+            dict(backgroundWork={"runningCount": 1}),
+        ):
+
+            def rows(*args):
+                return [
+                    dict(row, **change) if row.get("id") == qa["worker"] else row
+                    for row in real_rows(*args)
+                ]
+
+            with self.subTest(change=change), patch.object(d, "_rows", side_effect=rows):
+                with self.assertRaisesRegex(ValueError, "not settled|background work"):
+                    self.record_inconclusive_owner(qa)
+        with self.assertRaisesRegex(ValueError, "as its verifier"):
+            self.record_inconclusive_owner(qa, verifier=str(uuid.uuid4()))
+        self.assertTrue(self.record_inconclusive_owner(qa)[0]["recorded"])
+        # A changed record of the first review admits no successor.
+        with guidance._history(self.project) as db:
+            original = db.execute(
+                "SELECT body FROM dispatch WHERE goal=?", (qa["goal"],)
+            ).fetchone()[0]
+
+        def store(body):
+            with guidance._history(self.project) as db:
+                db.execute("UPDATE dispatch SET body=? WHERE goal=?", (body, qa["goal"]))
+
+        for change in (dict(phase="withdrawn"), dict(reply_proof={"sealed": True})):
+            with self.subTest(change=change):
+                store(json.dumps(dict(json.loads(original), **change)))
+                with self.assertRaisesRegex(ValueError, "Independently reconcile"):
+                    self.start_qa(ctx, goal="qa-f5-changed")
+                store(original)
+        again = self.start_qa(ctx, goal="qa-f5-again")
+        self.seal_qa(again, tools=[])
+        with self.assertRaisesRegex(ValueError, "Only the original confirmation review"):
+            self.record_inconclusive_owner(again)
 
     def test_exact_single_quoted_shell_wrapper_is_required(self):
         cwd = str(self.host.cwd)
@@ -2031,6 +2162,23 @@ class FailureConfirmationTests(unittest.TestCase):
             + " && { ( run-it ) 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
         )
         self.assertEqual(len(checks(row(old, output))), 0)
+        exact = command_for("run-it")
+        for changed in (
+            "true; " + exact,
+            exact.replace("cd ", "ls ", 1),
+            exact.replace("'run-it'", "xrun-it'"),
+            exact.replace("'run-it'", "run-it"),
+            exact.replace("'run-it'", "'run-it"),
+            exact.replace("'run-it'", "'run-it';'x'"),
+            exact.replace("'run-it'", "'run-it'\\'x"),
+        ):
+            with self.subTest(command=changed):
+                self.assertEqual(checks(row(changed, output)), [])
+        native = dict(type="shell", command="run-it", output=output, cwd=cwd)
+        for exit_code, count in ((0, 1), (False, 0), (0.0, 0), (1, 0)):
+            with self.subTest(exit_code=exit_code):
+                item = dict(row("", ""), detail=dict(native, exitCode=exit_code))
+                self.assertEqual(len(checks(item)), count)
         breakout = (
             "cd "
             + shlex.quote(cwd)
@@ -2499,7 +2647,7 @@ class FailureConfirmationTests(unittest.TestCase):
         worker = self.host.world.agents[silent["worker"]]
         worker["status"] = "idle"
         self.host.world.write()
-        with self.assertRaisesRegex(ValueError, "order deadline"):
+        with self.assertRaisesRegex(ValueError, "Ask the reviewer to finish"):
             self.record_inconclusive_owner(silent)
         real_now = datetime.now(timezone.utc)
 

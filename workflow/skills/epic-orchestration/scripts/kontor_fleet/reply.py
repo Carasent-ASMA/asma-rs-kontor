@@ -402,25 +402,6 @@ def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
     return checks
 
 
-def _confirmation_interval(rows: list[dict], accepted_id: str) -> list[dict] | None:
-    """Only the history before the first later input can seal an original reply."""
-    start = next(
-        (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
-        None,
-    )
-    if start is None:
-        return None
-    boundary = next(
-        (
-            index
-            for index in range(start + 1, len(rows))
-            if rows[index].get("type") in INPUT_TYPES or peer(rows[index])
-        ),
-        None,
-    )
-    return rows if boundary is None else rows[:boundary]
-
-
 def confirmation_reproduction(
     rows: list[dict], cwd: str, accepted_id: str, review_digest: str
 ) -> str:
@@ -462,13 +443,8 @@ def confirmation_proof_derivable(
     rows: list[dict], cwd: str, accepted_id: str, review_digest: str
 ) -> bool:
     """Return whether sealing would accept this exact native timeline."""
-    if not rows:
-        return False
-    interval = _confirmation_interval(rows, accepted_id)
-    if interval is None:
-        return False
     try:
-        confirmation_reproduction(interval, cwd, accepted_id, review_digest)
+        confirmation_reproduction(rows, cwd, accepted_id, review_digest)
     except (KeyError, TypeError, ValueError):
         return False
     return True

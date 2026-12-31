@@ -1116,23 +1116,18 @@ def _confirmation_input(row):
     return row.get("type") in reply.INPUT_TYPES or reply.peer(row)
 
 
-def _confirmation_hint(row, title):
-    if not _confirmation_input(row) or row.get("type") == "tool_call":
-        return False
-    text = row.get("text")
-    if not isinstance(text, str):
-        return False
-    header, separated, body = text.partition("\n")
-    if separated:
-        return (
-            header == title
-            and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
-        )
-    return re.fullmatch(r"Hint only: [^\r\n]+", text) is not None
+def _confirmation_failed_turn(row, provider):
+    """A session error or a one-line limit notice is no words of the reviewer."""
+    from . import continuation
+
+    text = row["text"].strip()
+    return text.startswith("[System Error] ") or (
+        "\n" not in text and continuation.quota_notice(provider, "idle", row)
+    )
 
 
-def _confirmation_turn_answer(rows):
-    nonblank = []
+def _confirmation_turn_answer(rows, provider):
+    answers = []
     for index, row in enumerate(rows):
         if row.get("type") != "assistant_message":
             continue
@@ -1141,11 +1136,11 @@ def _confirmation_turn_answer(rows):
             raise ConfirmationError(
                 "The reviewer's final response is invalid and cannot be recorded inconclusive."
             )
-        if text.strip():
-            nonblank.append((index, text))
-    if not nonblank:
+        if text.strip() and not _confirmation_failed_turn(row, provider):
+            answers.append((index, text))
+    if not answers:
         return None
-    index, text = nonblank[-1]
+    index, text = answers[-1]
     if any(
         row.get("type") == "tool_call"
         and row.get("name") != "task_notification"
@@ -1155,16 +1150,15 @@ def _confirmation_turn_answer(rows):
     return text
 
 
-def _confirmation_turn_answers(rows, start, title):
+def _confirmation_turn_answers(rows, start, provider):
+    """Every later input starts a turn, also a hint, so no message can hide an answer."""
     turns = [[]]
     for row in rows[start + 1:]:
         if _confirmation_input(row):
-            if _confirmation_hint(row, title):
-                continue
             turns.append([])
         else:
             turns[-1].append(row)
-    return [_confirmation_turn_answer(turn) for turn in turns]
+    return [_confirmation_turn_answer(turn, provider) for turn in turns]
 
 
 def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
@@ -1327,7 +1321,7 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
             raise ConfirmationError(
                 "The native confirmation review session still has active work."
             )
-    finished = status in ("idle", "closed")
+    finished = status in ("idle", "closed", "error")
     expired = _deadline(qa_state, qa_attempt) <= datetime.now(timezone.utc)
     if not (finished or expired):
         raise ConfirmationError(
@@ -1346,21 +1340,24 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
             "The confirmation review input is missing from its native timeline."
         )
     challenge = _challenge(binding)
-    answers = _confirmation_turn_answers(rows, start, title)
+    answers = _confirmation_turn_answers(rows, start, qa_attempt["provider"])
     if any(answer is not None and answer != challenge for answer in answers):
         raise ConfirmationError(
-            "The reviewer's final response is adverse and cannot be recorded inconclusive."
+            "The reviewer's final response is adverse and cannot be recorded inconclusive. "
+            "The failure stays recorded as failed. The operator decides; further work "
+            "needs a new ticket planned under the lead's goal."
         )
-    if any(answer is None for answer in answers) and not expired:
+    if answers[-1] is None and not expired:
         raise ConfirmationError(
-            "A review turn with no answer can only be recorded inconclusive "
-            "after its order deadline."
+            "The last review turn has no answer. Ask the reviewer to finish, or "
+            "record it inconclusive after its order deadline."
         )
     if "reply_proof" in qa_state or "checkpoint_proof" in qa_state:
         raise ConfirmationError(
             "A sealed confirmation review cannot be recorded inconclusive."
         )
-    if any(answer is not None for answer in answers) and reply.confirmation_proof_derivable(
+    # A session that ended with an error cannot seal its proof any more.
+    if status != "error" and reply.confirmation_proof_derivable(
         rows,
         binding["cwd"],
         qa_attempt["accepted_id"],

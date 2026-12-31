@@ -2257,16 +2257,19 @@ original live parent session may record that existing QA review as
 before archiving its session; an archived review session can never be
 recorded.
 Fleet accepts that only when the QA order is accepted, its native session is
-finished or closed, or its own order deadline has passed without active,
-queued or background work, no sealed proof exists or remains derivable, and
-the reviewer's answer in every turn after the accepted input is acceptable.
-The answer of a turn is its last nonblank assistant text; a text followed by
-a real tool call of the same turn is only a comment, and a background notice
-(tool call named `task_notification`) is no real tool call. If the answer of
-any turn is not exactly the challenge line it is adverse and stays blocked;
-if a turn has no answer, the QA order deadline must have passed. A proof
-counts as derivable only when sealing would accept the same history, so a
-later input that makes sealing refuse does not count as available proof.
+finished, closed or ended by an error without active, queued or background
+work, and no sealed proof exists or could still be sealed. Every later message
+to the reviewer starts a new turn, also a hint, and sealing then refuses the
+history. The answer of a turn is its last nonblank assistant text; a text
+followed by a real tool call of the same turn is only a comment, a background
+notice (tool call named `task_notification`) is no real tool call, and a
+`[System Error]` or usage limit notice is no answer. If the answer of any turn
+is not exactly the challenge line it is adverse: the failure stays recorded,
+no other review is allowed, and further work needs a new ticket. If the last
+turn has no answer, ask the reviewer to finish or wait for the QA order
+deadline. Archive a session that ended with an error after recording it and
+before ordering the next review. Write nothing to a reviewer after its answer;
+even a reply to thanks counts as an answer.
 The inconclusive record changes nothing in the original failure, review,
 deadline or spending and never becomes a confirmation. It admits exactly one
 successor confirmation review with a new goal ID under the same original
