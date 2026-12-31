@@ -721,8 +721,8 @@ def _prove(db, goal, identity, receipts):
         raw = records.get(key)
         need(raw, "The approval of an ordered audit is missing.")
         task, name = raw["terms"]["task"], raw["terms"]["root_goal"]
-        if key in separations:
-            need(separations[key] == (name, "verified"),
+        if key in separations or key in goal.get("separation_audits", []):
+            need(separations.get(key) == (name, "verified"),
                  f"The audit of {task} that you planned has no confirmed result. Record the separation decision.")
             proven.add(key)
         else:
@@ -827,6 +827,9 @@ def _audit(root, goal, body, base, pin, supervisor):
     identity = guidance._hash(terms)
     if identity not in goal["audits"]:
         goal["audits"].append(identity)
+        # Pin the same purpose as dispatch before the first send, including unsent orders.
+        if job["brief"].splitlines()[0] == f"AUD • {terms['task']} • Review legacy separation":
+            goal.setdefault("separation_audits", []).append(identity)
         goal["epic"] = place["epic"]
         _save(root, goal, f"The lead ordered an independent check of {terms['task']}.")
     if not (d._folder() / (identity + ".json")).exists():
