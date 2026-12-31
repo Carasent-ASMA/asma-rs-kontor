@@ -49,6 +49,15 @@ the panel and the next sibling do not overlap. It reports the fixture's missing
 PR desk and shared work catalog projections separately from errors in the
 account flows.
 
+## Epic portfolio effectiveness
+
+Open **Overview → Epic portfolio** in `?scenario=integrated-review`.
+The section counts only reported pilot tasks in filtered epics. Compare
+known zeros with partial cost coverage. **Scope and measures** explains
+the denominators. Append `&quality=empty` for no matching reports or
+`&quality=unavailable` for a failed read with a retry button. The fixture
+reads no live Fleet data.
+
 ## Fleet page preview
 
 Use `?scenario=fleet` to open the Fleet page with fictional models, roles, chains

@@ -50,6 +50,8 @@ def _commands() -> argparse.ArgumentParser:
     parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply, goal and plan.")
     parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
+    measures = commands.add_parser("quality", allow_abbrev=False, help="Read review effectiveness for this project.")
+    measures.add_argument("view", choices=("report",))
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
     checkpoint.add_argument("--epic", required=True, action=_Once)
     checkpoint.add_argument("options", nargs=argparse.REMAINDER, metavar="operation")
@@ -417,6 +419,9 @@ def run(args: argparse.Namespace):
     guessed = args.config_dir is None
     if guessed:
         args.config_dir = enrolled()
+    if args.action == "quality":
+        from . import quality
+        return quality.report(guidance._config(args.config_dir)[0])
     if args.action == "edit":
         if args.yes is not None and args.draft is None:
             raise ValueError("A draft is required with --yes.")
@@ -769,7 +774,7 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal"):
+    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal", "quality"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
         try:

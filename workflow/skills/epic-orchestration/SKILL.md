@@ -5,6 +5,8 @@ description: "Drive an existing scoped epic from its confirmed task graph throug
 
 # Epic orchestration
 
+Use [review cycles](references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
+
 The LSA owns architecture, scope coherence, cross-task decisions and
 remediation design. The TPM owns routing, admission, dependencies, evidence and
 closeout. They are separate persistent identities, even when they share one

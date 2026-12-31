@@ -760,7 +760,7 @@ def _plan(root, owner, body, supervisor):
     base = dict(project=guidance._config(pin)[0], owner=owner, grant=supervisor.read_grant()[1], lease_seconds=LEASE)
     if "audit" in body:
         return _audit(root, goal, body, base, pin, supervisor)
-    options = {"routes", "excluded_vendors", "initial_qa"}
+    options = {"routes", "excluded_vendors", "initial_qa", "quality"}
     d._require({"epic", "project_id", "tasks"} <= body.keys() <= {"epic", "project_id", "tasks"} | options, "goal_invalid")
     d._require(_KEY.fullmatch(guidance._text(body["epic"])), "goal_invalid")
     if goal["epic"] not in (None, body["epic"]):
@@ -773,6 +773,8 @@ def _plan(root, owner, body, supervisor):
     identity = d.goal_id(terms["project"], terms["epic"])
     raw, earlier = _other_owner(root, identity, goal)
     chosen = {key: body[key] for key in options & body.keys()}
+    from . import quality
+    chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
     if raw is None:
         team.publish(supervisor, terms, authorization=_authorization(goal), takeover=True, **chosen)
     else:
