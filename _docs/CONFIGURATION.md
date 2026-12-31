@@ -120,23 +120,51 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   reused only when it points to the same physical retained pin across
   equivalent state-root spellings, preserving the stored selector spelling; a
   selector naming another root, altered or malformed content or a link is
-  refused. A tracked refresh may rebuild only a missing final release folder
-  from the verified existing enrollment and Git objects; the release root,
-  selector and `releases/follow.json` must already be valid private state.
-  Sync, direct refresh, repeat bind and rebind rebuild the exact snapshot
-  while keeping the selector spelling, record and every tracking setting
-  (`consumer`, `targets`, `realm_id`, `state_root`, `kontor`, revision and
-  checked metadata except the normal forward revision advance for a newer
-  upstream). A modified or otherwise unsafe release snapshot is preserved in
-  place; after the owner moves it aside, the next refresh rebuilds it. Offline
-  non-forced reads may rebuild from local Git objects, while forced sync and
-  new assignments still require fresh upstream evidence. Recovery refuses
-  links including dangling links, traversal, another state root or
-  non-revision release name, changed origin, unsafe permissions and malformed
-  selector or `follow.json` state without deleting or resetting them, and a
-  refresh rechecks the release root and links again under the selector lock.
-  Never delete `selected`, drop a revision or reset `follow.json` to repair a
-  missing release. Applying an edit that fails after selector publication rolls
+  refused. A tracked refresh, repeat bind, rebind, sync or forced selection may
+  rebuild a genuinely absent selector file and a missing final release folder
+  from the verified existing enrollment, `releases/follow.json` and local Git
+  objects. Repair proves the enrolled repository, origin, branch,
+  configuration path, project identity, revision, permissions, paths and
+  contents under the selector lock, including after an interrupted first bind
+  that saved its record and `follow.json` before publishing the selector. The
+  release root, selector folder and `releases/follow.json` must already be
+  valid private state. Sync, direct refresh, repeat bind, rebind and forced
+  selection rebuild the exact snapshot while preserving the record and every
+  tracking setting (`consumer`, `targets`, `realm_id`, `state_root`, `kontor`,
+  revision and checked metadata except the normal forward revision advance for
+  a newer upstream). A malformed, linked, dangling, ambiguous, wrong-root or
+  mismatched selector, enrollment or release is refused without healing, and
+  inspection, `show`, retained-pin reads and temporary overrides never repair
+  or write tracked state. Never delete `selected` or `follow.json`, drop a
+  revision or reset tracking metadata or defaults to repair a missing selector
+  or release.
+  New release and selector directories created by bind, rebind, sync or
+  tracked refresh are explicitly private (`0700`) regardless of the process
+  umask, without changing the calling process umask. An existing release
+  snapshot with unsafe permissions or modified contents is preserved unchanged
+  and refused with its preserved path and advice to inspect it and move it
+  aside before retrying; no command tightens or rewrites existing release
+  permissions automatically. After the owner moves the preserved copy aside,
+  the next explicit repair rebuilds a clean private copy while keeping the
+  enrollment, record, settings and moved-aside original, including after a
+  failed first bind. Offline non-forced reads may rebuild from local Git
+  objects, while forced sync and new assignments still require fresh upstream
+  evidence. Recovery refuses links including dangling links, traversal,
+  another state root or non-revision release name, changed origin, unsafe
+  permissions and malformed selector or `follow.json` state without deleting
+  or resetting them, and a refresh rechecks the release root, selector parent
+  and links again under the selector lock. Stored `consumer` and `targets`
+  paths from `follow` or legacy `follow.json` state may carry benign trailing
+  slashes, internal double slashes or `.` components; they resolve to the
+  same folder and are preserved verbatim, while relative paths and `..`
+  traversal are refused. A direct `Tracker` without a project enrollment may
+  reach its selector folder through a linked ancestor when the resolved
+  physical parent and release root retain stable private containment; final
+  selector links, wrong roots, linked release roots, switched ancestors and
+  project-bound trackers through a linked selector parent remain refused. An
+  interrupted publication after a merge that kept the other side's
+  configuration is proven against full Git history, while unrelated
+  revisions remain refused. Applying an edit that fails after selector publication rolls
   back the fleet and distinguishes an unconfirmed selector flush from an
   invalid configuration folder. A committed Direct owner checkpoint whose
   post-commit selector flush fails still returns its saved receipt with
@@ -174,13 +202,19 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   For a local project, check the surviving binding or repeat the intended
   bind. For a followed release, keep the existing release pin and verify
   `fleet selection` and the task dry-run inside its repository.
-  For a tracked project whose final release folder is missing, keep the
-  record, `selected` selector and `releases/follow.json` intact and run sync,
-  direct refresh, repeat bind or rebind from the verified enrollment so the
-  exact release is rebuilt without resetting tracking metadata. If the release
-  folder was modified, preserve it in place and move it aside only after
-  inspection; the next refresh rebuilds a clean copy. Do not delete `selected`
-  or reset `follow.json` as a workaround.
+  For a tracked project whose final release folder or selector file is
+  missing, keep the record, `releases/follow.json` and any surviving selector
+  intact and run sync, direct refresh, repeat bind, rebind or forced selection
+  from the verified enrollment so the exact release and selector are rebuilt
+  without resetting tracking metadata or defaults. This also completes an
+  interrupted first bind. If a release folder or file was modified or has
+  unsafe permissions, preserve it in place and move it aside only after
+  inspection; the moved-aside original remains untouched for rollback and the
+  next explicit repair rebuilds a clean private copy. To roll back a changed
+  workflow pack, restore the saved record, selector, release snapshots
+  (including any moved-aside unsafe release original) and tracking metadata
+  without overwriting unrelated state. Do not delete `selected` or reset
+  `follow.json` as a workaround.
   Verify every registered workspace before resuming. If the results
   differ, put the saved file back at its original path without overwriting
   anything and keep consumers stopped until ownership is reconciled.
@@ -3682,7 +3716,8 @@ note does not return.
 Before running the first `bind` with a changed workflow pack, finish or
 reconcile pending supervised work with the matching old worker, stop that
 worker and save the matching `source.json`, `selected` selector, tracked
-`releases/` snapshots and `releases/follow.json` tracking metadata, installed
+`releases/` snapshots (including any moved-aside unsafe release original) and
+`releases/follow.json` tracking metadata, installed
 runtime, installed job definition and existing `DIRECT-SUPERVISION.json`
 amendment for rollback. Confirm any surviving local grant's origin matches the
 saved record and stable local binding, including its verified retained legacy
@@ -3695,9 +3730,10 @@ amendment: an existing standing directory keeps its one installed amendment and
 a new amendment never overwrites it. Qualify the newly installed job and
 runtime and obtain separate operator authorization before resuming supervision;
 grants tied to the changed code do not survive. To roll back, stop consumers
-and restore the saved record, selector, release snapshots and tracking
-metadata, runtime, job definition and existing amendment in its standing
-directory without overwriting unrelated state.
+and restore the saved record, selector, release snapshots (including any
+moved-aside unsafe release original) and tracking metadata, runtime, job
+definition and existing amendment in its standing directory without overriding
+unrelated state.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.

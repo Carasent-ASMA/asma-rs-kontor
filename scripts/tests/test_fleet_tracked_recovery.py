@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import unicodedata
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
@@ -154,6 +154,110 @@ def _enrollment(
         "replica": replica,
         "branch": branch,
     }
+
+
+def _unbound_world(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    branch: str = "release",
+    config_path: str = "cfg/fleet",
+) -> dict:
+    top = tmp_path.resolve()
+    state = top / "State"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    origin = top / "origin.git"
+    origin.mkdir()
+    git(origin, "init", "--quiet", "--bare", f"--initial-branch={branch}")
+    repo = top / "repo"
+    git(top, "clone", "--quiet", str(origin), str(repo))
+    git(repo, "checkout", "--quiet", "-B", branch)
+    config = configure(repo / config_path)
+    git(repo, "add", config_path)
+    git(repo, "commit", "--quiet", "-m", "seed")
+    git(repo, "push", "--quiet", "origin", f"HEAD:{branch}")
+    return {
+        "top": top,
+        "state": state,
+        "origin": origin,
+        "repo": repo,
+        "config": config,
+        "branch": branch,
+        "project": Project(config),
+    }
+
+
+@contextmanager
+def _fixed_umask(mask: int):
+    real = os.umask
+    previous = real(mask)
+
+    def forbidden(_):
+        raise AssertionError("the process umask must not change")
+
+    os.umask = forbidden
+    try:
+        yield
+    finally:
+        os.umask = real
+        real(previous)
+
+
+def _assert_private_release(release: Path) -> None:
+    assert release.is_dir() and not release.is_symlink()
+    assert stat.S_IMODE(release.lstat().st_mode) == 0o700
+    assert stat.S_IMODE(release.parent.lstat().st_mode) == 0o700
+    for entry in release.rglob("*"):
+        info = entry.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            assert mode == 0o700, (entry, oct(mode))
+        else:
+            assert mode == 0o400, (entry, oct(mode))
+
+
+def _interrupt_first_bind(world: dict, monkeypatch: pytest.MonkeyPatch, how: str) -> Path:
+    project, repo, branch = world["project"], world["repo"], world["branch"]
+    real_write = tracking.write_selection
+    real_replace = os.replace
+    with monkeypatch.context() as local:
+        if how == "stop":
+            def stopped(target, path):
+                if Path(target).name == "selected":
+                    raise SystemExit(77)
+                return real_write(target, path)
+
+            local.setattr(tracking, "write_selection", stopped)
+            with pytest.raises(SystemExit):
+                project.bind(repo=repo, branch=branch)
+        else:
+            def fail_replace(source, target, *args, **kwargs):
+                if Path(target).name == "selected":
+                    raise OSError("injected selector replace failure")
+                return real_replace(source, target, *args, **kwargs)
+
+            local.setattr(tracking.os, "replace", fail_replace)
+            with pytest.raises((OSError, SelectionError)):
+                project.bind(repo=repo, branch=branch)
+    assert project.record.is_file()
+    follow = _follow_path(project)
+    assert follow.is_file() and not os.path.lexists(project.selector)
+    value = json.loads(follow.read_text())
+    relative = world["config"].relative_to(repo).as_posix()
+    tree = git(repo, "rev-parse", f"{value['revision']}:{relative}")
+    pin = project.state / "releases" / tree
+    assert pin.is_dir()
+    return pin
+
+
+def _project_key(folder: Path) -> str:
+    entry = yaml.safe_load((folder / "orchestration/orchestration.yml").read_text())
+    return entry["project"]["key"]
+
+
+def _fleet_path(folder: Path) -> Path:
+    return folder / "orchestration/fleet.yml"
 
 
 def _follow_path(project: Project) -> Path:
@@ -434,7 +538,6 @@ def test_offline_current_consumer_and_nonforced_refresh_rebuild_from_local_git(
         "selector-dangling-link",
         "selector-permissions",
         "selector-hardlink",
-        "selector-missing",
         "follow-missing",
         "follow-malformed",
         "follow-permissions",
@@ -509,8 +612,6 @@ def test_refresh_rejects_unsafe_or_malformed_state_without_repairing_it(
         selector.chmod(0o644)
     elif shape == "selector-hardlink":
         os.link(selector, top / "selector-hardlink")
-    elif shape == "selector-missing":
-        selector.unlink()
     elif shape == "follow-missing":
         follow.unlink()
     elif shape == "follow-malformed":
@@ -606,8 +707,6 @@ def test_refresh_rejects_unsafe_or_malformed_state_without_repairing_it(
         assert selector.is_symlink() and not selector.exists()
     elif shape == "selector-permissions":
         assert stat.S_IMODE(selector.stat().st_mode) == 0o644
-    elif shape == "selector-missing":
-        assert not os.path.lexists(selector)
     elif shape == "follow-missing":
         assert not os.path.lexists(follow) and selector.read_bytes() == selector_before
     elif shape == "follow-symlink":
@@ -895,17 +994,15 @@ def test_tracked_read_only_inspection_and_unchanged_refresh_do_not_write(
     _assert_settings_preserved(before, project)
 
 
-@pytest.mark.parametrize("shape", ["missing", "dangling-link", "symlink"])
-def test_bind_and_rebind_refuse_missing_or_linked_selector_without_reset(
+@pytest.mark.parametrize("shape", ["dangling-link", "symlink"])
+def test_bind_and_rebind_refuse_linked_selector_without_reset(
     tmp_path, monkeypatch, shape
 ):
     world = _enrollment(tmp_path, monkeypatch, "realm")
     project, pin = world["project"], world["pin"]
     _damage(world, "missing")
     before = _snapshot(project)
-    if shape == "missing":
-        project.selector.unlink()
-    elif shape == "dangling-link":
+    if shape == "dangling-link":
         project.selector.unlink()
         project.selector.symlink_to(project.state / "gone-selector")
     else:
@@ -918,10 +1015,7 @@ def test_bind_and_rebind_refuse_missing_or_linked_selector_without_reset(
             project.bind(repo=world["repo"], branch=world["branch"], rebind=rebind)
         assert project.record.read_bytes() == before["record"]
         assert _follow_path(project).read_bytes() == before["follow_bytes"]
-        if shape == "missing":
-            assert not os.path.lexists(project.selector)
-        else:
-            assert project.selector.is_symlink()
+        assert project.selector.is_symlink()
         assert not pin.exists()
 
 
@@ -1056,3 +1150,797 @@ def test_missing_release_fault_recovery_finishes_without_loss(
             before, project, revision_changed=True, selector_changed=True
         )
     assert _exact(Path(project.selector.read_text().strip()), world["repo"])
+
+
+@pytest.mark.parametrize("loss", ["selector", "selector-and-release"])
+@pytest.mark.parametrize("repair", ["sync", "repeat-bind", "rebind", "current-force", "refresh"])
+def test_explicit_repairs_rebuild_missing_selector_and_keep_settings(
+    tmp_path, monkeypatch, repair, loss
+):
+    settings = "targets" if repair == "sync" else "realm"
+    world = _enrollment(tmp_path, monkeypatch, settings)
+    project, pin = world["project"], world["pin"]
+    before = _snapshot(project)
+    project.selector.unlink()
+    if loss == "selector-and-release":
+        wipe(pin)
+    code, out, err = _run_command(world, repair)
+    assert code == 0, (out, err)
+    after = _snapshot(project)
+    assert after["record"] == before["record"]
+    old, new = before["follow"], after["follow"]
+    assert set(new) == set(old)
+    changed = {key for key in old if old[key] != new[key] and key != "checked"}
+    assert changed == set()
+    for key in ("consumer", "targets", "realm_id", "state_root", "kontor"):
+        assert new.get(key) == old.get(key)
+    assert after["selector"] == before["selector"]
+    assert stat.S_IMODE(project.selector.lstat().st_mode) == 0o600
+    assert not project.selector.is_symlink()
+    assert _exact(pin, world["repo"])
+
+
+@pytest.mark.parametrize("how", ["stop", "replace-error"])
+@pytest.mark.parametrize("command", ["sync", "repeat-bind", "rebind", "current-force", "refresh"])
+def test_interrupted_first_bind_is_completed_by_explicit_repair(
+    tmp_path, monkeypatch, how, command
+):
+    world = _unbound_world(tmp_path, monkeypatch)
+    pin = _interrupt_first_bind(world, monkeypatch, how)
+    world["pin"] = pin
+    project = world["project"]
+    record_before = project.record.read_bytes()
+    follow_before = json.loads(_follow_path(project).read_text())
+    code, out, err = _run_command(world, command)
+    assert code == 0, (out, err)
+    assert _exact(pin, world["repo"])
+    assert project.selector.read_text() == f"{pin}\n"
+    assert project.record.read_bytes() == record_before
+    follow_after = json.loads(_follow_path(project).read_text())
+    assert set(follow_after) == set(follow_before)
+    assert {
+        key: value for key, value in follow_after.items() if key != "checked"
+    } == {
+        key: value for key, value in follow_before.items() if key != "checked"
+    }
+
+
+def test_missing_selector_inspection_and_overrides_do_not_write_or_repair(
+    tmp_path, monkeypatch
+):
+    world = _enrollment(tmp_path, monkeypatch, "realm")
+    project, pin = world["project"], world["pin"]
+    project.selector.unlink()
+    follow_before = _follow_path(project).read_bytes()
+    record_before = project.record.read_bytes()
+
+    def state_tree():
+        return {
+            str(path.relative_to(project.state)): (
+                path.lstat().st_mode,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in sorted(project.state.rglob("*"))
+        }
+
+    state_before = state_tree()
+    with pytest.raises(SelectionError):
+        project.selected()
+    with pytest.raises(SelectionError):
+        project.current()
+    with pytest.raises(SelectionError):
+        project.tracker().consumer_fleet_dir(world["consumer"])
+    code, _, _ = _run_cli("--config-dir", world["config"], "show")
+    assert code != 0
+    code, out, err = _run_cli(
+        "--config-dir", world["config"], "show", "--pin", pin.name
+    )
+    assert code == 0, (out, err)
+    override = configure(world["top"] / "override")
+    override_before = {
+        str(path.relative_to(override)): path.read_bytes()
+        for path in override.rglob("*")
+        if path.is_file()
+    }
+    code, out, err = _run_cli("--config-dir", override, "show", "--sync")
+    assert code == 0, (out, err)
+    assert json.loads(out)["source"] == "override"
+    assert project.tracker().refresh(override) == override
+    assert project.tracker().refresh(override, force=True) == override
+    assert not os.path.lexists(project.selector)
+    assert _follow_path(project).read_bytes() == follow_before
+    assert project.record.read_bytes() == record_before
+    assert _exact(pin, world["repo"])
+    assert state_tree() == state_before
+    after_override = {
+        str(path.relative_to(override)): path.read_bytes()
+        for path in override.rglob("*")
+        if path.is_file()
+    }
+    assert after_override == override_before
+
+
+def _tamper_missing_selector(world: dict, shape: str) -> None:
+    project, pin = world["project"], world["pin"]
+    follow, root, top = _follow_path(project), pin.parent, world["top"]
+    selector = project.selector
+
+    def rewrite_follow(**change):
+        value = json.loads(follow.read_text())
+        value.update(change)
+        follow.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        follow.chmod(0o600)
+
+    if shape == "follow-missing":
+        follow.unlink()
+    elif shape == "follow-malformed":
+        follow.write_text("{")
+        follow.chmod(0o600)
+    elif shape == "follow-permissions":
+        follow.chmod(0o644)
+    elif shape == "follow-hardlink":
+        os.link(follow, top / "follow-hardlink")
+    elif shape == "follow-symlink":
+        target = top / "real-follow.json"
+        follow.rename(target)
+        target.chmod(0o600)
+        follow.symlink_to(target)
+    elif shape == "follow-dangling-link":
+        follow.unlink()
+        follow.symlink_to(top / "gone-follow.json")
+    elif shape == "follow-bad-origin":
+        rewrite_follow(origin="not-a-hash")
+    elif shape == "follow-changed-origin":
+        rewrite_follow(origin="f" * 64)
+    elif shape == "follow-branch":
+        rewrite_follow(branch="other")
+    elif shape == "follow-config-path":
+        rewrite_follow(config_path="other/path")
+    elif shape == "follow-project":
+        rewrite_follow(project="OTHER")
+    elif shape == "follow-bad-revision":
+        rewrite_follow(revision="1" * 40)
+    elif shape == "follow-bad-targets":
+        rewrite_follow(targets="not-json")
+    elif shape == "follow-traversal-targets":
+        rewrite_follow(
+            targets=json.dumps(
+                [str(world["replica"].parent / ".." / world["replica"].name)]
+            )
+        )
+    elif shape == "follow-traversal-consumer":
+        rewrite_follow(
+            consumer=str(world["consumer"].parent / ".." / world["consumer"].name)
+        )
+    elif shape == "root-symlink":
+        root.rename(root.parent / "releases-store")
+        root.symlink_to(root.parent / "releases-store", target_is_directory=True)
+    elif shape == "root-dangling-link":
+        root.rename(root.parent / "releases-store")
+        root.symlink_to(top / "gone-releases", target_is_directory=True)
+    elif shape == "root-file":
+        root.rename(root.parent / "releases-store")
+        root.write_text("not a directory\n")
+    elif shape == "root-permissions":
+        root.chmod(0o755)
+    elif shape == "release-modified":
+        path = pin / "orchestration/fleet.yml"
+        path.chmod(0o600)
+        path.write_text("damaged: true\n")
+    elif shape == "release-directory-permissions":
+        pin.chmod(0o775)
+    elif shape == "release-file-permissions":
+        (pin / "orchestration/fleet.yml").chmod(0o660)
+    elif shape == "release-symlink":
+        pin.rename(top / "outside-release")
+        pin.symlink_to(top / "outside-release", target_is_directory=True)
+    elif shape == "release-inner-link":
+        (pin / "extra").symlink_to(top)
+    elif shape == "selector-symlink":
+        target = project.state / "real-selector"
+        target.write_text(f"{pin}\n")
+        target.chmod(0o600)
+        selector.symlink_to(target)
+    elif shape == "selector-dangling-link":
+        selector.symlink_to(project.state / "gone-selector")
+    elif shape == "selector-malformed":
+        selector.write_text("garbage\n")
+        selector.chmod(0o600)
+    else:
+        raise AssertionError(shape)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "follow-missing",
+        "follow-malformed",
+        "follow-permissions",
+        "follow-hardlink",
+        "follow-symlink",
+        "follow-dangling-link",
+        "follow-bad-origin",
+        "follow-changed-origin",
+        "follow-branch",
+        "follow-config-path",
+        "follow-project",
+        "follow-bad-revision",
+        "follow-bad-targets",
+        "follow-traversal-targets",
+        "follow-traversal-consumer",
+        "root-symlink",
+        "root-dangling-link",
+        "root-file",
+        "root-permissions",
+        "release-modified",
+        "release-directory-permissions",
+        "release-file-permissions",
+        "release-symlink",
+        "release-inner-link",
+        "selector-symlink",
+        "selector-dangling-link",
+        "selector-malformed",
+    ],
+)
+def test_missing_selector_repair_refuses_unverified_state_without_writes(
+    tmp_path, monkeypatch, shape
+):
+    world = _enrollment(tmp_path, monkeypatch, "realm")
+    project, pin = world["project"], world["pin"]
+    project.selector.unlink()
+    _tamper_missing_selector(world, shape)
+    selector, follow, record, root = (
+        project.selector,
+        _follow_path(project),
+        project.record,
+        pin.parent,
+    )
+    selector_before = selector.lstat() if os.path.lexists(selector) else None
+    selector_bytes = (
+        selector.read_bytes()
+        if selector_before is not None and stat.S_ISREG(selector_before.st_mode)
+        else None
+    )
+    follow_exists = os.path.lexists(follow)
+    follow_bytes = (
+        follow.read_bytes()
+        if follow_exists and not follow.is_symlink()
+        else None
+    )
+    record_before = record.read_bytes()
+    entries_before = (
+        sorted(entry.name for entry in root.iterdir())
+        if root.is_dir() and not root.is_symlink()
+        else None
+    )
+    with pytest.raises((SelectionError, OSError, ValueError)):
+        project.current(force=True)
+    with pytest.raises((SelectionError, OSError, ValueError)):
+        project.tracker().refresh(force=True)
+    if selector_before is None:
+        assert not os.path.lexists(selector)
+    else:
+        assert selector.lstat().st_mode == selector_before.st_mode
+        if stat.S_ISLNK(selector_before.st_mode):
+            assert selector.is_symlink()
+        else:
+            assert selector.read_bytes() == selector_bytes
+    assert record.read_bytes() == record_before
+    if follow_bytes is not None:
+        assert follow.read_bytes() == follow_bytes
+    elif follow_exists:
+        assert follow.is_symlink() == (shape == "follow-symlink" or shape == "follow-dangling-link")
+        assert follow.is_symlink()
+    else:
+        assert not os.path.lexists(follow)
+    if entries_before is not None:
+        assert sorted(entry.name for entry in root.iterdir()) == entries_before
+    if shape == "release-modified":
+        assert (pin / "orchestration/fleet.yml").read_text() == "damaged: true\n"
+    elif shape == "release-directory-permissions":
+        assert stat.S_IMODE(pin.lstat().st_mode) == 0o775
+    elif shape == "release-file-permissions":
+        assert stat.S_IMODE((pin / "orchestration/fleet.yml").lstat().st_mode) == 0o660
+    elif shape == "release-symlink":
+        assert pin.is_symlink()
+    elif shape == "release-inner-link":
+        assert (pin / "extra").is_symlink()
+    elif shape in {"root-symlink", "root-dangling-link"}:
+        assert root.is_symlink()
+    elif shape == "root-file":
+        assert root.is_file()
+    elif shape == "root-permissions":
+        assert stat.S_IMODE(root.lstat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("damage", ["root-link", "follow-branch"])
+def test_missing_selector_repair_rechecks_state_under_lock(
+    tmp_path, monkeypatch, damage
+):
+    world = _enrollment(tmp_path, monkeypatch, "realm")
+    project, pin = world["project"], world["pin"]
+    project.selector.unlink()
+    tracker = project.tracker()
+    prechecked = threading.Event()
+    original = tracking.Tracker._check_root
+
+    def observed(self, root):
+        original(self, root)
+        prechecked.set()
+
+    monkeypatch.setattr(tracking.Tracker, "_check_root", observed)
+    outcome = []
+
+    def refresh():
+        try:
+            outcome.append(tracker.refresh(pin, force=True))
+        except Exception as exc:  # noqa: BLE001 - captured for assertion below
+            outcome.append(exc)
+
+    with tracking.selection_lock(tracker.selector):
+        thread = threading.Thread(target=refresh)
+        thread.start()
+        assert prechecked.wait(5)
+        if damage == "root-link":
+            root = pin.parent
+            root.rename(root.parent / "releases-store")
+            root.symlink_to(root.parent / "releases-store", target_is_directory=True)
+        else:
+            follow = _follow_path(project)
+            value = json.loads(follow.read_text())
+            value["branch"] = "other"
+            follow.write_text(json.dumps(value))
+            follow.chmod(0o600)
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], SelectionError), outcome
+    assert not os.path.lexists(project.selector)
+    assert project.record.is_file()
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_first_bind_creates_private_release_directories_under_umask(
+    tmp_path, monkeypatch, mask
+):
+    world = _unbound_world(tmp_path, monkeypatch)
+    with _fixed_umask(mask):
+        pin = world["project"].bind(repo=world["repo"], branch=world["branch"])
+    assert _exact(pin, world["repo"])
+    _assert_private_release(pin)
+    assert stat.S_IMODE(world["project"].selector.lstat().st_mode) == 0o600
+    assert stat.S_IMODE(_follow_path(world["project"]).lstat().st_mode) == 0o600
+    assert stat.S_IMODE(world["project"].state.lstat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_upgrade_creates_private_release_directories_under_umask(
+    tmp_path, monkeypatch, mask
+):
+    world = _enrollment(tmp_path, monkeypatch, "realm")
+    project, pin = world["project"], world["pin"]
+    before = _snapshot(project)
+    fleet = world["config"] / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# newer\n")
+    git(world["repo"], "commit", "--quiet", "-am", "newer")
+    git(world["repo"], "push", "--quiet", "origin", f"HEAD:{world['branch']}")
+    with _fixed_umask(mask):
+        newer = project.current(force=True)
+    assert newer != pin and _exact(newer, world["repo"])
+    _assert_private_release(newer)
+    _assert_private_release(pin)
+    _assert_settings_preserved(
+        before, project, revision_changed=True, selector_changed=True
+    )
+
+
+@pytest.mark.parametrize("damage", ["directory", "file"])
+def test_unsafe_existing_release_is_preserved_then_rebuilt_after_moved_aside(
+    tmp_path, monkeypatch, damage
+):
+    world = _enrollment(tmp_path, monkeypatch, "realm")
+    project, pin = world["project"], world["pin"]
+    before = _snapshot(project)
+    target = pin if damage == "directory" else pin / "orchestration/fleet.yml"
+    target.chmod(0o775 if damage == "directory" else 0o660)
+    mode_before = stat.S_IMODE(target.lstat().st_mode)
+    if damage == "file":
+        target.write_text("damaged: true\n")
+    content_before = target.read_bytes() if damage == "file" else None
+    with pytest.raises(SelectionError, match="move it aside") as refused:
+        project.current(force=True)
+    assert str(pin) in str(refused.value)
+    assert "preserved" in str(refused.value)
+    assert stat.S_IMODE(target.lstat().st_mode) == mode_before
+    if content_before is not None:
+        assert target.read_bytes() == content_before
+    assert project.selector.read_text() == before["selector"]
+    assert _follow_path(project).read_bytes() == before["follow_bytes"]
+    aside = world["top"] / f"aside-{damage}"
+    pin.rename(aside)
+    assert project.current(force=True) == pin
+    assert _exact(pin, world["repo"])
+    _assert_private_release(pin)
+    moved = aside if damage == "directory" else aside / "orchestration/fleet.yml"
+    assert stat.S_IMODE(moved.lstat().st_mode) == mode_before
+    if content_before is not None:
+        assert moved.read_bytes() == content_before
+    _assert_settings_preserved(before, project)
+
+
+def test_failed_first_bind_unsafe_release_moved_aside_preserves_enrollment(
+    tmp_path, monkeypatch
+):
+    world = _unbound_world(tmp_path, monkeypatch)
+    pin = _interrupt_first_bind(world, monkeypatch, "replace-error")
+    world["pin"] = pin
+    project = world["project"]
+    pin.chmod(0o775)
+    mode_before = stat.S_IMODE(pin.lstat().st_mode)
+    record_before = project.record.read_bytes()
+    follow_before = json.loads(_follow_path(project).read_text())
+    assert not os.path.lexists(project.selector)
+    with pytest.raises(SelectionError, match="move it aside"):
+        project.bind(repo=world["repo"], branch=world["branch"])
+    assert not os.path.lexists(project.selector)
+    assert stat.S_IMODE(pin.lstat().st_mode) == mode_before
+    assert project.record.read_bytes() == record_before
+    assert _follow_path(project).read_bytes() == json.dumps(
+        follow_before, indent=2, sort_keys=True
+    ).encode() + b"\n"
+    aside = world["top"] / "left-by-failed-first-bind"
+    pin.rename(aside)
+    code, out, err = _run_command(world, "repeat-bind")
+    assert code == 0, (out, err)
+    assert project.selector.read_text() == f"{pin}\n"
+    assert _exact(pin, world["repo"])
+    _assert_private_release(pin)
+    assert stat.S_IMODE(aside.lstat().st_mode) == mode_before
+    assert project.record.read_bytes() == record_before
+    follow_after = json.loads(_follow_path(project).read_text())
+    assert set(follow_after) == set(follow_before)
+    assert {
+        key: value for key, value in follow_after.items() if key != "checked"
+    } == {
+        key: value for key, value in follow_before.items() if key != "checked"
+    }
+
+
+def _spelled(text: str, spelled: str) -> str:
+    path = Path(text)
+    if spelled == "plain":
+        return str(path)
+    if spelled == "trailing-slash":
+        return f"{path}/"
+    if spelled == "double-slash":
+        return f"{path.parent}//{path.name}"
+    if spelled == "dot":
+        return f"{path.parent}/./{path.name}"
+    if spelled == "combined":
+        return f"{path.parent}//./{path.name}/"
+    raise AssertionError(spelled)
+
+
+@pytest.mark.parametrize("key", ["targets", "consumer"])
+@pytest.mark.parametrize(
+    "spelled", ["plain", "trailing-slash", "double-slash", "dot", "combined"]
+)
+def test_follow_accepts_benign_path_spellings_and_commands_work(
+    tmp_path, monkeypatch, key, spelled
+):
+    world = _enrollment(tmp_path, monkeypatch)
+    project, pin = world["project"], world["pin"]
+    other = configure(world["top"] / "other")
+    raw = _spelled(str(other), spelled)
+    kwargs = {"targets": json.dumps([raw])} if key == "targets" else {"consumer": raw}
+    pin = project.tracker().follow(world["repo"], world["config"], **kwargs)
+    follow = json.loads(_follow_path(project).read_text())
+    assert follow[key] == (json.dumps([raw]) if key == "targets" else raw)
+    assert project.current() == pin
+    code, out, err = _run_cli(
+        "--config-dir", world["config"], "show", "--sync"
+    )
+    assert code == 0, (out, err)
+    assert _exact(pin, world["repo"])
+    if key == "consumer":
+        assert project.tracker().consumer_fleet_dir(other) == pin
+    code, out, err = _run_cli(
+        "--config-dir",
+        world["config"],
+        "bind",
+        "--repository",
+        world["repo"],
+        "--branch",
+        world["branch"],
+    )
+    assert code == 0, (out, err)
+    after = json.loads(_follow_path(project).read_text())
+    assert after[key] == follow[key]
+
+
+@pytest.mark.parametrize("key", ["targets", "consumer"])
+@pytest.mark.parametrize(
+    "spelled", ["plain", "trailing-slash", "double-slash", "dot", "combined"]
+)
+def test_legacy_follow_read_accepts_benign_path_spellings_and_preserves_them(
+    tmp_path, monkeypatch, key, spelled
+):
+    world = _enrollment(tmp_path, monkeypatch, "targets")
+    project, pin = world["project"], world["pin"]
+    follow_path = _follow_path(project)
+    value = json.loads(follow_path.read_text())
+    if key == "targets":
+        raw = _spelled(str(world["replica"]), spelled)
+        value["targets"] = json.dumps([raw])
+    else:
+        raw = _spelled(str(world["consumer"]), spelled)
+        value["consumer"] = raw
+    follow_path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    follow_path.chmod(0o600)
+    assert project.current() == pin
+    if key == "targets":
+        code, out, err = _run_cli("--config-dir", world["config"], "show", "--sync")
+        assert code == 0, (out, err)
+        assert _exact(world["replica"], world["repo"], pin.name)
+    else:
+        assert project.tracker().consumer_fleet_dir(world["consumer"]) == pin
+    code, out, err = _run_cli(
+        "--config-dir",
+        world["config"],
+        "bind",
+        "--repository",
+        world["repo"],
+        "--branch",
+        world["branch"],
+    )
+    assert code == 0, (out, err)
+    after = json.loads(follow_path.read_text())
+    assert after[key] == value[key]
+    for setting in ("consumer", "targets", "realm_id", "state_root", "kontor"):
+        assert after.get(setting) == value.get(setting)
+
+
+@pytest.mark.parametrize("key", ["targets", "consumer"])
+@pytest.mark.parametrize("where", ["follow", "legacy"])
+def test_traversal_and_invalid_follow_paths_are_rejected(
+    tmp_path, monkeypatch, key, where
+):
+    world = _enrollment(tmp_path, monkeypatch, "realm")
+    project = world["project"]
+    follow_path = _follow_path(project)
+    before_follow = follow_path.read_bytes()
+    before_selector = _snapshot(project)["selector"]
+    other = world["replica"] if key == "targets" else world["consumer"]
+    traversal = str(other.parent / ".." / other.name)
+    invalid = json.dumps([traversal]) if key == "targets" else traversal
+    if where == "follow":
+        with pytest.raises(SelectionError):
+            project.tracker().follow(
+                world["repo"], world["config"], **{key: invalid}
+            )
+    else:
+        value = json.loads(follow_path.read_text())
+        value[key] = invalid
+        follow_path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        follow_path.chmod(0o600)
+        before_follow = follow_path.read_bytes()
+        with pytest.raises(SelectionError):
+            project.current()
+        with pytest.raises(SelectionError):
+            project.tracker().consumer_fleet_dir(world["consumer"])
+    assert follow_path.read_bytes() == before_follow
+    assert _snapshot(project)["selector"] == before_selector
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["real-parent", "linked-parent"])
+def test_direct_tracker_allows_verified_linked_selector_parent(
+    tmp_path, monkeypatch, linked
+):
+    world = _unbound_world(tmp_path, monkeypatch)
+    real = world["top"] / "real-state"
+    real.mkdir(mode=0o700)
+    base = real
+    if linked:
+        base = world["top"] / "linked-state"
+        base.symlink_to(real, target_is_directory=True)
+    consumer = configure(world["top"] / "consumer")
+    tracker = tracking.Tracker(
+        base / "selected",
+        _project_key,
+        _fleet_path,
+        world["branch"],
+        "cfg/fleet",
+    )
+    pin = tracker.follow(world["repo"], world["config"], consumer=str(consumer))
+    assert pin == real / "releases" / pin.name
+    assert not tracker.selector.is_symlink()
+    assert tracker.selector.samefile(real / "selected")
+    assert _exact(pin, world["repo"])
+    _assert_private_release(pin)
+    assert tracker.refresh(pin, force=True) == pin
+    assert tracker.consumer_fleet_dir(consumer) == pin
+    report = tracker.selection_report(pin, True)
+    assert report["source"] == "origin/" + world["branch"]
+    assert report["revision"]
+
+
+@pytest.mark.parametrize("control", ["final-selector-link", "root-link", "wrong-root"])
+def test_direct_tracker_linked_parent_controls_refuse_without_writes(
+    tmp_path, monkeypatch, control
+):
+    world = _unbound_world(tmp_path, monkeypatch)
+    real = world["top"] / "real-state"
+    real.mkdir(mode=0o700)
+    link = world["top"] / "linked-state"
+    link.symlink_to(real, target_is_directory=True)
+    tracker = tracking.Tracker(
+        link / "selected", _project_key, _fleet_path, world["branch"], "cfg/fleet"
+    )
+    pin = tracker.follow(world["repo"], world["config"])
+    follow_before = (real / "releases/follow.json").read_bytes()
+    selector_before = tracker.selector.read_bytes()
+    if control == "final-selector-link":
+        target = real / "other-selector"
+        target.write_bytes(selector_before)
+        target.chmod(0o600)
+        tracker.selector.unlink()
+        tracker.selector.symlink_to(target)
+    elif control == "root-link":
+        root = real / "releases"
+        root.rename(real / "releases-store")
+        root.symlink_to(real / "releases-store", target_is_directory=True)
+    else:
+        other = world["top"] / "other-state"
+        other_releases = other / "releases"
+        other_releases.mkdir(parents=True, mode=0o700)
+        other_pin = other_releases / pin.name
+        shutil.copytree(pin, other_pin)
+        tracker.selector.write_text(f"{other_pin}\n")
+        tracker.selector.chmod(0o600)
+    selector_after = tracker.selector.lstat()
+    with pytest.raises(SelectionError):
+        tracker.refresh(pin, force=True)
+    assert tracker.selector.lstat().st_mode == selector_after.st_mode
+    if control == "final-selector-link":
+        assert tracker.selector.is_symlink()
+    elif control == "root-link":
+        assert (real / "releases").is_symlink()
+    else:
+        assert tracker.selector.read_text() == f"{other_pin}\n"
+    assert (real / "releases/follow.json").read_bytes() == follow_before
+    assert not (real / "releases/follow.json").is_symlink()
+
+
+def test_direct_tracker_refuses_switched_linked_ancestor_under_lock(
+    tmp_path, monkeypatch
+):
+    world = _unbound_world(tmp_path, monkeypatch)
+    real = world["top"] / "real-state"
+    real.mkdir(mode=0o700)
+    link = world["top"] / "linked-state"
+    link.symlink_to(real, target_is_directory=True)
+    tracker = tracking.Tracker(
+        link / "selected", _project_key, _fleet_path, world["branch"], "cfg/fleet"
+    )
+    pin = tracker.follow(world["repo"], world["config"])
+    replacement = world["top"] / "other-state"
+    shutil.copytree(real, replacement)
+    prechecked = threading.Event()
+    original = tracking.Tracker._check_root
+
+    def observed(self, root):
+        original(self, root)
+        prechecked.set()
+
+    monkeypatch.setattr(tracking.Tracker, "_check_root", observed)
+    outcome = []
+
+    def refresh():
+        try:
+            outcome.append(tracker.refresh(pin, force=True))
+        except Exception as exc:  # noqa: BLE001 - captured for assertion below
+            outcome.append(exc)
+
+    with tracking.selection_lock(tracker.selector):
+        thread = threading.Thread(target=refresh)
+        thread.start()
+        assert prechecked.wait(5)
+        link.unlink()
+        link.symlink_to(replacement, target_is_directory=True)
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], SelectionError), outcome
+    assert link.is_symlink() and link.resolve() == replacement
+    assert selector_bytes_equal(tracker.selector, replacement / "selected")
+
+
+def selector_bytes_equal(left: Path, right: Path) -> bool:
+    return left.read_bytes() == right.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "command", ["sync", "repeat-bind", "rebind", "current-force", "refresh"]
+)
+def test_interrupted_merge_publication_recovers_with_full_history(
+    tmp_path, monkeypatch, command
+):
+    top = tmp_path.resolve()
+    state = top / "State"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    origin = top / "origin.git"
+    origin.mkdir()
+    git(origin, "init", "--quiet", "--bare", "--initial-branch=release")
+    repo = top / "repo"
+    git(top, "clone", "--quiet", str(origin), str(repo))
+    git(repo, "checkout", "--quiet", "-B", "release")
+    (repo / "base.txt").write_text("base\n")
+    git(repo, "add", "base.txt")
+    git(repo, "commit", "--quiet", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "--quiet", "-B", "side", base)
+    configure(repo / "cfg/fleet")
+    side_fleet = repo / "cfg/fleet/orchestration/fleet.yml"
+    side_fleet.write_text(side_fleet.read_text() + "\n# side\n")
+    git(repo, "add", "cfg")
+    git(repo, "commit", "--quiet", "-m", "side")
+    git(repo, "checkout", "--quiet", "-B", "release", base)
+    config = configure(repo / "cfg/fleet")
+    enrolled_fleet = repo / "cfg/fleet/orchestration/fleet.yml"
+    enrolled_fleet.write_text(enrolled_fleet.read_text() + "\n# enrolled\n")
+    git(repo, "add", "cfg")
+    git(repo, "commit", "--quiet", "-m", "enrolled")
+    enrolled_rev = git(repo, "rev-parse", "HEAD")
+    git(repo, "push", "--quiet", "origin", "HEAD:release")
+    project = Project(config)
+    pin = project.bind(repo=repo, branch="release")
+    assert git(repo, "rev-parse", f"{enrolled_rev}:cfg/fleet") == pin.name
+    git(repo, "checkout", "--quiet", "side")
+    git(repo, "merge", "--quiet", "--no-edit", "-X", "ours", "release")
+    merge_rev = git(repo, "rev-parse", "HEAD")
+    git(repo, "push", "--quiet", "origin", "HEAD:release")
+    git(repo, "checkout", "--quiet", "release")
+    git(repo, "reset", "--quiet", "--hard", "side")
+    git(repo, "fetch", "--quiet", "origin")
+    assert git(repo, "rev-parse", "refs/remotes/origin/release") == merge_rev
+    real_write = tracking.write_selection
+    fired = False
+
+    def fail_write(target, path):
+        nonlocal fired
+        if not fired:
+            fired = True
+            raise OSError("injected selector replace failure")
+        return real_write(target, path)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", fail_write)
+        with pytest.raises(OSError):
+            Project(config).current(force=True)
+    assert fired
+    before = _snapshot(project)
+    assert json.loads(_follow_path(project).read_text())["revision"] == merge_rev
+    assert before["selector"] == f"{pin}\n"
+    world = {
+        "top": top,
+        "config": config,
+        "repo": repo,
+        "branch": "release",
+        "pin": pin,
+    }
+    code, out, err = _run_command(world, command)
+    assert code == 0, (out, err)
+    expected = git(repo, "rev-parse", f"{merge_rev}:cfg/fleet")
+    selected = Path(project.selector.read_text().strip())
+    assert selected == pin.parent / expected
+    assert selected != pin
+    assert _exact(selected, repo)
+    after = _snapshot(project)
+    assert after["record"] == before["record"]
+    assert set(after["follow"]) == set(before["follow"])
+    changed = {
+        key
+        for key in before["follow"]
+        if before["follow"][key] != after["follow"][key] and key != "checked"
+    }
+    assert changed == set()
+    assert Path(after["selector"].strip()) == selected

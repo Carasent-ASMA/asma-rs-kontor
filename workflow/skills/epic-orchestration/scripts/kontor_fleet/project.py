@@ -583,7 +583,7 @@ class Project:
             ):
                 raise SelectionError("A shared fleet needs an explicit local YAML source.")
             _regular(shared)
-        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tracking._private_makedirs(self.state)
         _private(self.state)
         source = dict(
             schema_version=registration.SCHEMA_VERSION,
@@ -778,6 +778,14 @@ class Project:
         source = self._profile()
         if source["source"] == "tracked":
             tracker = self.tracker(before_select=before_select)
+            if force:
+                try:
+                    saved = tracker.saved_selection(tracker._root())
+                except SelectionError:
+                    if tracker._selector_missing():
+                        return tracker.refresh(force=True)
+                    raise
+                return tracker.refresh(saved, force=force)
             saved = tracker.saved_selection(tracker._root())
             return tracker.refresh(saved, force=force)
         if source["source"] != "local":

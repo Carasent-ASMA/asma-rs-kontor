@@ -35,6 +35,43 @@ _SELECTION_UNFLUSHED = (
 _REVISION = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
 
 
+def _private_makedirs(path: Path) -> None:
+    """Create only missing directories privately, leaving existing modes untouched."""
+    missing = []
+    current = path
+    while not os.path.lexists(current):
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        directory.chmod(0o700)
+
+
+def _configured_path(text: str) -> Path | None:
+    """Parse an absolute local setting path; allow benign slash and dot spellings."""
+    if not isinstance(text, str) or not text or "\x00" in text or "\n" in text or "\r" in text:
+        return None
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    candidate = Path(text)
+    if (
+        not candidate.is_absolute()
+        or text.startswith("//")
+        or ".." in Path(text).parts
+        or len(candidate.parts) < 2
+    ):
+        return None
+    return candidate
+
+
 def _selector_syntax(text: str) -> Path | None:
     """Parse one strict absolute lexical path spelling without resolving it."""
     if not text or "\x00" in text or "\n" in text or "\r" in text:
@@ -140,7 +177,7 @@ def selection_lock(selector: Path) -> Iterator[None]:
     import fcntl
 
     parent = selector.parent
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_makedirs(parent)
     fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -152,7 +189,7 @@ def selection_lock(selector: Path) -> Iterator[None]:
 def write_selection(target: Path, path: Path) -> None:
     """Persist one already validated absolute explicit selection durably."""
 
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_makedirs(target.parent)
     existing = _stored_selection(target)
     requested = _selector_target(str(path)) if path.is_absolute() else None
     if existing is None or requested is None or not _same_selector(existing, requested):
@@ -287,11 +324,11 @@ def _profile(root: Path) -> dict[str, str]:
         except (TypeError, ValueError):
             raise SelectionError("invalid master binding") from None
         if not isinstance(targets, list) or any(
-            not isinstance(target, str) or _selector_syntax(target) is None
+            not isinstance(target, str) or _configured_path(target) is None
             for target in targets
         ):
             raise SelectionError("invalid master binding")
-    if "consumer" in value and _selector_syntax(value["consumer"]) is None:
+    if "consumer" in value and _configured_path(value["consumer"]) is None:
         raise SelectionError("invalid master binding")
     return value
 
@@ -336,6 +373,38 @@ class Tracker:
             raise SelectionError("Invalid tracked selector.")
         return candidate
 
+    def _selector_missing(self) -> bool:
+        try:
+            self.selector.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def _verify_follow_selection(self, root: Path, profile: dict[str, str]) -> Path:
+        """Prove enrollment, origin, branch and revision before rebuilding a selector."""
+        repo = Path(profile["repo"])
+        try:
+            resolved = repo.resolve(strict=True)
+        except OSError:
+            raise SelectionError("upstream repository moved") from None
+        if (
+            profile.get("branch") != self.branch
+            or profile.get("config_path", "config") != self.config_path
+        ):
+            raise SelectionError("enrolled release branch changed")
+        if not repo.is_absolute() or resolved != repo:
+            raise SelectionError("upstream repository moved")
+        if _origin(repo) != profile["origin"]:
+            raise SelectionError("upstream origin changed")
+        tree = self.tree(repo, profile["revision"])
+        dest = root / tree
+        files = _blobs(repo, tree)
+        if os.path.lexists(dest):
+            self.verify_snapshot(dest, files, profile["project"])
+        return dest
+
     def _verify_saved_revision(self, saved: Path, profile: dict[str, str]) -> None:
         """Prove a selected tree belongs to the enrolled revision or an earlier release."""
         repo = Path(profile["repo"])
@@ -343,7 +412,13 @@ class Tracker:
         if saved.name == self.tree(repo, revision):
             return
         commits = _git(
-            repo, "log", "--format=%H", revision, "--", self.config_path
+            repo,
+            "log",
+            "--full-history",
+            "--format=%H",
+            revision,
+            "--",
+            self.config_path,
         ).decode().split()
         for commit in commits:
             try:
@@ -352,6 +427,16 @@ class Tracker:
             except SelectionError:
                 continue
         raise SelectionError("unproven upstream snapshot")
+
+    def _selector_place(self, root: Path) -> tuple[os.stat_result, os.stat_result, os.stat_result]:
+        """Capture physical selector-parent and release-root identity for lock rechecks."""
+        try:
+            parent = self.selector.parent
+            parent_stat = parent.lstat()
+            physical_parent = parent.resolve(strict=True)
+            return parent_stat, physical_parent.lstat(), root.lstat()
+        except (OSError, ValueError, RuntimeError):
+            raise SelectionError("unsafe upstream installation") from None
 
     @property
     def ref(self) -> str:
@@ -386,10 +471,13 @@ class Tracker:
             self.verify_snapshot(dest, files, project)
             return dest
         with tempfile.TemporaryDirectory(dir=root) as tmp:
-            draft = Path(tmp) / "config"
+            temporary = Path(tmp)
+            temporary.chmod(0o700)
+            draft = temporary / "config"
+            _private_makedirs(draft)
             for name, data in files.items():
                 file = draft / name
-                file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _private_makedirs(file.parent)
                 file.write_bytes(data)
                 file.chmod(0o400)
             if self.project_key(draft) != project:
@@ -412,17 +500,26 @@ class Tracker:
             or info.st_uid != os.getuid()
             or info.st_mode & 0o022
         ):
-            raise SelectionError("invalid snapshot directory")
+            raise SelectionError(
+                f"invalid snapshot directory preserved at {dest}; "
+                "inspect it and move it aside before retrying"
+            )
         try:
             entries = list(dest.rglob("*"))
         except OSError:
-            raise SelectionError("unsafe upstream snapshot") from None
+            raise SelectionError(
+                f"unsafe upstream snapshot preserved at {dest}; "
+                "inspect it and move it aside before retrying"
+            ) from None
         observed = {}
         for entry in entries:
             try:
                 entry_info = entry.lstat()
             except OSError:
-                raise SelectionError("unsafe upstream snapshot") from None
+                raise SelectionError(
+                    f"unsafe upstream snapshot preserved at {dest}; "
+                    "inspect it and move it aside before retrying"
+                ) from None
             if (
                 entry.is_symlink()
                 or not (
@@ -432,14 +529,23 @@ class Tracker:
                 or entry_info.st_uid != os.getuid()
                 or entry_info.st_mode & 0o022
             ):
-                raise SelectionError("unsafe upstream snapshot")
+                raise SelectionError(
+                    f"unsafe upstream snapshot preserved at {dest}; "
+                    "inspect it and move it aside before retrying"
+                )
             if stat.S_ISREG(entry_info.st_mode):
                 try:
                     observed[entry.relative_to(dest)] = entry.read_bytes()
                 except OSError:
-                    raise SelectionError("unsafe upstream snapshot") from None
+                    raise SelectionError(
+                        f"unsafe upstream snapshot preserved at {dest}; "
+                        "inspect it and move it aside before retrying"
+                    ) from None
         if observed != files:
-            raise SelectionError(f"modified upstream snapshot preserved at {dest}")
+            raise SelectionError(
+                f"modified upstream snapshot preserved at {dest}; "
+                "inspect it and move it aside before retrying"
+            )
 
         if self.project_key(dest) != project:
             raise SelectionError("upstream project mismatch")
@@ -449,19 +555,36 @@ class Tracker:
         return self.selector.parent.resolve() / "releases"
 
     def _check_root(self, root: Path) -> None:
-        """Refuse unsafe state locations, including linked directories."""
+        """Refuse unsafe state locations; direct Trackers may use a linked ancestor."""
         try:
             info = root.lstat()
             parent = self.selector.parent
-            parent_info = parent.lstat()
-            parent_ok = (
-                stat.S_ISDIR(parent_info.st_mode)
-                and parent_info.st_uid == os.getuid()
-                and parent_info.st_mode & 0o500 == 0o500
-                and parent_info.st_mode & 0o022 == 0
-                and parent.resolve(strict=True) == parent
-            )
+            if self.enrollment is None:
+                physical_parent = parent.resolve(strict=True)
+                parent_info = physical_parent.lstat()
+                parent_ok = (
+                    stat.S_ISDIR(parent_info.st_mode)
+                    and parent_info.st_uid == os.getuid()
+                    and parent_info.st_mode & 0o500 == 0o500
+                    and parent_info.st_mode & 0o022 == 0
+                    and physical_parent.resolve(strict=True) == physical_parent
+                )
+            else:
+                parent_info = parent.lstat()
+                physical_parent = parent
+                parent_ok = (
+                    stat.S_ISDIR(parent_info.st_mode)
+                    and parent_info.st_uid == os.getuid()
+                    and parent_info.st_mode & 0o500 == 0o500
+                    and parent_info.st_mode & 0o022 == 0
+                    and parent.resolve(strict=True) == parent
+                )
             selector_link = self.selector.is_symlink()
+            root_contained = (
+                root.name == "releases"
+                and _same_selector(root.parent, physical_parent)
+                and root.resolve(strict=True) == root
+            )
         except (OSError, ValueError, RuntimeError):
             raise SelectionError("unsafe upstream installation") from None
         if (
@@ -471,6 +594,7 @@ class Tracker:
             or info.st_mode & 0o500 != 0o500
             or not parent_ok
             or selector_link
+            or not root_contained
         ):
             raise SelectionError("unsafe upstream installation")
 
@@ -543,7 +667,8 @@ class Tracker:
         if not os.path.lexists(root / "follow.json"):
             return config_dir
         profile = self.bound_profile(root)
-        if profile.get("consumer") != str(config_dir.resolve()):
+        consumer = _configured_path(profile.get("consumer", ""))
+        if consumer is None or not _same_selector(consumer, config_dir):
             return config_dir
         try:
             saved = self.saved_selection(root)
@@ -557,14 +682,27 @@ class Tracker:
     def follow(self, repo: Path, selected: Path, **replicas: str) -> Path:
         """Enroll one owner-selected project. No worktree is switched or pulled."""
         repo = repo.resolve(strict=True)
+        try:
+            names = json.loads(replicas.get("targets", "[]"))
+        except (TypeError, ValueError):
+            raise SelectionError("invalid replica target") from None
+        if not isinstance(names, list) or any(
+            not isinstance(name, str) or _configured_path(name) is None
+            for name in names
+        ):
+            raise SelectionError("invalid replica target")
+        if "consumer" in replicas and _configured_path(replicas["consumer"]) is None:
+            raise SelectionError("invalid consumer path")
         root = self._root()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_makedirs(root)
         self._check_root(root)
         with selection_lock(self.selector):
             project = self.project_key(selected)
-            for name in json.loads(replicas.get("targets", "[]")):
-                self._check_target(Path(name), root, repo, project)
-            if "consumer" in replicas and self.project_key(Path(replicas["consumer"])) != project:
+            for name in names:
+                self._check_target(_configured_path(name), root, repo, project)
+            if "consumer" in replicas and (
+                self.project_key(_configured_path(replicas["consumer"])) != project
+            ):
                 raise SelectionError("consumer project mismatch")
             return self._update(
                 root,
@@ -579,34 +717,37 @@ class Tracker:
                 fetch=True,
             )
 
-    def refresh(self, selected: Path, *, force: bool = False) -> Path:
+    def refresh(self, selected: Path | None = None, *, force: bool = False) -> Path:
         """Only automatic selections follow upstream. A local selection stays local."""
         root = self._root()
-        if selected.parent != root:
-            normalized = _selection_under(selected, root)
-            if normalized is None:
-                try:
-                    matches_root = (
-                        selected.parent.resolve(strict=True) == selected.parent
-                        and _same_selector(selected.parent, root)
-                    )
-                except (OSError, ValueError, RuntimeError):
-                    matches_root = False
-                if matches_root:
-                    raise SelectionError("invalid upstream snapshot name")
-                return selected
-            selected = normalized
-        if not _REVISION.fullmatch(selected.name):
-            raise SelectionError("invalid upstream snapshot name")
+        if selected is not None:
+            if selected.parent != root:
+                normalized = _selection_under(selected, root)
+                if normalized is None:
+                    try:
+                        matches_root = (
+                            selected.parent.resolve(strict=True) == selected.parent
+                            and _same_selector(selected.parent, root)
+                        )
+                    except (OSError, ValueError, RuntimeError):
+                        matches_root = False
+                    if matches_root:
+                        raise SelectionError("invalid upstream snapshot name")
+                    return selected
+                selected = normalized
+            if not _REVISION.fullmatch(selected.name):
+                raise SelectionError("invalid upstream snapshot name")
+        elif not force:
+            raise SelectionError("Missing tracked selector.")
         self._check_root(root)
-        parent_stat = self.selector.parent.lstat()
-        root_stat = root.lstat()
+        place = self._selector_place(root)
         with selection_lock(self.selector):
             self._check_root(root)
             try:
-                unchanged_place = (
-                    os.path.samestat(parent_stat, self.selector.parent.lstat())
-                    and os.path.samestat(root_stat, root.lstat())
+                current_place = self._selector_place(root)
+                unchanged_place = all(
+                    os.path.samestat(before, after)
+                    for before, after in zip(place, current_place)
                 )
                 current_root = self._root()
             except (OSError, ValueError, RuntimeError):
@@ -614,12 +755,19 @@ class Tracker:
                 current_root = None
             if not unchanged_place or current_root != root:
                 raise SelectionError("unsafe upstream installation")
+            missing_selector = False
             try:
                 saved = self.saved_selection(root)
             except SelectionError:
-                raise SelectionError("machine selection changed") from None
+                if not force or not self._selector_missing():
+                    raise SelectionError("machine selection changed") from None
+                saved = None
+                missing_selector = True
             profile = self.bound_profile(root)
-            self._verify_saved_revision(saved, profile)
+            if missing_selector:
+                saved = self._verify_follow_selection(root, profile)
+            else:
+                self._verify_saved_revision(saved, profile)
             age = time.time() - float(profile["checked"])
             fetch = force or not 0 <= age < _MAX_AGE
             try:
@@ -749,7 +897,12 @@ class Tracker:
                 raise SelectionError("upstream selection changed before release")
             selected = selected_under
             profile = self.bound_profile(root)
-            targets = [Path(p) for p in json.loads(profile.get("targets", "[]"))]
+            targets = []
+            for text in json.loads(profile.get("targets", "[]")):
+                path = _configured_path(text)
+                if path is None:
+                    raise SelectionError("invalid master binding")
+                targets.append(path)
             if not targets:
                 return {"status": "not_enrolled"}
             repo = Path(profile["repo"])

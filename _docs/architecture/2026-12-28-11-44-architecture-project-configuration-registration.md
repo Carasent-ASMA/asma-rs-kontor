@@ -59,21 +59,41 @@ accepting links or true separate copies. A selector is reused only when it is a
 valid unchanged physical target for the retained pin; the strict existing-leaf
 check stays in place for unchanged detection, the stored spelling is preserved,
 and another root, altered or malformed content or a link is refused. A tracked
-refresh may rebuild only a missing final release folder from the verified
-existing tracked enrollment and local Git objects, after strictly parsing the
-stored selector under the verified release root; the release root itself,
-`releases/follow.json`, the selector file, record and tracking settings are
+refresh, repeat bind, rebind, sync or forced selection may rebuild a genuinely
+absent selector file and a missing final release folder from the verified
+existing tracked enrollment, `releases/follow.json` and local Git objects,
+after proving the repository, origin, branch, configuration path, project
+identity, revision, permissions, paths and contents under the selector lock;
+this also completes an interrupted first bind. The release root itself,
+`releases/follow.json`, the selector folder, record and tracking settings are
 never deleted or reset. Sync, direct refresh, repeat bind, rebind, replica sync
 and consumer reads keep the record, selector spelling and every setting
 (`consumer`, `targets`, `realm_id`, `state_root`, `kontor`, revision and checked
 except the normal forward revision advance for a newer upstream commit). A
-modified or unsafe snapshot is preserved in place and is rebuilt only after the
-owner moves it aside; offline non-forced reads may rebuild from local Git
-objects, while forced sync and new assignments still require fresh upstream
-evidence. Links including dangling links, traversal, wrong roots or revision
-names, changed origin, unsafe permissions and malformed selector or
-`releases/follow.json` state are refused, and refresh rechecks the release root
-and links again under the selector lock.
+malformed, linked, dangling, ambiguous, wrong-root or mismatched selector,
+enrollment or release is refused without healing; inspection, retained-pin
+reads and temporary overrides never repair or write tracked state. New release
+and selector directories are created explicitly private (`0700`) regardless of
+the process umask without changing that umask. A modified or unsafe snapshot is
+preserved unchanged and refused with its preserved path and move-aside advice;
+no existing release permissions are tightened automatically, and the snapshot
+is rebuilt only after the owner moves it aside, keeping the moved original and
+the enrollment, including after a failed first bind. Offline non-forced reads
+may rebuild from local Git objects, while forced sync and new assignments still
+require fresh upstream evidence. Links including dangling links, traversal,
+wrong roots or revision names, changed origin, unsafe permissions and malformed
+selector or `releases/follow.json` state are refused, and refresh rechecks the
+release root, selector parent and links again under the selector lock. Stored
+`consumer` and `targets` paths from `follow` or legacy `follow.json` reads may
+use benign trailing slashes, internal double slashes or `.` components while
+preserving their stored spelling; relative paths and `..` traversal are refused.
+A direct `Tracker` without a project enrollment may use a selector parent
+reached through a linked ancestor with verified stable physical containment;
+final selector links, linked release roots, wrong roots, switched ancestors and
+project-bound trackers through a linked selector parent remain refused. An
+interrupted publication whose upstream history includes a merge that kept the
+other side's configuration is proven using full Git history, while unrelated
+revisions and rewritten history remain refused.
 Selector replacements are atomic and flushed with their parent; an unchanged
 selector skips replacement but still flushes the parent, which also works on a
 read-only selector folder, while a changed selector still requires a successful
@@ -209,15 +229,16 @@ grant use the canonical origin.
 
 Before the first bind with changed workflow pack files, reconcile pending
 supervised work with the old worker, stop it, and save the matching record,
-selector, tracked `releases/` snapshots and `releases/follow.json` tracking
-metadata, runtime, installed job definition and existing amendment for
-rollback. A new job-bound amendment requires a fresh standing directory and an
-origin matching the current record; an existing standing directory keeps its
-one amendment. Qualify the new job and runtime and obtain separate operator
-authorization before resuming supervision. Rollback restores the saved record,
-selector, release snapshots and tracking metadata, runtime, job definition and
-existing amendment in its standing directory without overwriting unrelated
-state.
+selector, tracked `releases/` snapshots (including any moved-aside unsafe
+release original) and `releases/follow.json` tracking metadata, runtime,
+installed job definition and existing amendment for rollback. A new job-bound
+amendment requires a fresh standing directory and an origin matching the
+current record; an existing standing directory keeps its one amendment.
+Qualify the new job and runtime and obtain separate operator authorization
+before resuming supervision. Rollback restores the saved record, selector,
+release snapshots (including any moved-aside unsafe release original) and
+tracking metadata, runtime, job definition and existing amendment in its
+standing directory without overwriting unrelated state.
 
 `watcher.py` keeps scheduled job identity strict: the installed command must
 use the exact canonical on-disk `--config-dir` spelling, and its digest covers
@@ -305,7 +326,7 @@ identity, symlink refusal and workspace selection as `kontor-config`.
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/registration.py`, `project.py`, `__main__.py` | Install-time `bind`, schema v1 writes/legacy migration, explicit rebind, verified `enrolled()` selection, Python CLI registered resolution and interactive bind | ASMA-9860; tests `test_fleet_registration.py`, `test_fleet_project.py`, `test_fleet_apply.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/tracking.py`, `apply.py`, `defaults.py` | Tracked-branch refresh, service activation/apply and compatible default updates; selected folder and existing pins/grants stay with their owners | ASMA-9563 / ASMA-9782; behavior unchanged; tests `test_fleet_tracking.py`, `test_fleet_apply.py`, `test_fleet_defaults.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/dispatch.py` | Launches a worker with an explicit `--env KONTOR_CONFIG_DIR=<pin>` for its own snapshot; never changes the operator registration | Existing dispatch behavior; tests `test_fleet_dispatch.py`, `test_fleet_commands.py` |
-| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. A verified tracked enrollment may rebuild only a missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged snapshots stay in place until moved aside | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
+| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. A verified tracked enrollment may rebuild a genuinely absent selector and missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged or unsafe snapshots stay unchanged until moved aside and are rebuilt privately after move-aside | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
 | `crates/kontor-cli/src/local/project_init*`, `config/examples/` | Starter files and optional walkthrough; creates no registration, credentials, services or activation | ASMA-9692; unchanged |
 | `scripts/kontor_project.py` | Publication/branch config reader; explicit `--config-dir`, `--config-file` and environment only | Existing public script; no registered fallback; unchanged |
 | `scripts/pack.py` | Workflow pack render/check reader; explicit folder selection only | Existing public pack; no registered fallback; unchanged |
@@ -390,12 +411,16 @@ directories:
 - `scripts/tests/test_fleet_tracking.py` covers tracked selector directory
   flush diagnostics and repeat reflush plus physical `_git_origin` snapshot
   comparisons. `scripts/tests/test_fleet_tracked_recovery.py` covers rebuilding
-  a missing or moved-aside tracked release through sync, direct refresh, repeat
-  bind, rebind, offline non-forced refresh, newer upstream, mixed state-root
+  a missing or moved-aside tracked release and a genuinely absent selector
+  through sync, direct refresh, repeat bind, rebind, forced selection, offline
+  non-forced refresh, newer upstream, interrupted first bind, mixed state-root
   spellings, replica/realm/consumer settings preservation, fault recovery,
   unchanged read-only inspection, override isolation, strict rejection of
   links/traversal/wrong roots/revision names/changed origin/permissions/
-  malformed state, and release-root rechecks under the selector lock.
+  malformed state, under-lock rechecks, private release directory creation at
+  umask 022/002/000, unsafe existing release preservation and move-aside
+  rebuild, benign stored path spellings, direct Tracker linked-parent controls
+  and full-history merge recovery with unrelated revisions refused.
 - `scripts/tests/test_fleet_watcher.py` covers strict installed tick argv for a
   canonical folder, refusal of an alias-spelled job, job bytes and pack module
   code digests in the scheduled job identity.

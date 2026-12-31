@@ -77,18 +77,31 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failures as failures. A tracked bind whose record replacement or selector
   publication already committed reports active without rolling back durable
   state. A tracked project may again rebuild a missing final release folder
-  from its verified existing enrollment and Git objects through sync, direct
-  refresh, repeat bind and rebind, including offline non-forced reads and a
-  newer upstream selection, while preserving the selector spelling, record,
-  revision and all `follow.json` tracking settings such as consumer, replica
-  targets and realm metadata. A modified or unsafe snapshot is preserved in
-  place and rebuilt only after the owner moves it aside; links including
+  or genuinely absent selector from its verified existing enrollment and Git
+  objects through sync, direct refresh, repeat bind, rebind and forced
+  selection, including offline non-forced reads and a newer upstream
+  selection, while preserving the selector spelling, record, revision and all
+  `follow.json` tracking settings such as consumer, replica targets and realm
+  metadata. A modified or unsafe snapshot is preserved in place and rebuilt
+  only after the owner moves it aside; links including
   dangling links, traversal, wrong roots or revision names, changed origin,
   unsafe permissions and malformed selector or follow state are refused, and
-  refresh rechecks the release root and links under the selector lock. Never
+  refresh rechecks the release root and links under the selector lock. A
+  genuinely absent tracked selector is rebuilt by sync, direct refresh, repeat
+  bind, rebind and forced selection from the verified enrollment and
+  `follow.json`, completing an interrupted first bind and later selector loss
+  while preserving every setting and leaving inspection, pinned reads and
+  overrides read-only; malformed, linked, dangling, mismatched or unsafe state
+  is refused. New release directories are created privately (`0700`)
+  regardless of process umask without changing it, unsafe existing releases
+  stay unchanged with clear move-aside recovery, benign stored path spellings
+  are accepted and preserved, direct Trackers may use a verified linked
+  selector ancestor while project-bound/final-link/wrong-root/switched-ancestor
+  controls stay refused, and interrupted publication recovery proves merged
+  history with `--full-history` while unrelated revisions remain refused. Never
   delete `selected` or reset `follow.json` to repair a missing release.
-  Recovery and rollback documentation now includes `releases/` and tracking
-  metadata. Python and Rust readers agree on rejecting NUL and lone surrogates
+  Recovery and rollback documentation now includes `releases/` (including
+  moved-aside unsafe release originals) and tracking metadata. Python and Rust readers agree on rejecting NUL and lone surrogates
   and on `./~` expansion, and an explicit local bind can drop an invalid migration
   note while still validating every other field. The alias-watcher
   legacy-spelling test now exercises a real composed/decomposed pair, and a
