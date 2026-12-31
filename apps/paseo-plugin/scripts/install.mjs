@@ -72,7 +72,8 @@ export async function main(argv, env = process.env, platform = process.platform)
         throw new Error("The plugin needs a verified release to this Mac.");
       }
     } catch (error) {
-      return failed("publication", error, prompts, "Check the reviewed source and KONTOR_RELEASE_CHECKS. Nothing was installed or changed.");
+      return { code: 1, document: { ok: false, stage: "publication", problem: text(error),
+        note: "Check the reviewed source and KONTOR_RELEASE_CHECKS. Nothing was installed or changed." } };
     }
   }
   const step = configured ? ["plugin", "reload", PLUGIN_ID] : ["plugin", "install", pluginDir];
