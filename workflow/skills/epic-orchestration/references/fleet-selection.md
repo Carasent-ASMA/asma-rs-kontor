@@ -451,9 +451,10 @@ in a distinct new turn, with no input, tool call, image, agent message,
 plugin or provider switch, rejection or sequence gap, and the last entry
 is an assistant message with the native completion marker. Paseo can
 unload a finished session. It counts as idle only when the agent and its
-timeline both say closed and finished, with no error, queue, running work
-or open question. Nothing reopens it. The original started check still works, and preparation and settlement still require
-the exact clean revision.
+timeline both say closed and finished, the last entry has the completion
+marker and there is no error, queue, running work or open question.
+Nothing reopens it. The original started check still works, and
+preparation and settlement still require the exact clean revision.
 
 Regular lifecycle reviews require a settled writer. For goals without
 a delegated initial check, retain the independent project procedure.

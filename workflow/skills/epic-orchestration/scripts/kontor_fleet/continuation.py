@@ -1397,9 +1397,11 @@ try {
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
   // Paseo unloads a finished session after a while. Both views must agree on that end.
+  // "finished" is also the unread mark, so the last entry must carry the completion marker.
   const unloaded=a=>a?.status==="closed" && a.attentionReason==="finished" && !a.archivedAt && !a.internal &&
     a.runtimeInfo?.sessionId===sid;
-  if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent)) ||
+  if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent) &&
+        Array.isArray(tail.turnMetrics) && tail.turnMetrics.length>0) ||
       agent.lastError || agent.providerUnavailable ||
       (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0)) throw Error();
   let inert=false;
