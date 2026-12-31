@@ -599,12 +599,22 @@ try {
           part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
           [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
           part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
+          (operation.planEnd!==undefined && !Array.isArray(part.retirements)) ||
           pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
           !part.entries.some(e=>e.sourceSeqRanges?.some(r=>r.endSeq===cursor.seq-1)) ||
           part.entries.some(e=>e.seqStart>=cursor.seq) ||
           part.hasOlder!==(part.entries[0].seqStart>page.window.minSeq) ||
           part.entries.some(e=>e.item.type==="parent_input")) throw Error();
       raw=part.entries.concat(raw);
+    }
+    // A plan needs both original parent envelopes. Keep the complete native
+    // interval before any slicing or duplicate folding, separately from the
+    // provider-switch tail. Never infer completeness from normalized rows.
+    let planSource;
+    if (operation.planEnd!==undefined) {
+      if (part.hasOlder!==false || raw.length>64000 || raw[0]?.seqStart!==page.window?.minSeq ||
+          page.agentId!==id || page.hasNewer!==false) throw Error();
+      planSource=raw;
     }
     // Only retirement may bound the original answer before a suffix of
     // exact CLI end notices. Check the raw suffix before duplicate folding.
@@ -675,7 +685,7 @@ try {
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
     return {...page,entries,hasOlder:false,noticeEnd,
       window:{...page.window,minSeq:entries[0].seqStart},
-      source:page.entries,sourceHasOlder:page.hasOlder};
+      source:page.entries,sourceHasOlder:page.hasOlder,planSource};
   }
 
   async function reviewShells(agent,sid,segment,accepted,tail) {
@@ -1769,7 +1779,7 @@ try {
       const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
       if (!parent || reuse || closed || boundary || intermediate || rechecked || commit ||
           operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
-          input.clientMessageId!=null || page.sourceHasOlder!==false || page.source.length!==rows.length ||
+          input.clientMessageId!=null || page.planSource?.length!==rows.length ||
           agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
           agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
           calls.some(c=>c.error!=null) || pluginHash(calls)!==operation.planEnd ||
@@ -1788,9 +1798,21 @@ try {
               !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
               !Array.isArray(x.message.content) || !x.message.content.length ||
               x.type==="assistant" && x.message.model!==agent.model))) throw Error();
-      const main=history.filter(x=>x.type!=="system");
+      // Claude can stream a single terminal message as a thinking-only
+      // block followed by its text. Match only this adjacent same-ID pair at
+      // the two known endpoints. The proof still seals the entire history.
+      const main=history.filter((x,n)=>{
+        if (x.type==="system") return false;
+        const m=x.message, next=history[n+1];
+        return !(x.type==="assistant" && m.stop_reason==="end_turn" &&
+          (m.id===ready.item.messageId || m.id===last.messageId) &&
+          m.content.length===1 && m.content[0].type==="thinking" &&
+          next?.type==="assistant" && next.message.id===m.id &&
+          next.message.stop_reason==="end_turn" && next.message.content.length===1 &&
+          next.message.content[0].type==="text");
+      });
       function envelope(e) {
-        const source=page.source.find(row=>row.seqStart===e.seqStart).item.agentMessage;
+        const source=page.planSource.find(row=>row.seqStart===e.seqStart).item.agentMessage;
         const escape=s=>s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")
           .replaceAll('"',"&quot;").replaceAll("'","&apos;");
         const title=source.sender.title?' source-agent-title="'+escape(source.sender.title)+'"':'';
