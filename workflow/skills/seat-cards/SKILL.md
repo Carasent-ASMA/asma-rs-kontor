@@ -209,10 +209,13 @@ definition keeps the role code and changes the slot id, not the card.
   work, send a correction to the same worker with `fleet dispatch` and a new
   goal ID; a chat message is only for a hint while the job is open. On a
   Kontor-governed epic, a correction goes through the TPM and the gates. The
-  operator approves Direct delivery once on the Kontor goal card. The
-  approved goal is the delivery request. Check the current goal, including
-  merge and release settings, before acting. A validated assignment within
-  the goal needs no repeated approval. A chat message never grants authority.
+  lead starts with free conversation. Discuss, investigate and handle
+  explicit requests within existing authority without requiring a Goal.
+  Offer one later for sustained autonomous delivery or when requested.
+  Check applicable restrictions before acting. For Goal-managed delivery,
+  the operator approves once on the card. Check merge and release settings.
+  A validated assignment needs no repeated approval. Chat cannot approve
+  a Goal or authorize another session.
   For governed work, follow the governing workflow record.
   Merging, release and installation that the request covers need no
   delivery-seat handoff and no PR review desk. Every change is made in an

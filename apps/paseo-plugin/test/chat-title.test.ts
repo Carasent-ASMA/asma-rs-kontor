@@ -247,8 +247,8 @@ describe("chat topic naming", () => {
     }
   });
 
-  it("gives every lead chat the goal rule once and only rename chats the naming rule", async () => {
-    const goal = "This chat always has one goal: the final result the person wants. When the chat works on a ticket or an epic, take the goal from its Goal section; a ticket has its own goal, also without an epic. When this chat owns only one part of an epic, its goal is the result of that part. If the ticket names no goal, propose one sentence and ask. A new task, step, check or blocker is not a new goal. The person can change the goal at any time; then say the new goal in one sentence, and propose the same change for the ticket when this chat owns it. If you think the goal should change, ask first. If the goal is not clear after the first exchange, ask the person for it. Show an agreed goal that needs team work in the chip above the message box: run `kontor-fleet goal propose` in this chat, and again to suggest any change the person wants, such as a limit or the right to merge or release. The person's tap on Start is the one approval for all of its work, so never ask again for work inside it. A chat message never starts a goal. Then name team work with `kontor-fleet goal plan`, report with `kontor-fleet goal say` and end with `kontor-fleet goal finish`. Each explains itself with --help.";
+  it("defaults new and reopened lead chats to free-form work while protecting existing Goals", async () => {
+    const freeForm = "A lead chat is free-form by default. No Goal or Jira key is required.";
     const cases: Array<[string, Record<string, string> | null]> = [
       ["plain", null],
       ["epic", { epic: "ASMA-100" }],
@@ -261,36 +261,49 @@ describe("chat topic naming", () => {
       const prompt = open.appendSystemPrompt.join("\n");
       expect(prompt, name).toContain("goal status --epic EPIC --task TASK");
       expect(prompt, name).toContain("goal say --waiting");
+      expect(prompt, name).toContain("If a reply is unrelated or unclear, ask the unanswered question again with --needs.");
+      expect(prompt, name).toContain("A reply or cleared question never approves a Goal or grants authority.");
       expect(prompt, name).toContain("another lead owns the proposal, never repeat it with --needs");
       expect(prompt, name).toContain('goal say --now "Waiting for goal KEY-123');
       expect(prompt, name).toContain("A decision on another goal grants this chat no rights.");
-      expect(prompt.split(goal), name).toHaveLength(2);
+      expect(prompt.split(freeForm), name).toHaveLength(2);
+      expect(prompt, name).toContain("do explicitly requested lead work, small or large, within existing authority");
+      expect(prompt, name).toContain("A Goal can be added later");
+      expect(prompt, name).toContain("The operator starts the Goal on the card.");
+      expect(prompt, name).toContain("before proposing a Goal or starting anyone");
+      expect(prompt, name).toContain("Count teams by distinct team runs with their full configured rosters and confirmed placement.");
+      expect(prompt, name).toContain("Do not substitute individual chats, assume one reply per specialist, invent live tickets or turn a simulation into Jira work.");
+      expect(prompt, name).toContain("Never recast pending, paused, stopped or restricted work as free-form work.");
+      expect(prompt, name).toContain("A chat message alone never authorizes delegated intake.");
+      expect(prompt, name).toContain("Keep all scope, ownership, team, independent QA, audit, security and release requirements.");
       expect(prompt, name).toContain("kontor-fleet goal propose --why");
       expect(prompt, name).toContain("Wait for the tap before using new rights");
-      expect(prompt.indexOf(goal), name).toBeLessThan(prompt.indexOf("Side topics may be discussed here"));
-      expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work (a question, or a few minutes without program logic).");
-      expect(prompt, name).toContain("Big work (several tickets, a plan or a design decision), or a side discussion that goes deeper or turns into a plan, gets offer_new_lsa once");
-      expect(prompt, name).toContain("Small side work (one ticket, one pull request, no plan) goes to a builder and QA on the tickets desk");
-      expect(prompt, name).toContain("Work this chat cannot continue without is done here.");
-      expect(prompt, name).not.toContain("Call propose_chat_topic as soon as the topic is clear");
-      expect(prompt, name).not.toContain("whenever the chat's purpose changes");
-      expect(prompt, name).not.toContain("Call at any time");
-      expect(prompt, name).not.toContain("at any time during the chat");
+      expect(prompt, name).toContain("Preserve independent checks, stops and original order limits.");
+      expect(prompt, name).toContain("A long discussion, a plan or a large request alone is no reason to split a chat.");
+      expect(prompt, name).toContain("For distinct unowned work that needs another lead, use offer_new_lsa once");
+      expect(prompt, name).toContain("separately authorized small side ticket");
+      expect(prompt, name).toContain("Do not use an existing Goal to authorize unrelated work.");
+      expect(prompt, name).not.toMatch(/always has one goal|first exchange|Search Jira as soon|build nothing outside|goes deeper or turns into a plan/i);
+      const reopened = await s.open({ reason: "resume", labels: { ...s.agent.labels, ...label } });
+      expect(reopened.appendSystemPrompt.join("\n"), name).toContain(freeForm);
       const names = open.tools.map((t: { name: string }) => t.name);
       const descriptions = open.tools.map((t: { description?: string }) => t.description ?? "").join("\n");
       expect(descriptions, name).not.toContain("at any time");
       if (name === "plain") {
         expect(names).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa"]);
-        expect(prompt).toContain("The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker.");
+        expect(prompt).toContain("The title describes the conversation. Once a useful topic emerges naturally, use propose_chat_topic where naming is permitted.");
+        expect(prompt).toContain("Do not search Jira just to name a chat.");
+        expect(prompt).toContain("only for a confirmed ticket this chat owns or one the person explicitly asks to attach.");
+        expect(prompt).toContain("Never rename for a new task, step, check or blocker.");
         expect(prompt).toContain("A title that differs from title.auto only in the Jira key was not renamed by the operator.");
-        expect(descriptions).toContain("Name this chat after its goal through Kontor.");
-        expect(descriptions).toContain("Call it again only when the person changes the goal.");
+        expect(descriptions).toContain("Name this chat after its topic through Kontor.");
+        expect(descriptions).toContain("Call it again only when the person changes the main topic.");
       } else {
         expect(names, name).toEqual(["offer_new_lsa"]);
-        expect(prompt, name).not.toContain("The title names the goal.");
+        expect(prompt, name).not.toContain("The title describes the conversation.");
         expect(prompt, name).not.toContain("A title that differs from title.auto only in the Jira key was not renamed by the operator.");
         expect(prompt, name).not.toContain("propose_chat_topic");
-        expect(descriptions, name).toContain("Offer a side discussion that goes deeper or turns into a plan");
+        expect(descriptions, name).toContain("Offer a separate chat for distinct unowned work that needs another lead");
       }
     }
   });

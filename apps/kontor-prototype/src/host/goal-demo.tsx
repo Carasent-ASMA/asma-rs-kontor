@@ -29,6 +29,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
       if (action === "accept") return { ...next(now, "working", "The lead continues with the new goal.", "You accepted the lead's change."), ...now.suggested!.draft };
       if (action === "keep") return next(now, "working", "The lead continues with the current goal.", "You kept the current goal.");
       if (action === "start") return next(now, "working", "The lead plans the work and hires the team.", "You started the goal.");
+      if (action === "answered") return next(now, "checking", "Reply in chat. The lead checks whether anything is still needed.", "Reply in chat. Goal permissions unchanged.");
       if (action === "pause") return next(now, "paused", "Nothing new starts until you resume.", "You paused the goal.");
       if (action === "resume" && now.waiting) return next(now, "checking", goalIn("waiting")!.now, "You resumed the goal.");
       if (action === "resume") return next(now, "working", "The lead continues.", "You resumed the goal.");
@@ -41,7 +42,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
     logHostEvent("goal", "saved");
     setGoal((now) => now ? { ...next(now, now.status, now.now, "You changed the goal."), ...draft } : next({ ...goalIn("start")!, ...draft }, "working", "The lead plans the work and hires the team.", "You started the goal."));
   };
-  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onSave={async (draft) => { save(draft); return true; }} />
+  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onReply={async () => setOpen(false)} onSave={async (draft) => { save(draft); return true; }} />
     : <GoalSurface sheet={sheet} colors={colors}><GoalForm colors={colors} starts onSave={save} onCancel={() => setOpen(false)} /></GoalSurface>;
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
   const label = goal ? `${goalActionLabel(goal)} · ${goal.name}` : "Goal";

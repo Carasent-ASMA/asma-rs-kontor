@@ -36,7 +36,7 @@ export const goalSchema = goalDraft.extend({
 }).strip();
 export type Goal = z.infer<typeof goalSchema>;
 
-export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done"]);
+export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"]);
 export type GoalAction = z.infer<typeof goalAction>;
 
 export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });

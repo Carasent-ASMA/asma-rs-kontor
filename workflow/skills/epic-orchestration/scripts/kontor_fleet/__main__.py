@@ -124,7 +124,7 @@ def _commands() -> argparse.ArgumentParser:
                              "Without it the operator confirms.")
     tap = steps.add_parser("act", help="Kontor plugin only: save a tap of the operator.")
     tap.add_argument("--action", dest="tap", required=True, choices=(
-        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done"))
+        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"))
     tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
     tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
     ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")

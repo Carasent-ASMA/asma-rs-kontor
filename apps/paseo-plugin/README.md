@@ -1535,20 +1535,26 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   the separate, explicit replacement path: its picker states the archive
   consequence and confirms before any effect, with no silent fallback
   between the two.
+- **Lead chats.** A lead starts free-form. Explore ideas, discuss alternatives
+  and request lead work of any size within existing authority. A Goal and Jira
+  key are optional. A longer discussion, a plan or a missing Goal section
+  does not trigger a request to set one. Add a Goal later when useful or
+  when a delivery workflow requires it. Existing ownership, permissions,
+  pauses, stops, limits and review requirements still apply.
+- **Questions.** For an ordinary question from the lead, **Reply in chat**
+  returns to the owning chat's composer and preserves the draft. The host
+  can open that chat even when another chat has focus. If the question
+  remains after a reply, **I replied** clears only that version of the
+  question. Neither action grants permission. Proposals, limits, completion
+  decisions and dependencies keep their own controls. When a reply is
+  unrelated or unclear, the lead asks again with `goal say --needs`.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
-  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. Every lead chat gets
-  one goal, the final result the person wants: the goal comes from the ticket
-  or epic's Goal section, a ticket has its own goal and key also without an
-  epic, and when the chat owns only one part of an epic its goal is the result
-  of that part. A new task, step, check or blocker is not a new goal; the
-  person can change the goal and the lead then says the new goal in one
-  sentence, proposes the same change for the ticket when it owns it, and asks
-  first when it thinks the goal should change. If the ticket names no goal or
-  the goal is not clear after the first exchange, the lead asks. The session's
-  own model names the chat after that goal in three to six uppercase words as
-  soon as the goal is clear and before lengthy work, and calls the rename tool
-  again in the same turn only when the person changes the goal. Never rename
-  for a new task, step, check or blocker. On Adam it may also improve a typed
+  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. Once a useful topic
+  emerges, the session's own model names the conversation in three to six
+  uppercase words. Naming does not require a Jira search. Attach a confirmed
+  ticket this chat owns or a key the person explicitly requests. Search
+  before creating a ticket. Rename again only when the person changes the
+  main topic. On Adam the model may also improve a typed
   opening topic when a shorter name conveys the intent more clearly. There is
   no separate model job. With no usable proposal or missing tool support the
   original title stays. Kontor applies a proposal during the tool call so the
@@ -1566,14 +1572,12 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   tool. Paseo has no atomic conditional rename, so an edit between the final
   read and the update can still race the write. Jira and handoff starts keep
   their existing names.
-- **A separate topic.** Side topics may be discussed in the lead chat, but
-  nothing outside its goal is built there except tiny work (a question, or a
-  few minutes without program logic), which stays here; small side work (one
-  ticket, one pull request, no plan) goes to a builder and QA on the tickets
-  desk, started with `--side-work` so this chat keeps its key; big work
-  (several tickets, a plan or a design decision) gets the card. When a side
-  discussion goes deeper or turns into a plan, the chat offers it with
-  `offer_new_lsa` once with a
+- **A separate topic.** Discuss side topics in the lead chat. Size alone
+  never forces a split. Keep prerequisites with their original work.
+  An unrelated delivery needs its own authority. Route an authorized small
+  side ticket to a builder and QA on the tickets desk with `--side-work`
+  to preserve the chat's key. When distinct unowned work needs another lead,
+  use `offer_new_lsa` once with a
   proposed topic, an optional key and a short handoff covering decisions,
   constraints, open questions and next step; no secrets. If the ticket belongs
   to an epic, pass the epic's key. Every completed turn may show the card,
@@ -1605,11 +1609,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   readers cannot read the pending result. The new lead's answer is selected
   only from a complete canonical tail (no error, gap, reset, stale cursor or
   newer entries); otherwise nothing is sent or archived and a later click can
-  retry after a consistent read. The ticket stays. Work this chat cannot
-  continue
-  without is done here. Small work that grows becomes big and then gets the
-  card. Repeated
-  clicks and restarts use one fixed creation id, so a click and the timer
+  retry after a consistent read. The ticket stays. Repeated clicks and restarts use one fixed creation id, so a click and the timer
   never open two leads. Existing work follows the canonical lead and handoff
   rules. Keep secrets out of titles and summaries.
 - **New lead (bounded create).** Available by default when
@@ -1685,26 +1685,26 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   its owning workflow prescribes, while reserving `kontor.*` labels and the
   lead's own labels and title. The LSA and TPM prompts carry different release
   rules (ASMA-9626). Every delivery LSA prompt (desk chat, ad hoc, ticket and epic, and
-  the governed LSA) carries operator-requested delivery: agreed work goes to a
-  Kontor team by default, with a builder making the change and an independent
-  tester checking it; the lead designs, gives the orders, checks the results
-  and reports and does not ask whether to use a team. The LSA works personally
+  the governed LSA) carries operator-requested delivery. Implementation goes to
+  the Kontor AI team by default, with a builder making the change and an
+  independent tester checking it. The lead designs, gives the orders, checks
+  the results and reports. The LSA implements personally
   only when the operator asks in that session, for a very small change without
   program logic, for merging, release or installation that the owner has
-  approved, or when the team cannot start and the work is urgent, and says
+  approved, or when the Kontor AI team cannot start and the work is urgent, and says
   which reason applies. A plan or a question is not a go-ahead. On Paseo-direct
   work, send a correction to the same worker with `fleet dispatch` and a new
   goal ID; a chat message is only for a hint while the job is open. On a
   Kontor-governed epic, a correction goes through the TPM and the gates. The
   operator approves a Direct goal once on its Kontor card. The approved goal
-  is the delivery request. A chat message never approves a goal. A validated
-  assignment needs no repeat approval. A blocked lead proposes the smallest
+  governs that delivery. A chat message never approves a Goal or authorizes
+  delegated intake. A validated assignment needs no repeat approval. A blocked lead proposes the smallest
   useful change with `kontor-fleet goal propose --why` and the changed
   fields. Until accepted, the current result, limits and permissions apply.
   Check merge and release separately. Governed work keeps its workflow record.
   Required reviews, merge checks, isolated worktrees and target authorization
   still apply. The LSA installs only the approved artifact on the named target
-  only through an existing supported release operation after verifying the
+  through an existing supported release operation after verifying the
   artifact digest, target, required checks, runtime permission and rollback,
   verifies the result, reconciles an uncertain outcome before any retry, never
   touches Git hooks, the shared push guard or scheduler state and never
@@ -2953,12 +2953,11 @@ The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
 and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
-label, and `offer_new_lsa` to every active LSA lead chat (keyed or not). Every
-lead chat receives the goal rule before the separate-work sizes; only chats
-with the rename tool receive the naming rule. The topic tool names the chat
-after its goal through the configured Paseo CLI: as soon as the goal is clear,
-before lengthy work, and again in the same turn only when the person changes
-the goal, never for a new task, step, check or blocker. `set_chat_key` runs the installed `asma` executable's `session key` command
+label, and `offer_new_lsa` to every active LSA lead chat (keyed or not).
+Each eligible open adds the free-form and Goal instructions, including
+when a previous chat reopens. A running turn keeps its existing instructions.
+Only chats with the rename tool receive the naming rule. The topic tool
+uses the configured Paseo CLI to name the conversation. `set_chat_key` runs the installed `asma` executable's `session key` command
 with the tool context's agent id, optionally with `correct` when the person says
 an existing key is wrong, inside the title lock and with a time limit; it returns
 the command's line. After any successful turn, including one started by an agent

@@ -661,7 +661,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     if task in record.get("lifecycle", {}).get("quality", {}):
         from . import quality
         if role == "QA" and (proof := quality.proof_note(project, review)):
-            body += "\n" + proof
+            body = quality.qa_handoff(body, proof)
         body += ("\nReproduce independently. Include one Review data: JSON line before the verdict. "
                  "Use stable area and finding IDs from the review cycle guide. "
                  + ("Report areas, findings, regressions and known correction seconds and costUsd."

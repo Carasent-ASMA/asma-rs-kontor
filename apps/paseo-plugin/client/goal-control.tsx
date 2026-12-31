@@ -14,6 +14,7 @@ export const GOAL_CONTROL_ID = "goal";
 
 type OpenLead = (id: string) => string | null;
 let openLead: OpenLead | undefined;
+let composers: PluginClientContext["composers"] | undefined;
 
 /** A wait is information, never a decision. Only the other chat can present its own actions. */
 function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?(): void }) {
@@ -67,7 +68,7 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
 }
 
 /** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. `onHold`: stay open although the goal changed, because the person writes here or still has to read an answer. */
-export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: boolean; onHold?(held: boolean): void; agentId: string; colors: Colors; close?(): void }) {
+export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: { fromList?: boolean; sheet?: boolean; onHold?(held: boolean): void; agentId: string; colors: Colors; close?(): void }) {
   const goal = useGoal(agentId), tap = useRpc(goalTap);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
   // The version the person read here. A goal that changed meanwhile needs a second look before a tap approves it.
@@ -100,14 +101,31 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: b
     finally { setBusy(false); }
     return false;
   }
+  // The selector names this lead even when another tab has focus. Never write or send a draft.
+  async function reply() {
+    if (busy || goal?.owner !== agentId) return;
+    try {
+      const target = composers?.({ agentId })[0];
+      if (target?.context === "agent") {
+        await target.focus();
+        close?.();
+        return;
+      }
+    } catch { /* Older hosts may require opening the session first. */ }
+    if (!fromList && close) { close(); return; }
+    const problem = openLead ? openLead(agentId) : "Open this lead’s chat to reply.";
+    if (problem) setMessage(problem);
+    else close?.();
+  }
   const warning = message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message"
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
   return goal ? <GoalView goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
+    onReply={goal.owner === agentId ? reply : undefined}
     connections={<GoalLinks goal={goal} colors={colors} close={close} />}
     onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} onHold={onHold} />
     : <GoalSurface sheet={sheet} colors={colors}>
       {warning}
-      <Copy colors={colors} muted small>This chat has no goal yet. Agree on one with the lead, or write a short name and one full sentence here.</Copy>
+      <Copy colors={colors} muted small>This chat has no goal yet. You can keep working without one or add a goal here.</Copy>
       <GoalForm colors={colors} starts busy={busy} onSave={(draft) => send("save", draft)} onCancel={() => close?.()} />
     </GoalSurface>;
 }
@@ -128,7 +146,8 @@ export function GoalQuestion({ agentId, colors, chat, shortcut }: { agentId: str
   // A new version closes the review, but never while the person writes in it or has to read why a tap was refused.
   const revision = JSON.stringify([agentId, goal.id, goal.version]);
   return <GoalReviewCard key={held ?? revision} goal={goal} colors={colors} chat={chat} shortcut={shortcut}>
-    <GoalPanel sheet agentId={agentId} colors={colors} onHold={(hold) => setHeld(hold ? held ?? revision : null)} />
+    {close => <GoalPanel sheet agentId={agentId} colors={colors} close={close} fromList={chat !== undefined}
+      onHold={(hold) => setHeld(hold ? held ?? revision : null)} />}
   </GoalReviewCard>;
 }
 
@@ -157,6 +176,8 @@ export function goalChip(goal: Goal | null, waiting: readonly WaitingGoal[] = []
 /** One chip above the message box of every lead chat, the same on phone and desktop. */
 export function contributeGoalControl(client: PluginClientContext, navigate?: OpenLead): () => void {
   openLead = navigate;
+  const resolve = client.composers?.bind(client);
+  composers = resolve;
   const chips = new Map<string, { workspaceId: string; registration: PluginButtonRegistration; shown: ReturnType<typeof goalChip> }>();
   let confirmed = false, stopped = false, entries = new Map<string, DirectoryEntry>();
   const remove = (id: string) => { const chip = chips.get(id); chips.delete(id); chip?.registration.remove(); };
@@ -203,5 +224,5 @@ export function contributeGoalControl(client: PluginClientContext, navigate?: Op
         <GoalPanel agentId={agentId} colors={colors} onHold={setHeld} /></View>
         : <Text testID="kontor-goal-past" style={{ color: colors.foregroundMuted }}>{`Goal suggested: ${data.name}. The chip below shows the current goal.`}</Text>;
     } });
-  return () => { if (openLead === navigate) openLead = undefined; stopped = true; stopDirectory(); stopGoals(); stopFeed(); stopFooter?.(); stopCard?.(); for (const id of [...chips.keys()]) remove(id); };
+  return () => { if (composers === resolve) composers = undefined; if (openLead === navigate) openLead = undefined; stopped = true; stopDirectory(); stopGoals(); stopFeed(); stopFooter?.(); stopCard?.(); for (const id of [...chips.keys()]) remove(id); };
 }

@@ -21,8 +21,9 @@ function setup() {
     pendingPermissions: [] as object[], backgroundWork: undefined as { runningCount: number } | undefined };
   const agents: Record<string, object> = { [LEAD]: lead, [WORKER]: { id: WORKER, status: "running", labels: { role: "SWE", "paseo.parent-agent-id": LEAD }, archivedAt: null } };
   const workers: { status: string }[] = [], sent: { id: string; text: string; options: object }[] = [], cards: object[] = [];
+  const timeline = vi.fn(async () => ({ agentId: LEAD, entries: [] as unknown[] }));
   const paseo = { agents: { ref: (id: string) => ({ refresh: async () => agents[id] ? { agent: { ...agents[id] } } : null,
-    send: async (text: string, options: object) => { sent.push({ id, text, options }); }, timeline: { append: async (item: object) => { cards.push(item); } } }),
+    send: async (text: string, options: object) => { sent.push({ id, text, options }); }, timeline: { refetch: timeline, append: async (item: object) => { cards.push(item); } } }),
     list: vi.fn(async () => ({ entries: workers.map((agent) => ({ agent })) })) } };
   const write = (goal: Partial<Goal>) => writeFileSync(join(root, `${LEAD}.json`), JSON.stringify({ ...GOAL, ...goal, extra: "kept private" }));
   const order = (owner = LEAD) => writeFileSync(join(root, "order-1-aa.json"), JSON.stringify({ owner, step: "propose", body: {} }));
@@ -39,10 +40,48 @@ function setup() {
   const follow = () => handlers.get("goals.feed")!({}, { paseo, signal: new AbortController().signal, push: async (event: { goals: Goal[] }) => { events.push(event.goals); } });
   return { root, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, pass: (ms: number) => { clock += ms; },
     answer: (next: typeof reply) => { reply = next; }, tap: (input: object) => handlers.get("goals.tap")!({ agentId: LEAD, ...input }, { paseo }) as Promise<{ goal: Goal | null; saved: boolean; message: string | null }>,
-    turn: (part: "before" | "after") => hooks[`agent.turn.${part}`]!({ agent: { id: LEAD } }, { paseo }), args: () => runEdit.mock.calls.map((call) => call[1]) };
+    timeline, turn: (part: "before" | "after", turnId?: string) => hooks[`agent.turn.${part}`]!({ agent: { id: LEAD }, turnId }, { paseo }), args: () => runEdit.mock.calls.map((call) => call[1]) };
 }
 
 describe("contributeGoals", () => {
+  const asked = { status: "needs" as const, now: "Which roles?", history: [{ at: "2026-12-31T00:00:00Z", text: "The lead: Which roles?" }] };
+  const reply = { turnId: "answer", timestamp: "2026-12-31T00:00:01Z", item: { type: "user_message", text: "Standard", clientMessageId: "msg_123_ab" } };
+
+  it("retires only a plain question on the same lead's newer chat reply, without sending a notice", async () => {
+    const f = setup();
+    f.write(asked);
+    await f.goals.look();
+    f.timeline.mockResolvedValue({ agentId: LEAD, entries: [reply] });
+    f.answer(() => { f.write({ version: 2, status: "checking" }); return { status: "saved" }; });
+    await f.turn("after", "answer");
+    expect(f.args()).toEqual([["goal", "act", "--lead", LEAD, "--action", "answered", "--version", "1"]]);
+    expect(f.sent).toHaveLength(0);
+    await f.turn("after", "answer");
+    expect(f.args()).toHaveLength(1);
+  });
+
+  it("ignores unrelated, stale and automatic input, approvals, holds and replaced questions", async () => {
+    const f = setup();
+    f.write(asked);
+    await f.goals.look();
+    for (const entry of [{ ...reply, turnId: "other" }, { ...reply, timestamp: "2026-12-31T00:00:00.150Z" }, { ...reply, timestamp: "2026-12-30T00:00:00Z" },
+      ...["Automatic Kontor notice, not from a person. Continue.", "<paseo-message>answer"].map(text => ({ ...reply, item: { ...reply.item, text } }))]) {
+      f.timeline.mockResolvedValue({ agentId: LEAD, entries: [entry] });
+      await f.turn("after", "answer");
+    }
+    f.timeline.mockResolvedValue({ agentId: WORKER, entries: [reply] });
+    await f.turn("after", "answer");
+    f.timeline.mockResolvedValue({ agentId: LEAD, entries: [reply] });
+    f.write({ ...asked, version: 2, now: "Another question?" });
+    await f.turn("after", "answer");
+    for (const button of ["done", "limit", "resume"] as const) {
+      f.write({ ...asked, button });
+      await f.goals.look();
+      await f.turn("after", "answer");
+    }
+    expect(f.args()).toHaveLength(0);
+  });
+
   it("sends every open app the current goals, and again only after a change", async () => {
     const f = setup();
     f.write({});
