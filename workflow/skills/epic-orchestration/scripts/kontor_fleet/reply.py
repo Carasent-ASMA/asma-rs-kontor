@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
-from . import continuation, guidance
+from . import continuation, direct, guidance
 
 INPUT_TYPES = ("user_message", "parent_input")
 
@@ -22,6 +23,15 @@ def peer(item: dict) -> bool:
         "agentMessage" in item
         or item.get("name") == "agent_message"
         or str(item.get("callId", "")).startswith("paseo-agent-message:")
+    )
+
+
+def new_input(item: dict) -> bool:
+    """Any message to the session, also a heartbeat or pull request notice from Paseo."""
+    return (
+        item.get("type") in INPUT_TYPES
+        or peer(item)
+        or str(item.get("callId", "")).startswith(("paseo-system:", "paseo-change-request:"))
     )
 
 
@@ -272,6 +282,261 @@ def watched_resume(state):
     )
 
 
+# Tools of a reviewer that are over when their result arrives. A subagent, for example, is not in this list.
+# The checkout is compared separately, so a file written there still holds the review.
+_TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
+              WebFetch="fetch", WebSearch="search", ToolSearch="unknown", TaskStop="unknown")
+_BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
+_CONFIRMATION_SUFFIX = " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+
+
+def _single_quoted_word(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _confirmation_word(value: str) -> str | None:
+    """Decode one shell word made only of single-quoted pieces and allowed quote joins."""
+    if not value:
+        return None
+    pieces = []
+    index = 0
+    while True:
+        if index >= len(value) or value[index] != "'":
+            return None
+        end = value.find("'", index + 1)
+        if end == -1:
+            return None
+        pieces.append(value[index + 1:end])
+        index = end + 1
+        if index == len(value):
+            break
+        if value.startswith("\\'", index):
+            pieces.append("'")
+            index += 2
+        elif value.startswith("\"'\"", index):
+            pieces.append("'")
+            index += 3
+        else:
+            return None
+        if index >= len(value) or value[index] != "'":
+            return None
+    return "".join(pieces)
+
+
+def confirmation_shell_command(cwd: str, command: str) -> str:
+    """Return the exact shell wrapper that captures status without a native exit field."""
+    return (
+        "cd "
+        + shlex.quote(cwd)
+        + " && { sh -c "
+        + _single_quoted_word(command)
+        + _CONFIRMATION_SUFFIX
+    )
+
+
+def _confirmation_output(output: str) -> bool:
+    lines = output.splitlines()
+    if not lines:
+        return False
+    match = re.fullmatch(r"exit=([1-9][0-9]{0,2})", lines[-1])
+    if not match or not 1 <= int(match.group(1)) <= 255:
+        return False
+    if any(line.startswith("exit=") for line in lines[:-1]):
+        return False
+    if not any(line.strip() for line in lines[:-1]):
+        return False
+    return "CONFIRM-FAILURE-V1" not in output and not _BACKGROUND.search(output)
+
+
+def _confirmation_check(row: dict, cwd: str):
+    detail = row.get("detail")
+    if not isinstance(detail, dict) or detail.get("type") != "shell":
+        return None
+    detail_cwd = detail.get("cwd")
+    detail_exit = detail.get("exitCode")
+    command = detail.get("command")
+    output = detail.get("output")
+    if "cwd" in detail or "exitCode" in detail:
+        if (
+            "cwd" not in detail
+            or "exitCode" not in detail
+            or type(detail_exit) is not int
+            or detail_exit != 0
+            or detail_cwd != cwd
+            or not isinstance(command, str)
+            or not command
+            or not isinstance(output, str)
+        ):
+            return None
+        if (
+            re.search(r"(?m)^exit=[1-9][0-9]{0,2}$", output)
+            and re.sub(r"(?m)^exit=[0-9]+$", "", output).strip()
+            and "CONFIRM-FAILURE-V1 " not in output
+        ):
+            return [row.get("callId"), cwd, command, output]
+        return None
+    if not isinstance(command, str) or not isinstance(output, str):
+        return None
+    prefix = "cd " + shlex.quote(cwd) + " && { sh -c "
+    if not command.startswith(prefix):
+        return None
+    if not command.endswith(_CONFIRMATION_SUFFIX):
+        return None
+    word = command[len(prefix):len(command) - len(_CONFIRMATION_SUFFIX)]
+    inner = _confirmation_word(word)
+    if (
+        inner is None
+        or not inner.strip()
+        or "exit=" in inner
+        or "CONFIRM-FAILURE-V1" in inner
+    ):
+        return None
+    if not _confirmation_output(output):
+        return None
+    return [row.get("callId"), cwd, command, output]
+
+
+def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
+    checks = []
+    for row in rows[start + 1:]:
+        if (
+            row.get("type") != "tool_call"
+            or row.get("status") != "completed"
+            or row.get("error") is not None
+        ):
+            continue
+        check = _confirmation_check(row, cwd)
+        if check is not None:
+            checks.append(check)
+    return checks
+
+
+def confirmation_reproduction(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> str:
+    """Return the sealing reproduction hash, or refuse exactly like sealing does."""
+    start = next(
+        (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
+        None,
+    )
+    if start is None:
+        raise ValueError("Require the accepted confirmation review input.")
+    if any(
+        new_input(row) for row in rows[start + 1:]
+    ):
+        raise ValueError("Later input prevents sealing this confirmation review.")
+    if not rows or rows[-1].get("type") != "assistant_message":
+        raise ValueError("Require the final confirmation review answer.")
+    text = rows[-1].get("text")
+    if not isinstance(text, str) or not text.strip() or _digest(text) != review_digest:
+        raise ValueError("Require the exact sealed failure confirmation answer.")
+    calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
+    if any(
+        row.get("status") != "completed" or row.get("error") is not None
+        for row in calls
+    ):
+        raise ValueError("Unresolved reproduction tool call.")
+    try:
+        identities = {_id(row["callId"]) for row in calls}
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Repeated reproduction tool identity.") from None
+    if len(identities) != len(calls):
+        raise ValueError("Repeated reproduction tool identity.")
+    if not confirmation_checks(rows, start, cwd):
+        raise ValueError("Require captured evidence of the independent reproduction.")
+    return continuation.pool_hash(calls)
+
+
+def confirmation_proof_derivable(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> bool:
+    """Return whether sealing would accept this exact native timeline."""
+    try:
+        confirmation_reproduction(rows, cwd, accepted_id, review_digest)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _ended_commands(calls: list[dict]) -> list[dict]:
+    """The calls without Paseo's own notices, once every command in the background has verifiably ended."""
+    commands, waiting = {}, set()
+    others = []
+    for row in calls:
+        detail, name = row["detail"], row["name"]
+        if name == "task_notification":
+            # Paseo writes this entry when a command of Claude ended. It names the call that started it.
+            meta = direct._mapping(row.get("metadata"))
+            if (meta.get("synthetic") is not True or meta.get("source") != "claude_task_notification"
+                    or meta.get("status") not in ("completed", "failed", "stopped") or detail["type"] != "plain_text"
+                    or meta.get("toolUseId") not in commands):
+                raise ValueError("Unknown review activity.")
+            if commands[meta["toolUseId"]] == meta.get("taskId"):
+                waiting.discard(meta.get("taskId"))
+            continue
+        others.append(row)
+        output = detail.get("output")
+        if name == "Bash":
+            commands[row["callId"]] = None
+            if output is not None and not isinstance(output, str):
+                raise ValueError("Unknown review activity.")
+        moved = _BACKGROUND.findall(output) if isinstance(output, str) else ()
+        if moved:
+            task = re.search(_BACKGROUND.pattern + r".*?\bID: (\w+)", output)
+            if name != "Bash" or len(moved) != 1 or not task or task[3] in commands.values():
+                raise ValueError("Background review activity.")
+            commands[row["callId"]] = task[3]
+            waiting.add(task[3])
+        if name == "TaskStop" and direct._mapping(detail.get("input")).get("task_id") not in set(commands.values()) - {None}:
+            raise ValueError("Background review activity.")
+    if waiting:
+        raise ValueError("Background review activity.")
+    return others
+
+
+def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
+    """Identify a finished peer check for retirement only. Never attest its verdict."""
+    watch = state.get("recovery") or {}
+    delivery = state.get("delivery") or {}
+    review = delivery.get("review") or {}
+    original = attempt.get("parent_input") or {}
+    if (
+        not delivery.get("lifecycle") or review.get("role") not in ("QA", "AUD")
+        or review.get("revision") != place["commit"] or delivery["goal"] != labels["operation"]
+        or state["phase"] != "accepted" or state["attempts"] != [attempt]
+        or state.get("parent_delivery") is not True or state.get("watch_rechecks") is not True
+        or not watch.get("watch") or watch["watch"] != state.get("watch_intent")
+        or watch["attempts"] or not original.get("owner")
+        or original.get("id") != attempt.get("accepted_id") or attempt["provider"] != "claude"
+        or any(k in state for k in ("review_required", "review_binding", "separation_review",
+                                    "initiator", "checkpoint_proof", "reply_proof"))
+        or "reuse" in attempt or (attempt.get("correction") or {}).get("explicit")
+        or len(rows) < 4 or rows[0].get("messageId") != attempt["ready_id"]
+        or rows[2].get("messageId") != attempt["accepted_id"]
+        or rows[-1]["type"] != "assistant_message"
+        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] not in ("PASS", "REJECT")
+        or continuation.snapshot(place)[0] != watch["checkout"]
+    ):
+        raise ValueError("Keep the original review pending.")
+    calls = [r for r in rows[3:] if r["type"] == "tool_call"]
+    if not calls or len({_id(r["callId"]) for r in calls}) != len(calls):
+        raise ValueError("Ambiguous review activity.")
+    for row in _ended_commands(calls):
+        if row["name"] not in _TOOLS or row["detail"]["type"] != _TOOLS[row["name"]]:
+            raise ValueError("Unknown review activity.")
+        if row["status"] == "completed" and row["error"] is None:
+            continue
+        error = row["error"]
+        if (row["status"] != "failed" or error["type"] != "tool_result"
+                or error["is_error"] is not True or error["tool_use_id"] != row["callId"]
+                # Only a command can end in a way that leaves something running.
+                or row["name"] == "Bash" and not re.match(r"Exit code [12]\n", error["content"])):
+            raise ValueError("Unresolved review activity.")
+    activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
+    return proof(state, attempt, place, title, labels, rows,
+                 end_trace=continuation.pool_hash(activity), closed=closed)
+
+
 def proof(
     state,
     attempt,
@@ -289,6 +554,7 @@ def proof(
     following=None,
     window=None,
     closed=False,
+    end_trace=None,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -326,6 +592,16 @@ def proof(
         last_id = _id(rows[-1].get("messageId"))
     if not inputs:
         raise ValueError("No accepted review input.")
+    reproduction = None
+    if state.get("confirmation_findings") and last_hash == state["confirmation_review"]:
+        # Commit the observed command and diagnostic to the reply. Only an
+        # independent verifier can judge their technical sufficiency.
+        reproduction = confirmation_reproduction(
+            rows,
+            place["cwd"],
+            attempt["accepted_id"],
+            state["confirmation_review"],
+        )
     admission = None
     if previous:
         transport = active.get("resume") or active.get("switch")
@@ -383,7 +659,8 @@ def proof(
             or state.get("watch_rechecks") is not True or not recovery.get("watch")
             or recovery["watch"] != state.get("watch_intent") or "initiator" in state
             or state.get("review_required") or state.get("review_binding")
-            or state.get("separation_review") or "checkpoint_proof" in state
+            or state.get("separation_review") or state.get("confirmation_review")
+            or "checkpoint_proof" in state
             or not attempt.get("parent_input") or attempt["provider"] != "claude"
             or "reuse" in attempt or "correction" in attempt
             or trace != _intermediate_tools(rows)
@@ -393,7 +670,11 @@ def proof(
         operation["intermediate"] = trace
     if review_probe is not None:
         operation["through"] = saved["through"]
-    if not terminal and (not saved or "terminal_commit_sha256" in saved):
+    if end_trace is not None:
+        if terminal or previous or saved or len(inputs) != 2 or review_probe:
+            raise ValueError("A review end cannot supply completion evidence.")
+        operation["reviewEnd"] = guidance._sha(end_trace)
+    elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")
         expected = active["prompt_hash"]
@@ -437,7 +718,7 @@ def proof(
         if (
             previous
             or terminal is not None
-            or "commit" not in operation
+            or ("commit" not in operation and end_trace is None)
             or "checkpoint_proof" in state
             or recovery["watch"] != state.get("watch_intent")
             or len(inputs) != 2
@@ -446,7 +727,11 @@ def proof(
         ):
             raise ValueError("Only the registered original commit can survive closure.")
         operation["closed"] = True
+    if reproduction:
+        operation["reproduction"] = reproduction
     data = continuation._native(attempt, operation)
+    if reproduction and data.get("reproduction") != reproduction:
+        raise ValueError("Native reproduction evidence changed.")
     message = _id(data["message"])
     turn = _id(data["turn"])
     if (
@@ -477,7 +762,13 @@ def proof(
     ):
         raise ValueError("Different continuation turn.")
     footer = guidance._sha(data["footer"])
-    if "commit" in operation:
+    if end_trace is not None:
+        if data.get("reviewEnd") != end_trace:
+            raise ValueError("Review activity changed.")
+        source = {"review_end_sha256": end_trace}
+        if rows[-1]["text"].strip().splitlines()[-1] == "REJECT":
+            source["adverse"] = True
+    elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
         if saved is not None and (
             saved.get("terminal_commit_sha256") != source["terminal_commit_sha256"]
@@ -517,6 +808,8 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if reproduction:
+        source["reproduction_sha256"] = reproduction
     if "intermediate" in operation:
         source["intermediate_tools_sha256"] = operation["intermediate"]
     if (issuing or replay) and "rechecked" in operation:

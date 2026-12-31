@@ -4,13 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "rea
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useAgents, useHosts } from "@getpaseo/plugin/client";
 import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { KeyboardAvoidingView, Linking, Platform, Pressable, SafeAreaView, ScrollView, Settings, Text, View } from "react-native";
+import { KeyboardAvoidingView, Linking, Platform, Pressable, SafeAreaView, ScrollView, Settings, Text, View, type LayoutChangeEvent } from "react-native";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import type { ReadSourceSummary } from "../shared/read-sources";
 import { ControlHelpProvider } from "./control-help";
 import { declaredScope } from "./session-organization";
 import { useSessionFolder } from "./use-session-folder";
 import { SessionsScreen } from "./sessions-screen";
+import { SubagentScope } from "./session-subagents";
 import { useOrganizationSettings } from "./use-organization-settings";
 import { useKeyboardSettings } from "./use-keyboard-settings";
 import { useBackShortcut } from "./keyboard-shortcuts";
@@ -35,7 +36,9 @@ import { DeskPanel, initialDeskView } from "./pr-desk-panel";
 import { initialMission } from "./mission-control";
 import { DESTINATIONS, destinationLabel, primaryDestinations, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
-import { Action, CONTROL_HEIGHT, DisclosureChevron, IconButton, type Colors } from "./page-controls";
+import { focusControl } from "./mobile-filters";
+import { Action, CONTROL_HEIGHT, DisclosureChevron, IconButton, STRIP_FRAME, STRIP_TEXT, type Colors } from "./page-controls";
+import { fitViews, lastHeaderWidths, VIEW_GAP, VIEWS_INSET } from "./view-fit";
 import { outlineFrame } from "./session-status-ink";
 import { ReadOnlyPage } from "./read-only-pages";
 import { DEFAULT_PLAN_VIEW } from "./plan-reader";
@@ -48,6 +51,7 @@ import { linkedPlans } from "./navigation-state";
 import { GraphPage } from "./graph-page";
 import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./navigation-state";
 import { NativeFreshnessPill } from "./native-freshness";
+import { useGoalRows } from "./goal-store";
 import { useSessionDirectory } from "./use-session-directory";
 import { useInstallations } from "./installations";
 import { openSessionServer, selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
@@ -66,6 +70,10 @@ import { appearanceColors } from "./kontor-appearance";
 // One device store; Recent uses a separate key for each host.
 configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
 
+/** The desktop views shown before the header is measured. */
+const USUAL_DESKTOP = 6;
+/** Below this row width Return shows one word, or the project control could not keep all controls on one line. */
+const FULL_RETURN_ROW = 560;
 const initialOverview = { desk: initialDeskView, projectLimit: 3, mission: initialMission };
 const ICONS: Partial<Record<Destination, string>> = { Sessions: "List", Overview: "Compass", Portfolio: "LayoutDashboard", Plan: "BookOpen", Board: "Columns3", Graph: "GitBranch", Delivery: "GitPullRequest" };
 /** Exact sources a page demands; Sessions reads none and never triggers Markdown, a graph or records. */
@@ -105,16 +113,15 @@ function HostScreen(props: PluginScreenProps) {
   useEffect(() => { if (menu !== "switch") setLeadSource(null); }, [menu]);
   const [pickerQuery, setPickerQuery] = useState("");
   const [rootSize, setRootSize] = useState({ width: 0, height: 0 });
-  const rootRef = useRef<View | null>(null), moreRef = useRef<View | null>(null), contextRef = useRef<View | null>(null), switchRef = useRef<View | null>(null);
+  const rootRef = useRef<View | null>(null), moreRef = useRef<View | null>(null), tabRef = useRef<View | null>(null), contextRef = useRef<View | null>(null), switchRef = useRef<View | null>(null);
   const [query, setQuery] = useState(() => readRouteView(host.id, route).query);
-  const [includeArchived, setIncludeArchived] = useState(() => readSessionView(sessionScopeKey(host.id, route)).includeArchived);
   // The Teams page is controlled by its view in the navigation store, which does not render by itself.
   const [, setTeamsViewRevision] = useState(0);
   // One shared inventory adapter feeds Sessions, Overview, Search, Activity, Board/Graph links,
   // project/workspace selectors and Start/Switch; no view enumerates native state on its own.
   // Sessions always requests the archive-inclusive inventory for its retention projection; the
-  // Sessions view filters membership itself, and other pages keep the operator's archive choice.
-  const inventory = useSharedInventory({ hostId: host.id, hostStatus, includeArchived: route.tab === "Sessions" || includeArchived });
+  // Sessions view filters membership itself, and other pages read ordinary sessions only.
+  const inventory = useSharedInventory({ hostId: host.id, hostStatus, includeArchived: route.tab === "Sessions" });
   const native = inventory.directory;
   const sourceState = useReadSources(host.id, hostStatus);
   const workCatalog = inventory.catalog;
@@ -216,10 +223,11 @@ function HostScreen(props: PluginScreenProps) {
   const projectRoots = useMemo(() => new Map([...workspaces.entries.map((workspace) => [workspace.projectId, workspace.projectRootPath] as const), ...workspaces.projects.map((project) => [project.projectId, project.projectRootPath] as const)]), [workspaces.entries, workspaces.projects]);
   const selectedPlan = route.sourceId ? sourceState.sources.find((source) => source.id === route.sourceId && source.kind === "plan") : undefined;
   const scopedEpic = selectedPlan ? sourceEpic(selectedPlan, sourceState.reads[selectedPlan.id]) : route.epicKey;
-  const entries = useMemo(() => directory.state.entries.filter((entry) => (route.projectId === null || entry.projectKey === route.projectId)
+  const goalEntries = useGoalRows(directory.state.entries, hostStatus === "online", directory.state.live && directory.state.inventoryComplete === true);
+  const entries = useMemo(() => goalEntries.filter((entry) => (route.projectId === null || entry.projectKey === route.projectId)
     && (selectedPlan ? saved.planAssociations[entry.id]?.includes(selectedPlan.id) || scopedEpic !== null && declaredScope(entry, saved.displayMappings).epic?.toUpperCase() === scopedEpic
       : scopedEpic === null || declaredScope(entry, saved.displayMappings).epic?.toUpperCase() === scopedEpic)),
-    [directory.state.entries, route.projectId, scopedEpic, selectedPlan, saved.planAssociations, saved.displayMappings]);
+    [goalEntries, route.projectId, scopedEpic, selectedPlan, saved.planAssociations, saved.displayMappings]);
   const sourcesInContext = sourceState.sources.filter((source) => sourceInProject(source, sourceState.reads[source.id], route.projectId, projectEpics)
     && (source.kind === "jira" || (scopedEpic === null || sourceEpic(source, sourceState.reads[source.id]) === scopedEpic)
       && ((route.tab !== "Overview" && route.tab !== "Portfolio") || route.sourceId === null || source.id === route.sourceId || (source.kind !== "plan" && scopedEpic !== null))));
@@ -262,11 +270,30 @@ function HostScreen(props: PluginScreenProps) {
       projectId: source.projectId, epicKey: sourceEpic(source, sourceState.reads[sourceId]),
       originAgentId: linkedContext && associationIds?.includes(sourceId) ? route.originAgentId : null });
   };
-  const primary = primaryDestinations(layout.compact, rootSize.width);
+  const [widths, setWidths] = useState(lastHeaderWidths.current);
+  // A hidden page measures zero; its last real width stays.
+  const measured = (name: string, spare = 0) => (event: LayoutChangeEvent) => {
+    const width = event.nativeEvent.layout.width && event.nativeEvent.layout.width + spare;
+    if (!width) return;
+    lastHeaderWidths.current = { ...lastHeaderWidths.current, [name]: width };
+    setWidths((current) => current[name] === width ? current : { ...current, [name]: width });
+  };
+  const fitting = fitViews({ row: widths.row, tabs: DESTINATIONS.map((tab) => widths[`view:${tab}`]), more: widths.more, usual: USUAL_DESKTOP });
+  const primary = layout.compact ? primaryDestinations(true, rootSize.width) : DESTINATIONS.slice(0, fitting);
+  const overflow = primary.length < DESTINATIONS.length;
+  // A window that grew until every view fits has no More button left to hold its menu.
+  useEffect(() => { if (menu === "more" && !overflow) setMenu(null); }, [menu, overflow]);
   const tabPress = (tab: Destination) => {
     if (folder && tab === "Sessions") { setMenu(null); return; }
     visitContext({ tab, ...tabScope(host.id, tab) });
   };
+  // Choosing in More takes away the item that had focus, so focus goes to where the chosen view now shows.
+  const chosenInMore = useRef(false);
+  useEffect(() => {
+    if (!chosenInMore.current || menu) return;
+    chosenInMore.current = false;
+    focusControl(tabRef.current ?? moreRef.current);
+  }, [menu, route.tab]);
   const toggle = (kind: "more" | "context" | "switch") => { setPickerQuery(""); setMenu(menu === kind ? null : kind); };
   const chooseServer = (id: string) => {
     setMenu(null);
@@ -281,7 +308,7 @@ function HostScreen(props: PluginScreenProps) {
   useBackShortcut(keyboard.state.status === "ready" ? keyboard.state.values.backShortcut : "off", layout.platform === "web", rootRef, () => !!remote || hostNavigation(host.id).back.length > 0, back);
   const setSearch = (value: string) => { writeRouteView(host.id, route, { query: value, offset: 0 }); setQuery(value); };
   const open = (entry: (typeof entries)[number]) => {
-    const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId: host.id, navigation: props.navigation });
+    const result = openSessionById({ entries: entry.archivedAt === null ? directory.state.entries : [entry], id: entry.id, serverId: host.id, navigation: props.navigation });
     if (!result.ok) toast.error(result.message);
   };
   const openExternalLink = (target: string) => {
@@ -302,9 +329,9 @@ function HostScreen(props: PluginScreenProps) {
     else if (link.kind === "url") openExternalLink(link.url);
     else toast.error(link.reason);
   };
-  const conversationReturn = route.originAgentId && props.navigation ? <Action label="Return to conversation" colors={colors} disabled={!directory.state.entries.some((entry) => entry.id === route.originAgentId)} onPress={() => { const entry = directory.state.entries.find((candidate) => candidate.id === route.originAgentId); if (entry) open(entry); }} /> : null;
+  const conversationReturn = route.originAgentId && props.navigation ? <Action label={!layout.compact && widths.row !== undefined && widths.row < FULL_RETURN_ROW ? "Return" : "Return to conversation"} accessibilityLabel="Return to conversation" colors={colors} disabled={!directory.state.entries.some((entry) => entry.id === route.originAgentId)} onPress={() => { const entry = directory.state.entries.find((candidate) => candidate.id === route.originAgentId); if (entry) open(entry); }} /> : null;
   const canGoBack = hostNavigation(host.id).back.length > 0;
-  // Desktop keeps Back in place, disabled when there is nowhere to go, so the views beside it never move.
+  // Desktop keeps Back in place, disabled when there is nowhere to go, so the project control beside it never moves.
   const backButton = <IconButton label="Back" icon="ChevronLeft" colors={colors} disabled={!canGoBack} onPress={back} />;
   let contextKind: "Project" | "Epic" | "Plan" | null = null;
   if (folder || route.projectId) contextKind = "Project";
@@ -318,14 +345,14 @@ function HostScreen(props: PluginScreenProps) {
   const freshness = <NativeFreshnessPill state={directory.state} hostStatus={hostStatus} hostLabel={host.label} colors={colors} />;
   const moreActive = !primary.includes(route.tab);
   const navigationItems = <>
-      {primary.map((tab) => <Action key={tab} tab stacked={layout.compact} colors={colors} icon={ICONS[tab]} label={destinationLabel(tab)} selected={route.tab === tab} onPress={() => tabPress(tab)} />)}
-      <Action ref={moreRef} stacked={layout.compact} colors={colors} icon="Ellipsis" label="More" trailing={layout.compact ? undefined : <DisclosureChevron open={menu === "more"} colors={colors} />} accessibilityLabel={`More Kontor views${moreActive ? `, current: ${route.tab}` : ""}`} expanded={menu === "more"} selected={moreActive} onPress={() => toggle("more")} />
+      {primary.map((tab) => <Action key={tab} tab stacked={layout.compact} colors={colors} icon={ICONS[tab]} label={destinationLabel(tab)} selected={route.tab === tab} ref={route.tab === tab ? tabRef : undefined} width={layout.compact ? undefined : widths[`view:${tab}`]} onPress={() => tabPress(tab)} />)}
+      {overflow ? <Action ref={moreRef} width={layout.compact ? undefined : widths.more} stacked={layout.compact} colors={colors} icon="Ellipsis" label="More" trailing={layout.compact ? undefined : <DisclosureChevron open={menu === "more"} colors={colors} />} accessibilityLabel={`More Kontor views${moreActive ? `, current: ${destinationLabel(route.tab)}` : ""}`} expanded={menu === "more"} selected={moreActive} onPress={() => toggle("more")} /> : null}
     </>;
-  // A desktop strip inside the context row and a compact bottom bar that keeps both dashboards visible.
+  // Desktop tabs on a line of their own, and a compact bottom bar.
   const navigation = layout.compact
     ? <View accessibilityRole="tablist" accessibilityLabel="Kontor views" style={{ flexDirection: "row", borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, gap: 2, paddingHorizontal: 6, paddingTop: 5, paddingBottom: 6 }}>{navigationItems}</View>
-    : <View accessibilityRole="tablist" accessibilityLabel="Kontor views" style={{ flexShrink: 1, minWidth: 0 }}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 3 }}>{navigationItems}</ScrollView>
+    : <View accessibilityRole="tablist" accessibilityLabel="Kontor views">
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: VIEW_GAP, paddingLeft: VIEWS_INSET }}>{navigationItems}</ScrollView>
     </View>;
   const needle = pickerQuery.trim().toLocaleLowerCase();
   const matches = (...values: (string | null | undefined)[]) => !needle || values.some((value) => value?.toLocaleLowerCase().includes(needle));
@@ -345,11 +372,11 @@ function HostScreen(props: PluginScreenProps) {
   let sourceChoiceNote = "No plan sources configured. Native project selection remains available.";
   if (sourceState.loading) sourceChoiceNote = "Reading plan sources…";
   else if (sourceState.error) sourceChoiceNote = "Plan sources unavailable. Native project selection remains available.";
-  const menus = menu === "more" ? <AnchoredMenu testID="kontor-more-menu" anchor={moreRef} root={rootRef} rootSize={rootSize} colors={colors} label="More Kontor views" onClose={() => setMenu(null)}
+  const menus = menu === "more" && overflow ? <AnchoredMenu testID="kontor-more-menu" anchor={moreRef} root={rootRef} rootSize={rootSize} colors={colors} label="More Kontor views" onClose={() => setMenu(null)}
     placement={layout.compact ? { align: "stretch", width: 0, gap: 6, maxHeight: Math.min(rootSize.height * 0.6, 430) } : { align: "end", width: 190 }}>
     {/* The frame is clamped to the screen, so a short screen scrolls the views instead of cutting off the last ones. */}
     <ScrollView testID="kontor-more-choices" keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, flexShrink: 1 }}>
-      {DESTINATIONS.filter((tab) => !primary.includes(tab)).map((tab) => <MenuItem key={tab} label={destinationLabel(tab)} tall={layout.compact} selected={route.tab === tab} colors={colors} onPress={() => tabPress(tab)} />)}
+      {DESTINATIONS.filter((tab) => !primary.includes(tab)).map((tab) => <MenuItem key={tab} label={destinationLabel(tab)} tall={layout.compact} selected={route.tab === tab} colors={colors} onPress={() => { chosenInMore.current = !layout.compact; tabPress(tab); }} />)}
     </ScrollView>
   </AnchoredMenu> : menu === "context" ? <AnchoredMenu testID="kontor-context-menu" dialog anchor={contextRef} root={rootRef} rootSize={rootSize} colors={colors} label={multiple ? "Choose server, plan or project" : "Choose plan or project"} onClose={() => setMenu(null)}
     placement={layout.compact ? { align: "stretch", width: 0, maxHeight: Math.min(rootSize.height * 0.7, 480) } : { align: "start", width: 380, maxHeight: 460 }}
@@ -385,7 +412,7 @@ function HostScreen(props: PluginScreenProps) {
     <Text style={{ color: colors.foreground }}>{organization.state.status === "loading" ? "Reading saved project…" : "Saved project unavailable on this host."}</Text>
     <Action colors={colors} label="All sessions" onPress={() => visit({ ...NO_SCOPE })} />
   </View>;
-  else if (route.tab === "Sessions") page = <SessionsScreen folder={folder} key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey} onIncludeArchived={setIncludeArchived}
+  else if (route.tab === "Sessions") page = <SubagentScope hostId={host.id} entries={directory.state.entries} live={directory.state.live}><SessionsScreen folder={folder} key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey}
     onNewLead={(source) => { setLeadSource(source); setMenu("switch"); }}
     scopeLabel={folder?.project?.name ?? route.epicKey ?? (route.projectId === null ? null : projectName ?? "Project unavailable")} onClearScope={() => visit({ ...NO_SCOPE })}
     planMappings={planMappings} workstreamRegistry={sourceState.registry} workstreamSources={sourcesInContext} workstreamReads={sourceState.reads} responsibility={responsibility}
@@ -393,7 +420,7 @@ function HostScreen(props: PluginScreenProps) {
     planSources={planSources} onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
     projects={projects.map(([id, name]) => ({ id, name, root: projectRoots.get(id) }))}
     workspaces={workspaces.entries.filter((workspace) => (route.projectId === null || workspace.projectId === route.projectId) && (route.epicKey === null || saved.displayMappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === route.epicKey.trim().toLocaleLowerCase())).map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name, projectKey: workspace.projectId, projectName: workspace.projectCustomName ?? workspace.projectDisplayName }))}
-    workspaceNote={[workspaces.error ?? (workspaces.readAt ? `${workspaces.source === "catalog" ? "Shared catalog" : workspaces.source === "catalog-snapshot" ? "Shared catalog snapshot" : "Workspace list"} read ${new Date(workspaces.readAt).toLocaleTimeString()}` : "Reading the workspace list…"), workspaces.projectError ?? (workspaces.projectsReadAt ? `Projects read ${new Date(workspaces.projectsReadAt).toLocaleTimeString()}` : "Reading the project list…")].join(" · ")} />;
+    workspaceNote={[workspaces.error ?? (workspaces.readAt ? `${workspaces.source === "catalog" ? "Shared catalog" : workspaces.source === "catalog-snapshot" ? "Shared catalog snapshot" : "Workspace list"} read ${new Date(workspaces.readAt).toLocaleTimeString()}` : "Reading the workspace list…"), workspaces.projectError ?? (workspaces.projectsReadAt ? `Projects read ${new Date(workspaces.projectsReadAt).toLocaleTimeString()}` : "Reading the project list…")].join(" · ")} /></SubagentScope>;
   else if (route.tab === "Settings") page = <OrganizationSettingsPage colors={colors} state={presentation.state} entries={directory.state.entries} workspaces={workspaces.entries.map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name }))} sources={sourceState.sources} reads={sourceState.reads} teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} sourcesAvailable={sourceState.available} sourceError={sourceState.error} kontord={kontord} refresh={() => { void sourceState.refresh(); }}
     capacity={capacity}
     initialOffset={readRouteView(host.id, route).offset} onScroll={offset => writeRouteView(host.id, route, { offset })}
@@ -430,7 +457,7 @@ function HostScreen(props: PluginScreenProps) {
         const scope = sessionScopeKey(host.id, next);
         patchSessionView(scope, sessionViewTransition(readSessionView(scope), { task, query: "", status: "all", scrollOffset: 0 }));
       }) }} taskTeams={taskTeams} />;
-  else page = <ReadOnlyPage capacity={capacity} desk={unscoped && route.tab === "Overview" ?
+  else page = <ReadOnlyPage qualityHost={{ id: host.id, online: hostStatus === "online" }} capacity={capacity} desk={unscoped && route.tab === "Overview" ?
     <DeskPanel key={host.id} initial={overview().desk} onView={desk => updateOverview({ desk })} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact} onLink={openExternalLink} /> : null}
     key={routeViewKey(route)} compact={layout.compact} onChooseSource={() => toggle("context")} onDocumentLink={openDocumentLink} onCopy={copy} onExternalLink={openExternalLink} contextLabel={route.sourceId ? selectedPlan?.title ?? "Source unavailable" : projectLabel} tab={route.tab} colors={colors} entries={entries} directory={directory.state} sources={sources} reads={reads} sourceId={route.sourceId}
     teamsSources={sourceState.sources.filter((source) => source.kind === "teams")} teamsJsonReads={Object.fromEntries(Object.entries(sourceState.reads).filter(([, read]) => read.source.kind === "teams"))}
@@ -445,7 +472,7 @@ function HostScreen(props: PluginScreenProps) {
     onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
     initialMissionView={overview().mission} onMissionView={mission => updateOverview({ mission })}
     initialProjectLimit={route.tab === "Overview" ? overview().projectLimit : undefined} onProjectLimit={projectLimit => updateOverview({ projectLimit })}
-    onProjectSessions={(projectId) => showView({ status: "all", membership: "sessions", query: "" }, projectId)}
+    onProjectSessions={(projectId) => showView({ status: "all", query: "" }, projectId)}
     scoped={!unscoped} epicScoped={scopedEpic !== null} onGraph={() => visit({ tab: "Graph" })}
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}
@@ -459,24 +486,25 @@ function HostScreen(props: PluginScreenProps) {
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}><KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
     <View ref={rootRef} style={{ flex: 1 }} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; if (width !== rootSize.width || height !== rootSize.height) setRootSize({ width, height }); }}>
     {/* The project control also reaches app-connected servers without a plugin screen. */}
-    {layout.compact ? <View testID="kontor-context-row" style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 6, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+    {/* Separate keys: the web starts measuring an element only when it is created, so the desktop row must not reuse the phone one. */}
+    {layout.compact ? <View key="compact" testID="kontor-context-row" style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 6, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
       {canGoBack ? backButton : null}
       {contextPicker}
       {switchTrigger}
       {freshness}
-    </View> : <View testID="kontor-context-row" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, rowGap: 4, paddingHorizontal: 10, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
-      {/* One row when it fits; on a narrow screen the context, status and return wrap below the views instead of hiding. */}
-      <View testID="kontor-views-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0, maxWidth: "100%", minHeight: CONTROL_HEIGHT }}>
+    </View> : <View key="desktop" testID="kontor-context-row" onLayout={measured("row")} style={{ gap: 4, paddingTop: 8, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+      {/* The web rounds a width to a whole pixel, so a view may be half a pixel wider than reported. */}
+      <HeaderMeasure colors={colors} onMeasure={(name) => measured(name, 0.5)} />
+      {/* The project control gives way first; only very large text still wraps here instead of being cut off. */}
+      <View testID="kontor-context-group" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", columnGap: 8, rowGap: 4, paddingHorizontal: 10, minHeight: CONTROL_HEIGHT }}>
         {backButton}
-        {navigation}
-      </View>
-      <View testID="kontor-context-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: CONTROL_HEIGHT }}>
         {contextPicker}
-        <View style={{ flexGrow: 1 }} />
-        {switchTrigger}
+        <View style={{ marginLeft: "auto" }}>{switchTrigger}</View>
         {freshness}
         {conversationReturn}
       </View>
+      {/* No space under the tabs: the selected one's line rests on the divider. */}
+      <View testID="kontor-views-group">{navigation}</View>
     </View>}
     {layout.compact && conversationReturn ? <View testID="kontor-conversation-return-row" style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", justifyContent: "flex-end" }}>{conversationReturn}</View> : null}
     {route.tab === "Sessions" ? null : <KontordBanner status={kontorStatus} compact={layout.compact} colors={colors} />}
@@ -543,12 +571,26 @@ function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect
   </SafeAreaView></ControlHelpProvider>;
 }
 
+/**
+ * An unseen copy of every desktop view and More: the drawn tabs depend on these widths, so they cannot supply them.
+ * Labels use the selected weight, so choosing a view never changes how many fit.
+ */
+function HeaderMeasure({ colors, onMeasure }: { colors: Colors; onMeasure(name: string): (event: LayoutChangeEvent) => void }) {
+  return <View testID="kontor-header-measure" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants" pointerEvents="none"
+    style={{ position: "absolute", top: 0, left: 0, right: 0, height: 0, overflow: "hidden", opacity: 0 }}>
+    <View style={{ width: 10_000, flexDirection: "row", alignItems: "flex-start" }}>
+      {DESTINATIONS.map((tab) => <View key={tab} onLayout={onMeasure(`view:${tab}`)} style={STRIP_FRAME}><Text numberOfLines={1} style={{ ...STRIP_TEXT, fontWeight: "600" }}>{destinationLabel(tab)}</Text></View>)}
+      <View onLayout={onMeasure("more")} style={STRIP_FRAME}><Text numberOfLines={1} style={{ ...STRIP_TEXT, fontWeight: "600" }}>More</Text><DisclosureChevron open={false} colors={colors} /></View>
+    </View>
+  </View>;
+}
+
 /** A single toolbar control; the project boundary stays distinct from epic/plan identity. */
 function ContextPicker({ label, server, serversOnly, epicKey, projectLabel, kind, sessionScopeLabel, compact, expanded, colors, onPress, ref }: { label: string; server?: string; serversOnly?: boolean; epicKey: string | null; projectLabel: string; kind: "Project" | "Epic" | "Plan" | null; sessionScopeLabel: string | null; compact: boolean; expanded: boolean; colors: Colors; onPress: () => void; ref?: Ref<View> }) {
   const scope = kind === "Plan" || kind === "Epic" ? [sessionScopeLabel, epicKey, projectLabel].filter(Boolean).join(" · ") : null;
   const detail = [server && `Server · ${server}`, scope].filter(Boolean).join(" · ");
   return <Pressable ref={ref} testID="kontor-context-picker" accessibilityRole="button" accessibilityLabel={`${kind ? `${kind}: ` : ""}${label}${detail ? `. ${detail}` : ""}`} accessibilityHint={serversOnly ? "Choose a server" : server ? "Choose a server or project" : "Choose a native project, epic or plan. Selection stays when changing views."} accessibilityState={{ expanded }} aria-expanded={expanded} onPress={onPress}
-    style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : 220, minWidth: compact ? CONTROL_HEIGHT : 100, maxWidth: 420, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6, ...outlineFrame(colors, false, 9, 3), borderRadius: 6, backgroundColor: colors.surface1 }}>
+    style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, maxWidth: 420, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6, ...outlineFrame(colors, false, 9, 3), borderRadius: 6, backgroundColor: colors.surface1 }}>
     <View style={{ flex: 1, minWidth: 0 }}>
       <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{kind ? `${kind}: ` : ""}{label}</Text>
       {detail ? <Text testID="kontor-context-epic" accessible={false} pointerEvents="none" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detail}</Text> : null}

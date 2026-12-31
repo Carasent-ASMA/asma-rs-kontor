@@ -5,6 +5,8 @@ description: "Drive an existing scoped epic from its confirmed task graph throug
 
 # Epic orchestration
 
+Use [review cycles](references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
+
 The LSA owns architecture, scope coherence, cross-task decisions and
 remediation design. The TPM owns routing, admission, dependencies, evidence and
 closeout. They are separate persistent identities, even when they share one
@@ -115,12 +117,16 @@ may give the operator combined LSA/TPM/lead responsibility.
 <a id="autonomy-and-escalation"></a>
 ## Autonomy and escalation
 
-Applies to new work.
+Use the original goal and its terms on both new and resumed work. A
+workflow upgrade alone never enrolls an existing goal.
 
 - Own the agreed outcome through authorized delivery and verification.
   [Recover within the mandate](../../../_docs/WORKFLOW.md#after-the-human-team-says-go).
   Check the original effect, available remedies and remaining budget.
   A routine correction, handoff or eligible fallback needs no new approval.
+  For supervised direct assignments use [goal delegation](references/fleet-selection.md#delegate-from-one-approved-goal)
+  and [independent checks](references/fleet-selection.md#repeat-independent-checks)
+  on the corrected revision. Governed work keeps the pinned gate operations.
 - Keep one decision with the original operation in the owning plan or issue.
   Check for an existing answer or pending request before asking. Share a
   valid answer across coordinators. Reopen only on material change.

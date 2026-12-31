@@ -10,7 +10,7 @@ export type HostEvent = {
     | "settings.save"
     | "keyboard.save"
     | "host-monitor.save"
-    | "topic-offer.save"
+    | "topic-offer.save" | "goal"
     | "limit-switch.save"
     | "navigation.openAgent"
     | "navigation.openWorkspace"
@@ -32,7 +32,7 @@ export type HostEvent = {
     | "captured.loaded"
     | "captured.missing"
     | "composer.pill"
-    | "host.header" | "other.rpc" | "other.settings.save";
+    | "host.header" | "other.rpc" | "other.settings.save" | "hide-chat-tabs.settings.save";
   readonly detail: string;
 };
 

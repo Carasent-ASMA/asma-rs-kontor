@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { CONTROL_HEIGHT, DisclosureChevron, type Colors } from "./page-controls";
 import { chartColors } from "./tokenomics-charts";
 import { focusControl } from "./mobile-filters";
+import { textPrimary } from "./session-status-ink";
 import {
   formatElapsedSeconds,
   formatRoleSeconds,
@@ -54,7 +55,7 @@ const quietButtonStyle = (colors: Colors, compact: boolean, pressed: boolean, fo
   justifyContent: "center" as const,
   borderRadius: 6,
   borderWidth: 1,
-  borderColor: focused ? colors.accent : "transparent",
+  borderColor: focused ? textPrimary(colors) : "transparent",
   backgroundColor: pressed ? colors.surface2 : "transparent",
 });
 
@@ -341,7 +342,7 @@ export function RoleTimeLine({ testID, label, breakdown, roleOrder, roleLabels, 
         justifyContent: "center",
         borderRadius: 6,
         borderWidth: 1,
-        borderColor: focused ? colors.accent : "transparent",
+        borderColor: focused ? textPrimary(colors) : "transparent",
         backgroundColor: pressed ? colors.surface2 : "transparent",
       })}>
       <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.surface2, overflow: "hidden" }}>
@@ -353,7 +354,7 @@ export function RoleTimeLine({ testID, label, breakdown, roleOrder, roleLabels, 
         </View> : null}
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 2 }}>
-        <Text style={{ color: colors.accent, fontSize: 12, lineHeight: 16, fontWeight: "500" }}>{open ? "Hide role detail" : "Role detail"}</Text>
+        <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "500" }}>{open ? "Hide role detail" : "Role detail"}</Text>
         <DisclosureChevron open={open} colors={colors} size={12} />
       </View>
     </Pressable>

@@ -98,3 +98,4 @@ may be listed as proposed, but they do not govern until accepted.
 | [2026-12-26-20-15-decision-independent-qa-instructions](2026-12-26-20-15-decision-independent-qa-instructions.md) | Verify independent QA instructions outside the reviewed checkout. | Proposed | Configured platform owner | None |
 | [One independent checker for PR acceptance](2026-12-26-23-05-decision-pr-acceptance.md#DEC-01) | Use one PR checker, required advisors and author-side corrections. | Proposed | Configured platform owner | November PR decision in part on adoption |
 | [Shared direct delivery authority](2026-12-29-18-36-decision-goal-continuity.md) | Bind subordinate orders to one approved goal and its remaining resources | Proposed | Configured platform owner | None |
+| [Repeated independent checks](2026-12-30-00-28-decision-delivery-lifecycle.md#DEC-01) | Delegate repeated direct checks and bounded recovery within the existing goal | Proposed | Configured platform owner | None |

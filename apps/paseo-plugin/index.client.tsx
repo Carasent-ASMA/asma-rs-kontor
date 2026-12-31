@@ -13,6 +13,8 @@ import { registerTopicOffer } from "./client/topic-offer";
 import { registerLimitNote } from "./client/limit-switch";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
+import { handOffOpen } from "./client/session-actions";
+import { contributeGoalControl } from "./client/goal-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
 import { readPagesUntilJoined } from "./client/session-pages";
 import { sessionServer, subscribeSessionServer } from "./client/session-server";
@@ -28,6 +30,7 @@ import { registerSummaryAttachments, SummaryAttachmentAvailability } from "./cli
 import { HostMonitorFooterItem } from "./client/host-monitor/footer";
 import { readProjectHost } from "./shared/project-folders";
 import { readSessionPage } from "./shared/session-page";
+import { readSessionSubagents } from "./shared/session-subagents";
 
 export const SESSIONS_SCREEN_ID = "sessions";
 export const SESSIONS_SIDEBAR_ID = "sessions";
@@ -161,6 +164,11 @@ export default function contribute(client: PluginClientContext): () => void {
   };
   offerFooter();
   const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
+  const stopGoalControl = contributeGoalControl(client, agentId => {
+    if (!ownServerId) return "Kontor is still connecting to this host.";
+    const key = handOffOpen(ownServerId, { kind: "session", agentId });
+    return openKontor(input => client.openScreen(input), SESSIONS_SCREEN_ID, key, ownServerId);
+  });
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
@@ -185,6 +193,7 @@ export default function contribute(client: PluginClientContext): () => void {
     hide() { withdraw(present); withdraw(older); },
     open() { client.openScreen(overviewEntry()); },
     readPage: (input) => client.rpc(readSessionPage, input),
+    readSubagents: (input) => client.rpc(readSessionSubagents, input),
   };
   const sidebarView: Omit<PluginSidebarViewContribution, "id"> = {
     title: "Kontor",
@@ -227,6 +236,7 @@ export default function contribute(client: PluginClientContext): () => void {
     installation.hide();
     runCleanup("plan control", stopPlanControl);
     runCleanup("return control", stopReturnControl);
+    runCleanup("goal control", stopGoalControl);
     for (const cleanup of cleanups) {
       runCleanup("contribution", cleanup);
     }

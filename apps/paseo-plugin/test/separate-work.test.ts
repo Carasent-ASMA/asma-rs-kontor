@@ -365,23 +365,23 @@ describe("separate work offers", () => {
     await f.complete();
     const keyed = await fixture({ labels: { epic: "ASMA-123", "title.auto": "LSA • ADHOC • KEYED CHAT" } });
     const result = await keyed.open({ labels: { ...keyed.source.labels, ticket: "ASMA-124" } });
-    expect(result.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa"]);
+    expect(result.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa", "archive_finished_roles"]);
     const prompt = result.appendSystemPrompt.join("\n");
     expect(prompt).toContain("--side-work");
-    expect(prompt).toContain("tiny work");
-    expect(prompt).toContain("Small side work (one ticket, one pull request, no plan)");
-    expect(prompt).toContain("Big work (several tickets, a plan or a design decision)");
-    expect(prompt).toContain("Small work that grows becomes big");
-    expect(prompt).toContain("Work this chat cannot continue without is done here");
-    expect(prompt).toContain("After offering, keep working");
-    expect(prompt).toContain("Do not wait for the choice");
+    expect(prompt).toContain("A long discussion, a plan or a large request alone is no reason to split a chat.");
+    expect(prompt).toContain("Keep necessary steps with the work they support.");
+    expect(prompt).toContain("Separate unrelated delivery when ownership or scope requires it.");
+    expect(prompt).toContain("After offering, continue permitted work.");
+    expect(prompt).toContain("use archive_finished_roles with exact IDs of your own finished roles");
+    expect(prompt).not.toContain("Never start, reassign or archive a session yourself");
     expect(prompt).not.toContain("Wait for the operator's choice");
     expect(prompt).toContain("pass now: true");
     expect(prompt).toContain("If the ticket belongs to an epic, pass the epic's key");
     expect(result.tools[0].description).toContain("A timer can open a new chat after the host wait time");
     expect(result.tools[0].description).toContain("pass now: true only when the person told this chat to work on its own");
     expect(result.tools[0].description).not.toContain("Never creates a session");
-    expect(prompt).not.toMatch(/Kontor|ADAM|ASMA|DESK •/i);
+    // The goal commands carry the program's name. No other word belongs to one project.
+    expect(prompt.replaceAll("kontor-fleet goal", "")).not.toMatch(/Kontor|ADAM|ASMA|DESK •/i);
   });
 
   it("accepts a 6000 character handoff but not a longer one, and keeps the secret check", async () => {

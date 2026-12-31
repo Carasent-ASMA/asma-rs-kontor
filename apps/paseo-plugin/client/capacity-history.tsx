@@ -15,6 +15,7 @@ import { Action, CONTROL_HEIGHT, Copy, Disclosure, pressFeedback, type Colors } 
 import { chartSvgLayers } from "./tokenomics-charts";
 import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene } from "./capacity-history-chart";
 import { percent } from "./provider-view";
+import { textPrimary } from "./session-status-ink";
 
 type Props = {
   hostId: string;
@@ -339,7 +340,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
               accessibilityLabel={`${isActive ? "Hide" : "Show"} ${accountName(item)} ${item.window}`}
               disabled={!isActive && active.length >= 8} onPress={() => toggleSeries(item.key)}
               style={({ pressed }) => ({ ...pressFeedback(colors, pressed), minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8, opacity: !isActive && active.length >= 8 ? 0.45 : 1 })}>
-              <Text style={{ width: 16, color: isActive ? colors.accent : colors.foregroundMuted }}>{isActive ? "✓" : "○"}</Text>
+              <Text style={{ width: 16, color: isActive ? textPrimary(colors) : colors.foregroundMuted }}>{isActive ? "✓" : "○"}</Text>
               <Text style={{ color: colors.foreground, fontSize: 13, flexShrink: 1 }}>{accountName(item)} · {item.window}</Text>
             </Pressable>;
           })}

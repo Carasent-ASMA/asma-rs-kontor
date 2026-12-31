@@ -5,6 +5,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { TokenomicsQuery, TokenomicsTable } from "../shared/tokenomics";
 import { reportMoney, reportNumber, reportValue } from "./tokenomics-format";
+import { textPrimary } from "./session-status-ink";
 
 type Cell = string | number | null;
 type Flag = NonNullable<TokenomicsTable["rows"][number]["highlight"]>;
@@ -27,7 +28,7 @@ const daysBetween = (from: string, to: string, step = 1) => { const a: string[] 
 const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
 export function chartColors(colors: Colors) {
   const dark = parseInt(colors.surface0.slice(1,3),16) < 128;
-  return { muted: dark ? "#8f8e86" : "#7a7974", series: dark ? ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"] : ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"], other: dark ? "#5d5c57" : "#b9b8b2", idle: dark ? "#222220" : "#efeee9", todo: dark ? "#44433f" : "#d4d3cd", seq: dark ? ["#184f95", "#256abf", "#3987e5", "#6da7ec", "#b7d3f6"] : ["#b7d3f6", "#6da7ec", "#2a78d6", "#1c5cab", "#0d366b"] };
+  return { muted: dark ? "#8f8e86" : "#7a7974", series: dark ? ["#3987e5", "#d95926", "#4FD0E0", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"] : ["#2a78d6", "#eb6834", "#22B8CF", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"], other: dark ? "#5d5c57" : "#b9b8b2", idle: dark ? "#222220" : "#efeee9", todo: dark ? "#44433f" : "#d4d3cd", seq: dark ? ["#184f95", "#256abf", "#3987e5", "#6da7ec", "#b7d3f6"] : ["#b7d3f6", "#6da7ec", "#2a78d6", "#1c5cab", "#0d366b"] };
 }
 // The host sizes SVG icons square. A nested viewport keeps chart units at 1:1; only unused square space is clipped.
 export function chartSvgLayers(scene: ChartScene): string[] {
@@ -250,13 +251,13 @@ export function TokenomicsChart({ table, colors, query, change, expanded = false
   const scene = built?.scene, points = scene?.hits.filter((h) => !h.toggle) ?? [], current = selected ?? chartDefaultPoint(points), index = current ? points.indexOf(current) : -1;
   useEffect(() => { setSelected(null); setValuesOpen(false); }, [scene]);
   const select = (x: number, y: number, press = false) => { const hit = scene?.hits.find((h) => x >= h.x && x < h.x + h.width && y >= h.y && y < h.y + h.height); if (press && hit?.toggle) { change({ expanded: [...query.expanded.filter((k) => k !== hit.toggle && k !== `closed:${hit.toggle}`), ...(hit.open ? [`closed:${hit.toggle}`] : [hit.toggle]), "tl:closed"] }); setSelected(null); } else setSelected(hit ?? null); };
-  const action = (label: string, onPress: () => void, disabled = false) => <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} accessibilityState={{ disabled }} onPress={onPress} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 6, justifyContent: "center", opacity: disabled ? 0.4 : 1 }}><Text style={{ color: colors.accent, fontSize: 14 }}>{label}</Text></Pressable>;
+  const action = (label: string, onPress: () => void, disabled = false) => <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} accessibilityState={{ disabled }} onPress={onPress} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 6, justifyContent: "center", opacity: disabled ? 0.4 : 1 }}><Text style={{ color: textPrimary(colors), fontSize: 14 }}>{label}</Text></Pressable>;
   return <View testID={`report-chart-${table.id}`} onLayout={(e) => setWidth(Math.floor(e.nativeEvent.layout.width))}>
     {built?.error ? <Text accessibilityRole="alert" style={{ color: colors.foreground, fontSize: 13 }}>{built.error} The complete values remain available in Chart data and CSV.</Text> : scene ? <>
       <View style={{ width: scene.width, height: scene.height, overflow: "hidden" }}>
         {built.layers.map((svg, i) => <View key={i} pointerEvents="none" accessible={false} style={{ position: "absolute", left: 0, top: 0 }}><Icon icon={{ svg }} size={Math.max(scene.width, scene.height)} color={colors.foreground} /></View>)}
         {interaction.flag && table.id === "timeline" ? flagHighlightFrames(scene, interaction.flag).map((r, i) => <View key={i} testID="report-flag-highlight" pointerEvents="none" style={{ position: "absolute", left: r.x, top: r.y, width: r.width, height: r.height, borderWidth: 0, borderColor: chartColors(colors).series[interaction.flag!.kind === "Spike" ? 7 : interaction.flag!.kind === "Efficiency drop" ? 3 : interaction.flag!.kind === "Overdue" ? 6 : 1], backgroundColor: chartColors(colors).series[interaction.flag!.kind === "Spike" ? 7 : interaction.flag!.kind === "Efficiency drop" ? 3 : interaction.flag!.kind === "Overdue" ? 6 : 1] + "29" }} />) : null}
-        {selected ? <View pointerEvents="none" style={{ position: "absolute", left: selected.x, top: selected.y, width: Math.max(1, selected.width), height: selected.height, borderWidth: 1, borderColor: colors.accent }} /> : null}
+        {selected ? <View pointerEvents="none" style={{ position: "absolute", left: selected.x, top: selected.y, width: Math.max(1, selected.width), height: selected.height, borderWidth: 1, borderColor: textPrimary(colors) }} /> : null}
         <Pressable accessibilityRole="button" accessibilityLabel={`Inspect ${table.title}. Use previous and next point or Chart data for exact values.`} onPress={(e) => select(e.nativeEvent.locationX, e.nativeEvent.locationY, true)} onPointerMove={(e) => { if (!compact) select(e.nativeEvent.offsetX, e.nativeEvent.offsetY); }} style={{ position: "absolute", left: 0, top: 0, width: scene.width, height: scene.height }} />
         {selected && !compact ? <View testID="report-chart-tooltip" style={{ position: "absolute", left: Math.max(0, Math.min(scene.width - 280, selected.x + 14)), top: Math.max(0, Math.min(scene.height - 90, selected.y + 12)), maxWidth: 280, padding: 9, borderWidth: 1, borderRadius: 8, borderColor: colors.border, backgroundColor: colors.surface1, gap: 3 }}><Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{selected.label}</Text>{selected.values.map((v, i) => <Text key={i} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{v}</Text>)}{action("Close inspection", () => setSelected(null))}</View> : null}
       </View>

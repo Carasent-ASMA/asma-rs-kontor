@@ -82,6 +82,7 @@ import { GraphPage } from "../client/graph-page";
 import { historicalPlanProgress } from "../client/page-data";
 import { AnchoredMenu, MenuItem } from "../client/anchored-menu";
 import { DisclosureChevron } from "../client/page-controls";
+import { lastHeaderWidths } from "../client/view-fit";
 import { SessionsScreen } from "../client/sessions-screen";
 import { joinInstallations } from "../client/installations";
 import { selectSessionServer, serverName, ServerChoices, sessionServer } from "../client/session-server";
@@ -106,7 +107,7 @@ function elements(value: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [value, ...elements(value.props.children as ReactNode)];
 }
 let sequence = 0;
-beforeEach(() => { model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; model.workspaceRefs = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
+beforeEach(() => { lastHeaderWidths.current = {}; model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; model.workspaceRefs = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
 /** Renders the header selector as the screen would, so its own semantics and style are visible. */
 function pickerField(picker: ReactElement<Record<string, unknown>>): ReactElement<Record<string, unknown>> {
   return (picker.type as (props: Record<string, unknown>) => ReactElement<Record<string, unknown>>)(picker.props);
@@ -234,7 +235,7 @@ describe("Kontor shell native actions", () => {
     model.sources = [{ id: "long-plan", title, kind: "plan", path: "/configured/long.md", projectId: null, epic: "ASMA-8539", workstream: null, revisionKind: "working copy" }];
     const screen = mount(compact, { tab: "Plan", sourceId: "long-plan", epicKey: "ASMA-8539" });
     const row = screen.elements().find((node) => node.props.testID === "kontor-context-row")!;
-    expect(row.props.style).toMatchObject({ minHeight: 47 });
+    if (compact) expect(row.props.style).toMatchObject({ minHeight: 47 });
     expect(elements(row).some((node) => node.props.accessibilityRole === "header")).toBe(false);
     expect(elements(row).some((node) => node.props.children === screen.props.host.label)).toBe(false);
     expect(screen.picker()!.props).toMatchObject({ label: title, epicKey: "ASMA-8539", expanded: false });
@@ -264,7 +265,7 @@ describe("Kontor shell native actions", () => {
     expect(screen.menu()).toBeUndefined();
     expect(pickerField(screen.picker()!).props["aria-expanded"]).toBe(false);
     expect(elements(pickerField(screen.picker()!)).some((node) => node.props.testID === "kontor-context-epic")).toBe(false);
-    expect(screen.elements().find((node) => node.props.testID === "kontor-context-row")?.props.style).toMatchObject({ minHeight: 47 });
+    if (compact) expect(screen.elements().find((node) => node.props.testID === "kontor-context-row")?.props.style).toMatchObject({ minHeight: 47 });
   });
   it.each([true, false])("does not display an unconfirmed source epic as a Jira key (compact=%s)", (compact) => {
     model.sources = [{ id: "source", title: "Source", kind: "plan", path: "/configured/source.md", projectId: null, epic: "unconfirmed", workstream: null, revisionKind: "working copy" }];
@@ -787,6 +788,120 @@ describe("Kontor shell native actions", () => {
     screen.click("More"); screen.click("More"); expect(screen.menu()).toBeUndefined();
   });
 
+  describe("measured desktop header", () => {
+    const labels = ["Mission Control", ...DESTINATIONS.slice(1)];
+    type Screen = ReturnType<typeof mount>;
+    const layout = (width: number) => ({ nativeEvent: { layout: { width } } });
+    const row = (screen: Screen) => screen.elements().find((node) => node.props.testID === "kontor-context-row")!;
+    const resize = (screen: Screen, width: number) => { (row(screen).props.onLayout as (event: unknown) => void)(layout(width)); screen.commit(); };
+    /** Reports what the layout would: 50 px views and a 60 px More. */
+    const measure = (screen: Screen, width: number) => {
+      const hidden = screen.elements().find((node) => typeof node.type === "function" && node.type.name === "HeaderMeasure")!;
+      const drawn = elements((hidden.type as (props: Record<string, unknown>) => ReactNode)(hidden.props));
+      // The unseen copy adds no tab and nothing a keyboard or a screen reader reaches.
+      expect(drawn[0]!.props).toMatchObject({ "aria-hidden": true, importantForAccessibility: "no-hide-descendants", pointerEvents: "none", style: { position: "absolute", height: 0 } });
+      expect(drawn.some((node) => node.props.accessibilityRole || node.props.role || node.props.onPress)).toBe(false);
+      const onMeasure = hidden.props.onMeasure as (name: string) => (event: unknown) => void;
+      for (const tab of DESTINATIONS) onMeasure(`view:${tab}`)(layout(50));
+      onMeasure("more")(layout(60));
+      resize(screen, width);
+    };
+    const tabs = (screen: Screen) => screen.elements().filter((node) => node.props.tab === true).map((node) => node.props.label);
+    const more = (screen: Screen) => screen.elements().find((node) => node.props.label === "More");
+
+    it("shows the views that fit in their order and only the rest in More", () => {
+      const screen = mount(false);
+      expect(tabs(screen)).toEqual(labels.slice(0, 6));
+      measure(screen, 620);
+      expect(tabs(screen)).toEqual(labels.slice(0, 10));
+      screen.click("More");
+      expect(moreViews(screen.menu())).toEqual(labels.slice(10));
+      screen.choose("Settings");
+      expect(more(screen)!.props).toMatchObject({ selected: true, accessibilityLabel: "More Kontor views, current: Settings" });
+      expect(screen.elements().filter((node) => node.props.tab === true && node.props.selected === true)).toEqual([]);
+      resize(screen, 460);
+      expect(tabs(screen)).toEqual(labels.slice(0, 7));
+    });
+    it("drops More and closes its open menu for good once every view fits", () => {
+      const screen = mount(false);
+      measure(screen, 620);
+      screen.click("More"); screen.choose("Settings"); screen.click("More");
+      expect(screen.menu()).toBeDefined();
+      resize(screen, 2000);
+      expect(tabs(screen)).toEqual(labels);
+      expect(more(screen)).toBeUndefined();
+      expect(screen.menu()).toBeUndefined();
+      expect(screen.elements().find((node) => node.props.tab === true && node.props.selected === true)?.props.label).toBe("Settings");
+      resize(screen, 620);
+      expect(more(screen)!.props).toMatchObject({ expanded: false, selected: true });
+      expect(screen.menu()).toBeUndefined();
+    });
+    it("opens again with the last widths, and ignores the zero width of a hidden page", () => {
+      measure(mount(false), 2000);
+      model.slots = [];
+      const again = mount(false);
+      expect(tabs(again)).toEqual(labels);
+      resize(again, 0);
+      expect(tabs(again)).toEqual(labels);
+    });
+    it("draws the project controls first and nothing but the tabs under them, at any width", () => {
+      const screen = mount(false, undefined, { params: { tab: "Plan", agentId: "native" } });
+      for (const width of [300, 620, 2000]) {
+        measure(screen, width);
+        const within = (testID: string) => elements(row(screen)).find((node) => node.props.testID === testID)!;
+        const controls = elements(within("kontor-context-group").props.children as ReactNode);
+        const order = [(node: ReactElement<Record<string, unknown>>) => node.props.label === "Back", (node: ReactElement<Record<string, unknown>>) => typeof node.type === "function" && node.type.name === "ContextPicker",
+          (node: ReactElement<Record<string, unknown>>) => node.props.label === "Start or switch", (node: ReactElement<Record<string, unknown>>) => node.type === NativeFreshnessPill, (node: ReactElement<Record<string, unknown>>) => node.props.accessibilityLabel === "Return to conversation"].map((is) => controls.findIndex(is));
+        expect(order).not.toContain(-1);
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+        expect(controls.some((node) => node.props.tab === true || node.props.label === "More")).toBe(false);
+        const labels = elements(within("kontor-views-group").props.children as ReactNode).map((node) => node.props.label).filter(Boolean);
+        expect(labels).toEqual([...tabs(screen), ...(more(screen) ? ["More"] : [])]);
+        const blocks = elements(row(screen)).map((node) => node.props.testID);
+        expect(blocks.indexOf("kontor-context-group")).toBeLessThan(blocks.indexOf("kontor-views-group"));
+      }
+    });
+    it("starts the tabs 16 px in, under a divider as wide as the header", () => {
+      const screen = mount(false);
+      const strip = elements(row(screen)).find((node) => node.props.horizontal === true)!;
+      expect(strip.props.contentContainerStyle).toMatchObject({ paddingLeft: 16 });
+      expect(row(screen).props.style).toMatchObject({ paddingTop: 8, borderBottomWidth: 1 });
+      expect(row(screen).props.style).not.toHaveProperty("paddingHorizontal");
+      // Ten views and More, each half a pixel wider than reported, need 595.5 px after the 16.
+      measure(screen, 612);
+      expect(tabs(screen)).toEqual(labels.slice(0, 10));
+      resize(screen, 611);
+      expect(tabs(screen)).toEqual(labels.slice(0, 9));
+    });
+    it("reserves the measured bold width for every tab and More", () => {
+      const screen = mount(false);
+      measure(screen, 620);
+      expect(screen.elements().filter((node) => node.props.tab === true).map((node) => node.props.width)).toEqual(Array(10).fill(50.5));
+      expect(more(screen)!.props.width).toBe(60.5);
+    });
+    it("shortens Return only on a narrow desktop row, and always speaks it in full", () => {
+      const from = { params: { tab: "Plan", agentId: "native" } }, screen = mount(false, undefined, from);
+      const label = () => screen.elements().find((node) => node.props.accessibilityLabel === "Return to conversation")!.props.label;
+      measure(screen, 559); expect(label()).toBe("Return");
+      resize(screen, 560); expect(label()).toBe("Return to conversation");
+      resize(screen, 559); model.slots = [];
+      const phone = mount(true, undefined, from); phone.commit();
+      expect(phone.action("Return to conversation").props.label).toBe("Return to conversation");
+    });
+    it("gives the desktop row an element of its own, so a window that grows from phone width is measured", () => {
+      const phone = row(mount(true)).key;
+      model.slots = [];
+      expect(row(mount(false)).key).not.toBe(phone);
+    });
+    it("keeps the three primary phone views and More regardless of desktop measurements", () => {
+      lastHeaderWidths.current = Object.fromEntries([["row", 3000], ["more", 60], ...DESTINATIONS.map((tab) => [`view:${tab}`, 50])]);
+      const screen = mount(true);
+      expect(tabs(screen)).toEqual(["Mission Control", "Portfolio", "Sessions"]);
+      expect(more(screen)).toBeDefined();
+      expect(screen.elements().some((node) => typeof node.type === "function" && node.type.name === "HeaderMeasure")).toBe(false);
+    });
+  });
+
   it("opens More and the context picker as their own panels whichever one the shared slot held before", () => {
     const screen = mount(false, { tab: "Overview" });
     const opening = () => { const menu = screen.menu(); return menu && AnchoredMenu(menu.props as Parameters<typeof AnchoredMenu>[0]); };
@@ -1042,14 +1157,14 @@ describe("Start or switch entry", () => {
     const host = screen.props.host.id;
     const target = { ...hostNavigation(host).route, ...NO_SCOPE, tab: "Sessions" as const, projectId };
     const scope = sessionScopeKey(host, target);
-    patchSessionView(scope, { query: "old", status: "running", includeArchived: true, membership: "archived",
+    patchSessionView(scope, { query: "old", status: "archived",
       task: { jira: "ASMA-2", kontorId: null, label: "Other" }, layout: "flat" });
     const page = screen.elements().find(node => node.type === ReadOnlyPage)!;
     (page.props.onProjectSessions as (id: string) => void)(projectId);
     screen.render();
     expect(hostNavigation(host).route).toEqual(target);
     expect(screen.elements().find(node => node.type === SessionsScreen)!.props.viewScope).toBe(scope);
-    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, membership: "sessions", includeArchived: false, layout: "flat" });
+    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, layout: "flat" });
     expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
   });
 
@@ -1058,17 +1173,17 @@ describe("Start or switch entry", () => {
     model.entries.push(sessionEntry("archived-match", { title: "Route review archived", archivedAt: "2026-10-22" }), sessionEntry("other", { title: "Unrelated" }));
     const screen = mount(compact, { tab: "Board", projectId: "prj-unrelated", epicKey: "ASMA-1", sourceId: "unrelated-plan", sourceRevision: "old", originAgentId: "unrelated-origin" });
     const scope = sessionScopeKey(screen.props.host.id, { ...hostNavigation(screen.props.host.id).route, ...NO_SCOPE, tab: "Sessions" });
-    patchSessionView(scope, { query: "old query", status: "favorites", task: { jira: "ASMA-2", kontorId: null, label: "Unrelated task" },
-      shortcut: "desk-unrelated", streams: ["unrelated-workstream"], epic: { kind: "known", key: "ASMA-2" }, work: "mine", assignment: "me", membership: "archived", includeArchived: true,
+    patchSessionView(scope, { query: "old query", status: "archived", task: { jira: "ASMA-2", kontorId: null, label: "Unrelated task" },
+      shortcut: "desk-unrelated", streams: ["unrelated-workstream"], epic: { kind: "known", key: "ASMA-2" }, work: "mine", assignment: "me",
       layout: "flat", grouping: "role", sort: "title", sortDirection: "desc", advancedOpen: true, toolbarOpen: true, legendOpen: true, scrollOffset: 123, peek: { sessionId: "other", resultsOffset: 10 } });
     const promised = switchList(model.entries, "error", "route review", Date.now(), { clearedAt: null, visits: [] }, []);
     expect(promised.total).toBe(12);
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    showView(screen, { status: "error", query: "route review", membership: "sessions" });
+    showView(screen, { status: "error", query: "route review" });
     const route = hostNavigation(screen.props.host.id).route;
     expect(route).toMatchObject({ tab: "Sessions", ...NO_SCOPE });
     const view = readSessionView(sessionScopeKey(screen.props.host.id, route));
-    expect(view).toMatchObject({ query: "route review", task: null, status: "error", shortcut: null, streams: null, epic: null, work: "mine", assignment: "any", membership: "sessions", includeArchived: false, scrollOffset: 0, peek: null });
+    expect(view).toMatchObject({ query: "route review", task: null, status: "error", shortcut: null, streams: null, epic: null, work: "mine", assignment: "any", scrollOffset: 0, peek: null });
     expect(view).toMatchObject({ layout: "flat", grouping: "role", sort: "title", sortDirection: "desc", advancedOpen: true, toolbarOpen: true, legendOpen: true });
     const matches = filterDirectoryEntries(model.entries, view);
     expect(matches.map((entry) => entry.id)).toEqual(promised.rows.map((entry) => entry.id));
@@ -1079,17 +1194,17 @@ describe("Start or switch entry", () => {
   it.each([true, false])("resets inventory history even when the destination has no narrowing filters (compact=%s)", (compact) => {
     const screen = mount(compact, { tab: "Overview" });
     const scope = sessionScopeKey(screen.props.host.id, { ...hostNavigation(screen.props.host.id).route, ...NO_SCOPE, tab: "Sessions" });
-    patchSessionView(scope, { query: "", status: "all", work: "all", assignment: "any", membership: "sessions", includeArchived: true });
+    patchSessionView(scope, { query: "", status: "all", work: "all", assignment: "any" });
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    showView(screen, { status: "all", query: "route review", membership: "sessions" });
-    expect(readSessionView(scope)).toMatchObject({ query: "route review", status: "all", membership: "sessions", includeArchived: false });
+    showView(screen, { status: "all", query: "route review" });
+    expect(readSessionView(scope)).toMatchObject({ query: "route review", status: "all" });
   });
 
   it.each([true, false])("remounts an already-open unscoped Sessions page to read the replacement view (compact=%s)", (compact) => {
     const screen = mount(compact, { tab: "Sessions", ...NO_SCOPE });
     const previous = screen.elements().find((node) => node.type === SessionsScreen)!;
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    showView(screen, { status: "running", query: "route review", membership: "sessions" });
+    showView(screen, { status: "running", query: "route review" });
     const next = screen.elements().find((node) => node.type === SessionsScreen)!;
     expect(next.key).not.toBe(previous.key);
     expect(next.props.viewScope).toBe(previous.props.viewScope);
@@ -1117,18 +1232,18 @@ describe("composer popover hand-off", () => {
   beforeEach(() => { withdrawHandOff(); host = `pop-${++sequence}`; });
 
   it.each<SwitchView>([
-    { status: "running", query: "", membership: "sessions" },
-    { status: "activity", query: "route review", membership: "sessions" },
-    { status: "all", query: "route", membership: "archived" },
-  ])("opens $status in $membership once in this host's all-project Sessions, clearing stale refinements only", ({ status, query, membership }) => {
+    { status: "running", query: "" },
+    { status: "activity", query: "route review" },
+    { status: "archived", query: "route" },
+  ])("opens $status once in this host's all-project Sessions, clearing stale refinements only", ({ status, query }) => {
     navigate(host, { tab: "Sessions", ...NO_SCOPE });
     const scope = sessionScopeKey(host, hostNavigation(host).route);
-    patchSessionView(scope, { status: "recent", query: "old search", membership: "archived", includeArchived: true, streams: ["old"], assignment: "me",
+    patchSessionView(scope, { status: "recent", query: "old search", streams: ["old"], assignment: "me",
       layout: "flat", grouping: "role", sort: "title", sortDirection: "asc" });
-    const key = handOffOpen(host, { kind: "view", status, query, membership });
+    const key = handOffOpen(host, { kind: "view", status, query });
     const screen = arrive(host, key, { tab: "Board", projectId: "other-project", epicKey: "ASMA-1" });
     expect(hostNavigation(host).route).toMatchObject({ tab: "Sessions", ...NO_SCOPE });
-    expect(readSessionView(scope)).toMatchObject({ status, query, membership, includeArchived: membership === "archived", streams: null, assignment: "any", work: "mine",
+    expect(readSessionView(scope)).toMatchObject({ status, query, streams: null, assignment: "any", work: "mine",
       layout: "flat", grouping: "role", sort: "title", sortDirection: "asc" });
     expect(screen.elements().find(node => node.type === SessionsScreen)?.props.viewScope).toBe(scope);
     expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
@@ -1154,7 +1269,7 @@ describe("composer popover hand-off", () => {
     ];
     const all = sessionScopeKey(host, navigate(host, { tab: "Sessions", ...NO_SCOPE }));
     patchSessionView(all, { query: "untouched" });
-    const key = handOffOpen(host, { kind: "view", status: "idle", query: "Garden", membership: "sessions", folderId: folder.id });
+    const key = handOffOpen(host, { kind: "view", status: "idle", query: "Garden", folderId: folder.id });
     const screen = arrive(host, key, { tab: "Sessions", ...NO_SCOPE });
     const sessions = () => screen.elements().find(node => node.type === SessionsScreen);
     const displayed = () => {
@@ -1168,7 +1283,7 @@ describe("composer popover hand-off", () => {
     expect(scope).not.toBe(all);
     expect(scope).not.toBe(sessionScopeKey(host, { ...route, folderId: nested.id }));
     expect(readSessionView(all).query).toBe("untouched");
-    expect(readSessionView(scope)).toMatchObject({ status: "idle", query: "Garden", membership: "sessions" });
+    expect(readSessionView(scope)).toMatchObject({ status: "idle", query: "Garden" });
     expect(sessions()!.props).toMatchObject({ viewScope: scope, scopeLabel: "Garden" });
     expect(screen.picker()?.props.label).toBe("Garden");
     expect(displayed()).toEqual(["direct", "external"]);
@@ -1231,7 +1346,7 @@ describe("composer popover hand-off", () => {
     const fabricated = mount(false, { tab: "Overview" }, { hostId: "main", params: { target: "not-a-request", handoffHost: "test" } });
     fabricated.commit();
     expect(model.toastError).not.toHaveBeenCalled();
-    const key = handOffOpen("test", { kind: "view", status: "running", query: "", membership: "sessions" });
+    const key = handOffOpen("test", { kind: "view", status: "running", query: "" });
     model.slots = [];
     const screen = mount(false, { tab: "Overview" }, { hostId: "main", params: { target: key, handoffHost: "test" } });
     try {
@@ -1278,7 +1393,7 @@ describe("composer popover hand-off", () => {
     const initial = { tab: "Sessions" as const, ...NO_SCOPE };
     navigate(host, initial);
     const scope = sessionScopeKey(host, hostNavigation(host).route);
-    patchSessionView(scope, { query: "kept", membership: "archived", includeArchived: true, scrollOffset: 80 });
+    patchSessionView(scope, { query: "kept", status: "archived", scrollOffset: 80 });
     const before = readSessionView(scope);
     const screen = arrive(host, handOffOpen(host, { kind: "session", agentId: "native" }), initial);
     expect(screen.props.navigation!.openAgent).toHaveBeenCalledOnce();
@@ -1320,7 +1435,7 @@ describe("Kontor project picker server selection", () => {
       expect(screen.elements().some(node => node.props.serverId === "other")).toBe(true);
       screen.props.params = kind === "Plan" ? { tab: "Plan", sourceId: "example" }
         : kind === "switch" ? { sheet: "switch", at: "1" }
-        : { target: handOffOpen(hostId, kind === "overview" ? { kind } : { kind: "view", status: "running", query: "", membership: "sessions" }) };
+        : { target: handOffOpen(hostId, kind === "overview" ? { kind } : { kind: "view", status: "running", query: "" }) };
       screen.render(); screen.commit(); screen.render();
       expect(screen.elements().some(node => node.props.serverId === "other")).toBe(false);
     } finally { selectSessionServer(undefined); }

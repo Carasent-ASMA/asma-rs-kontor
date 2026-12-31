@@ -173,3 +173,19 @@ export function replaceModel(view: FleetView, draft: FleetDraft, from: string, t
   }));
   return touched ? { ...draft, chains } : draft;
 }
+
+/** Only measurements cross the host boundary. A missing measurement is never a zero. */
+const key = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+const count = z.number().int().nonnegative();
+const measured = z.number().nonnegative().nullable();
+const pilotTask = z.object({
+  epic: key, task: key, firstPass: z.boolean().nullable(), rounds: count,
+  recurring: count.nullable(), regressions: count.nullable(), repeats: count.nullable(),
+  seconds: measured, costUsd: measured, confirmed: count.nullable(), findings: count.nullable(),
+}).refine(row => row.confirmed === null || row.findings === null || row.confirmed <= row.findings);
+export type PilotTask = z.infer<typeof pilotTask>;
+export const qualityReport = z.object({ status: z.literal("ok"), tasks: z.array(pilotTask) })
+  .refine(report => new Set(report.tasks.map(row => row.epic + "/" + row.task)).size === report.tasks.length);
+export const readQuality = defineRpc({ name: "fleet.quality", input: z.object({
+  hostId: z.string().min(1), epics: z.array(key).min(1),
+}).strict(), output: z.union([qualityReport, z.object({ status: z.literal("unavailable") })]) });

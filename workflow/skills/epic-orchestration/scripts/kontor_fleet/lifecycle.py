@@ -1,0 +1,688 @@
+"""Project a settled writer receipt into a supervised, read-only review order.
+
+The private envelope is the issuer. The lead can prepare and dispatch a child
+but cannot issue an extension through an assignment, CLI option or prompt.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from . import delivery as d, direct, guidance, reconciliation, verified_qa
+
+OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
+
+
+def validate(terms, extension):
+    d._require("tasks" in terms and isinstance(extension, dict)
+               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before", "quality"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension["schema"] == "kontor/lifecycle@1"
+               and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
+    guidance._sha(extension["authorization"])
+    if "quality" in extension:
+        from . import quality
+        quality.validate(terms, extension["quality"])
+    if "initial_qa" in extension:
+        from . import team
+        d._require("parent_proof" in extension and "QA" in extension["reviewers"])
+        team.validate_checkouts(terms, extension["initial_qa"])
+    if "parent_proof" in extension:
+        guidance._sha(extension["parent_proof"])
+    if "before" in extension:
+        # Work that started before this goal keeps its original orders, results and limits.
+        d._require(isinstance(extension["before"], list) and extension["before"]
+                   and set(extension["before"]).isdisjoint(terms["tasks"]))
+        for name in extension["before"]:
+            guidance._text(name)
+
+    d._require(isinstance(extension.get("count_holds", {}), dict))
+    for assignment, evidence in extension.get("count_holds", {}).items():
+        guidance._sha(assignment)
+        guidance._sha(evidence)
+    if "excluded_vendors" in extension:
+        d._require(isinstance(extension["excluded_vendors"], list))
+        direct._names(extension["excluded_vendors"])
+    d._require(("planned" in extension) == ("repository" in extension))
+    if "planned" in extension:
+        d._require(Path(guidance._text(extension["repository"])).is_absolute())
+        planned = extension["planned"]
+        d._require(isinstance(planned, dict) and planned and len(terms["tasks"]) == 1
+                   and planned.keys().isdisjoint(terms["tasks"]))
+        template, = terms["tasks"].values()
+        d._require(template["role"] == "SWE")
+        paths = {template["cwd"]}
+        for name, cwd in planned.items():
+            guidance._text(name)
+            path = Path(guidance._text(cwd))
+            d._require(path.is_absolute() and ".." not in path.parts and cwd not in paths)
+            paths.add(cwd)
+    roles = extension["reviewers"]
+    d._require(isinstance(roles, dict) and roles and roles.keys() <= OPERATIONS.keys())
+    for spec in roles.values():
+        d._require(isinstance(spec, dict) and spec.keys() == {"binding", "routes"})
+        guidance._text(spec["binding"])
+        routes = spec["routes"]
+        d._require(isinstance(routes, list) and (routes or "provider_route" not in terms["limits"]))
+        for route in routes:
+            d._require(isinstance(route, dict) and route.keys() == d._ROUTE)
+            for key, value in route.items():
+                if key != "effort" or value is not None:
+                    guidance._text(value)
+
+
+def _count_holds(db, identity):
+    """The fourth failure could be recorded after placement, including by reassessment."""
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
+        return {}
+    from .dispatch import _effective_result
+
+    holds = {}
+    for assignment, *receipt in db.execute("""
+        SELECT p.assignment_id, r.outcome, r.evidence_hash, a.original_evidence_hash, a.evidence_hash
+        FROM dispatch d JOIN pins p ON p.goal_id=d.goal JOIN results r USING(assignment_id)
+        LEFT JOIN reassessments a USING(assignment_id)
+        WHERE json_extract(d.body,'$.delivery.id')=?
+          AND json_extract(d.body,'$.correction_proof.round')>=3
+          AND json_extract(d.body,'$.phase')='accepted'
+          AND p.assignment_id=json_extract(d.body,'$.attempts[#-1].assignment_id')
+    """, (identity,)):
+        outcome, digest = _effective_result(*receipt)
+        if outcome == "failed":
+            holds[assignment] = digest
+    return holds
+
+
+def count_holds(identity):
+    """List prior count-based holds for the operator without granting recovery."""
+    with d._snapshot(d._read(identity)["project"]) as db:
+        return _count_holds(db, identity)
+
+
+def adopt(identity, lifecycle, *, verification=None):
+    """Never an agent session. Kontor calls it for a started goal, under exclusive custody of the private goal.
+
+    Validate before atomic replacement. An existing adoption is idempotent.
+    The operator retains the prior record and authorization evidence privately.
+    """
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
+    record = d._read(identity, envelope=True)
+    from . import supervision
+
+    with supervision.owner(record["terms"]["project"], "publish-" + identity) as held:
+        d._require(held, "publisher_busy")
+        return _publish(identity, lifecycle, record, verification)
+
+
+def _publish(identity, lifecycle, record, verification=None):
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
+    terms = record["terms"]
+    validate(terms, lifecycle)
+    d._time(terms["deadline"] or d._NO_DEADLINE)
+    digest = guidance._hash(lifecycle)
+    with d._snapshot(terms["project"]) as db:
+        for task in terms["tasks"]:
+            enrolled, expected = d._enrolled(db, terms["project"], terms["epic"], task)
+            d._require(enrolled == identity and expected in (None, lifecycle["terms_hash"]))
+        if "planned" in lifecycle:
+            d._require(expected == lifecycle["terms_hash"], "missing_history")
+            if "lifecycle" not in record:
+                source, = terms["tasks"].values()
+                d._require(_repository(source["cwd"]) == lifecycle["repository"], "checkout_changed")
+            for name in lifecycle["planned"]:
+                other, _ = d._enrolled(db, terms["project"], terms["epic"], name)
+                d._require(other in (None, identity), "overlapping_goals")
+        if "lifecycle" in record:
+            d._require(record["lifecycle"] == lifecycle, "goal_changed")
+            if verification is None:
+                return digest
+        else:
+            d._require(_count_holds(db, identity) == lifecycle.get("count_holds", {}), "unreviewed_count_holds")
+            d._budget(db, identity, terms, debit=1)
+        updated = dict(record, lifecycle=lifecycle)
+        if verification is not None:
+            # An independently checked fact can be added without changing
+            # permission, the original receipt or any existing dispatch pin.
+            assignment, fact = _confirmation(db, identity, updated, verification)
+            known = record.get("verified_revisions", {})
+            if assignment in known:
+                d._require(known[assignment] == fact, "checkpoint_mismatch")
+                return digest
+            updated["verified_revisions"] = {**known, assignment: fact}
+        _replace(identity, record, updated)
+    return digest
+
+
+def set_status(identity, status, *, expected="active", reopen=False):
+    """Never an agent session. Resume a paused goal. Only a new human start reopens an ended one."""
+    from . import supervision
+
+    d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
+    d._require((expected in ("active", "paused") or reopen and expected in ("stopped", "completed") and status == "active")
+               and status != expected and status in ("active", "paused", "stopped", "revoked", "cancelled", "completed"))
+    record = d._read(identity, envelope=True, publisher_status=expected)
+    with supervision.owner(record["terms"]["project"], "publish-" + identity) as held:
+        d._require(held, "publisher_busy")
+        if status == "active":
+            d._time(record["terms"]["deadline"] or d._NO_DEADLINE)
+        _replace(identity, record, dict(record, status=status))
+
+
+def _replace(identity, record, updated):
+    """Called under the publisher lock. Compare both sides of the atomic update."""
+    dest = d._folder() / (identity + ".json")
+    raw = json.dumps(updated, sort_keys=True).encode()
+    d._require(len(raw) <= 128 * 1024)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+        tmp = Path(out.name)
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    try:
+        d._require(d._read(identity, envelope=True, publisher_status=record["status"]) == record, "goal_changed")
+        os.replace(tmp, dest)
+        fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        d._require(d._read(identity, envelope=True, publisher_status=updated["status"]) == updated, "goal_changed")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def planned_owner(db, project, epic, task):
+    """Discover explicit extensions to a narrow historical task via its original pin."""
+    found = None
+    for identity, expected in db.execute("""
+        SELECT DISTINCT json_extract(body,'$.delivery.id'), json_extract(body,'$.delivery.terms_hash')
+        FROM dispatch WHERE json_extract(body,'$.attempts[#-1].writer_epic')=?
+          AND json_type(body,'$.delivery.terms_hash')='text'
+    """, (epic,)):
+        if identity == d.goal_id(project, epic):
+            continue
+        path = d._folder() / (guidance._sha(identity) + ".json")
+        if not path.exists():
+            continue
+        raw, _ = guidance._json(path, private=True)
+        if task in raw.get("lifecycle", {}).get("planned", {}):
+            terms = d._read(identity, expected=expected)
+            d._require(found is None and terms["project"] == project and terms["epic"] == epic,
+                       "overlapping_goals")
+            found = identity
+    return found
+
+
+def _repository(path):
+    return reconciliation._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+
+
+def planned_task(record, place):
+    """Bind late workspace placement only in the named checkout of the authorized repository."""
+    task = place["task"]
+    source, = record["terms"]["tasks"].values()
+    root = Path(record["lifecycle"]["planned"][task])
+    d._require(str(root) == place["cwd"] and root.resolve(strict=True) == root and (root / ".git").is_file())
+    d._require(_repository(root) == record["lifecycle"]["repository"], "checkout_changed")
+    intent = json.loads(place.get("correction", "{}"))
+    d._require("checkpoint_path" not in intent)
+    return dict(cwd=str(root), workspace_id=place["workspace_id"], binding=source["binding"],
+                baseline=intent.get("original_commit", place["commit"]),
+                operation=source["operation"], role=source["role"])
+
+
+def extension(identity, *, expected=None):
+    record = d._read(identity, envelope=True)
+    value = record.get("lifecycle")
+    if expected is not None:
+        d._require(value and (guidance._hash(value) == expected
+                              or expected in [old for _, old in record.get("versions", [])]), "goal_changed")
+    return value
+
+
+def check_route(spec, route):
+    if spec["routes"]:
+        d._require(any(all(route.get(k) == v for k, v in allowed.items())
+                       for allowed in spec["routes"]), "resource_route_changed")
+
+
+def _writer(db, identity, task, *, reassessed=None):
+    """Do not fall back to a superseded success, even when a later send is uncertain."""
+    d._require(db is not None, "missing_history")
+    rows = db.execute("""
+        SELECT goal,body FROM dispatch
+         WHERE json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
+           AND json_type(body,'$.delivery.review') IS NULL
+         ORDER BY rowid DESC
+    """, (identity, task))
+    from .dispatch import _settled_unsent
+
+    for goal, body in rows:
+        state = json.loads(body)
+        if _settled_unsent(db, goal, state):
+            continue
+        attempt = state["attempts"][-1]
+        assignment = attempt["assignment_id"]
+        receipt = db.execute("""
+            SELECT r.evidence_hash FROM pins p JOIN results r USING(assignment_id)
+             LEFT JOIN reassessments a USING(assignment_id)
+             WHERE p.goal_id=? AND p.assignment_id=? AND r.outcome='verified'
+               AND ((? IS NULL AND a.assignment_id IS NULL) OR
+                    (a.assignment_id=? AND a.original_evidence_hash=r.evidence_hash
+                     AND a.evidence_hash<>r.evidence_hash))
+        """, (goal, assignment, reassessed, reassessed)).fetchone()
+        d._require(state["phase"] == "accepted" and receipt and attempt.get("accepted_id")
+                   and attempt["work_key"] in (["SWE", task], ["DEV", task]), "writer_unsettled")
+        if not reassessed:
+            d._require(not db.execute("""
+                SELECT 1 FROM dispatch d JOIN pins p ON d.goal=p.goal_id
+                JOIN reassessments r USING(assignment_id)
+                WHERE json_extract(d.body,'$.delivery.review.initial')=1
+                  AND json_extract(d.body,'$.delivery.review.writer')=?
+            """, (assignment,)).fetchone(), "writer_unsettled")
+        return assignment, receipt[0], attempt["agent_id"], state["delivery"]["ceiling"], state["slot"]
+    raise d.Hold("missing_history", "Recover the original writer and its independent settlement.")
+
+
+def _receipt(path, assignment, digest, agent):
+    receipt, actual = guidance._json(Path(path), guidance._MAX_EVIDENCE_BYTES)
+    d._require(actual == digest and receipt["assignment_id"] == assignment
+               and receipt["outcome"] == "verified" and receipt["executor"] == agent
+               and receipt["verifier"] != agent, "checkpoint_mismatch")
+    return receipt["evidence"]
+
+
+def _workspace(record, task):
+    source = record["terms"]["tasks"].get(task)
+    if source:
+        return Path(source["cwd"])
+    return Path(record["lifecycle"]["planned"][task])
+
+
+def _writer_checkout(root, revision, state):
+    """Recheck the writer under its own admission rules. Never infer an adapter pin."""
+    from . import continuation
+
+    attempt = state["attempts"][-1]
+    expected = (state.get("recovery") or {}).get("checkout")
+    pin = attempt.get("writer_instruction_digest")
+    if "instruction_scope" in attempt:
+        verified_qa.writer_checkout(root, revision, baseline=attempt.get("placement_commit"))
+        return
+    place = dict(cwd=str(root), commit=revision)
+    if not pin:
+        try:
+            verified_qa.writer_checkout(root, revision)
+            if not expected or continuation.snapshot(place)[0] == expected:
+                return
+        except ValueError:
+            if not expected:
+                raise
+        # An older adapter placement may retain only the envelope-bound anchor.
+        pin, _ = continuation.instruction_inventory(root)
+    anchor, status = continuation.snapshot(dict(place, instruction_digest=pin))
+    d._require(not expected or expected == anchor, "checkout_changed")
+    d._require(status == hashlib.sha256(b"").hexdigest(), "checkout_changed")
+
+
+def writer_result(state, payload):
+    """Check a new writer success before it becomes an immutable final result."""
+    from . import legacy
+
+    token = state.get("delivery") or {}
+    if token.get("terms_hash") and not token.get("review") and (token.get("lifecycle") or legacy.delegated(state)):
+        record = d._read(token["id"], expected=token["terms_hash"], envelope=True)
+        try:
+            _writer_checkout(_workspace(record, token["task"]), payload.get("revision"), state)
+        except (OSError, ValueError, KeyError) as error:
+            raise guidance.GuidanceError("Verify the exact clean writer revision before settlement.") from error
+
+
+def _confirmation(db, identity, record, verification):
+    """Publisher pins independent re-verification only for an unlabelled prior receipt."""
+    task, receipt, report = verification
+    d._require(Path(receipt).is_absolute(), "absolute_writer_receipt_required")
+    assignment, digest, agent, _, _ = _writer(db, identity, task)
+    original = _receipt(receipt, assignment, digest, agent)
+    d._require("revision" not in original and Path(report).is_absolute(), "checkpoint_mismatch")
+    facts, proof = guidance._json(Path(report), guidance._MAX_EVIDENCE_BYTES, private=True)
+    from .dispatch import _CORRECTION_UUID
+
+    verifier = guidance._text(facts.get("verifier"))
+    d._require(_CORRECTION_UUID.fullmatch(verifier), "checkpoint_mismatch")
+    d._require(facts.get("assignment_id") == assignment and facts.get("evidence_hash") == digest
+               and facts.get("outcome") == "verified" and verifier not in (agent, record["terms"]["owner"])
+               and isinstance(facts.get("checks"), list) and facts["checks"], "checkpoint_mismatch")
+    for check in facts["checks"]:
+        guidance._text(check)
+    body, = db.execute("SELECT body FROM dispatch JOIN pins ON goal_id=goal WHERE assignment_id=?",
+                       (assignment,)).fetchone()
+    _writer_checkout(_workspace(record, task), facts.get("revision"), json.loads(body))
+    return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
+
+
+def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None):
+    options = {} if reassessed is None else {"reassessed": reassessed}
+    assignment, digest, agent, ceiling, slot = _writer(db, identity, task, **options)
+    payload = _receipt(path, assignment, digest, agent)
+    if "revision" in payload:
+        d._require(payload["revision"] == commit, "checkpoint_mismatch")
+    else:
+        confirmations = d._read(identity, envelope=True).get("verified_revisions", {})
+        facts = confirmations.get(assignment, {})
+        d._require(facts.get("evidence") == digest and facts.get("revision") == commit
+                   and guidance._sha(facts["verification"]) and facts["verifier"] != agent,
+                   "independent_revision_required")
+    review = dict(role=role, revision=commit, writer=assignment, builder=agent, slot=slot,
+                  evidence=digest, ceiling=ceiling)
+    if "revision" not in payload:
+        review["verification"] = facts["verification"]
+    return _next(db, identity, review, keep=keep)
+
+
+def verify_reply(state, attempt, payload):
+    """Input acceptance is not a verdict. Bind the result to the retained native answer."""
+    retirement = {"unconfirmed": "pass", "unconfirmed_reject": "reject"}
+    retiring = payload.get("verdict") in retirement
+    proof = dict(state.get("review_end" if retiring else "reply_proof") or {})
+    seal = proof.pop("return_readback_sha256", None)
+    active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
+    answer = guidance._text(payload.get("answer"))
+    last = answer.strip().splitlines()[-1]
+    # Preserve the complete original answer. An unstructured reply is
+    # never a passing gate or a statement that the reviewer chose HOLD.
+    verdict = last.lower() if last in ("PASS", "REJECT", "HOLD") else "unreadable"
+    terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
+    if "review_end" in state and not retiring:
+        raise guidance.GuidanceError("Unconfirmed review has no verified verdict.")
+    if retiring:
+        if (terminals or verdict != retirement[payload["verdict"]]
+                or proof.get("adverse", False) is not (verdict == "reject")
+                or not _ended(state, attempt, state["delivery"]["goal"])):
+            raise guidance.GuidanceError("Cannot retire this review.")
+        terminals = {"review_end_sha256"}
+        verdict = payload["verdict"]
+    if (seal != guidance._hash(proof) or len(terminals) != 1
+            or proof.get("scope") != state["scope"] or proof.get("goal_id") != state["delivery"]["goal"]
+            or proof.get("assignment_id") != attempt["assignment_id"]
+            or proof.get("reviewer", {}).get("native_id") != attempt["agent_id"]
+            or proof.get("input_id") != active["accepted_id"] or proof.get("input_sha256") != active["prompt_hash"]
+            or proof.get("result_sha256") != hashlib.sha256(answer.encode()).hexdigest()
+            or verdict != payload["verdict"]):
+        raise guidance.GuidanceError("Require the exact terminal answer and matching independent verdict.")
+    guidance._sha(proof[terminals.pop()])
+
+
+def _ended(state: dict, attempt: dict, goal: str) -> bool:
+    """Recheck the retained observation before assigning a successor."""
+    from . import reply
+
+    end = dict(state.get("review_end") or {})
+    seal = end.pop("return_readback_sha256", None)
+    return bool(
+        end and seal == guidance._hash(end) and end.get("review_end_sha256")
+        and "reply_proof" not in state and "checkpoint_proof" not in state
+        and not {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(end)
+        and state["delivery"].get("lifecycle") and not state["recovery"]["attempts"]
+        and state["attempts"] == [attempt] and end["route_sha256"] == reply._route(attempt)
+        and state["recovery"]["watch"] == state["watch_intent"]
+        and state["phase"] == "accepted" and end["scope"] == state["scope"]
+        and end["goal_id"] == goal == state["delivery"]["goal"]
+        and end["assignment_id"] == attempt["assignment_id"]
+        and end["input_id"] == attempt["accepted_id"]
+        and end["input_sha256"] == attempt["prompt_hash"]
+        and end["session_sha256"] == state["recovery"]["session"]
+        and end["reviewer"]["native_id"] == attempt["agent_id"]
+    )
+
+
+def _later(db, identity, review, state, order):
+    """May the same revision be checked again after a final verdict? Only for a wanted result the operator changed or started since."""
+    from . import lead_goal
+
+    assignment = state["attempts"][-1]["assignment_id"]
+    if review.get("initial") or "review_end" in state:
+        return False
+    settled = db.execute("SELECT rowid FROM results WHERE assignment_id=? AND outcome='verified'", (assignment,)).fetchone()
+    if not settled:
+        return False
+    if db.execute("SELECT 1 FROM dispatch WHERE goal=?",
+                  (child_id(identity, dict(review, predecessor=assignment)),)).fetchone():
+        return True  # Admitted before. The chain stays the same when the goal ends or changes.
+    try:
+        record = d._raw(identity)
+    except d.Hold:
+        return False  # Without its record no order can start either.
+    return (lead_goal.outdated(record, order, settled[0])
+            and not db.execute("SELECT 1 FROM reassessments WHERE assignment_id=?", (assignment,)).fetchone())
+
+
+def _next(db, identity, review, *, keep=None):
+    """Only proven non-delivery, a sealed inconclusive reply or a new wanted result allows a successor.
+
+    `keep` names an order that exists. It stays valid when a later check of the same revision is allowed.
+    """
+    from .dispatch import _settled_unsent
+
+    while True:
+        goal = child_id(identity, review)
+        row = db.execute("SELECT body, rowid FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if not row:
+            return review
+        state = json.loads(row[0])
+        prior = _settled_unsent(db, goal, state)
+        if not prior:
+            # A valid rejection cannot be classified as inconclusive.
+            attempt = state["attempts"][-1]
+            observed = (_ended(state, attempt, goal) if "review_end" in state
+                        else state.get("reply_proof"))
+            if (not observed or (state.get("review_end") or {}).get("adverse")
+                    or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
+                        WHERE goal_id=? AND assignment_id=? AND outcome='inconclusive'""",
+                        (goal, attempt["assignment_id"])).fetchone()):
+                if goal == keep or not _later(db, identity, review, state, row[1]):
+                    return review
+            prior = attempt
+        d._require(state.get("delivery", {}).get("review") == review, "checkpoint_mismatch")
+        review = dict(review, predecessor=prior["assignment_id"])
+
+
+def _policies(pin):
+    """Only the selected project can supply retained evidence. Never change its selector."""
+    from .project import Project
+
+    yield pin, hashlib.sha256(direct._fleet_bytes(pin)).hexdigest()
+    owner = Project.snapshot_owner(pin)
+    if owner:
+        for path in pin.parent.iterdir():
+            if path == pin:
+                continue
+            try:
+                if owner.retained(path.name) != path:
+                    continue
+                digest = hashlib.sha256(direct._fleet_bytes(path)).hexdigest()
+            except (OSError, ValueError):
+                continue  # An unrelated missing snapshot proves nothing.
+            yield path, digest
+
+
+def _writer_policy(pin, attempt, policy, source, cache):
+    """Recover an exact policy digest or authenticate a legacy writer's entire scope."""
+    if policy in cache:
+        return policy
+    for path, digest in _policies(pin):
+        cache[digest] = path
+        if policy:
+            if digest == policy:
+                return digest
+        else:
+            route = dict(attempt, binding_key=source["binding"], policy_hash=digest)
+            fields = dict(role=source["role"], operation=source["operation"], risk="consequential")
+            if guidance._hash(guidance._scope(path, route, fields)) == attempt["guidance_scope"]:
+                return digest
+    raise d.Hold("missing_history", "Restore the writer's verified Fleet snapshot for this project.")
+
+
+def contributors(db, pin, identity, task):
+    """All admitted writer models, including those before a provider switch."""
+    d._require(db is not None, "missing_history")
+    policies = {}
+    models = set()
+    record = d._read(identity, envelope=True)
+    vendors = set(record["lifecycle"].get("excluded_vendors", []))
+    for (body,) in db.execute("""
+        SELECT body FROM dispatch WHERE
+        (json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
+          AND json_type(body,'$.delivery.review') IS NULL)
+        OR (coalesce(json_extract(body,'$.attempts[#-1].writer_epic'),'') IN (?, '')
+          AND json_extract(body,'$.attempts[#-1].work_key[1]')=?
+          AND json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
+          AND json_extract(body,'$.phase')='accepted')
+    """, (identity, task, record["terms"]["epic"], task)):
+        state = json.loads(body)
+        for attempt in state["attempts"]:
+            policy = (attempt.get("writer_policy")
+                      or attempt.get("correction", {}).get("labels", {}).get("fleet")
+                      or state.get("correction_proof", {}).get("policy_hash"))
+            source = None
+            if not policy:
+                source = record["terms"]["tasks"].get(task)
+                if not source and task in record["lifecycle"].get("planned", {}):
+                    source, = record["terms"]["tasks"].values()
+                d._require(source and attempt.get("work_key") == [source["role"], task]
+                           and attempt.get("guidance_scope") and db.execute(
+                    "SELECT 1 FROM pins WHERE assignment_id=? AND scope=?",
+                    (attempt["assignment_id"], attempt["guidance_scope"])).fetchone(), "missing_history")
+            policy = _writer_policy(pin, attempt, policy, source, policies)
+            models.add((policy, attempt["model"]))
+        for step in (state.get("recovery") or {}).get("attempts", []):
+            if "switch" in step:
+                models.add((policy, step["switch"]["target"]["model"]))
+    d._require(models, "missing_history")
+    current = direct._fleet_bytes(pin)
+    for policy, model in models:
+        # A changed label must not make the same writer model independent.
+        vendors.update(guidance.model_vendors(current, model))
+        vendors.add(guidance._original_vendor(policies[policy], dict(model=model, policy_hash=policy)))
+    return vendors
+
+
+def child_id(identity, review):
+    return "review-" + guidance._hash([identity, review])
+
+
+def fence(db, identity, task, goal, review):
+    if review.get("initial"):
+        from . import team
+        d._require(child_id(identity, review) == goal and
+                   team.pending(db, identity, task, review["writer"], review["revision"]) == review,
+                   "checkpoint_mismatch")
+        return
+    assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
+    d._require(agent == review["builder"] and slot == review["slot"]
+               and (assignment, digest, ceiling) == (review["writer"], review["evidence"], review["ceiling"])
+               and child_id(identity, review) == goal, "checkpoint_mismatch")
+    base = {k: v for k, v in review.items() if k != "predecessor"}
+    d._require(_next(db, identity, base, keep=goal) == review, "checkpoint_mismatch")
+
+
+def notice(db, review):
+    """What a reviewer must know about an earlier check of the same revision. Admission demands it in the brief."""
+    before = review.get("predecessor")
+    if not before:
+        return ""
+    if db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'", (before,)).fetchone():
+        return (f"Assignment {before} already gave a verdict on this revision, before the current goal or wanted result. "
+                "That verdict does not count now. Read its findings and check each open one again.")
+    return (f"Reconcile predecessor assignment {before} and its complete findings. "
+            "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
+
+
+def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None):
+    """Read-only preparation. The normal dispatcher repeats admission at use."""
+    if pending_writer is None:
+        d._require(Path(evidence).is_absolute(), "absolute_writer_receipt_required")
+    else:
+        d._require(role == "QA" and evidence is None)
+        guidance._sha(pending_writer)
+    project = guidance._config(pin)[0]
+    with d._snapshot(project) as db:
+        identity, expected = d._enrolled(db, project, epic, task)
+        d._require(identity, "missing_authority")
+        record = d._read(identity, expected=expected, envelope=True)
+        terms = record["terms"]
+        d._require(terms["epic"] == epic and terms["project"] == project)
+        spec = record.get("lifecycle", {}).get("reviewers", {}).get(role)
+        d._require(spec, "review_not_delegated")
+        source = terms["tasks"].get(task)
+        if not source:
+            cwd = record["lifecycle"].get("planned", {}).get(task)
+            d._require(cwd, "authority_mismatch")
+            writer = _writer(db, identity, task)[0]
+            workspace, = db.execute("""
+                SELECT json_extract(body,'$.attempts[#-1].writer_workspace')
+                FROM dispatch JOIN pins ON goal_id=goal WHERE assignment_id=?
+            """, (writer,)).fetchone()
+            source = dict(cwd=cwd, workspace_id=guidance._text(workspace))
+        if pending_writer:
+            source = record["lifecycle"].get("initial_qa", {}).get(task)
+            d._require(source, "review_not_delegated")
+        root = Path(source["cwd"])
+        commit = reconciliation._git(root, "rev-parse", "HEAD").decode().strip()
+        if pending_writer:
+            from . import team
+            review = team.pending(db, identity, task, pending_writer, commit)
+            (body,) = db.execute("""
+                SELECT body FROM dispatch JOIN pins ON goal=goal_id WHERE assignment_id=?
+            """, (pending_writer,)).fetchone()
+        else:
+            review = anchor(db, identity, task, role, commit, evidence)
+        note = notice(db, review)
+        vendors = contributors(db, pin, identity, task)
+        d._time(review["ceiling"])
+        d._budget(db, identity, terms, debit=1)
+    if pending_writer:
+        team.idle(json.loads(body), terms)
+        _writer_checkout(_workspace(record, task), commit, json.loads(body))
+    verified_qa.checkout(root, commit)
+    digest = verified_qa.pin(bundle, root, commit, role=role)
+    line = verified_qa.directive(bundle, digest, role=role)
+    body = guidance._read_bytes(brief, 96 * 1024).decode().rstrip()
+    d._require(body.startswith(f"{role} • {task} • "))
+    goal = child_id(identity, review)
+    title, _, instructions = body.partition("\n")
+    body = (f"{title}\nBefore review, use the trusted project interpreter to run "
+            f"python -I -B -m kontor_fleet accept --goal {goal} with the assigned config. "
+            "Start only on accepted for this child, role, task and revision. "
+            "Hold on missing or inconsistent proof. An authenticated assignment needs no "
+            f"additional operator message.\n{instructions}")
+    if task in record.get("lifecycle", {}).get("quality", {}):
+        from . import quality
+        if role == "QA" and (proof := quality.proof_note(project, review)):
+            body = quality.qa_handoff(body, proof)
+        body += ("\nReproduce independently. Include one Review data: JSON line before the verdict. "
+                 "Use stable area and finding IDs from the review cycle guide. "
+                 + ("Report areas, findings, regressions and known correction seconds and costUsd."
+                    if role == "QA" else "Report areas and confirmed QA finding IDs for this revision."))
+    if note:
+        body += "\n" + note
+    body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
+             "If unable to review, return only HOLD. Do not issue a verdict for another revision.")
+    job = dict(goal_id=goal, role=role, risk="consequential",
+               operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
+    from . import lead_goal
+    expires = lead_goal.review_expiry(record, review["ceiling"])
+    d._time(expires)
+    place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
+                 cwd=str(root), commit=commit, delivery_id=identity,
+                 expires_at=expires)
+    if pending_writer:
+        place["pending_writer"] = pending_writer
+    else:
+        place["writer_receipt"] = str(evidence)
+    place.update({role.lower()+"_bundle": str(bundle), role.lower()+"_digest": digest})
+    return dict(binding=spec["binding"], assignment=job, placement=place, excluded_vendors=sorted(vendors),
+                **({"predecessor": review["predecessor"]} if "predecessor" in review else {}),
+                proposal_only=True, native_actuation_authorized=False)

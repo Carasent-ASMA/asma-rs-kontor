@@ -9,7 +9,7 @@ import { checkCreate, executeCreate, featureValuesProblem, issueDesk, issueTopic
 import type { NewLeadDefault } from "../shared/organization";
 import type { SummaryRevision } from "../shared/session-navigator";
 import { Action, COARSE_POINTER, CONTROL_HEIGHT, Copy, IconButton, type Colors } from "./page-controls";
-import { readableInk } from "./session-status-ink";
+import { textPrimary } from "./session-status-ink";
 import { prefixBeforeSeparator } from "./session-organization";
 import type { CreateOptionsState } from "./start-switch-sheet";
 import type { OpenSessionResult } from "./session-actions";
@@ -701,8 +701,8 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
         </View>
         : <Action ref={lastPicker.current === "source" ? pickerReturn : undefined} label="Choose source session" colors={colors} onPress={() => setPicker("source")} />}
       {source?.summary ? <View testID="kontor-source-summary" style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon name="FileText" size={14} color={readableInk(colors.accent, colors)} />
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16 }}>Saved summary r{source.summary.revision}</Text>
+        <Icon name="FileText" size={14} color={textPrimary(colors)} />
+        <Text style={{ color: textPrimary(colors), fontSize: 12, lineHeight: 16 }}>Saved summary r{source.summary.revision}</Text>
       </View> : source ? <Text style={muted}>No saved summary: the lead copies this session's last assistant message before its first task.</Text> : null}
     </View>
     <View style={{ gap: 4 }}>

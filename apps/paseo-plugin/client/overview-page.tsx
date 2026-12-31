@@ -6,13 +6,14 @@ import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
 import { MissionControl } from "./mission-control";
+import { Effectiveness } from "./effectiveness";
 import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
 import { SourceDetails } from "./source-details";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
-import { readableInk, primaryInk } from "./session-status-ink";
+import { readableInk, textPrimary } from "./session-status-ink";
 import { kontordSentence } from "./kontord-copy";
 
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
@@ -20,6 +21,7 @@ type Props = {
   missionEvidence?: MissionEvidence; onExternalLink?: (target: string) => void;
   portfolio?: boolean; capacity?: ReactNode;
   desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery" | "Portfolio" | "Tokenomics") => void;
+  qualityHost?: { id: string; online: boolean };
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
   reads: Readonly<Record<string, SourceRead>>; query: string; setQuery: (query: string) => void;
   sourceError?: string | null; catalog?: WorkCatalogRead | null; kontord?: string;
@@ -112,6 +114,7 @@ export function OverviewPage(props: Props) {
   const section = mode === "capacity" || mode === "effort" ? mode : "delivery";
   const filter = FILTERS.find(key => key === (section === "delivery" ? mode : saved)) ?? "all";
   const shown = rows.filter((row) => portfolioFilter(row, filter));
+  const epics = shown.flatMap(row => row.epicKey ? [row.epicKey] : []);
   const matching = (key: PortfolioFilter) => rows.filter((row) => portfolioFilter(row, key)).length;
   const undecided = rows.filter((row) => row.decisions === null).length;
   const readingDecisions = reads.some((read) => read.source.kind === "decisions" && sourceReadPending(read));
@@ -132,7 +135,8 @@ export function OverviewPage(props: Props) {
   const total = nativeSummary(props.entries);
   const decisions = recordedDecisions(reads);
   const inbox = inboxEntries(props.entries).length;
-  const waiting = props.entries.filter(entry => (entry.needsInput || entry.pendingPermissionCount > 0) && !entry.archivedAt);
+  const waiting = props.entries.filter(entry => (entry.needsInput || entry.pendingPermissionCount > 0 || entry.goal?.question) && !entry.archivedAt);
+  const dependencies = props.entries.filter(entry => entry.goal?.waitingFor && !entry.archivedAt);
   const first = waiting.find(entry => entry.pendingPermissionCount > 0) ?? waiting[0];
   const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
   const portfolioOpen = !!props.portfolio;
@@ -147,9 +151,9 @@ export function OverviewPage(props: Props) {
     backgroundColor: colors.surface1, borderRadius: 16, padding: 14 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 4 }}>
       <Text style={{ color: readableInk("#e2ad50", colors), fontSize: 13, fontWeight: "700" }}>
-        {question ? question.owner || "Owner unknown" : first?.pendingPermissionCount ? "Permission requested" : "Input requested"}
+        {question ? question.owner || "Owner unknown" : first?.pendingPermissionCount ? "Permission requested" : first?.goal?.question ? first.goal.label : "Input requested"}
       </Text>
-      <Copy small muted colors={colors}>{question?.deadline == null ? "Deadline unknown" : "Due " + new Date(question.deadline).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) + " local"}</Copy>
+      {question ? <Copy small muted colors={colors}>{question?.deadline == null ? "Deadline unknown" : "Due " + new Date(question.deadline).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) + " local"}</Copy> : null}
     </View>
     <Text style={{ color: colors.foreground, fontWeight: "700", fontSize: 18 }}>{question?.title ?? first?.title}</Text>
     {question?.detail ? <Copy colors={colors} small>{question.detail}</Copy> : null}
@@ -193,7 +197,7 @@ export function OverviewPage(props: Props) {
           aria-pressed={section === key} onPress={() => { if (key !== section) props.setQuery(key === "delivery" ? filter : filter === "all" ? key : key + "/" + filter); }}
           style={{ minHeight: CONTROL_HEIGHT + 4, flex: key === "effort" ? 1.4 : 1, justifyContent: "center", paddingVertical: 4,
             borderRadius: 9, backgroundColor: section === key ? colors.surface2 : colors.surface1 }}>
-          <Text style={{ textAlign: "center", fontSize: 13, fontWeight: "600", color: section === key && colors.accent ? primaryInk(colors) : colors.foregroundMuted }}>{title}</Text>
+          <Text style={{ textAlign: "center", fontSize: 13, fontWeight: "600", color: section === key && colors.accent ? textPrimary(colors) : colors.foregroundMuted }}>{title}</Text>
         </Pressable>)}
     </View> : <>
       <MissionControl narrow={width > 0 && width < 310} priority={priority} evidence={props.missionEvidence} initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
@@ -217,6 +221,23 @@ export function OverviewPage(props: Props) {
       <Copy colors={colors}>{props.epicScoped ? "Epic usage" : "All host usage"} · last 30 days. Compare tokens and recorded time by role in Tokenomics.</Copy>
       <Action label="Open Tokenomics" colors={colors} onPress={() => props.onTab("Tokenomics")} />
     </> : null}
+    {!portfolioOpen && dependencies.length ? <View testID="goal-waits" style={{ gap: 4 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>Waiting on other chats</Text>
+      {dependencies.map(entry => {
+        const target = entry.goal!.waitingFor!;
+        const lead = props.entries.find(item => item.id === target.owner);
+        return <View key={entry.id} style={{ borderBottomWidth: 1, borderColor: colors.border, paddingVertical: 4 }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Open ${target.from}`} onPress={() => props.onOpen(entry)}
+            style={{ minHeight: 44, justifyContent: "center" }}>
+            <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{target.from} ›</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" disabled={!lead} accessibilityLabel={lead ? `Open ${target.key} for ${target.from}` : undefined}
+            onPress={() => { if (lead) props.onOpen(lead); }} style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12, borderLeftWidth: 2, borderColor: colors.border }}>
+            <Copy colors={colors} small>{`Waiting on ${target.key}${target.name ? " · " + target.name : ""}${lead ? " ›" : ""}`}</Copy>
+          </Pressable>
+        </View>;
+      })}
+    </View> : null}
     {portfolioOpen && section === "delivery" ? <>
     <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
     <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
@@ -226,6 +247,7 @@ export function OverviewPage(props: Props) {
         {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{qualifier}</Text> : null}
       </Pressable>)}
     </View>
+    {props.qualityHost && epics.length ? <Effectiveness host={props.qualityHost} epics={epics} wide={wide} colors={colors} /> : null}
     {sessionAttributionUnknown && (filter === "active" || filter === "review") ? <Copy colors={colors} muted small>Session attribution is unknown: shared catalog rows carry no labels, so this filter cannot say none match.</Copy> : null}
     {filter === "decisions" && undecided ? <Copy colors={colors} muted small>Decision records were not captured for {undecided} of these epics; they are shown as Unknown. This does not mean none are waiting.</Copy> : null}
     {filter === "delivered" ? <Copy colors={colors} muted small>Delivery confirmations were not captured, so every epic is shown as Unknown. Recorded pull requests and checks do not establish delivery.</Copy> : null}
@@ -289,7 +311,7 @@ function PortfolioItem({ row, last, wide, readingDecisions, readingDelivery, col
       <View style={{ width: `${Math.round(100 * row.tasks!.done / row.tasks!.total)}%`, height: "100%", backgroundColor: colors.accent }} />
     </View><Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{progress}</Text></> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Progress unavailable</Text>}
   </View>;
-  const ctaView = <Text style={{ width: wide ? 100 : undefined, textAlign: wide ? "right" : "left", color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "700" }}>{cta} →</Text>;
+  const ctaView = <Text style={{ width: wide ? 100 : undefined, textAlign: wide ? "right" : "left", color: textPrimary(colors), fontSize: 12, lineHeight: 16, fontWeight: "700" }}>{cta} →</Text>;
   return <View style={{ borderBottomWidth: last ? 0 : 1, borderColor: colors.border }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${row.title}. ${next}. ${stage}. ${progress ?? "Progress unavailable"}. ${cta}. ${signals}. ${records}. ${coverage}`} onPress={() => go(row.plans.length ? "Plan" : "Board")}
       style={{ flexDirection: wide ? "row" : "column", alignItems: wide ? "center" : "stretch", gap: wide ? 16 : 10, paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10 }}>

@@ -6,7 +6,7 @@ export type Signal = { at: number; label: string; entry: DirectoryEntry };
 export type Thread = { root: DirectoryEntry; next: DirectoryEntry; members: DirectoryEntry[]; band: Band };
 
 export function band(entry: DirectoryEntry): Band {
-  if (entry.needsInput || entry.pendingPermissionCount > 0) return "Needs you";
+  if (entry.goal?.question || entry.needsInput || entry.pendingPermissionCount > 0) return "Needs you";
   if (entry.status === "error" || entry.providerBlocked) return "Errors";
   if (hasSessionAttention(entry)) return "Review";
   if (entry.status === "running" || entry.status === "initializing" || entry.activeTurn) return "Running";

@@ -14,11 +14,13 @@ import {
   readWorkingAs,
   writeWorkingAs,
   configureWorkingAsStorage,
+  type SessionViewState,
   readRememberedWorkingAs,
 } from "../client/session-view-store";
 import type { ProfileStorage } from "../client/viewer-profile";
-import { DEFAULT_SESSION_FILTERS } from "../client/session-view";
+import { DEFAULT_SESSION_FILTERS, filterDirectoryEntries } from "../client/session-view";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
+import { sessionEntry } from "./session-fixtures";
 
 describe("host-scoped session view state", () => {
   beforeEach(() => {
@@ -30,7 +32,6 @@ describe("host-scoped session view state", () => {
       query: "ASMA-8540",
       status: "running",
       shortcut: "Adam",
-      includeArchived: true,
       advancedOpen: true,
       scrollOffset: 240,
     });
@@ -40,7 +41,6 @@ describe("host-scoped session view state", () => {
       query: "ASMA-8540",
       status: "running",
       shortcut: "Adam",
-      includeArchived: true,
       advancedOpen: true,
       scrollOffset: 240,
     });
@@ -93,7 +93,7 @@ describe("filtered results and the tree position", () => {
 
   it.each([
     { query: "missing" }, { status: "favorites" as const }, { task },
-    { shortcut: "desk-project:example" }, { streams: [] }, { epic: { kind: "unknown" as const } }, { membership: "archived" as const },
+    { shortcut: "desk-project:example" }, { streams: [] }, { epic: { kind: "unknown" as const } }, { status: "archived" as const },
   ])("counts and clears a single visible or advanced-only criterion %j", (patch) => {
     const view = { ...readSessionView("host-a"), status: "all" as const, grouping: "flat" as const, advancedOpen: true, ...patch };
     expect(sessionFilterCount(view)).toBe(1);
@@ -103,11 +103,11 @@ describe("filtered results and the tree position", () => {
   });
 
   it("clears every filter idempotently while keeping Flat and its remembered tree anchor", () => {
-    const current = { ...readSessionView("host-a"), query: "missing", status: "favorites" as const, task, shortcut: "Adam", streams: [], includeArchived: true, membership: "archived" as const,
+    const current = { ...readSessionView("host-a"), query: "missing", status: "favorites" as const, task, shortcut: "Adam", streams: [],
       grouping: "flat" as const, advancedOpen: true, toolbarOpen: false, arranging: true, scrollOffset: 40, treeOffset: 600 };
-    expect(sessionFilterCount(current)).toBe(6);
+    expect(sessionFilterCount(current)).toBe(5);
     const cleared = { ...current, ...sessionViewTransition(current, clearSessionFilterPatch(current)) };
-    expect(cleared).toMatchObject({ query: "", status: "all", task: null, shortcut: null, streams: null, includeArchived: false, membership: "sessions",
+    expect(cleared).toMatchObject({ query: "", status: "all", task: null, shortcut: null, streams: null,
       grouping: "flat", advancedOpen: true, toolbarOpen: false, arranging: true, scrollOffset: 0, treeOffset: 600, peek: null });
     expect(sessionFilterCount(cleared)).toBe(0);
     const twice = { ...cleared, ...sessionViewTransition(cleared, clearSessionFilterPatch(cleared)) };
@@ -177,17 +177,23 @@ describe("work scope, order and reset", () => {
     expect(sessionFilterCount({ ...all, status: "current", work: "all", assignment: "me" })).toBe(2);
   });
 
-  it("clears archive membership and resets to ordinary Recent without changing viewing identity or presentation on Clear", () => {
+  it("clears Archived and resets to ordinary Recent without changing viewing identity or presentation on Clear", () => {
     writeWorkingAs("host-a", "tracker.example", "account-a");
-    const view = { ...readSessionView("host-a"), status: "all" as const, work: "all" as const, membership: "archived" as const,
-      includeArchived: true, assignment: "person:account-b" as const, sort: "title" as const, grouping: "role" as const };
+    const view = { ...readSessionView("host-a"), status: "archived" as const, work: "all" as const,
+      assignment: "person:account-b" as const, sort: "title" as const, grouping: "role" as const };
     expect(sessionFilterCount(view)).toBe(2);
     const cleared = { ...view, ...clearSessionFilterPatch(view) };
-    expect(cleared).toMatchObject({ membership: "sessions", status: "all", work: "all", assignment: "any", sort: "title", grouping: "role" });
+    expect(cleared).toMatchObject({ status: "all", work: "all", assignment: "any", sort: "title", grouping: "role" });
     expect(sessionFilterCount(cleared)).toBe(0);
-    expect(sessionFilterCount({ ...cleared, includeArchived: true })).toBe(0);
-    expect({ ...view, ...resetSessionViewPatch(view) }).toMatchObject({ membership: "sessions", status: "recent", work: "mine", assignment: "any", sort: undefined, grouping: undefined });
+    expect({ ...view, ...resetSessionViewPatch(view) }).toMatchObject({ status: "recent", work: "mine", assignment: "any", sort: undefined, grouping: undefined });
     expect(readWorkingAs("host-a", "tracker.example")).toBe("account-a");
+  });
+
+  it("reads an old view that kept archive membership apart as its state alone", () => {
+    const old = { status: "all", work: "all", membership: "archived", includeArchived: true } as Partial<SessionViewState>;
+    const view = patchSessionView("host-a", old);
+    expect(sessionFilterCount(view)).toBe(0);
+    expect(filterDirectoryEntries([sessionEntry("open"), sessionEntry("gone", { archivedAt: "2026-10-18T11:00:00Z" })], view).map((entry) => entry.id)).toEqual(["open"]);
   });
 
   it("clears to All work and Any assignment and keeps sort, grouping and Working as", () => {

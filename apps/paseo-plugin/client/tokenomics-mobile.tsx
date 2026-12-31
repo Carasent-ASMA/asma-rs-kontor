@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
-import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
+import { outlineFrame, readableInk, textPrimary } from "./session-status-ink";
 import { focusControl } from "./mobile-filters";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { TokenomicsChoice, TokenomicsChoices } from "./tokenomics-choice";
@@ -18,7 +18,7 @@ export function mobileFilterPatch(q: TokenomicsQuery): Partial<TokenomicsQuery> 
 export function MobileAction({ label, colors, onPress, icon, selected = false, disabled = false }: { label: string; colors: Colors; onPress: () => void; icon?: string; selected?: boolean; disabled?: boolean }) {
   const [focused, setFocused] = useState(false);
   const ink = selected ? readableInk("#ffffff", { ...colors, foreground: "#000000", surface0: colors.accent, surface1: colors.accent, surface2: colors.accent }, 4.5) : colors.foreground;
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} style={({ pressed }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, borderColor: focused || selected ? colors.accent : colors.border, borderRadius: 8, backgroundColor: selected ? colors.accent : pressed ? colors.surface2 : colors.surface1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, opacity: disabled ? 0.45 : 1 })}>{icon ? <Icon name={icon} size={18} color={ink} /> : null}<Text style={{ color: ink, fontSize: 14, lineHeight: 20 }}>{label}</Text></Pressable>;
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} style={({ pressed }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, borderColor: focused ? textPrimary(colors) : selected ? colors.accent : colors.border, borderRadius: 8, backgroundColor: selected ? colors.accent : pressed ? colors.surface2 : colors.surface1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, opacity: disabled ? 0.45 : 1 })}>{icon ? <Icon name={icon} size={18} color={ink} /> : null}<Text style={{ color: ink, fontSize: 14, lineHeight: 20 }}>{label}</Text></Pressable>;
 }
 export function TokenomicsMobileBar({ query, view, colors, online, period, onChange, onTheme, onRefresh, onExport, about }: { query: TokenomicsQuery; view?: TokenomicsView; colors: Colors; online: boolean; /** The page brings its own period and has no shared filters. */ period?: ReactNode; onChange: (q: Partial<TokenomicsQuery>) => void; onTheme: () => void; onRefresh: () => void; onExport: () => void; about: string }) {
   const [sheet, setSheet] = useState<Sheet>(null), [draft, setDraft] = useState(query), [error, setError] = useState("");

@@ -26,10 +26,11 @@ export type StatusFilter =
   | "earlier_error"
   | "provider_blocked"
   | "background"
-  | "favorites";
+  | "favorites"
+  | "archived";
 
-/** The nine state shortcuts, Last visited first; Current and the rarer states sit under More. */
-export const QUICK_STATUS_FILTERS: readonly StatusFilter[] = ["recent", "activity", "running", "needs_input", "error", ALL_STATUS_FILTER, "idle", "attention", "favorites"];
+/** The ten state shortcuts, Last visited first and Archived last; Current and the rarer states sit under More. */
+export const QUICK_STATUS_FILTERS: readonly StatusFilter[] = ["recent", "activity", "running", "needs_input", "error", ALL_STATUS_FILTER, "idle", "attention", "favorites", "archived"];
 export const MORE_STATUS_FILTERS: readonly StatusFilter[] = [
   "current",
   "background",
@@ -39,15 +40,9 @@ export const MORE_STATUS_FILTERS: readonly StatusFilter[] = [
   "provider_blocked",
 ];
 
-export type SessionMembership = "sessions" | "archived";
-
 export type SessionFilters = {
   readonly query: string;
   readonly status: StatusFilter;
-  /** Native inventory query scope only; never a union of ordinary sessions and archives. */
-  readonly includeArchived: boolean;
-  /** Absent in older views means ordinary, nonarchived sessions. */
-  readonly membership?: SessionMembership;
   readonly advancedOpen: boolean;
 };
 
@@ -55,8 +50,6 @@ export type SessionFilters = {
 export const DEFAULT_SESSION_FILTERS: SessionFilters = {
   query: "",
   status: "recent",
-  includeArchived: false,
-  membership: "sessions",
   advancedOpen: false,
 };
 
@@ -74,6 +67,7 @@ const STATUS_FILTER_LABELS: Record<StatusFilter, string> = {
   provider_blocked: "Provider blocked (observed)",
   background: "Background tasks",
   favorites: "★ Favorites",
+  archived: "Archived",
   initializing: "Starting",
   closed: "Closed",
 };
@@ -99,9 +93,9 @@ export function matchesQuery(entry: DirectoryEntry, query: string): boolean {
   return tokens.every((token) => entry.searchText.includes(token));
 }
 
-/** Archive membership is chosen before state, search, scope, assignment or presentation order. */
-export function matchesMembership(entry: DirectoryEntry, membership: SessionMembership = "sessions"): boolean {
-  return isArchivedSession(entry) === (membership === "archived");
+/** The state alone decides archive membership: Archived holds only archived sessions, every other state only ordinary ones. */
+export function matchesMembership(entry: DirectoryEntry, status: StatusFilter): boolean {
+  return isArchivedSession(entry) === (status === "archived");
 }
 
 /**
@@ -115,6 +109,7 @@ export function matchesStatus(
   favorites: readonly string[] = [],
   recent: readonly string[] = [],
 ): boolean {
+  if (!matchesMembership(entry, status)) return false;
   switch (status) {
     case "recent":
       return recent.includes(entry.id);
@@ -122,8 +117,9 @@ export function matchesStatus(
       return lastActivity(entry) !== null;
     case "current":
       // Age and provider-history uncertainty never prove a session broken.
-      return !isArchivedSession(entry) && freshAvailability(entry)?.state !== "missing" && (entry.needsInput || entry.status !== "closed" && entry.status !== "error");
+      return freshAvailability(entry)?.state !== "missing" && (entry.needsInput || entry.status !== "closed" && entry.status !== "error");
     case ALL_STATUS_FILTER:
+    case "archived":
       return true;
     case "favorites":
       return favorites.includes(entry.id);
@@ -134,7 +130,7 @@ export function matchesStatus(
       // Any reported task; such a session may also be Running, waiting for input or in error.
       return hasBackgroundWork(entry);
     case "needs_input":
-      return entry.needsInput;
+      return entry.needsInput || !!entry.goal?.question;
     case "attention":
       return hasSessionAttention(entry);
     case "error":
@@ -162,7 +158,7 @@ export function matchesFilters(
   filters: SessionFilters,
   favorites: readonly string[] = [],
 ): boolean {
-  return matchesMembership(entry, filters.membership) && matchesStatus(entry, filters.status, favorites) && matchesQuery(entry, filters.query);
+  return matchesStatus(entry, filters.status, favorites) && matchesQuery(entry, filters.query);
 }
 
 export function filterDirectoryEntries(
@@ -175,14 +171,7 @@ export function filterDirectoryEntries(
 
 /** Counts the advanced choices, not the search text or the disclosure state. */
 export function activeFilterCount(filters: SessionFilters): number {
-  let count = 0;
-  if (filters.status !== ALL_STATUS_FILTER) {
-    count += 1;
-  }
-  if (filters.membership === "archived") {
-    count += 1;
-  }
-  return count;
+  return filters.status !== ALL_STATUS_FILTER ? 1 : 0;
 }
 
 export function hasActiveView(filters: SessionFilters): boolean {
@@ -190,7 +179,7 @@ export function hasActiveView(filters: SessionFilters): boolean {
 }
 
 export function attentionLabel(entry: DirectoryEntry): string | null {
-  if (entry.needsInput) {
+  if (entry.needsInput || entry.goal?.question) {
     return "Needs input";
   }
   if (entry.status === "error") {

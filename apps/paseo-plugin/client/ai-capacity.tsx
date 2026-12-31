@@ -11,7 +11,7 @@ import { OperationSheet, SheetFooter } from "./operation-sheet";
 import { SessionUsageLines } from "./session-usage-view";
 import { Bar, OpenCode, useProviders } from "./provider-usage";
 import { affected, money, percent, recent, remaining, warning } from "./provider-view";
-import { readableInk } from "./session-status-ink";
+import { readableInk, textPrimary } from "./session-status-ink";
 import { CapacityHistory } from "./capacity-history";
 
 type Props = {
@@ -193,7 +193,7 @@ function AffectedSessions({ entries, colors, select }: {
       <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={"Details · " + entry.title}
         onPress={() => select(entry.id)} style={({ pressed }) => ({ ...line, ...pressFeedback(colors, pressed), minHeight: 44 })}>
         <View style={valueCell}><Text style={{ color: colors.foreground, fontSize: 13 }}>{entry.title}</Text></View>
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13 }}>Details</Text>
+        <Text style={{ color: textPrimary(colors), fontSize: 13 }}>Details</Text>
       </Pressable>)}
     {entries.length > 5 ? <View style={wrap}>
       <Action colors={colors} label="Previous" disabled={!start} onPress={() => setPage(start / 5 - 1)} />

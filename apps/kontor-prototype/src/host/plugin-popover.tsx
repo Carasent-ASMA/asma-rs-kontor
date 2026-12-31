@@ -35,7 +35,7 @@ export function placeAbove(trigger: Rect, content: Size, window: Size): { x: num
 /** The surface's visible height: its content, up to 440 and the window less 16. */
 export const surfaceHeight = (content: number, window: number) => Math.min(content, MAX_HEIGHT, Math.max(window - 16, 0));
 
-export function PluginPopover({ title, anchor, onClose, children }: { title: string; anchor: RefObject<HTMLElement | null>; onClose(): void; children: ReactNode }) {
+export function PluginPopover({ title, anchor, onClose, children, raw = false }: { raw?: boolean; title: string; anchor: RefObject<HTMLElement | null>; onClose(): void; children: ReactNode }) {
   const colors = shellColors(), window = useWindowDimensions();
   const [trigger, setTrigger] = useState<Rect | null>(null);
   const [content, setContent] = useState<Size | null>(null);
@@ -45,31 +45,36 @@ export function PluginPopover({ title, anchor, onClose, children }: { title: str
     const box = anchor.current?.getBoundingClientRect();
     setTrigger(box ? { x: box.left, y: box.top, width: box.width, height: box.height } : null);
   }, [anchor, window.width, window.height]);
+  // A raw plugin popover must supply its own scroller. Wrapping it again masks clipped content.
+  const sheetBody = <>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingTop: 4, paddingBottom: 12 }}>
+      <Text testID="host-popover-sheet-title" numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 14, fontWeight: "500" }}>{title}</Text>
+    </View>
+    {raw ? children : <View style={{ padding: 12, gap: 8 }}>{children}</View>}
+  </>;
   if (window.width < SHEET_BELOW_WIDTH) return <Modal transparent visible onRequestClose={onClose}>
     <View style={{ flex: 1, justifyContent: "flex-end" }}>
       <Pressable testID="host-popover-backdrop" accessibilityRole="button" accessibilityLabel="Bottom sheet backdrop" onPress={onClose}
         style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: "rgba(0,0,0,0.45)" }} />
       <View testID="host-popover-sheet" style={{ maxHeight: window.height * 0.8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, borderTopLeftRadius: 12, borderTopRightRadius: 12 }}>
         <View style={{ paddingVertical: 10, alignItems: "center" }}><View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: colors.surface2 }} /></View>
-        <ScrollView keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ paddingBottom: 4 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingTop: 4, paddingBottom: 12 }}>
-            <Text testID="host-popover-sheet-title" numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 14, fontWeight: "500" }}>{title}</Text>
-          </View>
-          <View style={{ padding: 12, gap: 8 }}>{children}</View>
-        </ScrollView>
+        {raw ? sheetBody : <ScrollView keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ paddingBottom: 4 }}>
+          {sheetBody}
+        </ScrollView>}
       </View>
     </View>
   </Modal>;
+  const body = <View onLayout={(event: { nativeEvent: { layout: Size } }) => { const { width, height: next } = event.nativeEvent.layout; setContent((current) => current?.width === width && current.height === next ? current : { width, height: next }); }}
+          style={raw ? { maxHeight: MAX_HEIGHT } : { padding: 12, gap: 8 }}>{children}</View>;
   const height = content ? surfaceHeight(content.height, window.height) : null;
   const place = trigger && content && height !== null ? placeAbove(trigger, { width: content.width, height }, window) : null;
   return <Modal transparent visible onRequestClose={onClose}>
     <Pressable testID="host-popover-backdrop" accessibilityRole="button" accessibilityLabel="Menu backdrop" onPress={onClose} style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }} />
     <View testID="host-popover" style={{ position: "absolute", left: place?.x ?? -9999, top: place?.y ?? -9999, minWidth: MIN_WIDTH, maxWidth: MAX_WIDTH,
       backgroundColor: colors.surface1, borderWidth: 1, borderColor: BORDER_ACCENT, borderRadius: 8, overflow: "hidden", boxShadow: SHADOW }}>
-      <ScrollView keyboardShouldPersistTaps="handled" style={height === null ? undefined : { height }} contentContainerStyle={{ flexGrow: 1 }}>
-        <View onLayout={(event: { nativeEvent: { layout: Size } }) => { const { width, height: next } = event.nativeEvent.layout; setContent((current) => current?.width === width && current.height === next ? current : { width, height: next }); }}
-          style={{ padding: 12, gap: 8 }}>{children}</View>
-      </ScrollView>
+      {raw ? body : <ScrollView keyboardShouldPersistTaps="handled" style={height === null ? undefined : { height }} contentContainerStyle={{ flexGrow: 1 }}>
+        {body}
+      </ScrollView>}
     </View>
   </Modal>;
 }

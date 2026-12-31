@@ -1,5 +1,5 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { AccessibilityInfo, Animated, AppState, Easing, Platform, type LayoutChangeEvent, type StyleProp, type ViewStyle, View } from "react-native";
 import type { Colors } from "./page-controls";
 import { observePulseEnvironment } from "./composer-pulse-environment";
@@ -111,9 +111,15 @@ function RainbowFlow({ colors, size, shape, clock }: { colors: Colors; size: num
   </View>;
 }
 
-/** The composer keeps Building2; actual session rows supply their existing running glyph. */
-export function ComposerPulse({ colors, size, name = "Building2", enabled = true }: { colors: Colors; size: number; name?: string; enabled?: boolean }) {
-  const shape = runningMarkShape(name);
+/** What one mark on the shared clock needs: the clock, and whether the mark is on the screen of a foreground app. */
+export type SharedPulse = {
+  readonly clock: Animated.Value;
+  readonly carrier: RefObject<View | null>;
+  readonly onLayout: (event: LayoutChangeEvent) => void;
+  /** `pulseMotionSnapshot()` while the mark can be seen, otherwise "00". */
+  readonly motion: string;
+};
+export function useSharedPulse(enabled: boolean): SharedPulse {
   const [visible, setVisible] = useState(false);
   // shortcut: native host-scrolled popovers lack child viewability; adopt a public signal when one is available.
   const [inViewport, setInViewport] = useState(Platform.OS !== "web");
@@ -125,10 +131,17 @@ export function ComposerPulse({ colors, size, name = "Building2", enabled = true
   }, [enabled]);
   const eligible = enabled && visible && inViewport;
   const motion = useSyncExternalStore(eligible ? subscribeMotion : noSubscription, eligible ? motionSnapshot : noMotion, noMotion);
-  const { active, pulsing } = pulseMotion(motion);   // flow animates while foreground; only "10" adds the pulse
-  const [value] = useState(pulseProgress);
-  const scale = useMemo(() => value.interpolate(pulseScaleInterpolation), [value]);
+  const [clock] = useState(pulseProgress);
   const onLayout = useCallback(({ nativeEvent: { layout } }: LayoutChangeEvent) => { setVisible(layout.width > 0 && layout.height > 0); }, []);
+  return { clock, carrier, onLayout, motion };
+}
+
+/** The composer keeps Building2; actual session rows supply their existing running glyph. */
+export function ComposerPulse({ colors, size, name = "Building2", enabled = true }: { colors: Colors; size: number; name?: string; enabled?: boolean }) {
+  const shape = runningMarkShape(name);
+  const { clock: value, carrier, onLayout, motion } = useSharedPulse(enabled);
+  const { active, pulsing } = pulseMotion(motion);   // flow animates while foreground; only "10" adds the pulse
+  const scale = useMemo(() => value.interpolate(pulseScaleInterpolation), [value]);
   const carrierStyle = useMemo(() => ({ width: size, height: size, transform: [{ scale: pulsing ? scale : 1 }] }), [size, pulsing, scale]);
   useEffect(() => active ? retainClock() : undefined, [active]);
   return <Animated.View ref={carrier} testID="composer-running-pulse" onLayout={onLayout} style={carrierStyle}>

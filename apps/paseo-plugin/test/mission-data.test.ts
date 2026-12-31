@@ -29,6 +29,8 @@ describe("Mission Control and Portfolio", () => {
     expect(list[0]?.members).toHaveLength(2);
     expect(list[0]?.next.id).toBe("qa");
     expect(list[0]?.band).toBe("Needs you");
+    // An urgent child can arrive after its lead in the directory.
+    expect(threads([lead, child])).toMatchObject([{ root: { id: "lead" }, next: { id: "qa" }, band: "Needs you" }]);
   });
   it("does not manufacture links for missing parents or cycles", () => {
     const child = (id: string, parentAgentId: string) => ({ ...sessionEntry(id), parentAgentId });

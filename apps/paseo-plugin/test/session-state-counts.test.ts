@@ -45,8 +45,20 @@ describe("same-state counts", () => {
     expect(count.numerator).toBeUndefined(); expect(count.denominator).toBeUndefined();
   });
 
-  it("does not reuse another membership's read, failed first read, or a blocked assignment as zero", () => {
-    expect(sessionStateCounts({ ...input, includeArchived: true }).all.label).toContain("Reading");
+  it("counts archived sessions apart, and never claims them from a read that leaves them out", () => {
+    expect(sessionStateCounts(input).archived).toMatchObject({ text: "—", label: "Count unavailable: this read does not cover archived sessions" });
+    const gone = ["gone-1", "gone-2"].map((id) => sessionEntry(id, { status: "running", archivedAt: "2026-10-18T11:00:00Z" })), all = [...entries, ...gone];
+    const read = { ...input, universe: all, state: { ...state, entries: all, includeArchived: true } };
+    const plain = sessionStateCounts({ ...read, candidates: all, refined: false });
+    expect(plain.archived.text).toBe("2");
+    // The archived sessions held in the same read change no other count.
+    const { archived: _, ...others } = plain, { archived: __, ...ordinary } = sessionStateCounts({ ...input, candidates: input.universe, refined: false });
+    expect(others).toEqual(ordinary);
+    expect(sessionStateCounts({ ...read, candidates: [gone[0]!], refined: true }).archived.text).toBe("1/2");
+    expect(sessionStateCounts({ ...read, state: { ...read.state, inventoryComplete: false }, candidates: all }).archived.text).toBe("…");
+  });
+
+  it("does not reuse a failed first read or a blocked assignment as zero", () => {
     expect(sessionStateCounts({ ...input, state: { ...state, status: "error", lastUpdatedAt: null } }).all.text).toBe("—");
     expect(sessionStateCounts({ ...input, blocked: "Assigned to me", candidates: [] }).all.label).toContain("not evaluated");
   });
