@@ -1418,6 +1418,13 @@ Missing evidence, a different parent or an expired order cannot be
 repaired by a tap. The decision does not enroll the ticket or
 authorize a new assignment, merge or release.
 
+For a migrated single-ticket delivery with a separate approval, Fleet
+requires the retained watch and an accepted order already recorded under
+both the original grant and this Goal for the same parent, epic, ticket
+and worker. A new Goal cannot supply that link after the fact. The tap
+only clears the interruption. It preserves the separate approval, failed
+results, deadlines and independent checks.
+
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`
 for earlier native receipts. A locator can be added in a later round.
