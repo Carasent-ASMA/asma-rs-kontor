@@ -5,8 +5,8 @@ import type { DirectoryEntry, DirectoryState } from "../client/session-directory
 
 const directory = vi.hoisted(() => ({ listener: null as null | ((state: unknown) => void) }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: vi.fn() }));
-vi.mock("react-native", () => ({ Text: "Text", TextInput: "TextInput", View: "View" }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
+vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
+vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
 vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 32, Action: "Action", Copy: "Copy", Disclosure: "Disclosure", IconButton: "IconButton" }));
 vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: (listener: (state: unknown) => void) => { directory.listener = listener; return () => { directory.listener = null; }; } }));
 

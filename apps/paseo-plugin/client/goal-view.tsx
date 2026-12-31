@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
-import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
+import { Pressable, Text, useWindowDimensions, View } from "react-native";
+// Paseo registers input focus with the iOS sheet so it can move above the keyboard.
+import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { placesFit, placesOf, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { goalWord, relatedChat, shownStatus, type Display } from "./goal-status";
 export { goalActionLabel, goalWord, shownStatus } from "./goal-status";
