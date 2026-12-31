@@ -952,7 +952,7 @@ def _plan(root, owner, body, supervisor):
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
     if body.get("initial_qa"):
         from . import prior_writer
-        chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"])
+        chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"], quality=chosen["quality"])
     if raw is None:
         team.publish(supervisor, terms, authorization=_authorization(goal), takeover=True, **chosen)
     else:

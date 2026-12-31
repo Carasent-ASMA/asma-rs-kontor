@@ -157,7 +157,7 @@ class Architect(unittest.TestCase):
             self.send()
         self.assertEqual(len(self.h.world.agents), 1)
 
-    def enroll(self):
+    def consult(self):
         h, f = self.h, self.f
         self.assertEqual(self.send()["status"], "accepted")
         worker = h.state("consult")["attempts"][-1]["agent_id"]
@@ -208,17 +208,22 @@ class Architect(unittest.TestCase):
             self.assertIn("reason", f.plan(dict(order, quality={TASK: invalid})))
         self.assertIn("reason", f.plan(dict(order, ticket_topic="Wrong")))
         self.assertIn("reason", f.plan(dict(order, tasks={TASK: f.terms["tasks"][TASK], "SYN-3": f.terms["tasks"][TASK]})))
-        result = f.plan(order)
-        self.assertEqual(result.get("status"), "active", result)
-        self.assertEqual(result["ticket"], TASK)
-        self.assertIsNone(f.goal()["epic"])
         place = json.loads(f.case.place.read_text())
         del place["epic"]
         f.case.place.write_text(json.dumps(dict(place, ticket_topic=TOPIC)))
         job = json.loads(f.case.job.read_text())
         job["brief"] = job["brief"].replace("\n", "\nChallenged plan: " + json.dumps(dict(plan=PLAN)) + "\n", 1)
         f.case.job.write_text(json.dumps(job))
-        return worker
+        return order
+
+    def enroll(self):
+        f = self.f
+        order = self.consult()
+        result = f.plan(order)
+        self.assertEqual(result.get("status"), "active", result)
+        self.assertEqual(result["ticket"], TASK)
+        self.assertIsNone(f.goal()["epic"])
+        return order["quality"][TASK]["advisor"]
 
     def test_standalone_status_and_wait(self):
         from kontor_fleet import __main__ as program, lead_goal

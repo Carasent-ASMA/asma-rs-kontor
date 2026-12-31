@@ -514,7 +514,7 @@ Add `routes` keyed by reviewer role when the approved work limits them,
 `excluded_vendors` for other contributors, and `initial_qa` keyed by task
 with `cwd` and `workspace_id` when QA must pass before the writer settles.
 
-A task that already had orders before the first plan keeps them with their
+An epic task that already had orders before the first plan keeps them with their
 results and limits. `plan` lists it under `started_before`. If your newest
 direct builder has finished without a recorded result and still holds its
 checkout, add that task to `plan` with its original binding, operation,
@@ -523,6 +523,28 @@ that task. Use a separate registered worktree at the builder’s exact clean
 commit for `initial_qa`. This also works when adding tasks to an existing
 plan. Only the original lead can order the check. The builder keeps its
 reservation and earlier deadline. The plan allows no new build on that task.
+
+For a standalone ticket, use this check only for a direct builder under
+the same started Goal. The independent architect’s sealed challenge must
+have been received **before** Fleet pinned the original builder brief.
+Keep the exact challenged plan line, Tickets desk topic, task, placement,
+policy and original watch. Include the original challenge in `quality`,
+use `ticket_topic` and supply `initial_qa` for the one task. Register the
+separate review checkout as `ASW • KEY-101 • INITIAL QA • Topic`.
+Keep the builder’s reservation and earlier deadline. Prepare the check
+with the original assignment ID.
+
+```sh
+python -I -B -m kontor_fleet --config-dir "$CONFIG" cycle --standalone --task "$TASK" \
+  --role QA --pending-writer "$ASSIGNMENT_ID" --brief "$BRIEF" --bundle "$BUNDLE_DIRECTORY"
+```
+
+Use `--standalone` on the subsequent AUD cycle with the builder receipt.
+An earlier order keeps its original authority. Never add a challenge
+after the fact, rename the ticket or invent an epic. If proof is missing,
+preserve the original work, watch and limits. Reconcile the original
+order under its own authority. For new work, use a new authorized ticket,
+obtain the challenge and enroll the plan before dispatch.
 
 Run the initial check below with the original assignment ID. After a sealed
 QA pass, record the builder result, then order a separate independent AUD

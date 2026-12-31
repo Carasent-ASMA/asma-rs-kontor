@@ -1,8 +1,10 @@
 """A finished pre-goal builder keeps its own order and gets ordinary independent reviews."""
+import json
 import os
 import unittest
 from unittest.mock import patch
 
+import test_fleet_architect as architect
 import test_fleet_lead_goal as fixture
 import test_fleet_lead_corrections as native
 from kontor_fleet import delegation, delivery, dispatch, guidance, lifecycle, team
@@ -17,15 +19,91 @@ class PriorWriter(unittest.TestCase):
         if started:
             f.begin(epic="SYN-1", merge=True, release="this Mac")
         self.state = f.case.start()
+        self.freeze(f.order)
+        if not started:
+            f.begin(epic="SYN-1", merge=True, release="this Mac")
+
+    def freeze(self, order):
+        f, h = self.f, self.h
         self.assignment = self.state["attempts"][-1]["assignment_id"]
         h.finish(f.case.worker, "Ready for review")
         self.commit = h.commit_file("new.txt", "ready")
         self.frozen = h.root / "frozen"
         h.git_at(h.cwd, "worktree", "add", "-qb", "verify", str(self.frozen), self.commit)
-        if not started:
-            f.begin(epic="SYN-1", merge=True, release="this Mac")
-        self.order = dict(f.order, initial_qa={"SYN-2": dict(cwd=str(self.frozen), workspace_id="w2")})
+        self.order = dict(order, initial_qa={"SYN-2": dict(cwd=str(self.frozen), workspace_id="w2")})
         self.enterContext(patch.object(team, "_supervisor", return_value=f.watch))
+
+    def standalone(self, *, challenged=True):
+        self.advice = advisor = architect.Architect()
+        self.addCleanup(advisor.doCleanups)
+        start = fixture.LeadGoal.begin
+        with patch.object(fixture.LeadGoal, "begin", lambda f, **kw: start(f, merge=True, release="this Mac", **kw)):
+            advisor.setUp()
+        self.h, self.f = h, f = advisor.h, advisor.f
+        order = advisor.consult()
+        if not challenged:
+            job = json.loads(f.case.job.read_text())
+            job["brief"] = "\n".join(line for line in job["brief"].splitlines() if not line.startswith("Challenged plan: "))
+            f.case.job.write_text(json.dumps(job))
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        self.state = h.state(f.case.root)
+        f.case.worker = self.state["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        self.freeze(order)
+
+    def test_standalone_direct_after_challenge(self):
+        self.standalone()
+        cycle = lifecycle.cycle
+
+        def ticket(pin, epic, *args, **kwargs):
+            result = cycle(pin, delivery.ticket_scope("SYN-2"), *args, **kwargs)
+            self.assertNotIn("epic", result["placement"])
+            self.assertEqual(result["placement"]["ticket_topic"], architect.TOPIC)
+            return result
+
+        with patch.object(lifecycle, "cycle", ticket):
+            self.review()
+
+    def test_standalone_cannot_add_a_challenge_to_an_unplanned_builder(self):
+        self.standalone(challenged=False)
+        denied = self.f.plan(self.order)
+        self.assertEqual(denied["status"], "held", denied)
+        self.assertIn("before this builder", denied["action"])
+        self.assertFalse(self.f.records())
+        self.assertEqual(self.h.state(self.f.case.root), self.state)
+
+    def test_standalone_requires_existing_proof(self):
+        self.standalone()
+        f, h = self.f, self.h
+        result = f.plan(self.order)
+        self.assertEqual(result["status"], "active", result)
+
+        def pending(db):
+            return team.pending(db, result["delivery_id"], architect.TASK, self.assignment, self.commit)
+
+        with guidance._history(h.project) as db:
+            self.assertEqual(pending(db)["writer"], self.assignment)
+            for change, reason in (("cutoff", "before this builder"), ("goal_run", "before this builder"),
+                                   ("scope", "unchanged original")):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                    db.execute("SAVEPOINT change")
+                    try:
+                        if change == "cutoff":
+                            db.execute("UPDATE pins SET cutoff=0 WHERE assignment_id=?", (self.assignment,))
+                        else:
+                            state = json.loads(json.dumps(self.state))
+                            target = state if change == "scope" else state["attempts"][-1]
+                            target[change] = "different"
+                            db.execute("UPDATE dispatch SET body=? WHERE goal=?",
+                                       (json.dumps(state, sort_keys=True), f.case.root))
+                        pending(db)
+                    finally:
+                        db.execute("ROLLBACK TO change")
+                        db.execute("RELEASE change")
+        self.advice.reassess_report()
+        with delivery._snapshot(h.project) as db, self.assertRaisesRegex(ValueError, "architect challenge"):
+            pending(db)
+        self.assertEqual(h.state(f.case.root), self.state)
 
     def test_check_then_audit(self):
         self.check_then_audit(started=False)
@@ -35,10 +113,16 @@ class PriorWriter(unittest.TestCase):
 
     def check_then_audit(self, started):
         self.prepare(started=started)
+        self.review()
+
+    def review(self):
         f, h, frozen, commit = self.f, self.h, self.frozen, self.commit
         result = f.plan(self.order)
         self.assertEqual(result["status"], "active", result)
-        self.assertEqual(result["started_before"], ["SYN-2"])
+        if "ticket_topic" in self.order:
+            self.assertEqual(result["ticket"], "SYN-2")
+        else:
+            self.assertEqual(result["started_before"], ["SYN-2"])
         placement = dict(delivery_id=result["delivery_id"], task="SYN-2")
         with self.assertRaisesRegex(ValueError, "existing_order"):
             delivery.task_terms(placement)
@@ -65,7 +149,11 @@ class PriorWriter(unittest.TestCase):
         def spaces(*args):
             result = listed(*args)
             if args == ("workspace", "ls"):
-                result.append(dict(name="ASW • SYN-2 • INITIAL QA", project=native.PROJECT_NAME,
+                title, project = "ASW • SYN-2 • INITIAL QA", native.PROJECT_NAME
+                if "ticket_topic" in self.order:
+                    title += " • " + architect.TOPIC
+                    project = self.advice.project
+                result.append(dict(name=title, project=project,
                                    workspaceId="w2", isolation="worktree", cwd=str(frozen)))
             return result
 

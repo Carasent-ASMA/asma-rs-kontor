@@ -1,5 +1,6 @@
 """A goal may check an earlier builder. Its order, limits and slot never transfer."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,7 +15,51 @@ def _latest(db, task):
         ORDER BY rowid DESC LIMIT 1""", (task,)).fetchone()
 
 
-def _original(db, terms, task, parent_proof):
+def _ticket(db, terms, task, policy, request, state, job, place):
+    """A challenge received after the builder pin cannot be retrofitted to the order."""
+    from . import architect, direct, dispatch, quality
+
+    attempt = state["attempts"][-1]
+    plan = quality._line(job["brief"], "Challenged plan: ")
+    receipt = db.execute("""
+        SELECT json_extract(body,'$.plan_challenge.goal') FROM pins writer
+        JOIN results report ON report.assignment_id=? AND report.sequence<=writer.cutoff
+        JOIN pins advisor ON advisor.assignment_id=report.assignment_id
+        JOIN dispatch ON goal=advisor.goal_id
+        WHERE writer.assignment_id=? AND writer.brief_hash=? AND report.outcome='received'
+          AND json_extract(body,'$.plan_challenge.task')=?
+          AND json_extract(body,'$.plan_challenge.topic')=?
+          AND json_extract(body,'$.plan_challenge.commit')=?
+    """, (policy["challenge"], attempt["assignment_id"], attempt["brief_hash"],
+          task, terms["ticket_topic"], attempt["placement_commit"])).fetchone()
+    if not (receipt and receipt[0] and receipt[0] == attempt.get("goal_run")
+            and attempt["agent_id"] != policy["advisor"] and attempt.get("consequential_writer")
+            and plan.keys() == {"plan"} and quality._text(plan["plan"])
+            and hashlib.sha256(plan["plan"].encode()).hexdigest() == policy["plan"]
+            and place.get("ticket_topic") == terms["ticket_topic"]
+            and not {"epic", "delivery_id", "correction", "correction_intent"} & place.keys()):
+        raise d.Hold("existing_order", "Use the same Goal and the independent plan challenge received before this "
+                     "builder was pinned. If that proof is missing, keep the original order and its limits. "
+                     "Use a new authorized ticket for new work and challenge its plan before dispatch.")
+    architect.current(db, terms["owner"], policy)
+    # The watch names files. Only the original dispatch digest authenticates the ticket topic.
+    path, binding = Path(request["config"]), request["binding"]
+    settings = dispatch._policy(path, binding, job["role"], live=False)
+    _, entry, rules, host = direct._sources(path, Path(request["host"]))
+    scope = dispatch._order_scope(job, dispatch._named_place(place, settings), terms["owner"], binding,
+                                  path, settings["modes"], hashlib.sha256(rules).hexdigest(),
+                                  hashlib.sha256(host).hexdigest(), entry, request["unavailable"],
+                                  request["excluded"], state.get("swe_identity"))
+    if state.get("watch_required"):
+        scope.append("kontor/required-watch@1")
+    scope.extend(["kontor/watch-rechecks@1", "kontor/parent-delivery@1", "kontor/assignment-owner@1"])
+    scope[1] = {k: v for k, v in scope[1].items() if k != "expires_at"}
+    if guidance._hash(scope) != state["scope"]:
+        raise d.Hold("checkpoint_mismatch", "Recover the unchanged original Tickets desk placement and policy. "
+                     "Without that proof keep the original order and use a new authorized ticket for new work.")
+
+
+def _original(db, terms, task, parent_proof, policy=None):
     """Recover only the newest accepted, watched, unbound order of this exact lead."""
     from . import dispatch
 
@@ -24,11 +69,13 @@ def _original(db, terms, task, parent_proof):
     state = json.loads(body)
     owner, source = terms["owner"], terms["tasks"][task]
     attempt = state["attempts"][-1]
+    ticket = "ticket_topic" in terms
     d._require(state["phase"] == "accepted" and state.get("parent_delivery")
                and "delivery" not in state
                and attempt.get("accepted_id") and attempt.get("parent_input") == dict(owner=owner, id=attempt["accepted_id"])
                and attempt["agent_id"] != owner and attempt["work_key"] == [source["role"], task]
-               and attempt.get("writer_epic") == terms["epic"] and attempt["placement_commit"] == source["baseline"]
+               and "writer_epic" in attempt and attempt["writer_epic"] == (None if ticket else terms["epic"])
+               and attempt["placement_commit"] == source["baseline"]
                and state["slot"] == guidance._hash([terms["project_id"], source["workspace_id"]])
                and state["watch_intent"] == state["recovery"]["watch"], "writer_unsettled")
     dispatch._check_reservation(db, goal, state["slot"], state)
@@ -37,11 +84,13 @@ def _original(db, terms, task, parent_proof):
                and request["grant"] == terms["grant"] and request["binding"] == source["binding"], "missing_authority")
     job = guidance._fields(Path(request["assignment"]), guidance._ASSIGNMENT)
     place, _ = guidance._json(Path(request["placement"]))
+    if ticket:
+        _ticket(db, terms, task, policy, request, state, job, place)
     d._require(job["goal_id"] == goal and job["role"] == source["role"] and job["operation"] == source["operation"]
                and job["risk"] == "consequential" and guidance._hash(job["brief"]) == attempt["brief_hash"]
                and db.execute("SELECT goal_id,prompt_hash FROM pins WHERE assignment_id=?",
                               (attempt["assignment_id"],)).fetchone() == (goal, attempt["prompt_hash"])
-               and place["task"] == task and place["epic"] == terms["epic"]
+               and place["task"] == task and (ticket or place.get("epic") == terms["epic"])
                and place["project_id"] == terms["project_id"] and place["commit"] == source["baseline"]
                and place["expires_at"] == attempt["placement_expiry"]
                and all(place[k] == source[k] for k in ("cwd", "workspace_id")), "checkpoint_mismatch")
@@ -50,7 +99,7 @@ def _original(db, terms, task, parent_proof):
     return index, state, dict(assignment=attempt["assignment_id"], state=guidance._hash(state), ceiling=ceiling)
 
 
-def prepare(terms, goal, raw, checks):
+def prepare(terms, goal, raw, checks, *, quality):
     """Read the original ledger, then the native worker, outside the publication transaction."""
     from . import lead_goal, reconciliation, supervision, team, verified_qa
 
@@ -65,7 +114,7 @@ def prepare(terms, goal, raw, checks):
             return prior
         for name in names:
             if _latest(db, name):
-                index, state, pin = _original(db, terms, name, parent)
+                index, state, pin = _original(db, terms, name, parent, quality.get(name))
                 # A direct order can also start after Start but before the first plan.
                 run = state["attempts"][-1].get("goal_run")
                 d._require(run == goal["id"] if run else index <= goal["mark"]["order"], "existing_order")
@@ -85,7 +134,8 @@ def prepare(terms, goal, raw, checks):
 
 def recheck(db, terms, extension, task):
     pin = extension["prior_writers"][task]
-    _, state, evidence = _original(db, terms, task, extension["parent_proof"])
+    _, state, evidence = _original(db, terms, task, extension["parent_proof"],
+                                   extension.get("quality", {}).get(task))
     d._require(pin == dict(evidence, revision=pin["revision"]), "checkpoint_mismatch")
     return state
 
@@ -94,9 +144,10 @@ def context(project, state):
     """Find a check-only plan when settling an unmodified earlier order."""
     attempt = state["attempts"][-1]
     key = attempt.get("work_key") or []
-    if len(key) != 2 or key[0] not in ("SWE", "DEV") or not attempt.get("writer_epic"):
+    if len(key) != 2 or key[0] not in ("SWE", "DEV") or "writer_epic" not in attempt:
         return None
-    identity = d.goal_id(project, attempt["writer_epic"])
+    scope = attempt["writer_epic"]
+    identity = d.goal_id(project, d.ticket_scope(key[1]) if scope is None else scope)
     if not (d._folder() / (identity + ".json")).exists():
         return None
     pin = d._raw(identity).get("lifecycle", {}).get("prior_writers", {}).get(key[1])
