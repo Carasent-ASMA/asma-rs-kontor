@@ -551,6 +551,14 @@ commit for `initial_qa`. This also works when adding tasks to an existing
 plan. Only the original lead can order the check. The builder keeps its
 reservation and earlier deadline. The plan allows no new build on that task.
 
+A one-time audit may have recorded an intervention before this repair.
+Use the same Goal and lead. Fleet checks that the old audit is retired,
+has no outstanding watch, reservation or independent decision, and that
+the repair was pinned after its result on the same baseline. The repair
+must be a different revision. Keep the intervention in history. Provide
+both the new QA receipt and a separate auditor’s receipt for each such
+repair, also when releasing one ticket. A chat answer cannot settle it.
+
 For a standalone ticket, use this check only for a direct builder under
 the same started Goal. The independent architect’s sealed challenge must
 have been received **before** Fleet pinned the original builder brief.

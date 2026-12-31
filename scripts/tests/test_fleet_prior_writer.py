@@ -11,15 +11,38 @@ from kontor_fleet import delegation, delivery, dispatch, guidance, lifecycle, te
 
 
 class PriorWriter(unittest.TestCase):
-    def prepare(self, *, started=False):
+    def prepare(self, *, started=False, interventions=False, extend=False):
         f = self.f = fixture.LeadGoal()
         f.setUp()
         self.addCleanup(f.doCleanups)
         self.h = h = f.h
         if started:
             f.begin(epic="SYN-1", merge=True, release="this Mac")
-        self.state = f.case.start()
+        if interventions:
+            # Reuse the task workspace name only after the old auditor is retired.
+            with patch.object(h.world, "paseo", h.world.paseo):
+                from kontor_fleet import supervision
+                f.real_audit(1, "silent", task="SYN-2")
+                auditor = h.state("audit-1")["attempts"][-1]["agent_id"]
+                h.world.process_requests()
+                h.record("audit-1", outcome="intervention", executor=auditor)
+                h.world.close_worker(auditor)
+                h.world.write()
+                supervision.retire(h.project, "audit-1")
+            if extend:
+                plan = f.plan(dict(f.order, tasks=f.second_task()))
+                self.assertEqual(plan["status"], "active", plan)
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        self.state = h.state(f.case.root)
+        f.case.worker = self.state["attempts"][-1]["agent_id"]
+        h.world.process_requests()
         self.freeze(f.order)
+        if interventions:
+            self.assertEqual(f.plan(self.order)["reason"], "existing_order")
+            # Model the original checkout having been reused after the terminal result.
+            with guidance._history(h.project) as db:
+                db.execute("""DELETE FROM slots WHERE goal='audit-1' AND goal IN
+                             (SELECT goal_id FROM pins JOIN results USING(assignment_id))""")
         if not started:
             f.begin(epic="SYN-1", merge=True, release="this Mac")
 
@@ -104,6 +127,36 @@ class PriorWriter(unittest.TestCase):
         with delivery._snapshot(h.project) as db, self.assertRaisesRegex(ValueError, "architect challenge"):
             pending(db)
         self.assertEqual(h.state(f.case.root), self.state)
+
+    def test_interrupted_audit_repaired(self):
+        self.prepare(started=True, interventions=True)
+        key, = self.f.goal()["audits"]
+        self.review()
+        self.assertEqual(self.f.saved(key)["status"], "stopped")
+
+    def test_interrupted_audit_extend(self):
+        self.prepare(started=True, interventions=True, extend=True)
+        result = self.f.plan(self.order)
+        self.assertEqual(result["status"], "active", result)
+        from kontor_fleet import prior_writer
+        record = self.f.saved(result["delivery_id"])
+        ext, terms = record["lifecycle"], record["terms"]
+        pin = ext["prior_writers"]["SYN-2"]
+        goal = self.f.goal()
+        key, = goal["audits"]
+        with guidance._history(self.h.project) as db:
+            def check(g=goal, t=terms, writer=pin):
+                prior_writer.interrupted_audit(db, key, t, "SYN-2", writer, g, ext["authorization"])
+
+            check()
+            for different in (dict(g=dict(goal, audits=[])), dict(g=dict(goal, separation_audits=[key])),
+                              dict(t=dict(terms, grant="0" * 64)), dict(g=dict(goal, id="different")),
+                              dict(writer=dict(pin, revision=terms["tasks"]["SYN-2"]["baseline"]))):
+                with self.subTest(different=different.keys()), self.assertRaisesRegex(ValueError, "existing_order"):
+                    check(**different)
+            db.execute("UPDATE pins SET cutoff=0 WHERE assignment_id=?", (pin["assignment"],))
+            with self.assertRaisesRegex(ValueError, "existing_order"):
+                check()
 
     def test_check_then_audit(self):
         self.check_then_audit(started=False)

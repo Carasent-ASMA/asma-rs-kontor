@@ -156,3 +156,49 @@ def context(project, state):
     d._require(pin["assignment"] == attempt["assignment_id"] and pin["state"] == guidance._hash(state),
                "checkpoint_mismatch")
     return identity, key[1]
+
+
+def interrupted_audit(db, key, terms, task, pin, goal, authorization):
+    """Recognize a retired one-time audit before a repair. Never returns a PASS."""
+    from . import lead_goal
+
+    d._require(goal and key in goal["audits"] and key not in goal.get("separation_audits", ())
+               and goal["owner"] == terms["owner"] and goal["epic"] == terms["epic"]
+               and authorization == lead_goal._authorization(goal), "existing_order")
+    audit = d._read(key)
+    base = terms["tasks"][task]["baseline"]
+    d._require(all(audit[k] == terms[k] for k in ("project", "project_id", "epic", "owner", "grant"))
+               and audit["task"] == task and audit["baseline"] == base != pin["revision"]
+               and audit["role"] == "AUD" and audit["operation"] == "evidence-audit"
+               and audit["risk"] == "consequential" and not audit["replacement"], "existing_order")
+    name = audit["root_goal"]
+    rows = db.execute("""SELECT goal,body FROM dispatch
+        WHERE goal=? OR json_extract(body,'$.delivery.id')=?""", (name, key)).fetchall()
+    d._require(len(rows) == 1 and rows[0][0] == name, "existing_order")
+    state = json.loads(rows[0][1])
+    token = state.get("delivery", {})
+    d._require(state["phase"] == "accepted" and len(state["attempts"]) == 1 and state.get("parent_delivery")
+               and not {"separation_review", "reply_proof", "review_end", "review_binding", "confirmation_review"} & state.keys()
+               and token.get("id") == key and token.get("goal") == name and "review" not in token,
+               "existing_order")
+    a = state["attempts"][0]
+    row = _latest(db, task)
+    d._require(row and guidance._hash(json.loads(row[2])) == pin["state"], "existing_order")
+    writer = json.loads(row[2])["attempts"][-1]
+    d._require(a["work_key"] == ["AUD", task] and a["writer_epic"] == terms["epic"]
+               and a["placement_commit"] == base and a["brief_hash"] == audit["brief_hash"]
+               and a.get("accepted_id") and a.get("parent_input") == dict(owner=goal["owner"], id=a["accepted_id"])
+               and a.get("goal_run") == writer.get("goal_run") == goal["id"]
+               and writer["assignment_id"] == pin["assignment"]
+               and a["agent_id"] not in (writer["agent_id"], goal["owner"]), "existing_order")
+    d._require(db.execute("""SELECT 1 FROM pins p JOIN results r USING(assignment_id)
+        JOIN pins w ON w.assignment_id=? AND w.cutoff>=r.sequence
+        WHERE p.goal_id=? AND p.assignment_id=? AND p.brief_hash=? AND r.outcome='intervention'
+          AND NOT EXISTS (SELECT 1 FROM reassessments WHERE assignment_id=p.assignment_id)
+          AND NOT EXISTS (SELECT 1 FROM slots WHERE goal=p.goal_id)
+          AND NOT EXISTS (SELECT 1 FROM supervised WHERE goal=p.goal_id)""",
+                          (pin["assignment"], name, a["assignment_id"], audit["brief_hash"])).fetchone(),
+               "existing_order")
+    if "verification_delegations" in lead_goal._tables(db):
+        d._require(not db.execute("SELECT 1 FROM verification_delegations WHERE audit_goal=?", (name,)).fetchone(),
+                   "existing_order")
