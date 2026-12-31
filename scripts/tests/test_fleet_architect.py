@@ -632,6 +632,60 @@ class Architect(unittest.TestCase):
         self.assertEqual(len(h.state("consult")["attempts"]), 1)
         self.assertEqual(len(h.world.agents), 1)
 
+    def test_idle_advice_verifies_both_pages_and_split_endpoints(self):
+        h = self.h
+        self.assertEqual(self.send()["status"], "accepted")
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        path, history = self.provider_history(worker)
+        path.write_text(json.dumps(history))
+        sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
+        original = sdk.read_text()
+        line = "    return doc.pages?.[id] ?? doc.page;"
+        self.assertIn(line, original)
+        sdk.write_text(original.replace(line, """
+    const p = doc.pages?.[id] ?? doc.page;
+    if (id !== %s || p.entries.length !== 4) return p;
+    const before = options.direction === "before";
+    const cut = JSON.parse(fs.readFileSync("cut.json","utf8"));
+    const entries = before ? p.entries.slice(0,cut.at) : p.entries.slice(cut.at);
+    if (before && cut.wrong) entries[0].item.agentMessage.sender.title="changed";
+    return {...p, entries, direction:options.direction, hasOlder:!before, hasNewer:before,
+      startCursor:{epoch:p.epoch,seq:entries[0].seqStart}, ...(before ? cut.older : {})};
+""" % json.dumps(worker), 1))
+        split = h.cli / "cut.json"
+        for change in [dict(wrong=True), dict(older=dict(epoch="other")), dict(older=dict(gap=True)),
+                       dict(older=dict(hasOlder=True)), dict(older=dict(retirements=[{}]))]:
+            split.write_text(json.dumps(dict(at=3, **change)))
+            with self.subTest(change=change):
+                self.assertEqual(self.send()["status"], "history_unconfirmed")
+                self.assertNotIn("reply_proof", h.state("consult"))
+        split.write_text(json.dumps(dict(at=3)))
+        for pos in (3, 1):
+            fragment = deepcopy(history[pos])
+            fragment["uuid"] = str(uuid.uuid4())
+            fragment["message"]["content"] = [dict(type="thinking")]
+            history.insert(pos, fragment)
+        for pos, key, change in ((1, "id", "other"), (4, "stop_reason", "tool_use"),
+                                 (4, "content", [dict(type="text", text="other")]),
+                                 (1, "content", [dict(type="thinking"), dict(type="tool_use")])):
+            invalid = deepcopy(history)
+            invalid[pos]["message"][key] = change
+            path.write_text(json.dumps(invalid))
+            with self.subTest(pos=pos, key=key):
+                self.assertEqual(self.send()["status"], "history_unconfirmed")
+                self.assertNotIn("reply_proof", h.state("consult"))
+        path.write_text(json.dumps(history))
+        self.assertEqual(self.send()["status"], "reply_observed")
+        state = h.state("consult")
+        self.assertIn("plan_end_turn_sha256", state["reply_proof"])
+        self.assertEqual(len(state["attempts"]), 1)
+        self.assertEqual(len(h.world.agents), 1)
+        # Page boundaries are transport details, not part of the proof.
+        split.write_text(json.dumps(dict(at=1)))
+        self.assertEqual(self.send()["reply_proof"], state["reply_proof"])
+        self.assertEqual(h.state("consult"), state)
+
     def test_idle_advice_is_a_receipt_only(self):
         from kontor_fleet import archive_check, architect
 
