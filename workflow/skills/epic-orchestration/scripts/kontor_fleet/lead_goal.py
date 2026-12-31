@@ -793,6 +793,15 @@ def _prove(db, goal, identity, receipts, *, release=None):
                      f"{role} must be independent of the lead and builder.")
         if task in record["lifecycle"].get("prior_writers", {}):
             need({"QA", "AUD"} <= reviews.keys(), f"The earlier builder of {task} needs both QA and an independent audit.")
+        if "ticket_topic" in record["terms"]:
+            need({"QA", "AUD"} <= reviews.keys(), f"Require both independent QA and audit for {task}.")
+            qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
+            builder = qa["delivery"]["review"]["builder"]
+            need(audit["delivery"]["review"]["builder"] == builder
+                 and qa["delivery"]["review"]["revision"] == audit["delivery"]["review"]["revision"]
+                 and len({goal["owner"], builder, record["lifecycle"]["quality"][task]["advisor"],
+                          qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 5,
+                 f"Use separate lead, architect, builder, QA and audit seats for the same revision of {task}.")
         newest = {order: state["delivery"]["review"]["revision"] for order, state in reviews.values()}
         for role, (order, state) in reviews.items():
             missing = _unproven(db, state, given)

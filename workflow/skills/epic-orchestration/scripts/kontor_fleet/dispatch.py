@@ -1292,7 +1292,7 @@ def _ledger_correction_intent_used(
 
 def _effective_result(outcome, evidence, original, revised):
     if revised is not None:
-        require(outcome == "verified" and original == evidence,
+        require(outcome in ("verified", "received") and original == evidence,
                 "Invalid earlier reassessment.")
         return "failed", revised
     return outcome, evidence
@@ -7335,7 +7335,7 @@ def _dispatch(
         # corrections continue through the existing correction protocol.
         proof = explicit_proof or state.get("correction_proof") or {}
         fresh = not explicit_correction or "original_agent_id" in proof
-        intake = delegated_team and role in ("SWE", "DEV") and bool(fresh)
+        intake = challenge or (delegated_team and role in ("SWE", "DEV") and bool(fresh))
         guide = guidance.prepare(path, route, assignment, reserve=pins,
                                  **({"intake": True} if intake else {}))
         require(

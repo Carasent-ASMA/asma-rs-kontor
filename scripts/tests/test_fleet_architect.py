@@ -3,11 +3,12 @@ import hashlib
 import json
 import os
 import unittest
+import uuid
 from unittest.mock import patch
 
 import test_fleet_lead_goal as fixture
 import test_fleet_supervised_corrections as host
-from kontor_fleet import delegation, delivery, dispatch, lifecycle, verified_qa
+from kontor_fleet import delegation, delivery, dispatch, guidance, lifecycle, team, verified_qa
 
 ADVISOR = "advisor/00000000-0000-7000-8000-00000000ad01"
 TASK = "SYN-2"
@@ -114,6 +115,8 @@ class Architect(unittest.TestCase):
         h.world.process_requests()
         worker = h.state("consult")["attempts"][-1]["agent_id"]
 
+        self.assertIn("accept --goal=consult", json.dumps(h.world.agents[worker]))
+
         def receive():
             return delegation.accept(h.root, "consult", self.f.watch)
 
@@ -174,11 +177,31 @@ class Architect(unittest.TestCase):
                 self.assertEqual(self.send()["status"], "reply_observed")
         finally:
             sdk.write_bytes(original)
-        with self.assertRaisesRegex(ValueError, "independent native verifier"):
-            h.record("consult", outcome="verified", executor=worker, verifier=f.lead, evidence={"revision": h.original_commit})
-        with self.assertRaisesRegex(ValueError, "sealed reply"):
-            h.record("consult", outcome="verified", executor=worker, evidence={"revision": "a"*40})
-        h.record("consult", outcome="verified", executor=worker, evidence={"revision": h.original_commit})
+        proof = h.state("consult")["reply_proof"]
+        payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=DIGEST,
+                       result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
+
+        def acknowledge(**changes):
+            return h.record("consult", outcome="received", executor=worker, verifier=f.lead,
+                            evidence=dict(payload, **changes))[0]
+
+        with self.assertRaisesRegex(ValueError, "receipt only"):
+            h.record("consult", outcome="verified", executor=worker, verifier=f.lead, evidence=payload)
+        with self.assertRaises(ValueError), patch.dict(os.environ, PASEO_AGENT_ID=worker):
+            acknowledge()
+        for change in (dict(result_sha256="a"*64), dict(revision="a"*40), dict(plan_digest="a"*64),
+                       dict(return_readback_sha256="b"*64), dict(verdict="pass")):
+            with self.assertRaisesRegex(ValueError, "sealed report"):
+                acknowledge(**change)
+        with patch.object(team, "_supervisor", return_value=f.watch):
+            f.watch.registration.return_value = "a"*64
+            with self.assertRaisesRegex(ValueError, "registered"):
+                acknowledge()
+            f.watch.registration.return_value = fixture.GRANT
+            settled = acknowledge()
+            self.assertEqual(settled["outcome"], "received")
+            self.assertTrue(settled["recorded"])
+            self.assertFalse(acknowledge()["recorded"])
         self.assertEqual(h.git_at(self.asw, "status", "--porcelain"), "")
         self.assertEqual(h.git_at(h.cwd, "status", "--porcelain"), "")
         for invalid in [dict(request, advisor=f.lead), dict(request, plan="Different"), "standard"]:
@@ -197,9 +220,34 @@ class Architect(unittest.TestCase):
         f.case.job.write_text(json.dumps(job))
         return worker
 
+    def reassess_report(self):
+        h = self.h
+        path = h.root / "consult.evidence.json"
+        receipt, digest = guidance._json(path)
+        fields = dict(assignment_id=receipt["assignment_id"], outcome="failed",
+                      original_evidence_hash=digest, executor=receipt["executor"],
+                      verifier=str(uuid.uuid4()))
+        counter = h.root / "refuted.json"
+        counter.write_text(json.dumps(dict(fields, evidence={"check": "Observed incompatibility."})))
+        request = h.root / "reassess.json"
+        request.write_text(json.dumps(dict(fields, original_evidence_path=str(path), evidence_path=str(counter))))
+        self.assertTrue(guidance.record(h.root, request)["recorded"])
+
     def test_reassessment_stops_builder(self):
         self.enroll()
-        self.h.reassess("consult")
+        h = self.h
+        another = h.write_assignment("again", "LSA", "plan-challenge", "consequential",
+                                     json.loads(self.job.read_text())["brief"])
+        route = h.route(ADVISOR, excluded=("red",))
+
+        def history():
+            with patch.object(guidance, "_evaluate", wraps=guidance._evaluate) as evaluate:
+                guidance.prepare(h.root, route, another, reserve=[], intake=True)
+            return [row["outcome"] for row in evaluate.call_args.args[0]["history"]]
+
+        self.assertEqual(history(), [])
+        self.reassess_report()
+        self.assertEqual(history(), ["failed"])
         with self.assertRaisesRegex(ValueError, "architect challenge"):
             self.f.case.deliver()
         self.assertEqual(len(self.h.world.agents), 1)
@@ -211,7 +259,7 @@ class Architect(unittest.TestCase):
         state = h.state(f.case.root)
         h.world.process_requests()
         delivery.check(state, release=True)
-        h.reassess("consult")
+        self.reassess_report()
         with self.assertRaisesRegex(ValueError, "architect challenge"):
             delivery.check(state, release=True)
         with patch.dict(os.environ, PASEO_AGENT_ID=state["attempts"][-1]["agent_id"]):
@@ -235,6 +283,9 @@ class Architect(unittest.TestCase):
             proof = delegation.accept(h.root, f.case.root, f.watch)
             self.assertEqual(proof["ticket_topic"], TOPIC)
             self.assertNotIn("epic", proof)
+        with self.assertRaises(ValueError):
+            h.record(f.case.root, outcome="received", executor=f.case.worker, verifier=f.lead,
+                     evidence=dict(kind="receive-plan-v1"))
         f.suite.settle(f.case.root, 0)
         original_cycle = lifecycle.cycle
 
@@ -246,9 +297,11 @@ class Architect(unittest.TestCase):
 
         with patch.object(lifecycle, "cycle", standalone_cycle):
             qa = f.checked("QA")
+            self.assertEqual(f.finish(qa)["reason"], "check_unproven")
+            self.assertNotEqual(f.goal()["status"], "done")
             audit = f.checked("AUD")
         if reassess:
-            h.reassess("consult")
+            self.reassess_report()
             self.assertEqual(f.finish(qa, audit)["reason"], "review_preparation")
             self.assertNotEqual(f.goal()["status"], "done")
         else:

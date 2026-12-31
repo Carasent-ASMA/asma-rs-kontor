@@ -82,7 +82,7 @@ def check_mode(info):
            "The architect is not in confirmed native Plan Mode. Keep the review on hold.")
 
 
-def balance(db, state, request):
+def balance(db, state, request, *, acknowledging=False):
     """The consultation consumes an original Goal run, never a delivery lease."""
     from . import lead_goal
 
@@ -97,7 +97,7 @@ def balance(db, state, request):
            and scope["owner"] == request["parent"] and scope["parent"] == request["parent_proof"]
            and scope["binding"] == request["binding"] and scope["grant"] == request["grant"]
            and attempt["work_key"] == ["LSA", scope["task"]] and attempt["mode"] == "plan"
-           and not state.get("reply_proof") and not db.execute(
+           and bool(state.get("reply_proof")) == acknowledging and not db.execute(
                "SELECT 1 FROM results WHERE assignment_id=?", (attempt["assignment_id"],)).fetchone(),
            "The original supervised plan challenge is no longer active.")
     d._time(min(attempt["placement_expiry"], attempt["send_expiry"]))
@@ -162,14 +162,21 @@ def evidence(terms, key, request, digest):
                and db.execute("""SELECT 1 FROM pins p JOIN results r USING(assignment_id)
                     LEFT JOIN reassessments a USING(assignment_id)
                     WHERE p.goal_id=? AND p.assignment_id=? AND p.prompt_hash=?
-                    AND r.outcome='verified' AND a.assignment_id IS NULL""",
+                    AND r.outcome='received' AND a.assignment_id IS NULL""",
                     (order, attempt["assignment_id"], attempt["prompt_hash"])).fetchone(),
-               "Require a distinct, verified architect turn for this exact Goal, plan, task and baseline.")
+               "Require a distinct, acknowledged architect turn for this exact Goal, plan, task and baseline.")
+    return _report(state), attempt["assignment_id"]
+
+
+def _report(state):
+    from . import dispatch
+
+    scope, attempt, proof = state["plan_challenge"], state["attempts"][-1], state["reply_proof"]
+    advisor, owner = attempt["agent_id"], scope["owner"]
     instructions(dict(cwd=scope["cwd"], commit=scope["commit"], lsa_bundle=scope["bundle"], lsa_digest=scope["digest"]))
     dispatch._workspace(dict(scope, ticket_topic=scope["topic"], lsa_bundle=scope["bundle"]))
     info = dispatch._paseo("inspect", advisor)
     check_mode(info)
-    proof = state["reply_proof"]
     items = dispatch._worker_timeline(advisor)["items"]
     _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner and info.get("Status") == "idle"
            and info.get("Cwd") == scope["cwd"] and not info.get("Archived")
@@ -179,22 +186,25 @@ def evidence(terms, key, request, digest):
            and hashlib.sha256(items[-1]["text"].encode()).hexdigest() == proof["result_sha256"]
            and items[-1].get("messageId") == proof["message_id"],
            "The native architect reply has changed. Reconcile the exact original turn.")
-    return quality._line(items[-1]["text"], "Plan challenge: "), attempt["assignment_id"]
+    answer = quality._line(items[-1]["text"], "Plan challenge: ")
+    _check(answer.get("scope") == ["ticket", scope["task"], scope["commit"], scope["plan"]],
+           "Require the exact standalone plan, task and revision in the report.")
+    quality._require_notes(answer, ("expected", "compatibility", "edgeCases", "integration"))
+    return answer
 
 
 def current(db, owner, policy):
     """Recheck the pinned consultation on publication and before starting new work."""
-    from . import lead_goal
+    from . import archive_check, lead_goal
 
     job = lead_goal.read(owner)
     row = db and db.execute("""
         SELECT d.body, d.goal FROM dispatch d JOIN pins p ON p.goal_id=d.goal
         JOIN results r USING(assignment_id) LEFT JOIN reassessments a USING(assignment_id)
-        WHERE p.assignment_id=? AND r.outcome='verified' AND a.assignment_id IS NULL
+        WHERE p.assignment_id=? AND r.outcome='received' AND a.assignment_id IS NULL
     """, (policy["challenge"],)).fetchone()
     state = json.loads(row[0]) if row else {}
     scope = state.get("plan_challenge") or {}
-    from . import archive_check
     _check(job and scope and job["id"] == scope["goal"] and scope["owner"] == owner
            and state["phase"] == "accepted" and state["attempts"][-1].get("goal_run") == job["id"]
            and archive_check._turn(row[1], state, state["attempts"][-1])
@@ -202,3 +212,56 @@ def current(db, owner, policy):
            and state["attempts"][-1]["assignment_id"] == policy["challenge"]
            and state["attempts"][-1]["agent_id"] == policy["advisor"] and scope["plan"] == policy["plan"],
            "Reconcile the architect challenge for the current goal before assigning work.")
+
+
+def witness(pin, project, fields, payload):
+    """Only the original native lead can acknowledge receipt of independent advice."""
+    from . import archive_check, dispatch, lead_goal, reply, team
+
+    owner = lead_goal._lead()
+    identity = fields["assignment_id"]
+    _check(owner == fields["verifier"] != fields["executor"], "Only the original lead can acknowledge receipt.")
+    with d._snapshot(project) as db:
+        row = db and db.execute("""SELECT goal,body FROM dispatch JOIN pins ON goal=goal_id
+                                   WHERE assignment_id=?""", (identity,)).fetchone()
+        _check(row, "Require the original consultation.")
+        order, state = row[0], json.loads(row[1])
+        scope = state.get("plan_challenge") or {}
+        attempt = state["attempts"][-1]
+        proof = state.get("reply_proof") or {}
+        _check(scope and state.get("parent_delivery") and "delivery" not in state and state["phase"] == "accepted"
+               and scope["owner"] == owner and attempt.get("agent_id") == fields["executor"]
+               and attempt["assignment_id"] == identity and attempt.get("parent_input") == {
+                   "owner": owner, "id": attempt["accepted_id"]}
+               and archive_check._turn(order, state, attempt)
+               and payload == dict(kind="receive-plan-v1", revision=scope["commit"], plan_digest=scope["plan"],
+                                   result_sha256=proof["result_sha256"],
+                                   return_readback_sha256=proof["return_readback_sha256"]),
+               "Acknowledge only the sealed report of the original independent architect.")
+        if db.execute("SELECT 1 FROM results WHERE assignment_id=?", (identity,)).fetchone():
+            return None  # Only the identical settlement can be read back.
+        watch = reply._registered(db, order, state["watch_intent"])
+        balance(db, state, watch, acknowledging=True)
+    supervisor = team._supervisor(pin)
+    binding = watch["binding"]
+    _check(pin == supervisor._selected() and str(pin) == watch["config"], "The selected project has changed.")
+    settings = dispatch._policy(pin, binding, "LSA")
+    job = guidance._fields(Path(watch["assignment"]), guidance._ASSIGNMENT)
+    place = dispatch._resolved_place(Path(watch["placement"]), settings, project=project, role="LSA", observed=state)
+    _check(job["goal_id"] == order and attempt["brief_hash"] == guidance._hash(job["brief"])
+           and binding in settings.get("watch_bindings", []), "The consultation has changed.")
+    receive(pin, job, place, state, watch)
+    _report(state)
+    _check(supervisor.registration(pin, binding, Path(watch["host"]), retained=True) == scope["grant"],
+           "The original supervised assignment is no longer registered.")
+    return order, state, watch
+
+
+def acknowledge(db, witness):
+    from . import dispatch, reply
+
+    _check(witness, "Require live evidence of delivery.")
+    order, state, watch = witness
+    dispatch._check_reservation(db, order, state["slot"], state)
+    _check(reply._registered(db, order, state["watch_intent"]) == watch, "The consultation watch has changed.")
+    balance(db, state, watch, acknowledging=True)

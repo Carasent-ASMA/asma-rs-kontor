@@ -277,11 +277,48 @@ End with the exact bundle directive. The receiving advisor runs
 If the adapter cannot perform the check, stop. Reconcile interrupted
 delivery by repeating the same supervised order. Preserve the original limits.
 
-Have an independent native verifier check the sealed answer. Record
-the assigned advisor as executor, the separate verifier and the exact
-`revision` in the evidence. Neither the lead nor the advisor may verify
-this consultation. A reassessment holds further orders, acceptance
-and proven completion. For `goal plan` replace `epic`
+The original lead can acknowledge **receipt only** of this sealed report
+before enrollment. Wait for `reply_observed`. Check the independent native
+advisor’s last reply, scope and four challenge fields. Keep two private
+JSON files. In the receipt, substitute the real values from the order
+and `reply_proof`. The wire field `verifier` identifies the receiving
+lead only for this receipt. Copy both hashes from the exact terminal
+proof. Never copy a verdict or paste a message as evidence.
+
+```json
+{
+  "assignment_id": "consultation assignment ID",
+  "outcome": "received",
+  "executor": "native advisor UUID",
+  "verifier": "original native lead UUID",
+  "evidence": {
+    "kind": "receive-plan-v1",
+    "revision": "exact module commit",
+    "plan_digest": "SHA-256 of the exact plan",
+    "result_sha256": "digest of the sealed last reply",
+    "return_readback_sha256": "terminal proof seal"
+  }
+}
+```
+
+In the second file keep the first four fields unchanged, replace
+`evidence` with `evidence_path` containing the absolute receipt path
+and run from the original lead’s assigned environment.
+
+```sh
+python -I -B -m kontor_fleet result --result "$REQUEST"
+```
+
+Require `outcome=received`. This is an acknowledgment of independent
+advice. It gives no credit for a verified task, correction, revision,
+QA or audit. No third session is required to confirm delivery of the
+report. An adverse reassessment still requires a separate native verifier
+and the original receipt. It holds further orders, intake and proven
+completion. For publication or proven completion require distinct
+lead, architect, builder, QA and AUD identities. Both QA and AUD must
+pass on the same current builder revision.
+
+For `goal plan` replace `epic`
 with `ticket_topic`, include one task, and add `challenge` (the order
 ID) to that task's quality object alongside `plan`, `advisor` and
 `response`. Enrollment verifies the native sealed final reply and
