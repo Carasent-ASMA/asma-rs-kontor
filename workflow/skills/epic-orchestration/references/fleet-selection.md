@@ -1382,8 +1382,10 @@ order, owner, grant, reservation rules and original limits. Check the
 worker and task against that order. Without an open Goal, propose the
 same scope, wait for Start and then request the worker decision. Use the
 matching epic or a dedicated epic-free Goal for one standalone ticket.
-Missing watch evidence, a different parent or an expired order cannot
-be repaired by a tap. The decision does not enroll the ticket or
+After settlement Fleet may retire the watch. In that case verify the
+original order and its current binding without restoring the watch.
+Missing evidence, a different parent or an expired order cannot be
+repaired by a tap. The decision does not enroll the ticket or
 authorize a new assignment, merge or release.
 
 Include each outstanding failure in order with its recorded digest,

@@ -1,4 +1,7 @@
 """An operator tap settles one worker interruption. It never grants an assignment."""
+import json
+from pathlib import Path
+
 from . import delivery as d, guidance
 
 
@@ -12,11 +15,90 @@ def permitted(project, owner, task, worker, inputs, stops):
 
     try:
         goal = g.read(g._lead(owner))
+        saved = (goal or {}).get("worker_resumes", {}).get(worker)
+        if isinstance(saved, dict):
+            d._time(saved["until"])
+            d._require(goal["epic"] == saved["epic"] and goal.get("ticket") in (None, task))
+            saved = saved["intervention"]
         return bool(goal and goal["status"] in ("working", "checking", "needs") and not goal.get("halted")
-                    and inputs and goal.get("worker_resumes", {}).get(worker)
-                    == fingerprint(project, goal, task, worker, inputs, stops))
+                    and inputs and saved == fingerprint(project, goal, task, worker, inputs, stops))
     except (KeyError, ValueError, OSError):
         return False
+
+
+def _settled_binding(supervisor, attempt, labels):
+    """After normal watch retirement require an exact implementation scope and live binding."""
+    from . import direct
+
+    pin = supervisor._selected()
+    settings = direct._delivery(pin)
+    role = attempt["work_key"][0]
+    fields = dict(role=role, operation="implementation", risk="consequential")
+    route = {key: attempt[key] for key in ("provider", "model", "effort")}
+    route["policy_hash"] = guidance._sha(labels["fleet"])
+    matches = [binding for binding in settings["watch_bindings"]
+               if settings["roles"].get(binding) == role and guidance._hash(
+                   guidance._scope(pin, dict(route, binding_key=binding), fields)) == attempt["guidance_scope"]]
+    d._require(len(matches) == 1, "missing_authority")
+    grant = supervisor.registration(pin, matches[0])
+    d._require(grant, "missing_authority")
+    return guidance._sha(grant)
+
+
+def _legacy(db, project, goal, task, seat, supervisor):
+    """Witness a direct order without enrolling, settling or replacing it."""
+    from . import lead_goal as g, prior_writer, reply, supervision
+
+    owner, epic = goal["owner"], goal["epic"]
+    d._require(goal.get("ticket") in (None, task) and (epic or not goal["audits"])
+               and {"dispatch", "pins", "supervised", "slots", "results", "reassessments"} <= g._tables(db), "outside_goal")
+    if epic:
+        identity = d.goal_id(project, epic)
+        if (d._folder() / (identity + ".json")).exists():
+            record = d._read(identity, envelope=True)
+            d._require(task in record["lifecycle"].get("before", []), "outside_goal")
+            g._live_plan(supervisor, goal, record, next(iter(record["terms"]["tasks"])))
+    row = prior_writer._latest(db, task)
+    d._require(row, "outside_goal")
+    index, order, body = row
+    state = json.loads(body)
+    attempt, labels = state["attempts"][-1], seat["labels"]
+    role = labels.get("role")
+    run = attempt.get("goal_run")
+    d._require(state["phase"] == "accepted" and "delivery" not in state and state.get("parent_delivery")
+               and attempt.get("consequential_writer") and attempt["writer_epic"] == epic == labels.get("epic")
+               and attempt["work_key"] == [role, task] and attempt["agent_id"] == seat["id"]
+               and attempt.get("accepted_id") and attempt.get("parent_input") == dict(owner=owner, id=attempt["accepted_id"])
+               and state.get("watch_intent") and state["watch_intent"] == state["recovery"]["watch"]
+               and (run == goal["id"] if run else index <= goal["mark"]["order"])
+               and not seat.get("archivedAt"), "outside_goal")
+    pin = db.execute("""SELECT p.goal_id,p.prompt_hash,p.brief_hash,p.scope,r.outcome,r.evidence_hash,a.evidence_hash
+                        FROM pins p LEFT JOIN results r USING(assignment_id)
+                        LEFT JOIN reassessments a USING(assignment_id) WHERE p.assignment_id=?""",
+                     (attempt["assignment_id"],)).fetchone()
+    d._require(pin and pin[:4] == (order, attempt["prompt_hash"], attempt["brief_hash"], attempt["guidance_scope"])
+               and pin[4] in (None, "failed", "verified"), "outside_goal")
+    proof = supervision.parent_identity(owner)
+    if pin[4] and not db.execute("SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone():
+        grant = _settled_binding(supervisor, attempt, labels)
+    else:
+        if not pin[4]:
+            from . import dispatch
+            dispatch._check_reservation(db, order, state["slot"], state)
+        request = reply._registered(db, order, state["watch_intent"])
+        grant = guidance._sha(request["grant"])
+        d._require(request["parent"] == owner and request["parent_proof"] == proof
+                   and grant == supervisor.registration(Path(request["config"]), request["binding"],
+                                                        Path(request["host"]), retained=True), "missing_authority")
+    used = g._used(goal, g._count(db, goal))
+    if used:
+        raise g._hold("goal_limit", g._limit_message(used), human=True)
+    limits = [attempt["placement_expiry"], attempt["send_expiry"]]
+    if "correction_proof" in state:
+        limits.append(state["correction_proof"]["original_expires_at"])
+    until = min(limits, key=d._utc)
+    d._time(until)
+    return dict(epic=epic, until=until, order=guidance._hash([order, state, pin, proof, grant]))
 
 
 def _snapshot(goal, task, worker, supervisor):
@@ -24,13 +106,6 @@ def _snapshot(goal, task, worker, supervisor):
 
     owner, project = goal["owner"], g._project(supervisor)
     d._require(g._KEY.fullmatch(guidance._text(task)) and g._lead(worker) != owner, "goal_invalid")
-    with d._reader(project, False) as db:
-        identity, expected = d._enrolled(db, project, goal["epic"], task)
-    d._require(identity, "outside_goal")
-    raw = d._read(identity, expected=expected, envelope=True)
-    d._require(g._belongs(raw, goal) and raw["status"] == "active"
-               and raw["terms"]["owner"] == owner and task in raw["terms"]["tasks"], "outside_goal")
-    g._live_plan(supervisor, goal, raw, task)
     seats = [a for a in dispatch._background("ls", "-a", "-g", "--background") if a.get("id") == worker]
     d._require(len(seats) == 1, "goal_invalid")
     labels = seats[0].get("labels") or {}
@@ -38,15 +113,29 @@ def _snapshot(goal, task, worker, supervisor):
     d._require(labels.get("task") == task and labels.get("paseo.parent-agent-id") == owner
                and info.get("Id") == worker and info.get("ParentAgentId") == owner
                and labels.get("orchestration") == "paseo-direct", "outside_goal")
+    with d._reader(project, False) as db:
+        identity, expected = d._enrolled(db, project, goal["epic"], task)
+        if not identity:
+            legacy = _legacy(db, project, goal, task, seats[0], supervisor)
+        else:
+            raw = d._read(identity, expected=expected, envelope=True)
+            d._require(g._belongs(raw, goal) and raw["status"] == "active"
+                       and raw["terms"]["owner"] == owner, "outside_goal")
+            g._live_plan(supervisor, goal, raw, task)
     inputs = [typed for row in dispatch._worker_timeline(worker)["items"]
               if (typed := dispatch._operator_text(row)) is not None]
     d._require(inputs and len(set(i[0] for i in inputs)) == len(inputs), "goal_invalid")
-    return fingerprint(project, goal, task, worker, inputs, dispatch._operator_stops(owner))
+    digest = fingerprint(project, goal, task, worker, inputs, dispatch._operator_stops(owner))
+    return digest if identity else dict(legacy, intervention=digest)
 
 
 def request(root, owner, body, supervisor):
     from . import lead_goal as g
 
+    if not g.read(owner, root):
+        raise g._hold("goal_missing", "Propose the original scope with kontor-fleet goal propose. Use the original "
+                      "epic or omit --epic for a standalone ticket. After the operator taps Start, repeat "
+                      "resume-worker for this task and worker. Only Resume worker can lift the interruption.", human=True)
     goal = g._working(root, owner)
     d._require(body.keys() == {"task", "worker"} and not goal.get("waiting") and not goal["suggested"]
                and (goal["status"] in ("checking", "working") and goal["button"] in (None, "resume")
