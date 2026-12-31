@@ -599,6 +599,7 @@ try {
           part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
           [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
           part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
+          (operation.planEnd!==undefined && !Array.isArray(part.retirements)) ||
           pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
           !part.entries.some(e=>e.sourceSeqRanges?.some(r=>r.endSeq===cursor.seq-1)) ||
           part.entries.some(e=>e.seqStart>=cursor.seq) ||

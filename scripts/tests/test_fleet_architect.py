@@ -655,7 +655,8 @@ class Architect(unittest.TestCase):
 """ % json.dumps(worker), 1))
         split = h.cli / "cut.json"
         for change in [dict(wrong=True), dict(older=dict(epoch="other")), dict(older=dict(gap=True)),
-                       dict(older=dict(hasOlder=True)), dict(older=dict(retirements=[{}]))]:
+                       dict(older=dict(hasOlder=True)), dict(older=dict(retirements=[{}])),
+                       dict(older=dict(retirements="")), dict(older=dict(retirements={"length": 0}))]:
             split.write_text(json.dumps(dict(at=3, **change)))
             with self.subTest(change=change):
                 self.assertEqual(self.send()["status"], "history_unconfirmed")
