@@ -3008,6 +3008,14 @@ offer's Jira key and puts a failed key, a still-working reason and a planned
 retry on their own line. The bot does not rename, start or archive a native
 session directly.
 
+For an opening provider switch, Kontor reads earlier pages only as needed
+to confirm that every user message came after the switch on the current
+provider. It checks new rows again when the turn ends. The history must
+be continuous across cursors, with a stable session, epoch, provider,
+projection and switch marker. The scan stops at 100 pages of 200 rows.
+A later provider switch, an incomplete history or a changed view withholds
+the offer. An uncertain delivery check also blocks a repeat handoff.
+
 The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command
 Center commands and the per-agent **← Kontor** composer pill described above.

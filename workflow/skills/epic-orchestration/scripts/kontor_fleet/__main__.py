@@ -111,7 +111,8 @@ def _commands() -> argparse.ArgumentParser:
     kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --epic, --task and --role.")
     say.add_argument("--epic", action=_Once)
     say.add_argument("--task", action=_Once)
-    say.add_argument("--after", type=int, help="Wait past the existing verified sequence returned by this command.")
+    say.add_argument("--after", type=int, help="Wait past the existing result sequence returned by this command.")
+    say.add_argument("--handoff", action=_Once, help="With --needs, retire only a request to start the Goal in this new lead chat key.")
     say.add_argument("--role", choices=("QA", "AUD"), action=_Once)
     kinds.add_argument("--needs", help="Ask only the operator. A pending check continues independently.")
     steps.add_parser(
@@ -119,18 +120,32 @@ def _commands() -> argparse.ArgumentParser:
         epilog="The guide epic-orchestration/references/fleet-selection.md, section \"Work under the goal of the lead chat\", "
                "has a complete example of the file. Repeat the command with more tickets when the work grows.",
     ).add_argument("--order", type=Path, required=True, action=_Once,
-                   help="Private JSON file with epic, project_id and tasks, or with audit for one check of older work.")
+                   help="Private JSON file with epic or ticket_topic, project_id, tasks and quality, or with audit for one older check.")
     finish = steps.add_parser("finish", help="Lead: the result is reached.")
     finish.add_argument("--result", required=True, action=_Once, help="One sentence: what is true now.")
     finish.add_argument("--check", type=Path, action="append", metavar="RECEIPT",
                         help="Receipt of an independent QA or audit PASS. Repeat it for each ticket and role. "
                              "Without it the operator confirms.")
+    publication = steps.add_parser("publication", help="Publication tools only. Check the actual head or installed plugin.")
+    source = publication.add_mutually_exclusive_group(required=True)
+    source.add_argument("--title", action=_Once)
+    source.add_argument("--plugin", action=_Once)
+    publication.add_argument("--revision", action=_Once)
+    gate = steps.add_parser("release-check", help="Verify the exact reviewed commit before merge or release.")
+    gate.add_argument("--task", required=True, action=_Once)
+    gate.add_argument("--revision", required=True, action=_Once)
+    gate.add_argument("--check", required=True, action="append", metavar="RECEIPT")
+    gate.add_argument("--destination", action=_Once, help="Exact approved destination. Omit only for merge.")
+    restart = steps.add_parser("resume-worker", help="Request the operator’s decision about a worker interruption.")
+    restart.add_argument("--worker", required=True, action=_Once)
+    restart.add_argument("--task", required=True, action=_Once)
     tap = steps.add_parser("act", help="Kontor plugin only: save a tap of the operator.")
     tap.add_argument("--action", dest="tap", required=True, choices=(
-        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"))
+        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered", "resume-worker", "hold-worker"))
     tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
     tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
     ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")
+    ping.add_argument("--handoff", choices=("-",), action=_Once, help="Read a verified launch link from the plugin.")
     ping.add_argument("--received", help="Acknowledge a delivered dependency notice by its exact message ID.")
     ping.add_argument("--quiet", type=int, default=0, help="Seconds since the lead's last turn ended.")
     ping.add_argument("--archived", action="store_true")
@@ -138,13 +153,16 @@ def _commands() -> argparse.ArgumentParser:
     for step in (tap, ping, work):
         step.add_argument("--lead", required=True, action=_Once)
     roles = commands.add_parser("team", allow_abbrev=False, help="Inspect the original goal’s delegated roles and remaining allocation.")
-    for name in ("epic", "task"):
-        roles.add_argument("--" + name, required=True, action=_Once)
+    def target_scope(command):
+        group = command.add_mutually_exclusive_group(required=True)
+        group.add_argument("--epic", action=_Once)
+        group.add_argument("--standalone", action="store_true", help="Use only the enrolled standalone ticket.")
+        command.add_argument("--task", required=True, action=_Once)
+    target_scope(roles)
     accept = commands.add_parser("accept", allow_abbrev=False, help="Validate this child's supervised delivery.")
     accept.add_argument("--goal", required=True, action=_Once)
     cycle = commands.add_parser("cycle", allow_abbrev=False, help="Prepare a delegated review without sending.")
-    for name in ("epic", "task"):
-        cycle.add_argument("--" + name, required=True, action=_Once)
+    target_scope(cycle)
     cycle.add_argument("--role", choices=("QA", "AUD"), required=True, action=_Once)
     for name in ("brief", "bundle"):
         cycle.add_argument("--" + name, type=Path, required=True, action=_Once)
@@ -531,12 +549,18 @@ def run(args: argparse.Namespace):
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
             return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
         if args.step == "say":
+            if args.handoff is not None:
+                if not args.needs or any((args.epic, args.task, args.role)) or args.after is not None:
+                    raise ValueError("Use --handoff KEY only with --needs for a request to start the other Goal.")
+                return lead_goal.submit("say", dict(kind="needs", text=args.needs, handoff=args.handoff))
             if args.waiting is not None:
                 return lead_goal.submit("say", dict(kind="waiting", text=args.waiting, epic=args.epic, task=args.task, role=args.role, after=args.after))
             if any((args.epic, args.task, args.role)) or args.after is not None:
                 raise ValueError("Use --epic, --task and --role only with --waiting.")
             kind = "working" if args.now else "checking" if args.checking else "needs"
             return lead_goal.submit("say", dict(kind=kind, text=args.now or args.checking or args.needs))
+        if args.step == "resume-worker":
+            return lead_goal.submit("resume-worker", dict(task=args.task, worker=args.worker))
         if args.step == "finish":
             return lead_goal.submit("finish", dict(text=args.result, check=[str(path.resolve()) for path in args.check or []]))
         if args.step == "plan":
@@ -545,14 +569,23 @@ def run(args: argparse.Namespace):
         if not setting:
             raise ValueError("Require a registered project and its selected watcher.")
         owner = _watch_owner(machine, *setting)
+        if args.step == "publication":
+            from . import publication
+            return publication.check(owner, args.title, args.revision, args.plugin)
+        if args.step == "release-check":
+            return lead_goal.release_check(owner, args.task, args.revision, args.check, args.destination)
         if args.step == "status":
             return lead_goal.status(owner, args.epic, args.task)
         if args.step == "run":
             return lead_goal.run(args.lead, owner)
         if args.step == "remind":
-            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived, received=args.received)
+            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived, received=args.received,
+                                    handoff=json.load(sys.stdin) if args.handoff else None)
         return lead_goal.act(args.lead, args.tap, owner, version=args.version,
                              draft=json.load(sys.stdin) if args.draft else None)
+    if args.action in ("team", "cycle") and args.standalone:
+        from .delivery import ticket_scope
+        args.epic = ticket_scope(args.task)
     if args.action in ("accept", "team"):
         from .delegation import accept
 

@@ -27,11 +27,15 @@ export const goalSchema = goalDraft.extend({
   status: z.enum(["start", "working", "needs", "checking", "paused", "done", "stopped"]),
   /** One sentence: what happens now, or the question for the person. */
   proven: z.boolean().optional(), verified: z.number().int().nonnegative().optional(),
-  waiting: z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string(), source: z.string().optional(), text: z.string().optional() }).optional(),
+  waiting: z.union([
+    z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string(), source: z.string().optional(), text: z.string().optional() }),
+    z.object({ role: z.literal("lead"), key: z.string(), owner: z.string(), source: z.string(), text: z.string() }),
+  ]).optional(),
+  handoffKey: z.string().optional(),
   askedAt: z.string().optional(), now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
   /** A change the lead suggests. Work continues under the current goal until the person answers. */
   suggested: z.object({ draft: goalDraft, why: z.string() }).nullable(),
-  button: z.enum(["resume", "done", "limit"]).nullable(),
+  button: z.enum(["resume", "done", "limit", "worker"]).nullable(),
   history: z.array(z.object({ at: z.string(), text: z.string() })),
 }).strip();
 export type Goal = z.infer<typeof goalSchema>;
@@ -45,11 +49,11 @@ export function reportedDependency(now: string) {
 /** Fleet owns the decision. Offer a reply only for a question distinct from any pending check. */
 export function canReplyToGoal(goal: Goal) {
   return goal.status === "needs" && !goal.button && !goal.suggested && !!goal.now.trim()
-    && !reportedDependency(goal.now)
+    && !goal.handoffKey && !reportedDependency(goal.now)
     && (!goal.waiting || (!!goal.waiting.text?.trim() && goal.waiting.text !== goal.now));
 }
 
-export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"]);
+export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered", "resume-worker", "hold-worker"]);
 export type GoalAction = z.infer<typeof goalAction>;
 
 export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });

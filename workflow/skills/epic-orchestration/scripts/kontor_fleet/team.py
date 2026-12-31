@@ -86,11 +86,13 @@ def publish(
     initial_qa=None,
     takeover=False,
     quality=None,
+    prior_writers=None,
 ):
     """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
     The digest names that approval. With `takeover`, tasks of the epic that already have
-    orders stay outside this record and keep their original results, limits and stops.
+    orders retain their original results, limits and stops. An explicit initial check
+    may refer to a prior writer without taking over its order.
     """
     d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     authorization = guidance._sha(authorization)
@@ -151,8 +153,21 @@ def publish(
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
                 )
-            before = _ordered(db, epic, terms["tasks"]) | audited
-            d._require(not before if takeover is False else before.isdisjoint(terms["tasks"]), "existing_order")
+            challenge = None
+            if "ticket_topic" in terms:
+                from . import architect
+                policy, = quality.values()
+                architect.current(db, terms["owner"], policy)
+                challenge = policy["challenge"]
+            before = _ordered(db, epic, terms["tasks"], challenge=challenge) | audited
+            prior = prior_writers or {}
+            d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys()
+                       and audited.isdisjoint(prior), "existing_order")
+            if prior:
+                from . import prior_writer
+                extension["prior_writers"] = prior
+                for name in prior:
+                    prior_writer.recheck(db, terms, extension, name)
             if before:
                 extension["before"] = sorted(before)
                 lifecycle.validate(terms, extension)
@@ -174,18 +189,20 @@ def _others(project, identity):
                               *prior.get("lifecycle", {}).get("planned", {})}
 
 
-def _ordered(db, epic, tasks):
+def _ordered(db, epic, tasks, *, challenge=None):
     """Tasks that already have an order in this epic, or under one of these names anywhere."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return set()
     return {name for (name,) in db.execute(
         """SELECT DISTINCT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
-            WHERE json_extract(a.value,'$.writer_epic')=?
-               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?))""",
-        (epic, json.dumps(tasks))) if name}
+            WHERE (json_type(body,'$.plan_challenge') IS NULL OR json_extract(body,'$.attempts[#-1].assignment_id') IS NOT ?)
+              AND (json_extract(a.value,'$.writer_epic')=?
+               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?)))""",
+        (challenge, epic, json.dumps(tasks))) if name}
 
 
-def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None, quality=None):
+def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
+           quality=None, prior_writers=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
     An existing task never changes. Runs, results and stops stay with this record, and every
@@ -195,9 +212,15 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     record = d._read(identity, envelope=True, publisher_status=d._raw(identity)["status"])
     d._require(record["status"] not in ("revoked", "cancelled"), record["status"])
     old, pinned = record["terms"], record["lifecycle"]
+    d._require(old.get("ticket_topic") == terms.get("ticket_topic"), "goal_changed")
     tasks = json.loads(json.dumps({**terms["tasks"], **old["tasks"]}))
     d._require(all(tasks[name] == task for name, task in terms["tasks"].items()), "task_fixed")
-    d._require(tasks.keys().isdisjoint(pinned.get("before", [])), "existing_order")
+    new_prior = prior_writers or {}
+    prior = {**pinned.get("prior_writers", {}), **new_prior}
+    d._require(tasks.keys() & set(pinned.get("before", [])) == prior.keys()
+               and new_prior.keys().isdisjoint(old["tasks"]), "existing_order")
+    if prior:
+        d._require(terms["owner"] == old["owner"] and terms["grant"] == old["grant"], "missing_authority")
     d._require(all(old[key] == terms[key] for key in ("schema", "project", "project_id", "epic", "limits",
                                                       "deadline", "lease_seconds", "replacement")), "goal_changed")
     if record["status"] != "active" or old["owner"] != terms["owner"]:
@@ -213,7 +236,11 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
                      reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
     if quality:
         extension["quality"] = quality
+    if prior:
+        extension["prior_writers"] = prior
+        d._require(extension["parent_proof"] == pinned["parent_proof"], "missing_authority")
     checks = {**(initial_qa or {}), **pinned.get("initial_qa", {})}
+    d._require(all(checks[name] == value for name, value in (initial_qa or {}).items()), "task_fixed")
     if checks:
         extension["initial_qa"] = checks
     vendors = sorted({*excluded_vendors, *pinned.get("excluded_vendors", [])})
@@ -228,10 +255,14 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(held, "publisher_busy")
         with guidance._history(grown["project"], wait=False) as db:
             added = tasks.keys() - old["tasks"].keys()
-            d._require(not _ordered(db, None, dict.fromkeys(added)), "existing_order")
+            d._require(_ordered(db, None, dict.fromkeys(added)) == new_prior.keys(), "existing_order")
             for other, names in _others(grown["project"], identity) if added else ():
                 d._require(added.isdisjoint(names), "existing_order" if other.get("role") == "AUD" else "overlapping_goals")
             for name in added:
+                if name in new_prior:
+                    from . import prior_writer
+                    prior_writer.recheck(db, grown, extension, name)
+                    continue
                 d._require(d._enrolled(db, grown["project"], grown["epic"], name)[0] == identity, "overlapping_goals")
             lifecycle._replace(identity, record, updated)
     return identity
@@ -275,9 +306,9 @@ def inspect(pin, epic, task, supervisor):
         proposal_only=True,
         native_actuation_authorized=False,
         delivery_id=identity,
-        epic=epic,
+        **({"ticket_topic": terms["ticket_topic"]} if "ticket_topic" in terms else {"epic": epic}),
         task=task,
-        bindings={writer["role"]: writer["binding"], **roles},
+        bindings=roles if task in extension.get("prior_writers", {}) else {writer["role"]: writer["binding"], **roles},
         initial_qa=extension.get("initial_qa", {}).get(task),
         replacement=terms["replacement"],
         deadline=terms["deadline"],
@@ -323,26 +354,33 @@ def pending(db, identity, task, assignment, revision):
     state = json.loads(body)
     token = state.get("delivery") or {}
     attempt = state["attempts"][-1]
-    d._require(
-        token.get("id") == identity
-        and token.get("task") == task
-        and [token.get("terms_hash"), token.get("lifecycle")]
-        in [[ext["terms_hash"], guidance._hash(ext)], *record.get("versions", [])]
-        and not token.get("review")
-        and state.get("phase") == "accepted"
-        and attempt["assignment_id"] == assignment
-        and attempt.get("accepted_id")
-        and attempt.get("work_key") == [record["terms"]["tasks"][task]["role"], task]
-        and attempt["agent_id"] != record["terms"]["owner"],
-        "writer_unsettled",
-    )
-    dispatch._check_reservation(db, goal, state["slot"], state)
-    d.check_notice(
-        record["terms"]["project"],
-        goal,
-        state,
-        reply._registered(db, goal, state["watch_intent"]),
-    )
+    if pin := ext.get("prior_writers", {}).get(task):
+        from . import prior_writer
+        d._require(assignment == pin["assignment"] and revision == pin["revision"]
+                   and prior_writer.recheck(db, record["terms"], ext, task) == state, "checkpoint_mismatch")
+        ceiling = pin["ceiling"]
+    else:
+        d._require(
+            token.get("id") == identity
+            and token.get("task") == task
+            and [token.get("terms_hash"), token.get("lifecycle")]
+            in [[ext["terms_hash"], guidance._hash(ext)], *record.get("versions", [])]
+            and not token.get("review")
+            and state.get("phase") == "accepted"
+            and attempt["assignment_id"] == assignment
+            and attempt.get("accepted_id")
+            and attempt.get("work_key") == [record["terms"]["tasks"][task]["role"], task]
+            and attempt["agent_id"] != record["terms"]["owner"],
+            "writer_unsettled",
+        )
+        dispatch._check_reservation(db, goal, state["slot"], state)
+        d.check_notice(
+            record["terms"]["project"],
+            goal,
+            state,
+            reply._registered(db, goal, state["watch_intent"]),
+        )
+        ceiling = token["ceiling"]
     d.check(state)
     root = lifecycle._workspace(record, task)
     frozen = Path(target["cwd"])
@@ -364,7 +402,7 @@ def pending(db, identity, task, assignment, revision):
         writer=assignment,
         builder=attempt["agent_id"],
         slot=slot,
-        ceiling=token["ceiling"],
+        ceiling=ceiling,
         initial=True,
         writer_state=guidance._hash(state),
     )
@@ -432,6 +470,8 @@ def idle(state, terms):
             worker=attempt.get("agent_id"),
             owner=owner,
         )
+    token = state.get("delivery")
+    source = terms["tasks"][token["task"] if token else attempt["work_key"][1]]
     proof = continuation._native(attempt, {"step": "session", "requireIdle": True})
     d._require(
         (
@@ -445,8 +485,8 @@ def idle(state, terms):
             proof.get("input") == guidance._text(last["accepted_id"])
             or _hinted(attempt, terms["owner"], last["accepted_id"], proof.get("input"))
         )
-        and proof.get("workspace_id")
-        == terms["tasks"][state["delivery"]["task"]]["workspace_id"]
+        and proof.get("workspace_id") == source["workspace_id"]
+        and (token or (proof.get("cwd") == source["cwd"] and not proof.get("error")))
         and all(
             proof.get(k) == attempt[k] for k in ("provider", "model", "mode", "effort")
         ),
@@ -486,10 +526,12 @@ def witness(config, project, assignment):
             return None
         state = json.loads(row[0])
         token = state.get("delivery") or {}
-        if not token.get("lifecycle") or token.get("review"):
+        target = _initial_target(project, state)
+        if not target:
             return None
-        record = d._read(token["id"], expected=token["terms_hash"], envelope=True)
-        if token["task"] not in record.get("lifecycle", {}).get("initial_qa", {}):
+        identity, task = target
+        record = d._read(identity, expected=token.get("terms_hash"), envelope=True)
+        if task not in record.get("lifecycle", {}).get("initial_qa", {}):
             return None
     terms = record["terms"]
     ext = record["lifecycle"]
@@ -508,7 +550,6 @@ def witness(config, project, assignment):
     idle(state, terms)
     from . import reconciliation, verified_qa
 
-    task = token["task"]
     frozen = Path(ext["initial_qa"][task]["cwd"])
     revision = reconciliation._git(frozen, "rev-parse", "HEAD").decode().strip()
     verified_qa.checkout(frozen, revision)
@@ -516,13 +557,26 @@ def witness(config, project, assignment):
     return guidance._hash([record, state])
 
 
-def require_initial(db, state, fields, payload, live):
+def _initial_target(project, state):
+    token = state.get("delivery")
+    if token:
+        if token.get("lifecycle") and not token.get("review"):
+            return token["id"], token["task"]
+    elif state.get("attempts"):
+        from . import prior_writer
+        return prior_writer.context(project, state)
+
+
+def require_initial(db, state, fields, payload, live, *, project):
     """Only a sealed independent pass can support a writer's first positive result."""
-    token = state["delivery"]
-    if not token.get("lifecycle") or token.get("review"):
+    target = _initial_target(project, state)
+    if not target:
         return
-    identity, task = token["id"], token["task"]
-    ext = lifecycle.extension(identity, expected=token["lifecycle"])
+    identity, task = target
+    ext = lifecycle.extension(identity, expected=(state.get("delivery") or {}).get("lifecycle"))
+    if task in ext.get("prior_writers", {}):
+        d._require(fields["executor"] == state["attempts"][-1]["agent_id"]
+                   and fields["verifier"] != d._read(identity)["owner"], "missing_authority")
     if task not in ext.get("initial_qa", {}):
         return
     review = pending(

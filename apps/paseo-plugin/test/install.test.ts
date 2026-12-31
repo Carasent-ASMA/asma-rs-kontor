@@ -54,6 +54,17 @@ const supported = (home: string) => ["plugin", "install", PLUGIN, "--json", "--h
 const reloaded = (home: string) => ["plugin", "reload", "kontor", "--json", "--home", home];
 
 describe("plugin installation entry point", () => {
+  it("blocks a lead before install on an inconclusive release check", async () => {
+    const s = await scene();
+    const gate = join(s.root, "kontor-fleet");
+    await writeFile(gate, "#!/bin/sh\necho '{\"status\":\"held\"}'\n");
+    await chmod(gate, 0o755);
+    const result = await main(["--config-dir", s.config, "--paseo-project", "prj-exm", "--paseo-home", s.home,
+      "--paseo-command", s.installer], { PASEO_AGENT_ID: "lead", PATH: s.root });
+    expect(result).toMatchObject({ code: 1, document: { stage: "publication" } });
+    expect(await s.calls()).toEqual([listed(s.home)]);
+  });
+
   it("defaults to the installed desktop executable on Windows only, and to paseo when it is absent", async () => {
     // Beside the installed packages, so a relative path to it also exists when the temporary folder is on another drive.
     const local = await mkdtemp(join(PLUGIN, "node_modules", ".kontor-install-")); dirs.push(local);

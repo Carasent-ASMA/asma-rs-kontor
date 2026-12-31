@@ -322,8 +322,10 @@ and its desk layout amendment.
 ## Advisor sessions
 
 - One Advisor consultation occupies one read-only ASW sibling inside the
-  existing epic project. Never put an advisor seat in a delivery TSW or a
-  standalone project.
+  existing epic project. For a supervised standalone LSA plan challenge
+  use the existing `DESK • TICKETS` project and a separate
+  `ASW • <task key> • <topic>` at the pinned commit. Never put an
+  advisor seat in a delivery TSW or create an advisor project.
 - The ASW name comes from the pinned Team Definition. Recommended:
   `ASW • <scope key> • <topic>`. The advised subject decides whether the scope
   key is the epic's or a task's.

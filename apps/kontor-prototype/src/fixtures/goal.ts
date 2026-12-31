@@ -1,10 +1,10 @@
 import type { Goal, GoalDraft } from "../../../paseo-plugin/shared/goal";
 
 /** Fictional goal states for the goal prototype. Nothing here is read from a host. */
-export type GoalState = "none" | "start" | "working" | "needs" | "completion" | "change" | "long" | "waiting" | "question-wait" | "closed" | "checking" | "paused" | "done" | "stopped";
+export type GoalState = "none" | "start" | "working" | "needs" | "completion" | "change" | "long" | "waiting" | "handoff" | "idle" | "question-wait" | "closed" | "checking" | "paused" | "done" | "stopped";
 export const GOAL_STATES: readonly { id: GoalState; label: string }[] = [
   { id: "none", label: "No goal" }, { id: "start", label: "Start?" }, { id: "working", label: "Working" }, { id: "needs", label: "Needs you" }, { id: "completion", label: "Review completion" }, { id: "change", label: "Change" }, { id: "long", label: "Long change" },
-  { id: "waiting", label: "Waiting" }, { id: "question-wait", label: "Question during check" }, { id: "closed", label: "Closed" }, { id: "checking", label: "Checking" }, { id: "paused", label: "Paused" }, { id: "done", label: "Done" }, { id: "stopped", label: "Stopped" },
+  { id: "waiting", label: "Waiting" }, { id: "handoff", label: "Lead handoff" }, { id: "idle", label: "Reminders idle" }, { id: "question-wait", label: "Question during check" }, { id: "closed", label: "Closed" }, { id: "checking", label: "Checking" }, { id: "paused", label: "Paused" }, { id: "done", label: "Done" }, { id: "stopped", label: "Stopped" },
 ];
 const draft: GoalDraft = {
   name: "Dashboard release", merge: true, release: "this Mac", limit: null,
@@ -35,6 +35,12 @@ export function goalIn(state: GoalState): Goal | null {
     const check = goalIn("waiting")!;
     return { ...check, status: "needs", now: "Which languages should the preview include?", waiting: { ...check.waiting!, text: check.now } };
   }
+  if (state === "handoff") {
+    const text = "Waiting on the goal in KEY-10. Its lead handles the next step.";
+    return { ...base, status: "checking", waiting: { role: "lead", owner: "lead", key: "KEY-10", source: "related", text }, now: text };
+  }
+  if (state === "idle") return { ...base, status: "checking", button: "resume",
+    now: "Reminders are idle. A new run, result or reassessment restarts them automatically." };
   if (state === "waiting") return { ...base, status: "checking", verified: 18, waiting: { epic: "KEY-10", task: "KEY-11", role: "AUD", owner: "lead" },
     now: "Waiting for AUD on KEY-11 in KEY-10 from Shared tools. Check the installed revision." };
   if (state === "closed") return { ...base, status: "done", proven: false, now: "You closed this goal without independent proof. Outstanding orders were stopped." };

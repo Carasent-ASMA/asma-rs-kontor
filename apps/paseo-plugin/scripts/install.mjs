@@ -64,6 +64,18 @@ export async function main(argv, env = process.env, platform = process.platform)
   if (configured && !(await samePath(configured.path, pluginDir)))
     return { code: 1, document: { ok: false, stage: "plan", problem: `the ${PLUGIN_ID} plugin is configured from ${configured.path}, not ${pluginDir}; run the installer of that directory, or remove that plugin first`,
       note: "Nothing was installed or changed." } };
+  if (env.PASEO_AGENT_ID) {
+    try {
+      const result = await promisify(execFile)("kontor-fleet", ["--config-dir", input.configDir, "goal", "publication", "--plugin", pluginDir], { ...options, env, timeout: 60000 });
+      const gate = JSON.parse(result.stdout);
+      if (gate.status !== "verified" || gate.destination !== "this Mac" || !/^[a-f0-9]{40}$/.test(gate.revision)) {
+        throw new Error("The plugin needs a verified release to this Mac.");
+      }
+    } catch (error) {
+      return { code: 1, document: { ok: false, stage: "publication", problem: text(error),
+        note: "Check the reviewed source and KONTOR_RELEASE_CHECKS. Nothing was installed or changed." } };
+    }
+  }
   const step = configured ? ["plugin", "reload", PLUGIN_ID] : ["plugin", "install", pluginDir];
   let installed;
   try { installed = await paseo(step); } catch (error) {

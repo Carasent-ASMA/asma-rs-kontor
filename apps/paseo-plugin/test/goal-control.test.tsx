@@ -91,7 +91,7 @@ describe("goal chip", () => {
     const { name, result, merge, release, limit } = GOAL;
     expect(goalChip({ ...GOAL, status: "done", proven: false }).label).toBe("Closed by you · Dashboard");
     expect(goalChip({ ...GOAL, status: "done", proven: true }).label).toBe("Done · Dashboard");
-    expect(goalChip({ ...GOAL, status: "checking", button: "resume" }).label).toBe("Waiting · Dashboard");
+    expect(goalChip({ ...GOAL, status: "checking", button: "resume" }).label).toBe("Reminders idle · Dashboard");
     expect(goalChip({ ...GOAL, suggested: { why: "", draft: { name, result, merge, release, limit } } }).label).toBe("Review goal change · Dashboard");
     expect(goalChip(GOAL).icon).toBe(goalChip({ ...GOAL, name: "Other" }).icon);
   });

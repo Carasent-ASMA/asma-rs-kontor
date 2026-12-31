@@ -249,6 +249,88 @@ final reply request a single line in this format, substituting real values.
 Plan challenge: {"scope":["KEY-100","KEY-101","baseline commit","plan digest"],"expected":"example","compatibility":"existing behaviour","edgeCases":"failure and recovery","integration":"caller checks"}
 ```
 
+**One standalone ticket.** Use an operator-started Goal without an epic.
+The owner opens a separate linked worktree on the Tickets desk at the
+exact module commit. Use `ASW • KEY-101 • Topic` for the consultation and
+`TSW • KEY-101 • Topic` for delivery. The project ID and topic must agree.
+Consult only the configured `advisor/<UUID>` with effective role `LSA`.
+The project checker must support `--lsa-bundle` and the selected pack
+must support Verified LSA v1. Pin the catalog and module independently.
+Use `--check` to recheck the external bundle. Never install instructions
+in the checkout under review.
+
+Use supervised dispatch, exclude the lead's vendor and all other
+contributors, and keep the exact approved host and watcher. A qualified
+Claude xhigh route must advertise Plan Mode and confirm the effective
+mode and parent before receiving work. Stop if no such route exists.
+Do not substitute a scope specialist or change the provider to recover.
+Use risk `consequential` and operation `plan-challenge`. Keep a unique
+order ID. The placement contains `project_id`, `workspace_id`, `cwd`,
+`commit`, `task`, `ticket_topic`, `expires_at`, `lead_goal` (the ID
+from goal status), `plan_digest`, `lsa_bundle` and `lsa_digest`.
+Begin the brief with `LSA • KEY-101 • Topic`, include the full commit
+and digest and the same challenged plan line as the builder. Request
+the reply above with the literal `"ticket"` in place of the epic key.
+End with the exact bundle directive. The receiving advisor runs
+`python -I -B -m kontor_fleet accept --goal "$GOAL"` and requires
+`read_only`, `mode=plan`, the exact task, parent, revision and plan digest.
+If the adapter cannot perform the check, stop. Reconcile interrupted
+delivery by repeating the same supervised order. Preserve the original limits.
+
+The original lead can acknowledge **receipt only** of this sealed report
+before enrollment. Wait for `reply_observed`. Check the independent native
+advisor’s last reply, scope and four challenge fields. Keep two private
+JSON files. In the receipt, substitute the real values from the order
+and `reply_proof`. The wire field `verifier` identifies the receiving
+lead only for this receipt. Copy both hashes from the exact terminal
+proof. Never copy a verdict or paste a message as evidence.
+
+```json
+{
+  "assignment_id": "consultation assignment ID",
+  "outcome": "received",
+  "executor": "native advisor UUID",
+  "verifier": "original native lead UUID",
+  "evidence": {
+    "kind": "receive-plan-v1",
+    "revision": "exact module commit",
+    "plan_digest": "SHA-256 of the exact plan",
+    "result_sha256": "digest of the sealed last reply",
+    "return_readback_sha256": "terminal proof seal"
+  }
+}
+```
+
+In the second file keep the first four fields unchanged, replace
+`evidence` with `evidence_path` containing the absolute receipt path
+and run from the original lead’s assigned environment.
+
+```sh
+python -I -B -m kontor_fleet result --result "$REQUEST"
+```
+
+Require `outcome=received`. This is an acknowledgment of independent
+advice. It gives no credit for a verified task, correction, revision,
+QA or audit. No third session is required to confirm delivery of the
+report. An adverse reassessment still requires a separate native verifier
+and the original receipt. It holds further orders, intake and proven
+completion. For publication or proven completion require distinct
+lead, architect, builder, QA and AUD identities. Both QA and AUD must
+pass on the same current builder revision.
+
+For `goal plan` replace `epic`
+with `ticket_topic`, include one task, and add `challenge` (the order
+ID) to that task's quality object alongside `plan`, `advisor` and
+`response`. Enrollment verifies the native sealed final reply and
+refuses a reassessed result. Advice gives no implementation, merge or
+release authority. The original Goal and mandatory gates still apply.
+Use the same ticket topic on the builder placement, and pass
+`--standalone --task KEY-101` to `team` and `cycle`. Keep all independent
+QA, audit and correction requirements. Before adopting the format
+update all readers together. To roll back before first use, restore
+the previous catalog pin and matching readers. After enrollment keep
+a compatible reader until settlement. Never rewrite existing records.
+
 In the builder brief include one line `Challenged plan: {"plan":"exact task plan text"}`.
 The plan and advisor must match the approved delivery. In a correction brief
 also include the following line, adding fields at the indicated level.
@@ -349,6 +431,25 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 
 **When a setting prevents completion**
 
+For managed publication, keep the goal open until installation finishes.
+Before merge use `kontor-fleet goal release-check --task KEY --revision SHA --check QA_RECEIPT`.
+Repeat `--check` for all required audits and earlier verdicts. Before each
+install, repeat the check with `--destination "this Mac"` or the exact approved
+place. Require a verified result at the boundary. The supported merge commands
+read the ticket from the title and the current head from GitHub. Set
+`KONTOR_RELEASE_CHECKS` to a JSON array of those receipt paths. For a staged
+plugin install also set `KONTOR_RELEASE_SOURCE` to its source checkout and
+`KONTOR_RELEASE_REVISION` to the independently reviewed commit. The installer
+compares the staged files with that commit. Never reuse one ticket’s proof
+for another commit, including a separate catalog change. A build, verbal PASS,
+manual closure or inconclusive result cannot authorize publication. Repeat
+an inconclusive check independently. Keep the original result in the ledger.
+
+If the worker changes after a readiness probe, keep the placement reservation
+and recheck it before sending. If the predecessor changed, reconcile the
+reserved attempt. Record a confirmed failure with its evidence before opening
+a new order. Never erase a reservation to make a retry pass.
+
 The lead checks `kontor-fleet goal status` at planning time and whenever
 the next required step changes. Recheck stale advice against current
 evidence. Retry transient failures and continue when the required checks
@@ -408,10 +509,22 @@ Add `routes` keyed by reviewer role when the approved work limits them,
 `excluded_vendors` for other contributors, and `initial_qa` keyed by task
 with `cwd` and `workspace_id` when QA must pass before the writer settles.
 
-A task that already had orders before this goal keeps them with their
-results and limits. `plan` lists it under `started_before`. Continue it
-with the ordinary dispatch or name a new ticket for further work. An old
-failed result stays in history. One read-only audit can check it under
+A task that already had orders before the first plan keeps them with their
+results and limits. `plan` lists it under `started_before`. If your newest
+direct builder has finished without a recorded result and still holds its
+checkout, add that task to `plan` with its original binding, operation,
+role, workspace, path and baseline. Include `quality` and `initial_qa` for
+that task. Use a separate registered worktree at the builder’s exact clean
+commit for `initial_qa`. This also works when adding tasks to an existing
+plan. Only the original lead can order the check. The builder keeps its
+reservation and earlier deadline. The plan allows no new build on that task.
+
+Run the initial check below with the original assignment ID. After a sealed
+QA pass, record the builder result, then order a separate independent AUD
+check with the builder receipt. Both checks must pass. Keep all other gates.
+For further building under this plan use a new ticket.
+
+An old failed result stays in history. One read-only audit can check it under
 the goal. Add the returned `delivery_id` to the placement file and
 dispatch it as usual.
 
@@ -454,13 +567,24 @@ A question in chat cannot change permissions.
 For a pending check of a planned task, use
 `kontor-fleet goal say --waiting "Review the new build" --epic KEY-100 --task KEY-101 --role QA`
 (or `AUD`). Kontor checks the owning goal and delivery, task and role.
-A verified reply wakes only the waiting lead. It may be a rejection.
-Check the verdict, revision and remaining gates. An existing answer is
-reported immediately. To wait for a newer reply, repeat with the returned
+The waiting lead receives a notice for a verified, inconclusive, failed,
+intervention or reassessed result. Even a verified reply may be a rejection.
+Check the verdict, revision and remaining gates. Follow the supported
+recovery procedure within the current mandate. No notice grants approval.
+An existing answer is reported immediately. To wait for a newer reply, repeat with the returned
 `--after SEQUENCE`. An owner change requires a fresh ownership check.
 A pause defers notification and Stop ends the wait. An independent question
 with `--needs` can coexist with the wait in either order. A chat reply
 clears only the question. A verified check leaves the question open.
+
+After a confirmed offer opens a new keyed lead chat, if your only question
+is for the operator to start its Goal, use
+`kontor-fleet goal say --needs "Please start the Goal in KEY-102." --handoff KEY-102`.
+Kontor checks both native leads and the exact launch. Once the other Goal
+starts, this question becomes a wait on that specific Goal. Its completion,
+stop or replacement wakes the original lead to check the result. Each Goal
+retains its own authority, limits, approvals and independent verification.
+For any separate decision use an ordinary question without the handoff flag.
 Use `--now` or `--checking` only when the watch can end. A chat message never proves installation.
 
 Every refusal gives `reason`, `owner`, `action` and `human_decision`.
@@ -568,7 +692,7 @@ spent. An independently delegated goal can cover the next check without
 extending that grant. On upgrade use [read-only inspection](#read-only-inspection)
 to verify the workflow pair and pending work before switching readers.
 
-For an initial check explicitly covered by the original publication,
+For an initial check explicitly covered by the plan,
 keep the writer's reservation. Use its exact clean revision in the
 approved linked checkout of the same repository. Its registered name is
 `ASW • <task> • INITIAL QA`. Prepare the verified QA bundle there and an
@@ -967,7 +1091,8 @@ effect. Require coverage of the entire goal, including episodes that
 have yet to reach a fourth rejection. Adoption delegates recovery
 of prior count-based holds within that scope. It does not settle them,
 lift an operator stop or remove a decision reserved for the human team.
-A standalone ticket has no epic goal or delivery record to adopt. Its
+A standalone ticket assigned outside Goal enrollment has no delivery
+record to adopt. Its
 fourth and later rejection hold uses the separate trusted operator
 disposition below and never creates an epic or delivery ID.
 
@@ -1202,11 +1327,13 @@ Fleet restores the exact parent link its ledger proves when both Paseo
 parent labels are missing after a lead chat is archived and reopened.
 It sends nothing and changes no order, cost or deadline; another parent,
 a changed lead session or a refused update stays refused.
-An operator message typed in a worker chat after its settled order is
-accepted as history only when a later message typed by the operator in
-the owning lead chat that does not begin with stop lifts it. A stop
-still holds until the operator lifts it, and Fleet sends nothing until
-the repeated command passes the usual checks.
+An operator intervention in a worker chat holds further corrections to
+that worker. Use `kontor-fleet goal resume-worker --task KEY --worker UUID`
+only when the original work should continue. The operator can choose
+**Resume worker** or **Keep on hold** on the owning Goal. A chat message,
+including “continue”, cannot lift this hold. The tap applies to the exact
+worker, task, goal and observed intervention history. A new intervention
+or stop needs a new decision. All normal dispatch checks still apply.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`

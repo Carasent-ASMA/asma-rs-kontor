@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, statSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
-import { rename, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { canReplyToGoal, goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
+import { canReplyToGoal, reportedDependency, goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
+import { createStateRoot } from "./session-create";
 import { isPersonMessage } from "./chat-title";
 import { fleetCommand, runEditCommand, type RunEdit } from "./fleet";
 import { parentBinding } from "./labels";
@@ -21,7 +22,7 @@ const MISSING = "Kontor could not save this. Check that the kontor-fleet program
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
 type Answer = { acknowledge?: boolean; progress?: boolean; status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
   results?: { step?: string; status?: string; card?: boolean }[] };
-export type GoalDeps = { root?: string; runEdit?: RunEdit; now?: () => number; timers?: boolean };
+export type GoalDeps = { root?: string; creationRoot?: string; runEdit?: RunEdit; now?: () => number; timers?: boolean };
 
 export const goalFolder = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "kontor/delivery/goals");
 const busy = (agent: Agent) => agent.status === "running" || agent.status === "initializing" || !!agent.activeTurn
@@ -132,6 +133,38 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     }
   }
 
+  /** Only a verified offer and its exact creation can connect two independent chats.
+   * A key in text is a search hint. It cannot select a recipient or authorize anything. */
+  async function startedHandoff(goal: Goal) {
+    if (!goal.started || !goal.askedAt || goal.waiting || goal.button || goal.suggested) return;
+    const key = goal.handoffKey ?? reportedDependency(goal.now);
+    if (!key) return;
+    const creation = deps.creationRoot ?? createStateRoot(), topics = join(creation, "topics");
+    const links = [];
+    for (const file of await readdir(topics)) {
+      if (!LEAD_FILE.test(file + ".json")) continue;
+      const offer = JSON.parse(await readFile(join(topics, file), "utf8"));
+      if (offer.id !== file || offer.key !== key || offer.agentId !== goal.owner
+        || !(Date.parse(offer.createdAt) >= Date.parse(goal.started) && Date.parse(offer.createdAt) < Date.parse(goal.askedAt) + 1000)
+        || !LEAD_FILE.test(offer.createId + ".json")) continue;
+      const result = JSON.parse(await readFile(join(topics, file + ".result"), "utf8"));
+      if (result.id !== file || result.kind !== "opened" || result.keyFailed
+        || result.outcome?.state !== "verified" || result.outcome.requestId !== offer.createId
+        || result.agentId === goal.owner || result.agentId !== result.outcome.agentId) continue;
+      const child = goals.find(g => g.owner === result.agentId);
+      if (!child?.started || child.status === "start" || !(Date.parse(child.started) > Date.parse(goal.askedAt)
+        && Date.parse(child.started) + 1000 > Date.parse(result.at))) continue;
+      const record = JSON.parse(await readFile(join(creation, offer.createId + ".json"), "utf8"));
+      if (record.request?.requestId !== offer.createId || record.outcome?.requestId !== offer.createId
+        || record.outcome.state !== "verified" || record.outcome.agentId !== child.owner) continue;
+      const native = await lead(child.owner);
+      if (!native || native.archivedAt || native.background || !native.workspaceId || native.workspaceId !== record.request.workspaceId
+        || native.labels?.["create.request"] !== offer.createId || native.labels["jira.issue"] !== key) continue;
+      links.push({ id: goal.id, version: goal.version, owner: child.owner, source: child.id, key });
+    }
+    return links.length === 1 ? links[0] : undefined;
+  }
+
   async function remindOne(goal: Goal) {
     const agent = await lead(goal.owner);
     if (!agent) return;
@@ -139,7 +172,9 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     if (goal.status === "paused") return;
     if (goal.status === "needs") {
       // Refresh counts and let Fleet distinguish an old automatic hold from an actual question.
-      const answer = await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner]));
+      const link = await startedHandoff(goal).catch(() => undefined);
+      const answer = await inTurn(goal.owner, () => program(["remind", "--lead", goal.owner,
+        ...(link ? ["--handoff", "-"] : [])], link ? JSON.stringify(link) : ""));
       await deliverReminder(goal.owner, answer);
       return;
     }

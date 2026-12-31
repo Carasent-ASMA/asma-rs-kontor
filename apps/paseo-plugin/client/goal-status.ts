@@ -9,7 +9,7 @@ const WORD: Record<Display, string> = {
 export function relatedChat(goal: Goal) {
   if (goal.status !== "checking" && goal.status !== "working" && goal.status !== "needs") return null;
   if (goal.waiting)
-    return goal.waiting.owner === goal.owner ? null : { owner: goal.waiting.owner, key: goal.waiting.epic };
+    return goal.waiting.owner === goal.owner ? null : { owner: goal.waiting.owner, key: goal.waiting.role === "lead" ? goal.waiting.key : goal.waiting.epic };
   if (goal.suggested) return null;
   const key = reportedDependency(goal.now);
   return key ? { owner: null, key } : null;
@@ -48,6 +48,7 @@ export function shownStatus(goal: Goal): Display {
 }
 export function goalWord(goal: Goal) {
   const status = shownStatus(goal);
+  if (status === "waiting" && goal.button === "resume") return "Reminders idle";
   return status === "closed" && goal.proven === false ? "Closed by you" : WORD[status];
 }
 
@@ -56,10 +57,12 @@ export function goalActionLabel(goal: Goal) {
   if (goal.suggested) return "Review goal change";
   if (goal.status === "start") return "Review goal";
   if (shownStatus(goal) === "needs") {
+    if (goal.button === "worker") return "Review worker hold";
     if (goal.button === "limit") return "Review limit";
     if (goal.button === "done") return "Review completion";
     return "View question";
   }
+  if (goal.waiting?.role === "lead") return shownStatus(goal) === "waiting" ? "Waiting on " + goal.waiting.key : goalWord(goal);
   if (goal.waiting && shownStatus(goal) === "waiting") return `Waiting for ${goal.waiting.role} · ${goal.waiting.task}`;
   const ref = shownStatus(goal) === "waiting" ? relatedChat(goal) : null;
   return ref ? `Waiting on ${ref.key}` : goalWord(goal);
@@ -121,8 +124,8 @@ export function goalRows(entries: readonly DirectoryEntry[], goals: ReadonlyMap<
     const ref = waitingOn(goal);
     const question = goalNeedsInput(goal);
     const description = ref || question || goal.waiting ? goalActionLabel(goal) : goalWord(goal);
-    const wait = ref && goal.waiting ? (link?.lead ? `Waiting on ${ref.key}` : "Check owner")
-      : question && goal.waiting?.owner === entry.id ? `Waiting for ${goal.waiting.role} · ${goal.waiting.task}` : null;
+    const wait = ref && goal.waiting && (question || goal.waiting.role !== "lead" || !link?.lead) ? (link?.lead ? `Waiting on ${ref.key}` : "Check owner")
+      : question && goal.waiting?.role !== "lead" && goal.waiting?.owner === entry.id ? `Waiting for ${goal.waiting.role} · ${goal.waiting.task}` : null;
     const label = [`Goal · ${description}`, wait, waiting.length ? `Needed by ${waitingLabel(waiting)}` : null].filter(Boolean).join(" · ");
     const waitingFor = ref && (!goal.waiting || link?.lead) ? { key: ref.key, owner: link?.lead?.id ?? null, name: link?.lead ? goals.get(link.lead.id)?.name ?? link.lead.title : null,
       from: [chatKey(entry, goal), goal.name].filter(Boolean).join(" · ") } : null;

@@ -56,6 +56,7 @@ async function setup(title = placeholder, provider = "codex", sessionKey: { exec
       sourceSeqRanges: [{ startSeq: i + 1, endSeq: i + 1 }], collapsed: [] }));
     const activeSegmentStartSeq = rows.findLast(row => row.item.type === "provider_switch")?.seqStart ?? 0;
     return { agentId: id, agent: snapshot(), projection: "projected", epoch: "epoch", direction: "tail",
+      startCursor: rows.length ? { epoch: "epoch", seq: Math.max(1, rows.length - limit + 1) } : null,
       endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq, retirements: [],
       window: { minSeq: 1, maxSeq: rows.length, nextSeq: rows.length + 1 }, entries: rows.slice(-limit),
       hasOlder: rows.length > limit, hasNewer: false, gap: false, reset: false, staleCursor: false, error: null };
@@ -448,6 +449,66 @@ describe("separate objective", () => {
     expect(s.update).not.toHaveBeenCalled();
   });
 
+  async function longSwitched() {
+    const s = await switchedOffer();
+    s.entries.push(...Array.from({ length: 432 }, (_, i) => ({ ...message(""), item: tool(i + 3) })));
+    const before = vi.fn((seq: number) => {
+      const all = s.page(s.entries.length), start = Math.max(1, seq - 200);
+      return { ...all, direction: "before", hasOlder: start > 1, hasNewer: true,
+        startCursor: { epoch: all.epoch, seq: start }, endCursor: { epoch: all.epoch, seq: seq - 1 },
+        entries: all.entries.slice(start - 1, seq - 1) };
+    });
+    s.refetch.mockImplementation(async ({ limit, direction, cursor }) => direction === "before" ? before(cursor.seq) : s.page(limit));
+    return { s, before };
+  }
+
+  it("proves the switched opening over three pages and checks only new rows at completion", async () => {
+    const { s, before } = await longSwitched();
+    expect((await s.propose({ topic: "Review stale PRs", handoff })).text).toContain("Proposal received");
+    expect(before.mock.calls).toEqual([[235], [35]]);
+    s.entries.push(...Array.from({ length: 230 }, (_, i) => ({ ...message(""), item: tool(i + 435) })));
+    await s.fire();
+    expect(before.mock.calls).toEqual([[235], [35], [465]]);
+    expect(s.append).toHaveBeenCalledOnce();
+  });
+
+  it.each(["other user", "old provider", "projection", "epoch", "session", "new marker", "cursor gap", "repeat", "gap", "reset", "retirement", "short history"])(
+    "holds a long switched proposal on %s", async fault => {
+      const { s, before } = await longSwitched();
+      const valid = before.getMockImplementation()!;
+      before.mockImplementation(seq => {
+        const page = valid(seq);
+        if (seq > 35) return page;
+        switch (fault) {
+          case "other user": page.entries[0]!.item = message("Earlier").item; break;
+          case "old provider": page.entries[1]!.provider = "codex"; break;
+          case "projection": page.projection = "canonical"; break;
+          case "epoch": page.epoch = "other"; break;
+          case "session": page.agent.persistence.sessionId = "other"; break;
+          case "new marker": page.activeSegmentStartSeq = 3; break;
+          case "cursor gap": page.endCursor.seq--; break;
+          case "repeat": page.startCursor.seq = seq; break;
+          case "gap": page.gap = true; break;
+          case "reset": page.reset = true; break;
+          case "retirement": Object.assign(page, { retirements: [{ retireFromSeq: 1, seq: 2 }] }); break;
+          case "short history": page.startCursor.seq = 4; break;
+        }
+        return page;
+      });
+      expect((await s.propose({ topic: "Review stale PRs", handoff })).text).not.toContain("Proposal received");
+      await s.fire();
+      expect(s.append).not.toHaveBeenCalled();
+    });
+
+  it("rejects a new provider's user row hidden beyond the completed turn tail", async () => {
+    const { s } = await longSwitched();
+    expect((await s.propose({ topic: "Review stale PRs", handoff })).text).toContain("Proposal received");
+    s.entries.push({ ...message("Changed"), provider: "codex" },
+      ...Array.from({ length: 201 }, (_, i) => ({ ...message(""), item: tool(i + 436) })));
+    await s.fire();
+    expect(s.append).not.toHaveBeenCalled();
+  });
+
   it("offers without segment metadata when there was no switch", async () => {
     const s = await setup();
     s.refetch.mockImplementation(async ({ limit }) => {
@@ -485,7 +546,7 @@ describe("separate objective", () => {
         { ...message("Old provider question", 2500, "prior"), provider: "codex" },
         message("Plan a garden", 2000, "turn"));
     }],
-    ["a switched truncated history", (s: Awaited<ReturnType<typeof setup>>) => {
+    ["a switched history whose host ignores before cursors", (s: Awaited<ReturnType<typeof setup>>) => {
       s.entries.splice(0, s.entries.length,
         switchRow("codex", "opencode", 3000),
         message("Plan a garden", 2000, "turn"),

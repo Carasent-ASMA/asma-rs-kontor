@@ -40,7 +40,7 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
     {ref ? <>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <GoalMark status="waiting" colors={colors} />
-        <Text style={{ ...heading, flex: 1 }}>{goal.waiting && !entry ? `Waiting for ${goal.waiting.role} on ${goal.waiting.task}`
+        <Text style={{ ...heading, flex: 1 }}>{goal.waiting && goal.waiting.role !== "lead" && !entry ? `Waiting for ${goal.waiting.role} on ${goal.waiting.task}`
           : waitingOn(goal) ? `${goal.name} is waiting on ${ref.key}` : `Related chat · ${ref.key}`}</Text>
       </View>
       {other ? <Copy colors={colors}>{`${other.name} · ${goalActionLabel(other)}`}</Copy> : null}

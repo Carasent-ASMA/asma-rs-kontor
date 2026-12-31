@@ -99,12 +99,13 @@ def plan(terms, requests, previous=None):
     previous = previous or {}
     enrolled = dict(previous.get("lifecycle", {}).get("quality", {}))
     old = previous.get("terms", {}).get("tasks", {})
+    standalone = "ticket_topic" in terms
     need(
         isinstance(requests, dict) and requests.keys() <= terms["tasks"].keys(),
         "Name only tasks in this plan.",
     )
     for key, task in terms["tasks"].items():
-        if key in old and key not in requests:
+        if key in old and key not in requests and not standalone:
             continue
         need(
             key in requests,
@@ -112,16 +113,22 @@ def plan(terms, requests, previous=None):
         )
         request = requests[key]
         if request == "standard":
+            need(not standalone, "A standalone plan needs its confirmed independent architect challenge.")
             value = {}
         else:
             _require_notes(request, ("advisor", "response", "plan"))
             need(
-                set(request) == {"plan", "advisor", "response"},
-                "Supply plan, advisor and response only.",
+                set(request) == ({"plan", "advisor", "response", "challenge"} if standalone else {"plan", "advisor", "response"}),
+                "Supply plan, advisor and response. For standalone work include the supervised challenge order.",
             )
             digest = hashlib.sha256(request["plan"].encode()).hexdigest()
             binding = [terms["epic"], key, task["baseline"], digest]
-            answer = _answer(request["advisor"], "Plan challenge: ", terms["owner"])
+            if standalone:
+                from . import architect
+                binding[0] = "ticket"
+                answer, assignment = architect.evidence(terms, key, request, digest)
+            else:
+                answer = _answer(request["advisor"], "Plan challenge: ", terms["owner"])
             need(
                 answer.get("scope") == binding,
                 "Check this plan digest, task and baseline independently.",
@@ -134,6 +141,8 @@ def plan(terms, requests, previous=None):
                 advisor=request["advisor"],
                 response=guidance._hash([answer, request["response"]]),
             )
+            if standalone:
+                value["challenge"] = assignment
         need(
             key not in old or enrolled.get(key) == value,
             "Keep the original task and challenge pinned.",
@@ -147,13 +156,19 @@ def validate(terms, checks):
         isinstance(checks, dict) and checks.keys() <= terms["tasks"].keys(),
         "Check review preparation scope.",
     )
+    fields = {"plan", "advisor", "response"}
+    if "ticket_topic" in terms:
+        need(checks.keys() == terms["tasks"].keys(), "Missing standalone challenge.")
+        fields.add("challenge")
     for item in checks.values():
         need(
             isinstance(item, dict)
-            and (not item or set(item) == {"plan", "advisor", "response"}),
+            and (set(item) == fields or (not item and "ticket_topic" not in terms)),
             "Check the pinned plan challenge.",
         )
         if item:
+            if "ticket_topic" in terms:
+                guidance._sha(item["challenge"])
             guidance._sha(item["plan"])
             guidance._sha(item["response"])
             need(_text(item["advisor"]), "Missing advisor.")
@@ -238,6 +253,10 @@ def before_order(project, terms, place, fields, token):
     review = terms.get("review")
     if not review:
         if policy:
+            if "challenge" in policy:
+                from . import architect
+                with d._reader(project, False) as db:
+                    architect.current(db, terms["owner"], policy)
             plan_text = _line(fields["brief"], "Challenged plan: ").get("plan")
             need(
                 _text(plan_text)

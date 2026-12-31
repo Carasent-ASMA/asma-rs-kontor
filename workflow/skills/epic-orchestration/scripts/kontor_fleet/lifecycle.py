@@ -18,10 +18,12 @@ OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
 def validate(terms, extension):
     d._require("tasks" in terms and isinstance(extension, dict)
-               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before", "quality"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before", "quality", "prior_writers"} == {"schema", "terms_hash", "authorization", "reviewers"}
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
+    if "ticket_topic" in terms:
+        d._require("quality" in extension and not extension.get("planned"), "goal_changed")
     if "quality" in extension:
         from . import quality
         quality.validate(terms, extension["quality"])
@@ -31,10 +33,19 @@ def validate(terms, extension):
         team.validate_checkouts(terms, extension["initial_qa"])
     if "parent_proof" in extension:
         guidance._sha(extension["parent_proof"])
+    prior = extension.get("prior_writers", {})
+    d._require(isinstance(prior, dict) and prior.keys() <= extension.get("initial_qa", {}).keys()
+               and (not prior or "before" in extension and "AUD" in extension["reviewers"]))
+    for pin in prior.values():
+        d._require(isinstance(pin, dict) and pin.keys() == {"assignment", "state", "ceiling", "revision"})
+        guidance._sha(pin["assignment"])
+        guidance._sha(pin["state"])
+        guidance._text(pin["revision"])
+        d._utc(pin["ceiling"])
     if "before" in extension:
         # Work that started before this goal keeps its original orders, results and limits.
         d._require(isinstance(extension["before"], list) and extension["before"]
-                   and set(extension["before"]).isdisjoint(terms["tasks"]))
+                   and set(extension["before"]) & terms["tasks"].keys() == prior.keys())
         for name in extension["before"]:
             guidance._text(name)
 
@@ -259,6 +270,15 @@ def _writer(db, identity, task, *, reassessed=None):
     """, (identity, task))
     from .dispatch import _settled_unsent
 
+    prior = (extension(identity) or {}).get("prior_writers", {}).get(task)
+    if prior:
+        from . import prior_writer
+        row = prior_writer._latest(db, task)
+        d._require(not rows.fetchone() and row, "writer_unsettled")
+        state = json.loads(row[2])
+        d._require(guidance._hash(state) == prior["state"]
+                   and state["attempts"][-1]["assignment_id"] == prior["assignment"], "writer_unsettled")
+        rows = [row[1:]]
     for goal, body in rows:
         state = json.loads(body)
         if _settled_unsent(db, goal, state):
@@ -282,7 +302,7 @@ def _writer(db, identity, task, *, reassessed=None):
                 WHERE json_extract(d.body,'$.delivery.review.initial')=1
                   AND json_extract(d.body,'$.delivery.review.writer')=?
             """, (assignment,)).fetchone(), "writer_unsettled")
-        return assignment, receipt[0], attempt["agent_id"], state["delivery"]["ceiling"], state["slot"]
+        return assignment, receipt[0], attempt["agent_id"], (prior or state["delivery"])["ceiling"], state["slot"]
     raise d.Hold("missing_history", "Recover the original writer and its independent settlement.")
 
 
@@ -678,6 +698,9 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
                  cwd=str(root), commit=commit, delivery_id=identity,
                  expires_at=expires)
+    if "ticket_topic" in terms:
+        del place["epic"]
+        place["ticket_topic"] = terms["ticket_topic"]
     if pending_writer:
         place["pending_writer"] = pending_writer
     else:

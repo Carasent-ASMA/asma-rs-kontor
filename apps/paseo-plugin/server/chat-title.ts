@@ -42,7 +42,7 @@ const leadWork = [
   "A Goal can be added later when the person wants one or the delivery workflow requires one. For a Direct Goal, propose the agreed result with kontor-fleet goal propose. Use the relevant ticket or epic outcome if available. A ticket, title or proposal grants no authority. The operator starts the Goal on the card. Never ask again for approved work within its limits.",
   "For work under that Goal, use kontor-fleet goal plan for assignments, kontor-fleet goal say for progress and kontor-fleet goal finish for completion. A new step, check or correction does not change the approved result. Propose a change on the card before expanding it.",
 ].join("\n");
-const goalLimits = "Before acting on a Direct delivery, check kontor-fleet goal status. Respect pauses, stops, revoked authority and deadlines. The approved card controls that delivery even in an older chat. Resolve stale advice automatically when current checks pass. If a goal setting prevents completion, use kontor-fleet goal propose --why to name the blocked step and recommend only the smallest needed change (--runs total, --until UTC, --merge or --release WHERE). Continue permitted work. Wait for the tap before using new rights. Preserve independent checks, stops and original order limits. Report unresolved holds with cause, owner and next action.";
+const goalLimits = "Before acting on a Direct delivery, check kontor-fleet goal status. Respect pauses, stops, revoked authority and any explicit Goal end time. Before each managed merge or install run kontor-fleet goal release-check for that exact task and revision with the sealed receipts and, for installation, the approved destination. An inconclusive check requires fresh independent verification. Closing a goal, a chat verdict and a successful build cannot replace a sealed PASS. The approved card controls that delivery even in an older chat. Resolve stale advice automatically when current checks pass. If a goal setting prevents completion, use kontor-fleet goal propose --why to name the blocked step and recommend only the smallest needed change (--runs total, --until UTC, --merge or --release WHERE). Continue permitted work. Wait for the tap before using new rights. Preserve independent checks, stops and original order limits. Report unresolved holds with cause, owner and next action.";
 const coordination = [
   "For a Goal involving a planned task, before asking for wider scope check the existing owner with kontor-fleet goal status --epic EPIC --task TASK and the project plan. Coordinate through the confirmed handoff route. Never borrow another goal's rights or treat a chat message as approval.",
   "For a planned Fleet dependency use kontor-fleet goal say --waiting \"evidence needed\" --epic EPIC --task TASK --role QA (or AUD). Use only a real, confirmed dependency. Inspect the reply and its verdict before relying on it. After --waiting, use --needs for a separate question without cancelling the watch. A reply clears only the question. Both --now and --checking clear the watch, so use them only when it is no longer needed. If the scope really must change, the owning lead proposes one precise change on the card with --why and the target. Use --needs only for a distinct decision the person must make in this chat. If a reply is unrelated or unclear, ask the unanswered question again with --needs. A reply or cleared question never approves a Goal or grants authority.",
@@ -273,15 +273,51 @@ function trustedOfferTail(page: History, id: string, turnId: string) {
     && latest.seqStart >= page.window.minSeq && latest.seqStart <= latest.seqEnd && latest.seqEnd <= maxSeq;
 }
 
-// A switch is safe for an opening only on a complete page where every user row is on the current
-// provider strictly after the active marker. Hidden markers are allowed; no marker keeps the old path.
-function proposalMarker(page: History) {
-  const marker = page.activeSegmentStartSeq;
+/** Page through one stable history. Cursors cover the raw span, which can
+ * include hidden rows. Neither a missing page nor a changed host view proves absence. */
+async function* historyPages(paseo: PaseoApi, first: History) {
+  const { agentId, epoch, projection, window } = first;
+  const provider = first.agent?.provider, session = first.agent?.persistence?.sessionId;
+  const problem = () => new Error("The timeline could not be read consistently.");
+  let page = first, end = window.maxSeq;
+  for (let index = 0; index < 100; index++) {
+    const cursor = page.startCursor;
+    if (!provider || page.agentId !== agentId || page.agent?.id !== agentId || page.agent.provider !== provider
+      || page.agent.persistence?.sessionId !== session || page.epoch !== epoch || page.projection !== projection
+      || page.agent.activeTurn?.turnId !== first.agent?.activeTurn?.turnId
+      || page.activeSegmentStartSeq !== first.activeSegmentStartSeq || page.retirements?.length
+      || page.direction !== (index ? "before" : "tail") || page.hasNewer !== (index > 0)
+      || page.error !== null || page.reset !== false || page.staleCursor !== false || page.gap !== false
+      || page.window.minSeq !== window.minSeq || page.window.maxSeq !== window.maxSeq || page.window.nextSeq !== window.maxSeq + 1
+      || !Number.isSafeInteger(end) || page.endCursor?.epoch !== epoch || page.endCursor.seq !== end
+      || !cursor || cursor.epoch !== epoch || !Number.isSafeInteger(cursor.seq) || cursor.seq < 1 || cursor.seq > end
+      || page.hasOlder !== (cursor.seq > window.minSeq)
+      || page.entries.some(row => !Number.isSafeInteger(row.seqStart) || !Number.isSafeInteger(row.seqEnd)
+        || row.seqStart < cursor.seq || row.seqEnd > end || row.seqEnd < row.seqStart)) throw problem();
+    yield page;
+    if (!page.hasOlder) return;
+    if (index === 99) throw problem();
+    end = cursor.seq - 1;
+    page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "before", cursor, projection: "canonical", limit: 200 });
+  }
+}
+
+// Keep the opening-switch rule over the whole history, even if the user
+// message has scrolled off the tail. A later switch never inherits an offer.
+async function proposalMarker(paseo: PaseoApi, first: History, checkedThrough = 0) {
+  const marker = first.activeSegmentStartSeq;
   if (marker === undefined || marker === 0) return 0;
-  const provider = page.agent?.provider;
-  if (!provider || !Number.isSafeInteger(marker) || marker <= 0 || page.hasOlder !== false || page.window.minSeq !== 1) return null;
-  const users = page.entries.filter(entry => entry.item.type === "user_message");
-  return users.length > 0 && users.every(user => user.provider === provider && user.seqStart > marker) ? marker : null;
+  if (!Number.isSafeInteger(marker) || marker <= 0 || first.window.minSeq !== 1) return null;
+  let userSeen = checkedThrough > 0;
+  for await (const page of historyPages(paseo, first)) {
+    for (const entry of page.entries) {
+      if (entry.item.type !== "user_message") continue;
+      if (entry.provider !== first.agent?.provider || entry.seqStart <= marker) return null;
+      userSeen = true;
+    }
+    if (page.startCursor!.seq <= checkedThrough + 1) break;
+  }
+  return userSeen ? marker : null;
 }
 
 type BoundProposal = {
@@ -289,6 +325,8 @@ type BoundProposal = {
   signal: AbortSignal;
   sessionId?: string;
   marker: number;
+  provider: Agent["provider"];
+  projection: History["projection"];
 };
 
 async function once(path: string, value: string): Promise<boolean> {
@@ -511,29 +549,16 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
 
   async function timelineHasMessage(paseo: PaseoApi, agentId: string, clientMessageId: string, createdAt?: string): Promise<boolean> {
     const cardAt = createdAt ? Date.parse(createdAt) : Number.NaN;
-    let cursor: { epoch: string; seq: number } | undefined;
-    let epoch: string | undefined;
-    const seen = new Set<string>();
-    for (let pages = 0; pages < 100; pages += 1) {
-      const direction = pages === 0 ? "tail" : "before";
-      const page = await paseo.agents.ref(agentId).timeline.refetch({ direction,
-        projection: "canonical", limit: 200, ...(cursor ? { cursor } : {}) });
-      if (!completeTimelinePage(page, agentId, direction)) throw new Error("The receiver timeline could not be read consistently.");
-      if (epoch === undefined) epoch = page.epoch;
-      else if (page.epoch !== epoch) throw new Error("The receiver timeline could not be read consistently.");
+    const tail = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
+    if (!completeTimelinePage(tail, agentId, "tail")) throw new Error("The receiver timeline could not be read consistently.");
+    // Empty timelines have no start cursor. A missing first page cannot authorize a resend.
+    if (!tail.entries.length && !tail.hasOlder && tail.window.maxSeq === 0 && !tail.retirements?.length) return false;
+    for await (const page of historyPages(paseo, tail)) {
       if (page.entries.some(entry => entry.item.type === "user_message" && entry.item.clientMessageId === clientMessageId)) return true;
       if (Number.isFinite(cardAt) && page.entries.some(entry => Date.parse(entry.timestamp) < cardAt)) return false;
-      if (!page.hasOlder) return false;
-      if (!page.startCursor || page.startCursor.epoch !== page.epoch
-        || !Number.isSafeInteger(page.startCursor.seq) || page.startCursor.seq < 1) {
-        throw new Error("The receiver timeline could not be read consistently.");
-      }
-      const key = `${page.startCursor.epoch}:${page.startCursor.seq}`;
-      if (seen.has(key)) throw new Error("The receiver timeline could not be read consistently.");
-      seen.add(key);
-      cursor = page.startCursor;
     }
-    throw new Error("The receiver timeline could not be read consistently.");
+    if (tail.window.minSeq !== 1) throw new Error("The receiver history is incomplete.");
+    return false;
   }
 
   function locked(id: string, work: () => Promise<OfferReply>): Promise<OfferReply> {
@@ -1105,10 +1130,11 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
         const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
         const turnId = page.agent?.activeTurn?.turnId;
         if (!turnId?.trim() || !trustedOfferTail(page, agentId, turnId) || signal.aborted || offers.get(agentId) !== slot) return skipped;
-        const marker = proposalMarker(page);
-        if (marker === null) return skipped;
+        const marker = await proposalMarker(paseo, page);
+        if (marker === null || signal.aborted || offers.get(agentId) !== slot || page.agent?.provider !== current.provider) return skipped;
         slot.offer = { topic, handoff, ...(offerKey ? { key: offerKey } : {}), ...(input.now ? { dueNow: true as const, now: true as const } : {}), agentId, turnId,
-          epoch: page.epoch, through: page.window.maxSeq, sessionId: page.agent?.persistence?.sessionId, marker, signal };
+          epoch: page.epoch, through: page.window.maxSeq, sessionId: page.agent.persistence?.sessionId, marker, signal,
+          provider: page.agent.provider, projection: page.projection };
         return { text: "Proposal received. Finish the reply. No action is confirmed." };
       } catch { return skipped; }
       finally { if (!slot.offer && offers.get(agentId) === slot) offers.delete(agentId); }
@@ -1185,13 +1211,15 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     try {
       const handle = paseo.agents.ref(id);
       const valid = (snapshot: Agent | null | undefined) => offers.get(id) === slot && offerLeadEligible(snapshot, id)
-        && (!proposal.sessionId || snapshot?.persistence?.sessionId === proposal.sessionId)
+        && snapshot.provider === proposal.provider && (!proposal.sessionId || snapshot.persistence?.sessionId === proposal.sessionId)
         && (snapshot?.activeTurn?.turnId === turnId || !snapshot?.activeTurn) && !signal.aborted && !proposal.signal.aborted;
       const current = (await handle.refresh())?.agent;
       if (!valid(current)) return;
       const history = await handle.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
       if (!trustedOfferTail(history, id, turnId) || !valid(history.agent) || history.epoch !== proposal.epoch
-        || (history.activeSegmentStartSeq ?? 0) !== proposal.marker || history.window.maxSeq < proposal.through) return;
+        || history.projection !== proposal.projection || (history.activeSegmentStartSeq ?? 0) !== proposal.marker
+        || history.window.maxSeq < proposal.through || await proposalMarker(paseo, history, proposal.through) !== proposal.marker
+        || !valid(history.agent)) return;
       if (await hasOpenOffer(id)) return;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const minutes = await waitMinutes();

@@ -440,14 +440,15 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
                    a.original_evidence_hash, a.evidence_hash
             FROM results r JOIN pins USING (assignment_id)
             LEFT JOIN reassessments a ON a.assignment_id=r.assignment_id AND a.sequence<=?
-            WHERE scope=? AND r.sequence<=? ORDER BY r.sequence DESC LIMIT 20
+            WHERE scope=? AND r.sequence<=? AND (r.outcome!='received' OR a.assignment_id IS NOT NULL)
+            ORDER BY r.sequence DESC LIMIT 20
         """,
             (reviewed, scope_id, cutoff),
         )
         history = []
         for profile, past, level, outcome, digest, original, revised in reversed(rows.fetchall()):
             if revised is not None:
-                if digest != original or outcome != "verified":
+                if digest != original or outcome not in ("verified", "received"):
                     raise GuidanceError("The reassessed observation changed.")
                 outcome, digest = "failed", revised
             history.append(
@@ -578,7 +579,9 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
     key = attempt.get("work_key") or []
     writer = key[:1] in (["SWE"], ["DEV"])
     failed_writer = writer and fields["outcome"] == "failed" and not replay
-    if not (review or correction or state.get("supervisor_scope") or attempt.get("consequential_writer") or failed_writer):
+    challenge = state.get("plan_challenge")
+    if not (review or correction or state.get("supervisor_scope") or challenge
+            or attempt.get("consequential_writer") or failed_writer):
         return
     if state.get("phase") != "accepted":
         from .dispatch import _never_sent
@@ -591,6 +594,8 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         raise GuidanceError("Reconcile supervised delivery before recording a result.")
     verifier = fields["verifier"]
     owner = (attempt.get("parent_input") or {}).get("owner")
+    if challenge and fields["outcome"] == "verified":
+        raise GuidanceError("For an architect report acknowledge receipt only. No verified verdict is available.")
     if review:
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.
@@ -629,7 +634,7 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
     original = _sha(fields["original_evidence_hash"])
     path = Path(fields["original_evidence_path"])
     if fields["outcome"] != "failed" or not path.is_absolute():
-        raise GuidanceError("Only a failed reassessment of a verified result is supported.")
+        raise GuidanceError("Reassess an existing result only with evidence of failure.")
     prior, prior_digest = _json(path, _MAX_EVIDENCE_BYTES)
     row = db.execute(
         """SELECT outcome, evidence_hash FROM results JOIN pins USING (assignment_id)
@@ -637,13 +642,13 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
         (identity,),
     ).fetchone()
     if (
-        row != ("verified", original)
+        row not in (("verified", original), ("received", original))
         or prior_digest != original
         or prior.get("assignment_id") != identity
-        or prior.get("outcome") != "verified"
+        or prior.get("outcome") != row[0]
         or prior.get("executor") != fields["executor"]
     ):
-        raise GuidanceError("The original verified receipt must match the assignment and executor.")
+        raise GuidanceError("The original receipt must match the assignment and executor.")
     previous = db.execute(
         "SELECT request_hash, evidence_hash FROM reassessments WHERE assignment_id=?", (identity,)
     ).fetchone()
@@ -981,7 +986,7 @@ def record(config_dir: Path, result: Path) -> dict:
     outcome = fields["outcome"]
     evidence = Path(fields["evidence_path"])
     if (
-        outcome not in _OUTCOMES
+        outcome not in _OUTCOMES | {"received"}
         or not evidence.is_absolute()
         or fields["executor"].strip().casefold() == fields["verifier"].strip().casefold()
     ):
@@ -999,6 +1004,11 @@ def record(config_dir: Path, result: Path) -> dict:
     # Only a new positive confirmation requires live identity. A later caller
     # can still obtain a readback of an identical settled result.
     initial = None
+    if outcome == "received":
+        from . import architect
+        if "original_evidence_hash" in fields:
+            raise GuidanceError("A receipt cannot reassess another result.")
+        witness = architect.witness(config_dir, project, fields, payload)
     if outcome == "verified" and "initial_qa_receipt" in payload:
         from . import team
 
@@ -1032,7 +1042,11 @@ def record(config_dir: Path, result: Path) -> dict:
         goal, previous, _ = row
         if previous is not None and row[1:] != (_hash(fields), digest):
             raise GuidanceError("The assignment already has a different result.")
-        _verify_supervised_result(db, fields, payload, replay=previous is not None)
+        if outcome == "received":
+            if previous is None:
+                architect.acknowledge(db, witness)
+        else:
+            _verify_supervised_result(db, fields, payload, replay=previous is not None)
         inconclusive_marker = None
         if previous is None:
             # A continuation may have reached the worker before its reply
@@ -1048,10 +1062,10 @@ def record(config_dir: Path, result: Path) -> dict:
                     inconclusive_marker = confirmation.validate_inconclusive(
                         db, project, goal, state, fields, payload, digest
                     )
-                if outcome == "verified" and state.get("delivery"):
+                if outcome == "verified" and state.get("attempts"):
                     from . import lifecycle, team
 
-                    team.require_initial(db, state, fields, payload, initial)
+                    team.require_initial(db, state, fields, payload, initial, project=project)
                     lifecycle.writer_result(state, payload)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality

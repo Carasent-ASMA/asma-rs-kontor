@@ -250,6 +250,8 @@ def snapshot(
                 key: identity[key] for key in ("branch", "ref", "root", "git_dir")
             }
         else:
+            if bundle_role == "LSA":
+                verified_qa.swe_metadata(Path(place["lsa_bundle"]), root, place["commit"], bundle_pin, role="LSA")
             verified_qa.checkout(root, place["commit"], timeout=timeout)
     if any(
         os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")

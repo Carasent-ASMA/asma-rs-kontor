@@ -111,8 +111,18 @@ _TASK = {"workspace_id", "cwd", "binding", "baseline", "role", "operation"}
 _ROUTE = {"account", "provider", "model", "effort", "mode"}
 
 
+def ticket_scope(task):
+    """Private delivery namespace. Never exposed as an epic key on a native seat."""
+    return "ticket:" + guidance._text(task)
+
+
 def _validate_goal(terms):
-    _require(terms.keys() == _GOAL and isinstance(terms["tasks"], dict) and terms["tasks"])
+    _require(terms.keys() in (_GOAL, _GOAL | {"ticket_topic"}) and isinstance(terms["tasks"], dict) and terms["tasks"])
+    if "ticket_topic" in terms:
+        _require(len(terms["tasks"]) == 1 and terms["epic"] == ticket_scope(next(iter(terms["tasks"])))
+                 and guidance._text(terms["ticket_topic"]).isprintable())
+    else:
+        _require(not guidance._text(terms["epic"]).startswith("ticket:"))
     for key in ("project", "project_id", "epic", "owner", "grant"):
         guidance._text(terms[key])
     for name, task in terms["tasks"].items():
@@ -233,6 +243,12 @@ def _time(ceiling):
 
 def _enrolled(db, project, epic, task):
     """Use the original receipts even if the private goal goes missing."""
+    if epic is None and task:
+        epic = ticket_scope(task)
+    elif task and epic != ticket_scope(task):
+        # An enrolled standalone ticket remains reserved even before its first order.
+        _require(not (_folder() / (goal_id(project, ticket_scope(task)) + ".json")).exists(),
+                 "overlapping_goals")
     identity = goal_id(project, epic)
     candidate = None
     if epic:
@@ -243,8 +259,10 @@ def _enrolled(db, project, epic, task):
                 continue
             _require(candidate is None, "overlapping_goals")
             candidate = key
-        if candidate == identity and task in _raw(identity).get("lifecycle", {}).get("before", []):
-            return None, None
+        if candidate == identity:
+            extension = _raw(identity).get("lifecycle", {})
+            if task in extension.get("before", []) and task not in extension.get("prior_writers", {}):
+                return None, None
     if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         if epic:
             planned = lifecycle.planned_owner(db, project, epic, task)
@@ -288,7 +306,7 @@ def _reader(project, inspection):
     except FileNotFoundError:
         yield None
         return
-    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.6)) as db:
         db.execute("BEGIN")
         yield db
 
@@ -331,7 +349,9 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False,
     _require(raw.setdefault("delivery_id", identity) == identity, "mandate_mismatch")
     record = _read(identity, expected=expected, envelope=True)
     terms = record["terms"]
-    _require(terms["project"] == project and terms["epic"] == raw.get("epic")
+    scope = ticket_scope(raw["task"]) if "ticket_topic" in raw else raw.get("epic")
+    _require(terms.get("ticket_topic") == raw.get("ticket_topic")
+             and terms["project"] == project and terms["epic"] == scope
              and (raw["task"] in terms["tasks"] or raw["task"] in record.get("lifecycle", {}).get("planned", {})))
     if intent is None and "expires_at" not in raw and role not in lifecycle.OPERATIONS:
         # Fresh builders inherit the approved date (open-ended by default).
@@ -372,6 +392,7 @@ def fence(db, project, state):
             _require(token["review"]["slot"] == state["slot"], "checkout_owner_changed")
             lifecycle.fence(db, identity, task, token["goal"], token["review"])
         else:
+            _require(task not in (lifecycle.extension(identity) or {}).get("prior_writers", {}), "existing_order")
             _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
 
 
@@ -455,6 +476,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
                      review=review, routes=spec["routes"])
         return child
+    _require(name not in (extension or {}).get("prior_writers", {}), "existing_order")
     _require("writer_receipt" not in place)
     intent = json.loads(place.get("correction", "{}"))
     if "checkpoint_path" in intent:
@@ -475,6 +497,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
 
 def _binding(terms, project, binding, owner, place, fields):
     _require(terms["project"] == project and terms["binding"] == binding and terms["owner"] == owner
+             and terms.get("ticket_topic") == place.get("ticket_topic")
              and all(terms[k] == place.get(k) for k in _SCOPE)
              and all(terms[k] == fields[k] for k in _ORDER))
     _require(_utc(place["expires_at"]) <= _utc(terms["deadline"] or _NO_DEADLINE))
@@ -610,16 +633,25 @@ def check_notice(project, goal, state, request):
              and state["watch_intent"] == guidance._hash(request))
 
 
+def check_challenge(db, terms, extension):
+    """Reassessment blocks new effects and proven closure, never passive settlement."""
+    if "ticket_topic" in terms:
+        from . import architect
+        task, = terms["tasks"]
+        architect.current(db, terms["owner"], extension["quality"][task])
+
+
 def check(state, *, release=False):
     token = state.get("delivery")
     if token:
-        _read(token["id"], expected=token.get("terms_hash"))
-        if "lifecycle" in token:
-            lifecycle.extension(token["id"], expected=token["lifecycle"])
+        terms = _read(token["id"], expected=token.get("terms_hash"))
+        extension = lifecycle.extension(token["id"], expected=token["lifecycle"]) if "lifecycle" in token else None
         _time(token["ceiling"])
-        if release and "review" in token:
-            with _reader(_read(token["id"])["project"], False) as db:
-                lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
+        if release and ("review" in token or "ticket_topic" in terms):
+            with _reader(terms["project"], False) as db:
+                check_challenge(db, terms, extension)
+                if "review" in token:
+                    lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
         if release and now() >= token["lease_until"]:
             raise Hold("lease_expired", "Reconcile this exact operation before renewal.", notify=True)
 
@@ -672,6 +704,7 @@ def reserve(db, project, goal, state, phase):
     if "tasks" in terms:
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
+        check_challenge(db, terms, extension)
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
             lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))
@@ -713,13 +746,18 @@ def _snapshot(project):
     except FileNotFoundError:
         yield None
         return
-    if any(Path(str(file) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
-        raise Hold("ledger_busy", "Retry after the active transaction.")
+    # Wait only before opening a read snapshot. Never replay the caller or read through a journal.
+    for delay in (0.04, 0.08, 0.16, 0.32, None):
+        if not any(Path(str(file) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            break
+        if delay is None:
+            raise Hold("ledger_busy", "Retry after the active transaction.")
+        time.sleep(delay)
     with file.open("rb") as stream:
         header = stream.read(20)
         if header and header[18:] != bytes([1, 1]):
             raise Hold("ledger_busy", "Retry with a clean rollback-journal snapshot.")
-    with closing(sqlite3.connect(file.as_uri()+"?mode=ro", uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(file.as_uri()+"?mode=ro", uri=True, timeout=0.6)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         yield db

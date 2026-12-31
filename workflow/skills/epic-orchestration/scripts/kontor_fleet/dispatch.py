@@ -14,7 +14,6 @@ import re
 import shlex
 import sqlite3
 import stat
-import string
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, standalone, supervision, verified_qa
+from . import architect, confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, standalone, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -421,6 +420,7 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         ticket | {"aud_bundle", "aud_digest"},
         epic | {"swe_bundle", "swe_digest"},
         ticket | {"swe_bundle", "swe_digest"},
+        ticket | {"lsa_bundle", "lsa_digest", "plan_digest", "lead_goal"},
     ]
     if "supervisor_predecessor" in fields:
         guidance._sha(fields["supervisor_predecessor"])
@@ -434,7 +434,7 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
             base = [item | {"writer_receipt"} for item in reviews]
             if role == "QA" and "pending_writer" in fields:
                 guidance._sha(fields["pending_writer"])
-                base = [item | {"pending_writer"} for item in reviews if "epic" in item]
+                base = [item | {"pending_writer"} for item in reviews]
             if role == "AUD" and not intents and "tasks" not in delivery._read(fields["delivery_id"]):
                 base = [item for item in reviews if "epic" in item]
                 if "verification_of" in fields:
@@ -444,6 +444,10 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         base = [item | {"failure_receipt"} for item in base]
     if set(fields) not in [set(variant) for variant in base]:
         raise guidance.GuidanceError("Unexpected or missing guidance fields.")
+    if "lsa_bundle" in fields:
+        require(role == "LSA" and not intents and "delivery_id" not in fields, "Invalid plan challenge placement.")
+    if "ticket_topic" in fields and "delivery_id" in fields:
+        fields["epic"] = delivery.ticket_scope(fields["task"])
     if intents:
         fields["correction"] = json.dumps(
             intents[0], sort_keys=True, separators=(",", ":"), ensure_ascii=True
@@ -500,6 +504,9 @@ def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
         return None
     try:
         digest = verified_qa.require_pin(place)
+        if role == "LSA":
+            architect.instructions(place)
+            return None
         if role != "SWE":
             verified_qa.checkout(
                 Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
@@ -1285,7 +1292,7 @@ def _ledger_correction_intent_used(
 
 def _effective_result(outcome, evidence, original, revised):
     if revised is not None:
-        require(outcome == "verified" and original == evidence,
+        require(outcome in ("verified", "received") and original == evidence,
                 "Invalid earlier reassessment.")
         return "failed", revised
     return outcome, evidence
@@ -1614,7 +1621,7 @@ def _structured_parent_text(row: dict) -> tuple[str, str, str] | None:
 
 _OPERATOR_MESSAGE_ID = re.compile(r"msg_[0-9]{13}_[a-z0-9]+")
 _OPERATOR_STOPS = frozenset({"stop", "stopp", "halt"})
-_OPERATOR_PUNCTUATION = string.whitespace + string.punctuation + "“”‘’"
+
 
 
 def _operator_text(row: dict) -> tuple[str, int, str] | None:
@@ -1634,37 +1641,27 @@ def _operator_text(row: dict) -> tuple[str, int, str] | None:
 
 
 def _operator_stop(text: str) -> bool:
-    """A text whose first word is a stop word holds the stop."""
-    word = re.match(r"[^\W\d_]+", text.strip(_OPERATOR_PUNCTUATION).casefold())
-    return bool(word and word.group(0) in _OPERATOR_STOPS)
+    """A later stop invalidates an earlier worker decision. No chat text approves a restart."""
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    return bool(_OPERATOR_STOPS.intersection(words) or re.search(
+        r"\b(?:do not|don['’]t|never)\s+(?:continue|resume|restart)\b", text.casefold()))
 
 
-def _operator_refusal(typed: tuple[str, int, str]) -> str:
+def _operator_refusal(typed, task, worker):
     when = datetime.fromtimestamp(typed[1] / 1000).strftime("%Y-%m-%d %H:%M")
-    return (
-        f'The operator wrote "{typed[2][:40]}" in this worker\'s chat at {when} '
-        "(local time). Ask in this lead chat whether the work may continue. "
-        "After the answer, repeat the same command."
-    )
+    return (f"The operator intervened in worker {worker} at {when} (local time). "
+            f"To request a decision use kontor-fleet goal resume-worker --task {task} --worker {worker}. "
+            "Only Resume worker on the Goal card clears this hold.")
 
 
-def _operator_lift(owner: str) -> tuple[str, int, str] | None:
-    """Read the owner chat once and return its newest operator-typed message."""
+def _operator_stops(owner: str):
     rows = _worker_timeline(owner)["items"]
-    typed = [
-        item
-        for row in rows
-        if (item := _operator_text(direct._mapping(row))) is not None
-    ]
-    if not typed:
-        return None
-    return max(enumerate(typed), key=lambda pair: (pair[1][1], pair[0]))[1]
+    return [item for row in rows if (item := _operator_text(direct._mapping(row))) and _operator_stop(item[2])]
 
 
-def _operator_lifted(
-    lift: tuple[str, int, str] | None, typed: tuple[str, int, str]
-) -> bool:
-    return bool(lift is not None and not _operator_stop(lift[2]) and lift[1] > typed[1])
+def _worker_allowed(project, owner, task, worker, inputs, stops):
+    from .worker_resume import permitted
+    return permitted(project, owner, task, worker, inputs, stops)
 
 
 def _order_recorded(db, identity: str | None) -> bool:
@@ -1726,7 +1723,7 @@ def _original_worker_seat(
             if labels.get(label) != expected:
                 raise DispatchError("Original engineer labels do not match the placement.")
         epic = labels.get("epic")
-        if epic != place.get("epic"):
+        if epic != (None if "ticket_topic" in place else place.get("epic")):
             raise DispatchError("Original engineer epic label changed.")
     else:
         if labels.get("role") != fields["role"] or labels.get("task") != place["task"]:
@@ -2090,7 +2087,8 @@ def _native_predecessor(
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     operator = [item for row in rows if (item := _operator_text(row)) is not None]
-    lift = _operator_lift(owner) if operator else None
+    allowed = operator and _worker_allowed(project, owner, place["task"], validated["agent_id"],
+                                           operator, _operator_stops(owner))
     from .reconciliation import reviewed_inputs
 
     context = reviewed_inputs(rows, owner, validated.get("fresh_checkpoint"))
@@ -2169,7 +2167,7 @@ def _native_predecessor(
             if typed is not None:
                 require(last_order and _order_settled(project, last_order),
                         "Original engineer has a later unverified input.")
-                require(_operator_lifted(lift, typed), _operator_refusal(typed))
+                require(allowed, _operator_refusal(typed, place["task"], validated["agent_id"]))
                 require(_prior_native_order(project, row["text"], place["task"]) is None,
                         "Original engineer has a later unverified input.")
                 (hints if matches else before_prompt).append(
@@ -2748,7 +2746,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             item for row in timelines[agent]
             if (item := _operator_text(row)) is not None
         )
-    lift = _operator_lift(owner) if operator else None
+    stops = _operator_stops(owner) if operator else []
+    cleared = {agent: _worker_allowed(project, owner, task, agent, inputs, stops)
+               for agent, rows in timelines.items()
+               if (inputs := [typed for row in rows if (typed := _operator_text(row)) is not None])}
 
     def read(db):
         if not db.in_transaction:
@@ -2838,8 +2839,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                             if typed is not None:
                                 require(active and _order_recorded(db, active),
                                         "Unconfirmed worker history proof.")
-                                require(_operator_lifted(lift, typed),
-                                        _operator_refusal(typed))
+                                require(active_owner == owner and cleared.get(agent),
+                                        _operator_refusal(typed, task, agent))
                             else:
                                 require(active and _continuation_input(rows, index, provider),
                                         "Unconfirmed worker history proof.")
@@ -3256,7 +3257,7 @@ def _native_place(place: dict) -> dict:
 def _workspace(place: dict) -> None:
     topic = place.get("ticket_topic")
     project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
-    space = "TSW • " + place["task"]
+    space = ("ASW • " if "lsa_bundle" in place else "TSW • ") + place["task"]
     if "pending_writer" in place:
         space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
@@ -3269,7 +3270,8 @@ def _workspace(place: dict) -> None:
         r
         for r in _listed("workspace", "ls")
         if r.get("project") == project and (
-            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
+            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • ")
+            and not ("lsa_bundle" in place and str(r["name"]).startswith(space + " • INITIAL QA • ")))
         )
     ]
     require(
@@ -3852,7 +3854,7 @@ def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
     """Return the closed seat holding the newest job in this workspace."""
     slot = guidance._hash([place["project_id"], place["workspace_id"]])
     path = guidance._state_file(project, create=False)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         rows = db.execute(
             "SELECT json_extract(body,'$.attempts[#-1].agent_id') FROM dispatch "
             "WHERE json_extract(body,'$.slot')=? ORDER BY rowid DESC",
@@ -4117,6 +4119,9 @@ def _inspect(
         and all(info.get(key.title()) == attempt[key] for key in ("provider", "model", "mode"))
         and info.get("Thinking") == attempt["effort"]
     )
+    if "lsa_bundle" in place:
+        architect.check_mode(info)
+        require(ready and info.get("ParentAgentId") == owner, "Original architect or parent changed.")
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
@@ -4721,7 +4726,7 @@ def _supervise(
             _save(project, goal, state, "accepted")
         if new_assignment and not side_work:
             try:
-                _session_key(place["epic"] if "epic" in place else place["task"])
+                _session_key(place["task"] if "ticket_topic" in place else place["epic"])
             except Exception:
                 pass
 
@@ -5842,8 +5847,15 @@ def _dispatch(
     explicit_correction = intent is not None
     initial_identity = None
     bundle_directive = None
+    challenge = bundle_role == "LSA"
+    if fields["operation"] == "plan-challenge":
+        require(challenge, "A plan challenge needs verified external LSA instructions.")
     if bundle_role:
-        if bundle_role == "AUD":
+        if challenge:
+            require(binding.startswith("advisor/") and role == "LSA"
+                    and fields["operation"] == "plan-challenge" and fields["risk"] == "consequential"
+                    and not side_work, "Require a supervised independent architect plan challenge.")
+        elif bundle_role == "AUD":
             require(
                 role == "AUD" and fields["operation"] == "evidence-audit"
                 and binding.startswith("team/")
@@ -5874,7 +5886,9 @@ def _dispatch(
             line = verified_qa.directive(
                 Path(declared[f"{bundle_role.lower()}_bundle"]), digest, role=bundle_role
             )
-            if bundle_role != "SWE":
+            if challenge:
+                architect.instructions(declared)
+            elif bundle_role != "SWE":
                 verified_qa.checkout(
                     Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
                 )
@@ -5982,7 +5996,7 @@ def _dispatch(
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
     independent = direct._mapping(rules.get("independent_of", {}))
-    if bundle_role == "AUD" or binding in independent:
+    if bundle_role in ("AUD", "LSA") or binding in independent:
         require(
             direct._names(excluded),
             "Exclude all contributor vendors for independent work.",
@@ -6010,6 +6024,11 @@ def _dispatch(
         role in ("SWE", "DEV") or "writer_receipt" in place) else None
 
     def check_inputs(*, strict=False):
+        if challenge and not observe:
+            require(architect.claim(place, fields, binding, owner, watch) == state["plan_challenge"],
+                    "The authorized plan challenge has changed.")
+            architect.instructions(place)
+            _workspace(place)
         require(
             guidance._config(path)[0] == project
             and _policy(path, binding, role, live=live) == settings
@@ -6128,6 +6147,11 @@ def _dispatch(
     if initial_identity is not None:
         scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
     state = _read_state(project, goal, observe)
+    if challenge:
+        if not observe:
+            claim = architect.claim(place, fields, binding, owner, watch)
+            require(state.setdefault("plan_challenge", claim) == claim, "Plan challenge changed.")
+        scope_fields.append(["kontor/plan-challenge@1", state["plan_challenge"], place["expires_at"]])
     adverse_only = False
     delegated_team = False
     if "delivery_id" in place or "delivery" in state:
@@ -6160,7 +6184,7 @@ def _dispatch(
         require(state.setdefault("supervisor_predecessor", supervisor) == supervisor,
                 "Changed supervisor predecessor.")
     if "supervisor_scope" in state or (
-            not state["revision"] and role in ("LSA", "TPM") and consequential
+            not state["revision"] and role in ("LSA", "TPM") and consequential and not challenge
             and owner and watch and not bind_review and not review_target):
         if not observe:
             context = guidance._hash([
@@ -6494,7 +6518,7 @@ def _dispatch(
         operation=goal,
         fleet=policy_hash,
     )
-    if "epic" in place:
+    if "epic" in place and "ticket_topic" not in place:
         labels["epic"] = place["epic"]
 
     def retain(proof, *, checkpoint=None):
@@ -6666,6 +6690,9 @@ def _dispatch(
                 path, host, binding, unavailable_accounts=tuple(sorted(rejected)),
                 excluded_vendors=excluded,
             )
+            if challenge:
+                require(not switching and active["mode"] == architect.route_mode(
+                    proposal, host_data, definition, owner, excluded), "Keep the original read-only architect route.")
             if switching:
                 selected = direct._mapping(proposal["receipt"]["body"].get("selected"))
                 require(guidance._text(selected.get("vendor")) not in excluded,
@@ -7131,7 +7158,7 @@ def _dispatch(
                     place, validated, proof, seat, fields, owner, retry_proof, reserved_ids)
                 require(
                     state.get("correction_proof") in (None, proof),
-                    "Correction predecessor changed.",
+                    "Correction predecessor changed. Reconcile the reserved command before a new order. Settle a confirmed failure with its evidence.",
                 )
                 explicit_validated = validated
                 explicit_proof = proof
@@ -7297,9 +7324,10 @@ def _dispatch(
                 + (", ".join(routes) if routes else "none configured")
                 + ".",
             )
-        mode = modes.get(route["provider"])
+        mode = (architect.route_mode(route, host_data, definition, owner, excluded)
+                if challenge else modes.get(route["provider"]))
         require(
-            mode in {"auto", "auto-review", "build", "default"},
+            mode == "plan" if challenge else mode in {"auto", "auto-review", "build", "default"},
             "No eligible native permission mode for this provider.",
         )
         pins = []
@@ -7307,7 +7335,7 @@ def _dispatch(
         # corrections continue through the existing correction protocol.
         proof = explicit_proof or state.get("correction_proof") or {}
         fresh = not explicit_correction or "original_agent_id" in proof
-        intake = delegated_team and role in ("SWE", "DEV") and bool(fresh)
+        intake = challenge or (delegated_team and role in ("SWE", "DEV") and bool(fresh))
         guide = guidance.prepare(path, route, assignment, reserve=pins,
                                  **({"intake": True} if intake else {}))
         require(
@@ -7581,6 +7609,10 @@ def _dispatch(
                         supervision.check_supervisor(project, goal, state, place, role)
                         guard()
                         _deadline(place)
+                    if challenge:
+                        check_inputs(strict=True)
+                        architect.route_mode(route, host_data, definition, owner, excluded)
+                        _deadline({"expires_at": route_window["valid_until"]}, _CHECKS_EXPIRED)
                     delivery.check(state, release=True)
                     _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
