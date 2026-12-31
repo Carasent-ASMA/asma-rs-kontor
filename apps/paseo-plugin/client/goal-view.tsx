@@ -198,7 +198,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <GoalMark status={status} colors={colors} />
       <Text style={{ flex: 1, color: STATUS[status].ink(colors), fontSize: 13, fontWeight: "600" }}>{completion ? "Your decision on completion" : goalWord(goal)}</Text>
-      <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(shown); onHold?.(true); }} />
+      {goal.button === "worker" ? null : <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(shown); onHold?.(true); }} />}
     </View>
     <View style={{ gap: 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 17, lineHeight: 22, fontWeight: "600" }}>{goal.name}</Text>

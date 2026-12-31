@@ -57,6 +57,7 @@ export function goalActionLabel(goal: Goal) {
   if (goal.suggested) return "Review goal change";
   if (goal.status === "start") return "Review goal";
   if (shownStatus(goal) === "needs") {
+    if (goal.button === "worker") return "Review worker hold";
     if (goal.button === "limit") return "Review limit";
     if (goal.button === "done") return "Review completion";
     return "View question";

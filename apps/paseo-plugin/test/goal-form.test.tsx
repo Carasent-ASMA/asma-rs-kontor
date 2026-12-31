@@ -337,6 +337,7 @@ it("requires a specific versioned worker decision", async () => {
     const open = () => press("Review worker hold · Dashboard");
     await open();
     expect(find("I replied")).toBeNull();
+    expect(find("Edit goal")).toBeNull();
     expect(find("Keep on hold").closest("#goal-actions")).not.toBeNull();
     await press("Resume worker");
     expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "resume-worker", version: 3 });

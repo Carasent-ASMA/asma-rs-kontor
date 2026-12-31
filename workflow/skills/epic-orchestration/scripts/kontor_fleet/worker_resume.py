@@ -3,7 +3,7 @@ from . import delivery as d, guidance
 
 
 def fingerprint(project, goal, task, worker, inputs, stops):
-    return guidance._hash([project, goal["id"], goal["started"], goal["owner"], task, worker, inputs, stops])
+    return guidance._hash([project, goal["id"], goal["started"], goal["mark"], goal["owner"], task, worker, inputs, stops])
 
 
 def permitted(project, owner, task, worker, inputs, stops):
@@ -71,6 +71,8 @@ def decide(root, goal, supervisor, resume):
     if resume:
         d._require(pending["fingerprint"] == _snapshot(goal, task, worker, supervisor), "goal_moved")
         goal.setdefault("worker_resumes", {})[worker] = pending["fingerprint"]
+    else:
+        goal.get("worker_resumes", {}).pop(worker, None)
     del goal["worker_request"]
     text = f"You resumed worker {worker[:8]} for {task}." if resume else f"Worker {worker[:8]} for {task} stays on hold."
     goal.update(status="working" if resume else "checking", button=None, now=text, reminded=0, version=goal["version"] + 1)

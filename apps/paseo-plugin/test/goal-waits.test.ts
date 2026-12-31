@@ -26,6 +26,7 @@ describe("Visible dependencies and independent decisions", () => {
     expect(rows[1]?.goal?.waitingFor).toMatchObject({ owner: source.id, key: "TEST-12" });
     expect(goalActionLabel(waiting)).toBe("Waiting on TEST-12");
     expect(goalLinks(directory, feed({ ...other, id: "replacement" }, waiting)).size).toBe(0);
+    expect(goalActionLabel({ ...a, now: "Resume this worker?", button: "worker", status: "needs" })).toBe("Review worker hold");
     expect(goalActionLabel({ ...a, now: "No activity", button: "resume", status: "checking" })).toBe("Reminders idle");
   });
   it("shows each direction of two waits without inventing a decision", () => {
