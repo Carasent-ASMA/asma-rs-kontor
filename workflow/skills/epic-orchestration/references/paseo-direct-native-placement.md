@@ -202,6 +202,11 @@ key/value metadata and not the seat's display name:
   seat per `(team_run_id, role_slot_id)`.
 - After each role turn, persist its handoff, verdict and evidence, and leave
   the same seat idle.
+- For requested cleanup of a finished readiness test or after verified completion,
+  the lead can use `archive_finished_roles` with the exact `agentIds` of its own
+  finished direct roles. Keep reusable seats between turns. Report blocked roles
+  and their reasons. Never bypass a refusal with direct archive. Cleanup does
+  not replace seat takeover, verification, or Goal closure.
 - Compact only under the [context policy](autonomous-tpm-operation.md#persistent-identity-and-fresh-working-context);
   never create a replacement just to shrink context.
 - Replace a role session only when it is unusable or replacement is explicitly
