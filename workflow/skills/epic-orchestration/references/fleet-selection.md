@@ -208,7 +208,10 @@ network retry or test batch as another product rejection.
 | One | Reproduce the failure, diagnose the cause and identify related paths and a regression test. |
 | Two | Interrupt coding. Lead and independent advisor challenge the design against the failed evidence. Record the lead's response. |
 | Three | Reassess architecture, approach and implementer suitability. Give reasons. Keep the original builder unless existing transfer rules allow a change. |
-| Four or more | Explain why a different strategy will work or justify continuing with new evidence. Preserve all stricter existing stops and strategy-change requirements. |
+
+**From the fourth rejection overall**, even across different areas, explain
+the new strategy or justify continuing with new evidence. This applies in
+addition to the same-area checks and never relaxes a stricter stop.
 
 The existing overall rejection count, parked state, advisor and follow-up
 budgets still apply. Use the existing episode consultation when applicable.
@@ -228,7 +231,13 @@ rework episode and evidence. Keep the daemon's versioned gates, parking
 and recovery limits. Advisory output remains outside gate verdicts.
 Do not issue Direct orders for governed work.
 
-**Paseo-direct goal orders.** Supply a `quality` entry for every new ticket
+**Paseo-direct goal orders.** Before enabling new plans, update all readers
+of the project ledger together, including worker intake and the plugin CLI.
+Older readers refuse the new policy field. After a new plan, retain compatible
+readers on recovery. Never remove policy fields from an existing order.
+
+Keep each text field in the plan, advice and proof within 2,000 characters.
+Supply a `quality` entry for every new ticket
 in `goal plan`. Existing tickets keep their original policy. The value is
 `"standard"` for routine work. For complex work use an object with `plan`
 (the exact task plan text, up to 2,000 characters), `advisor` (the full
@@ -258,12 +267,17 @@ Design challenge: {"scope":["KEY-100","KEY-101","failed evidence digest"],"risk"
 From three include `architecture`, `approach` and `implementer`. From four
 add `strategyDecision` equal to `change` with `newStrategy` or `continue`
 with `justification`. Keep the existing recovery authorization separately.
-Ask the builder for one line in the final reply, using the assignment ID
+Tell the builder before dispatch that QA receives all six proof fields and
+may use another approved provider. Use only synthetic or redacted examples.
+Keep secrets, personal data, source identifiers and raw logs in private
+evidence. If the proof is unsafe to share, stop the handoff and regenerate
+a safe example. Mark `examples` as `synthetic` or `redacted` only after checking
+every field. Ask for one line in the final reply, using the assignment ID
 of the correction. Fleet reads this line directly and includes the proof
 as data in the QA order. Regenerate the order with `fleet cycle` on change.
 
 ```text
-Correction proof: {"scope":["writer assignment","failed evidence digest","corrected commit"],"reproduction":"case","cause":"root cause","related":"adjacent results","test":"test name","before":"observed failure","after":"observed success"}
+Correction proof: {"scope":["writer assignment","failed evidence digest","corrected commit"],"examples":"synthetic","reproduction":"case","cause":"root cause","related":"adjacent results","test":"test name","before":"observed failure","after":"observed success"}
 ```
 
 **Measurement.** In the final QA or audit answer include one line before

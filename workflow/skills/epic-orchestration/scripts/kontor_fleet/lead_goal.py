@@ -706,19 +706,27 @@ def _prove(db, goal, identity, receipts):
     done = {row[0] for row in db.execute("SELECT audit_goal FROM verification_delegations WHERE accepted_receipt IS NOT NULL")
             } if "verification_delegations" in _tables(db) else set()  # These answered by confirming another check.
     proven, audits, latest = {identity}, {}, {}
+    separations = {}
     for order, name, body in db.execute("""SELECT rowid, goal, body FROM dispatch
             WHERE json_extract(body,'$.attempts[#-1].work_key[0]')='AUD' AND json_extract(body,'$.attempts[#-1].writer_epic')=?
               AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL ORDER BY rowid""",
                                         (goal["epic"],)):
         state = json.loads(body)
         if state.get("separation_review"):  # It has a fixed answer. Only that answer is recorded as verified.
-            done.update([name] if _outcome(db, state) == "verified" else [])
+            separations[state["delivery"]["id"]] = (name, _outcome(db, state))
         elif name not in done:
             audits.setdefault(state["attempts"][-1]["work_key"][1], []).append((order, state))
-    for key in goal["audits"]:  # The newest audit of a ticket replaces its earlier ones.
+    # An ownership decision cannot replace an audit of the work, or vice versa.
+    for key in goal["audits"]:
         raw = records.get(key)
         need(raw, "The approval of an ordered audit is missing.")
-        latest[raw["terms"]["task"]] = key, raw["terms"]["root_goal"]
+        task, name = raw["terms"]["task"], raw["terms"]["root_goal"]
+        if key in separations:
+            need(separations[key] == (name, "verified"),
+                 f"The audit of {task} that you planned has no confirmed result. Record the separation decision.")
+            proven.add(key)
+        else:
+            latest[task] = key, name
     for task, (key, name) in latest.items():
         proven.add(key)
         if name in done:

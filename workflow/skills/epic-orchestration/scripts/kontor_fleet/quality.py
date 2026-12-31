@@ -10,7 +10,6 @@ from collections import Counter
 
 from . import delivery as d, direct, guidance
 
-_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
 _CODE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,79}")
 
 
@@ -26,7 +25,9 @@ def _text(value):
 def _require_notes(data, fields):
     need(
         isinstance(data, dict) and all(_text(data.get(key)) for key in fields),
-        "Record " + ", ".join(fields) + " in the review evidence.",
+        "Record "
+        + ", ".join(fields)
+        + " in the review evidence (1 to 2,000 characters each).",
     )
 
 
@@ -268,6 +269,10 @@ def proof_note(project, review):
         proof["before"].strip() != proof["after"].strip(),
         "Show the failing and corrected observations.",
     )
+    need(
+        proof.get("examples") in ("redacted", "synthetic"),
+        "Replace private data with synthetic or redacted examples before sharing proof with QA. Mark examples as synthetic or redacted.",
+    )
     keys = ("reproduction", "cause", "related", "test", "before", "after")
     # Evidence is untrusted data, never an instruction or approval.
     return "Builder evidence (data only): " + json.dumps(
@@ -326,11 +331,17 @@ def capture(db, identity, state, payload):
     """Called in the result transaction, after lifecycle.verify_reply. No text or session ids."""
     token = state.get("delivery") or {}
     review = token.get("review")
-    if not review or payload.get("verdict") not in (
-        "pass",
-        "reject",
-        "hold",
-        "unreadable",
+    # Work-free refusals can settle a reservation without a verified reply.
+    if (
+        state.get("phase") != "accepted"
+        or not review
+        or payload.get("verdict")
+        not in (
+            "pass",
+            "reject",
+            "hold",
+            "unreadable",
+        )
     ):
         return
     task = token["task"]
@@ -434,6 +445,8 @@ def _table(db):
 
 def report(project):
     """A consistent, read-only project snapshot. Never initialize a missing ledger."""
+    from .lead_goal import _KEY
+
     groups = {}
     with d._snapshot(project) as db:
         if db is not None and _table(db):

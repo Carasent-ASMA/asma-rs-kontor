@@ -1139,13 +1139,28 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.finish(qa, self.real_audit(2, "pass"))["status"], "needs")
 
     def test_a_separation_audit_answers_only_with_its_recorded_decision(self):
-        qa, audit = self.audited("pass", outcome="inconclusive")
+        self.begin(epic="SYN-1")
+        audit = self.real_audit(1, "pass", outcome="inconclusive")
+        self.plan()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.case.worker = self.h.state(self.case.root)["attempts"][-1]["agent_id"]
+        self.h.world.process_requests()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
         with guidance._history(self.h.project) as db:
             db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','decision') WHERE goal='audit-1'")
         self.assertIn("The audit of SYN-7 that you planned has no confirmed result", self.finish(qa, audit)["action"])
         with guidance._history(self.h.project) as db:
             db.execute("UPDATE results SET outcome='verified' WHERE assignment_id=(SELECT assignment_id FROM pins WHERE goal_id='audit-1')")
         self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_separation_cannot_answer_a_planned_substantive_audit(self):
+        qa, decision = self.audited("pass")  # audit-0 was planned but never dispatched.
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','decision') WHERE goal='audit-1'")
+        self.assertIn("has no confirmed result", self.finish(qa, decision)["action"])
+        substantive = self.real_audit(2, "pass")
+        self.assertEqual(self.finish(qa, substantive)["status"], "done")
 
     def test_a_passed_audit_of_the_corrected_version_settles_a_rejection(self):
         qa, _ = self.audited("reject")

@@ -6,6 +6,7 @@ description: Use when a short request must start or delegate work to a declared 
 # Agent dispatch
 
 Use [review cycles](../epic-orchestration/references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
+Builder proof goes to QA. Use synthetic or redacted examples only. Keep secrets, personal data and raw logs out of the handoff.
 
 Turns a bounded short request into one correctly placed, briefed occupant for a
 **declared logical seat**. Dispatch selects **who** may launch **which** seat under

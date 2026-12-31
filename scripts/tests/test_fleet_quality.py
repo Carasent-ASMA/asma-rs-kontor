@@ -112,7 +112,13 @@ class Preparation(unittest.TestCase):
             with self.assertRaises(delivery.Hold):
                 q.proof_note("project", review)
             proof["scope"][-1] = "corrected"
-            self.assertIn("recovered", q.proof_note("project", review))
+            for examples in (None, "raw"):
+                proof["examples"] = examples
+                with self.assertRaises(delivery.Hold):
+                    q.proof_note("project", review)
+            for examples in ("synthetic", "redacted"):
+                proof["examples"] = examples
+                self.assertIn("recovered", q.proof_note("project", review))
             del proof["related"]
             with self.assertRaises(delivery.Hold):
                 q.proof_note("project", review)
@@ -145,6 +151,25 @@ class Metrics(unittest.TestCase):
             q._annotations('Review data: {"findings":[],"findings":["x"]}', "QA"), {}
         )
 
+    def test_quality_never_sent_cannot_create_measurements(self):
+        token = dict(
+            task="a.b",
+            quality_tracking="asma-modules",
+            review=dict(role="QA", revision="a" * 40),
+        )
+        with sqlite3.connect(":memory:") as db:
+            state = dict(delivery=token, phase="failed")
+            q.capture(db, "one", state, dict(verdict="reject"))
+            q.capture(db, "two", state, dict(verdict="pass", answer="Review data: {}"))
+            self.assertFalse(q._table(db))
+            state["phase"] = "accepted"
+            q.capture(db, "real", state, dict(verdict="pass", answer="Review data: {}"))
+            db.execute("CREATE TABLE results (assignment_id,sequence)")
+            db.execute("INSERT INTO results VALUES ('real',1)")
+            db.execute("CREATE TABLE reassessments (assignment_id)")
+            with patch.object(delivery, "_snapshot", return_value=db):
+                self.assertEqual(q.report("project")["tasks"][0]["task"], "a.b")
+
     def test_quality_counts_each_area_separately(self):
         with sqlite3.connect(":memory:") as db:
             db.execute("create table reassessments(assignment_id)")
@@ -155,7 +180,10 @@ class Metrics(unittest.TestCase):
             ):
                 review = dict(role="QA", revision=str(index) * 40)
                 state = dict(
-                    delivery=dict(task="SYN-2", quality_tracking="SYN-1", review=review)
+                    phase="accepted",
+                    delivery=dict(
+                        task="SYN-2", quality_tracking="SYN-1", review=review
+                    ),
                 )
                 q.capture(
                     db,
