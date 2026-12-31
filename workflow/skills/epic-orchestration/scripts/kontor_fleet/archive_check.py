@@ -1,6 +1,8 @@
 """Read Fleet obligations. Only the native host can establish parentage, readiness and idle state."""
 
 import json
+import sqlite3
+import time
 
 from . import delivery, dispatch, guidance, lead_goal, reply, supervision
 
@@ -79,6 +81,21 @@ def _settled(db, tables, project, lead, order, state, attempt):
 
 
 def report(project, lead, agents):
+    """Retry only a contended read. No archive request is sent by this process."""
+    for delay in (0.05, 0.15, 0.35):
+        try:
+            return _report(project, lead, agents)
+        except delivery.Hold as error:
+            if error.fact["reason"] != "ledger_busy":
+                raise
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+        time.sleep(delay)
+    return _report(project, lead, agents)
+
+
+def _report(project, lead, agents):
     """Evaluate every attempt, including past work on a reused session, in one read transaction."""
     lead_goal._lead(lead)
     selected = {lead_goal._lead(agent): {} for agent in agents}

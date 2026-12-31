@@ -60,6 +60,19 @@ class ArchiveCheck(unittest.TestCase):
         self.assertEqual(ready, dict(id=READY, eligible=True, assigned=False, reason=""))
         self.assertEqual(files(), before)
 
+    def test_transient_contention_rechecks_the_ledger_and_persistent_contention_still_holds(self):
+        self.ledger()
+        busy = delivery.Hold("ledger_busy", "Retry after the transaction.")
+        with patch.object(archive_check.time, "sleep") as wait:
+            with patch.object(delivery, "_snapshot", side_effect=[busy, delivery._snapshot(self.project)]):
+                rows = archive_check.report(self.project, LEAD, [READY, WORKER])["agents"]
+                self.assertEqual([row["eligible"] for row in rows], [True, False])
+                wait.assert_called_once()
+            with patch.object(delivery, "_snapshot", side_effect=busy) as read:
+                with self.assertRaises(delivery.Hold):
+                    archive_check.report(self.project, LEAD, [READY])
+                self.assertEqual(read.call_count, 4)
+
     def test_unknown_history_and_ambiguous_requests_fail_closed(self):
         with self.assertRaises(ValueError):
             archive_check.report(self.project, LEAD, [READY])
