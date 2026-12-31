@@ -7,9 +7,10 @@ import shutil
 import unittest
 import uuid
 from copy import deepcopy
+from unittest.mock import patch
 
 from test_fleet_native_handoff import fake_cli
-from kontor_fleet import continuation, team
+from kontor_fleet import continuation, dispatch, team
 
 
 def session_hash(values):
@@ -180,15 +181,15 @@ class SessionRead(unittest.TestCase):
             {"step": "session", "requireIdle": True} if operation is None else operation,
         )
 
-    def idle(self, *, entries=None, agent=None, page=None, queue=None, held=None, terms=None):
+    def idle(self, *, entries=None, agent=None, page=None, queue=None, held=None, terms=None, recovered=()):
         self.write(entries=entries, agent=agent, page=page, queue=queue, held=held)
         proof = session_hash(["host", self.worker, self.session, "epoch", 0])
         state = dict(
             attempts=[self.attempt()],
-            recovery=dict(session=proof, attempts=[]),
+            recovery=dict(session=proof, attempts=list(recovered)),
             delivery=dict(task="SYN-2"),
         )
-        team.idle(state, terms or dict(tasks={"SYN-2": dict(workspace_id="w")}))
+        team.idle(state, terms or dict(owner=self.owner, tasks={"SYN-2": dict(workspace_id="w")}))
 
     def assert_refused(self, **options):
         try:
@@ -488,6 +489,77 @@ class SessionRead(unittest.TestCase):
                 self.assertIs(proof[name], True)
                 self.idle(agent=closed, entries=entries)
 
+    def test_a_later_recovery_input_must_be_the_accepted_one(self):
+        self.idle(recovered=[self.attempt()])
+        with self.assertRaises(ValueError):
+            self.idle(recovered=[dict(self.attempt(), accepted_id=str(uuid.uuid4()))])
+
+    def test_a_builder_stays_ready_after_a_hint_of_its_lead(self):
+        order = "SWE • SYN-2 • Work"
+
+        def said(sender, text, identity=None):
+            row = self.peer(identity or str(uuid.uuid4()), text)
+            row["agentMessage"]["sender"]["id"] = sender
+            return row
+
+        def history(*messages):
+            """The order and its answer, then each message with its own finished turn."""
+            rows = [*self.entries()[:2]]
+            answer = dict(type="assistant_message", messageId="answer", text="Done.")
+            for n, item in enumerate((said(self.owner, order, self.accepted_id), *messages)):
+                rows += [self.entry(1, f"turn-{n}", item), self.entry(1, f"turn-{n}", answer, metrics=self.metrics)]
+            return self.renumber(rows)
+
+        def check(rows, logged=None, **options):
+            log = dict(agentId=self.worker, items=[row["item"] for row in logged or rows])
+            with patch.object(dispatch, "_paseo", return_value=log):
+                self.idle(entries=rows, **options)
+
+        hint = said(self.owner, "Please add the proof line.")
+        titled = said(self.owner, order + "\nHint only: use the exact form.")
+        check(history(hint))
+        check(history(titled, hint))
+        signed = said(self.owner, "LSA • SYN-1 • Lead topic\nPlease continue your open order.")
+        check(history(signed))
+        report = self.renumber([*history(hint), self.entry(1, "turn-1", said(self.worker, "I am done."))])
+        check(history(hint), report)  # The builder's own message to somebody is no input.
+        notice = said(str(uuid.uuid4()), "Agent finished.")
+        notice["agentMessage"]["event"] = "finished"
+        check(self.renumber([self.entry(1, "turn-old", notice), *history(hint)]))  # Of earlier work.
+        with self.assertRaises(ValueError):
+            check(history(notice, hint))
+        # After a resume the hint still belongs to the order, not to the text of the resume.
+        resume = said(self.owner, "Continue your work.")
+        resumed = [dict(self.attempt(), accepted_id=resume["callId"].split(":")[1])]
+        for later in (titled, signed):
+            check(history(resume, later), recovered=resumed)
+        with self.assertRaises(ValueError):
+            check(history(hint, resume), recovered=[dict(self.attempt(), accepted_id=str(uuid.uuid4()))])
+        self.agent.update(status="closed", attentionReason="finished")
+        check(history(hint))
+        refused = dict(
+            other_chat=[said(str(uuid.uuid4()), "Please add the proof line.")],
+            other_chat_first=[said(str(uuid.uuid4()), "Do more."), hint],
+            person=[dict(type="user_message", messageId="typed", text="Do more.")],
+            person_first=[dict(type="user_message", messageId="typed", text="Do more."), hint],
+            new_order=[said(self.owner, "SWE • SYN-3 • Other work\nBuild it.")],
+            changed_order=[said(self.owner, order + "\nBuild something else.")],
+            repeated_order=[said(self.owner, order, self.accepted_id)],
+        )
+        for name, messages in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    check(history(*messages))
+        # Both views must show the same confirmed messages.
+        unconfirmed = dict(said(self.owner, "And more."), status="running")
+        for logged in ([], [titled], [unconfirmed, hint]):
+            with self.assertRaises(ValueError):
+                check(history(hint), history(*logged))
+        unfinished = history(hint)
+        del unfinished[-1]["turnMetrics"]
+        with self.assertRaises(ValueError):
+            check(unfinished)
+
     def test_other_closed_sessions_are_refused(self):
         closed = dict(self.agent, status="closed", attentionReason="finished")
         tool = dict(type="tool_call", name="Read", callId="read", status="completed")
@@ -496,6 +568,7 @@ class SessionRead(unittest.TestCase):
         cases = dict(
             cut_off=dict(agent=closed, entries=cut_off),
             running=dict(agent=dict(closed, status="running")),
+            no_turn=dict(agent=closed, entries=[*self.entries()[:3], dict(self.entries()[3], turnId=None)]),
             empty_marker=dict(agent=closed, entries=[*cut_off[:3], dict(cut_off[3], turnMetrics=[])]),
             timeline_archived=dict(
                 agent=closed, page=dict(agent=dict(closed, archivedAt="2026-01-01T00:01:00.000Z"))),

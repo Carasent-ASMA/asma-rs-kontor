@@ -669,6 +669,13 @@ confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
 
+Listen while the reviewer works, so that its end becomes a sealed answer.
+As the original lead, repeat `kontor fleet dispatch` with the same binding,
+assignment, placement and exclusions. One call listens for about a minute
+and sends nothing again while the reviewer works. After a broken connection
+it can continue the reviewer once. Repeat it until the status is
+`reply_observed` or the reviewer has stopped.
+
 A parent can receive a report while the observer misses the completion
 event. For an unchanged, watched QA or AUD assignment delivered by the
 parent to Claude, Fleet can report `review_unconfirmed` if both histories
@@ -679,7 +686,8 @@ command. A command that moved to the background is over only when the
 runtime's own notice names the same command and says completed, failed
 or stopped. A stop call alone is no proof. A context compaction must start and complete in the same turn. This preserves an observation without certifying
 the result. A passive read cannot create that observation. Use the
-existing authorized watch or reattach as the original lead. Keep the
+existing authorized watch or reattach as the original lead. This also
+works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
 
 Only the original lead can record this case. Preserve the complete report
@@ -908,7 +916,11 @@ existing reservation without starting, sending, resuming or changing it.
 Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
-job is open. A new goal does not reset a rejection counter. Both DEV and SWE
+job is open. Write it as plain text or start it with your own title, never
+with the title of an order. After the builder answered it, the first check
+can start. A message from another chat or a person holds that check. After
+you ordered it, a hint must not lead to a new commit.
+A new goal does not reset a rejection counter. Both DEV and SWE
 require an explicit correction object after failure. Ordinary follow-up
 requires independently verified completion and the same owner.
 A failed, inconclusive or unresolved writer cannot be replaced by archiving

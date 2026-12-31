@@ -1806,7 +1806,13 @@ class SupervisedCorrectionTests(unittest.TestCase):
                     self.deliver(case["assignment"], case["placement"])
                 self.assertFalse(self.world.requests())
 
+    signature = ""
+
     def test_native_earlier_owner_hint(self):
+        self.prior_order("complete", hint=True)
+
+    def test_native_earlier_signed_hint(self):
+        self.signature = "LSA • SYN-1 • Lead topic\n"
         self.prior_order("complete", hint=True)
 
     def test_proven_limit_notice(self):
@@ -1823,6 +1829,14 @@ class SupervisedCorrectionTests(unittest.TestCase):
 
     def test_owner_hint_before_result(self):
         self.ordinary_reuse("hint")
+
+    def test_signed_hint_before_result(self):
+        self.signature = "LSA • SYN-1 • Lead topic\n"
+        self.ordinary_reuse("hint")
+
+    def test_signed_hint_of_another_chat(self):
+        self.signature = "LSA • SYN-1 • Lead topic\n"
+        self.ordinary_reuse("foreign")
 
     def test_archived_direct_failure(self):
         self.ordinary_reuse("archived")
@@ -1938,6 +1952,21 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertFalse(d._hint_text("QA • SYN-2 • Writer\nHint only: use the fixture", title))
         self.assertFalse(d._hint_text(title + "\nStart a new assignment", title))
         self.assertFalse(d._hint_text(title + "\nHint only: use it\nDEV • SYN-2 • New", title))
+
+    def test_a_lead_may_sign_its_hint_with_its_own_title(self):
+        title = "SWE • SYN-2 • Writer"
+        signed = "LSA • SYN-1 • Lead topic\n"
+        self.assertTrue(d._hint_text(signed + "Hint for your open assignment.\nSame scope.", title))
+        for text, order in (
+            (signed + title + "\nStart a new assignment", title),  # A forwarded order stays unknown.
+            (signed + "\n" + title + "\nStart a new assignment", title),
+            (signed, title),
+            (title.replace("Writer", "Other") + "\nHint for your open assignment.", title),
+            (signed + "Continue.", "LSA • SYN-1 • Order for a lead"),
+            (signed + "Continue.", None),
+        ):
+            with self.subTest(text=text, order=order):
+                self.assertFalse(d._hint_text(text, order))
 
     def test_legacy_pin_without_a_slot_does_not_stop_first_order(self):
         route = self.route(lead.BINDING_BUILD)
@@ -2599,7 +2628,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 if outcome in ("hint", "foreign"):
                     sender = LEAD if outcome == "hint" else str(uuid.uuid4())
                     self.world.add_entry(seat, self.world.peer(
-                        sender, "Check the boundary case too.", str(uuid.uuid4())), seat["current_turn"])
+                        sender, self.signature + "Check the boundary case too.", str(uuid.uuid4())), seat["current_turn"])
                 if outcome == "duplicate":
                     self.world.add_entry(seat, deepcopy(seat["entries"][-1]["item"]), seat["current_turn"])
                 if outcome in ("zero", "fake-zero", "zero-before"):
@@ -2794,7 +2823,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             LEAD, prior["prepared"]["prompt"], str(uuid.uuid4())), "earlier")
         if hint:
             self.world.add_entry(seat, self.world.peer(
-                LEAD, "Please include the empty case.", str(uuid.uuid4())), "earlier")
+                LEAD, self.signature + "Please include the empty case.", str(uuid.uuid4())), "earlier")
         for entry in entries:
             self.world.add_entry(seat, entry["item"], "original-turn")
         self.world.close_worker(worker)

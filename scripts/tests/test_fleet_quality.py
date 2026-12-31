@@ -48,6 +48,32 @@ class Preparation(unittest.TestCase):
                 {"agent_id": advisor},
             )
 
+    def test_quality_proof_survives_a_later_background_notice(self):
+        builder = "aabbccdd-aaaa-4aaa-8aaa-000000000000"
+        order = dict(type="user_message", text="Repair it.")
+
+        def said(text):
+            return dict(type="assistant_message", text=text)
+
+        def read(*rows, owner=None):
+            log = dict(agentId=builder, items=[order, *rows])
+            log.update(Id=builder, ParentAgentId=owner, Status="idle")
+            with patch.object(dispatch, "_paseo", return_value=log):
+                return q._answer(builder, "Correction proof: ", owner)
+
+        first, last = said('Done.\nCorrection proof: {"test":"a"}'), said('Correction proof: {"test":"b"}')
+        note = said("The search ended. My Correction proof: line stays valid.")
+        self.assertEqual(read(first, note), dict(test="a"))
+        self.assertEqual(read(first, last, note), dict(test="b"))
+        for rows, owner in (
+            ((note,), None),
+            ((first, order, note), None),  # The proof of an earlier order is no proof of this one.
+            ((first, said("Correction proof: withdrawn")), None),
+            ((first, note), "lead"),  # An advisor's advice is always the last reply.
+        ):
+            with self.assertRaises(delivery.Hold):
+                read(*rows, owner=owner)
+
     def test_quality_repeated_rejections(self):
         terms = dict(owner="lead", epic="SYN-1", task="SYN-2")
         data = dict(
@@ -198,6 +224,10 @@ class Preparation(unittest.TestCase):
             logs["items"].append(
                 dict(type="assistant_message", text="Background finished")
             )
+            changed = q.proof_note("project", review)
+            self.assertNotEqual(changed, note)
+            bind(q.qa_handoff("QA • T • Verify", changed))
+            logs["items"].append(dict(type="user_message", text="One more thing."))
             with self.assertRaises(delivery.Hold):
                 q.proof_note("project", review)
 

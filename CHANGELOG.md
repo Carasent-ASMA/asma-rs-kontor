@@ -24,7 +24,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A completed builder turn can receive its first independent check and settlement when the runtime opens a later inert turn after a background job ends, and also when Paseo has unloaded its finished session, while later input, tools, queued or running work, a permission question or a changed seat still hold.
+- A completed builder turn can receive its first independent check and settlement when the runtime opens a later inert turn after a background job ends, and also when Paseo has unloaded its finished session. Its correction proof stays readable after such a turn. Later input, tools, queued or running work, a permission question or a changed seat still hold.
+
+- A builder that got a hint from its own lead can still receive its first independent check and be settled. Before, the hint counted as an unfinished order and every check was held. A message from anybody else, a new order or an open answer still holds it.
+
+- A lead can follow its running check and save the answer after a Kontor release changed the selected settings. The order keeps the settings it started with. A new route or message still needs the same model fleet, and an order without its input still needs the current settings.
 
 - A blocked lead asks for the smallest change of its goal once, with the reason on the card. A used limit no longer disturbs the last allowed work, and it lifts itself when a run becomes free. When the wanted result changes after a verdict, the same revision can be checked again. A goal is done only after the auditor's own saved answer to every planned audit is a PASS. An earlier check or audit that did not pass and was not corrected is told to the operator, who decides. An audit that answered must be recorded first, and one refusal names every missing receipt of an earlier check. A ticket belongs to one plan.
 

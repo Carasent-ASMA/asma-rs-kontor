@@ -345,3 +345,84 @@ def test_changed_host_copy_or_another_host_file_never_matches(installed, witness
     copy.write_bytes(copy.read_bytes() + b"\n# changed\n")
     assert job.tick()[0]["status"] == "held"
     assert not witnessed.sent and "switch" not in witnessed.calls
+
+
+@pytest.fixture
+def released(installed, enrolled, monkeypatch):
+    """Repeat a running order as its owner, after the selected settings changed."""
+    from kontor_fleet import __main__ as cli
+
+    job, first = installed
+    monkeypatch.setattr(cli, "_watch_owner", lambda *_: job)
+    enrolled.start()
+
+    def repeat(file="workflow-pack.yml", change=lambda text: "schema: synthetic/release@2\n"):
+        path = job.tracker.config / "orchestration" / file
+        path.write_text(change(path.read_text() if path.exists() else ""))
+        try:
+            result = cli.run(cli._commands().parse_args([
+                "--config-dir", str(job.tracker.config), "dispatch", "--label", watches.LABEL,
+                "--binding-key", BINDING, "--host-file", str(enrolled.host),
+                "--assignment", str(enrolled.assignment), "--placement", str(enrolled.place),
+                "--excluded-vendor", "excluded"]))
+        finally:
+            assert job.tracker.selected() != first
+        assert result["snapshot"] == first.name
+        return result
+
+    return enrolled, repeat
+
+
+def newer(text):
+    return text + "\n# newer policy\n"
+
+
+@pytest.mark.parametrize("installed", ["local"], indirect=True)
+@pytest.mark.parametrize("change", [(), ("fleet.yml", newer)], ids=["release", "fleet"])
+def test_running_work_stays_reachable_after_a_release(released, change):
+    client, repeat = released
+    client.a["rows"][-1]["text"] = "Done."
+    before = delivery.d._read_state(client.project, delivery.GOAL, observe=True)
+    assert repeat(*change)["phase"] == "accepted"
+    assert not client.sent and not client.calls
+    assert delivery.d._read_state(client.project, delivery.GOAL, observe=True) == before
+
+
+@pytest.mark.parametrize("installed", ["local"], indirect=True)
+def test_running_work_may_change_its_account_after_a_release(released):
+    client, repeat = released
+    repeat()
+    assert client.calls.count("switch") == 1
+
+
+@pytest.mark.parametrize("installed", ["local"], indirect=True)
+@pytest.mark.parametrize("change,reason", [
+    ("permission", "cannot supervise this assignment"),
+    ("unsent", "original assignment, owner and pin"),
+    ("assignment", "original assignment, owner and pin"),
+    ("foreign", "No such file"),
+    ("fleet", None),
+])
+def test_an_older_snapshot_gives_running_work_no_new_right(released, installed, change, reason):
+    client, repeat = released
+    args = ()
+    if change == "fleet":
+        args = ("fleet.yml", newer)
+    elif change == "permission":
+        args = ("tooling.yml", lambda text: text.replace("native_switch_bindings:", "omitted:"))
+    elif change == "assignment":
+        job = json.loads(client.assignment.read_text())
+        client.assignment.write_text(json.dumps(dict(job, brief=job["brief"] + " Also more.")))
+    else:
+        with delivery.d.guidance._history(client.project) as db:
+            if change == "unsent":
+                db.execute("UPDATE dispatch SET body=json_set(body,'$.phase','placing')")
+            else:
+                db.execute("UPDATE supervised SET request=json_set(request,'$.config',?)",
+                           (str(installed[1].with_name("0" * 64)),))
+    if reason:
+        with pytest.raises((ValueError, OSError), match=reason):
+            repeat(*args)
+    else:
+        assert repeat(*args)["status"] == "held"
+    assert not client.sent and "switch" not in client.calls

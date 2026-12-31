@@ -341,6 +341,33 @@ class Team(unittest.TestCase):
         h.git_at(h.cwd, "reset", "--hard", commit)
         proposal = prepare()
         self.assertEqual(proposal["placement"]["commit"], commit)
+        # Only a finished writer is checked, and its last change is still seen.
+        writer = h.world.agents[self.case.worker]
+        status = writer["status"]
+        writer["status"] = "running"
+        h.world.write()
+        with self.assertRaises(ValueError):
+            prepare()
+        writer["status"] = status
+        h.world.write()
+        idle, late = team.idle, h.cwd / "late.txt"
+
+        def changes(*args):
+            idle(*args)
+            late.write_text("late\n")
+
+        with patch.object(team, "idle", side_effect=changes):
+            with self.assertRaises(ValueError):
+                prepare()
+        late.unlink()
+        # A hint of the lead and its answer leave the finished writer ready.
+        h.world.add_entry(writer, h.world.peer(self.terms["owner"], "Please name the test.", str(uuid.uuid4())), "hint")
+        with self.assertRaises(ValueError):
+            h.world.write()
+            prepare()
+        h.world.add_entry(writer, dict(type="assistant_message", messageId="named", text="test_new"), "hint", metrics=True)
+        h.world.write()
+        self.assertEqual(prepare()["placement"], proposal["placement"])
         # Paseo unloads the finished writer before its check and settlement.
         h.world.agents[self.case.worker].update(status="closed", attentionReason="finished")
         h.world.write()
