@@ -1110,12 +1110,6 @@ def _inconclusive_binding(db, qa_goal, state):
     return binding, original_state, original_attempt, request, place, original_receipt
 
 
-def _confirmation_input(row):
-    from . import reply
-
-    return row.get("type") in reply.INPUT_TYPES or reply.peer(row)
-
-
 def _confirmation_failed_turn(row, provider):
     """A session error or a one-line limit notice is no words of the reviewer."""
     from . import continuation
@@ -1152,9 +1146,11 @@ def _confirmation_turn_answer(rows, provider):
 
 def _confirmation_turn_answers(rows, start, provider):
     """Every later input starts a turn, also a hint, so no message can hide an answer."""
+    from . import reply
+
     turns = [[]]
     for row in rows[start + 1:]:
-        if _confirmation_input(row):
+        if reply.new_input(row):
             turns.append([])
         else:
             turns[-1].append(row)
@@ -1356,15 +1352,17 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
         raise ConfirmationError(
             "A sealed confirmation review cannot be recorded inconclusive."
         )
-    # A session that ended with an error cannot seal its proof any more.
-    if status != "error" and reply.confirmation_proof_derivable(
+    # After an error, or without a live completion before the deadline, nothing can seal it.
+    if not expired and status != "error" and reply.confirmation_proof_derivable(
         rows,
         binding["cwd"],
         qa_attempt["accepted_id"],
         qa_state["confirmation_review"],
+        (qa_state.get("recovery") or {}).get("attempts") or (),
     ):
         raise ConfirmationError(
-            "A reproduction proof is available; record the verified confirmation instead."
+            "A reproduction proof is available. Collect the reply and record the verified "
+            "confirmation. If it cannot be sealed, record it inconclusive after its order deadline."
         )
     result = dict(
         outcome="inconclusive",

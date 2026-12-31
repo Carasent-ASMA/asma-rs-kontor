@@ -26,6 +26,15 @@ def peer(item: dict) -> bool:
     )
 
 
+def new_input(item: dict) -> bool:
+    """Any message to the session, also a heartbeat or pull request notice from Paseo."""
+    return (
+        item.get("type") in INPUT_TYPES
+        or peer(item)
+        or str(item.get("callId", "")).startswith(("paseo-system:", "paseo-change-request:"))
+    )
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -403,9 +412,13 @@ def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
 
 
 def confirmation_reproduction(
-    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str, resumed=()
 ) -> str:
-    """Return the sealing reproduction hash, or refuse exactly like sealing does."""
+    """Return the sealing reproduction hash, or refuse exactly like sealing does.
+
+    Fleet's own recorded restarts of this review are no later input.
+    """
+    own = {step.get("accepted_id") for step in resumed} - {None}
     start = next(
         (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
         None,
@@ -413,7 +426,7 @@ def confirmation_reproduction(
     if start is None:
         raise ValueError("Require the accepted confirmation review input.")
     if any(
-        row.get("type") in INPUT_TYPES or peer(row)
+        new_input(row) and row.get("messageId") not in own
         for row in rows[start + 1:]
     ):
         raise ValueError("Later input prevents sealing this confirmation review.")
@@ -440,11 +453,11 @@ def confirmation_reproduction(
 
 
 def confirmation_proof_derivable(
-    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str, resumed=()
 ) -> bool:
     """Return whether sealing would accept this exact native timeline."""
     try:
-        confirmation_reproduction(rows, cwd, accepted_id, review_digest)
+        confirmation_reproduction(rows, cwd, accepted_id, review_digest, resumed)
     except (KeyError, TypeError, ValueError):
         return False
     return True
@@ -593,6 +606,7 @@ def proof(
             place["cwd"],
             attempt["accepted_id"],
             state["confirmation_review"],
+            previous,
         )
     admission = None
     if previous:

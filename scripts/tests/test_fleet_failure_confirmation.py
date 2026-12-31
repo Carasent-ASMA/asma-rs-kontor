@@ -1938,6 +1938,9 @@ class FailureConfirmationTests(unittest.TestCase):
                 detail=dict(type="shell", command="true", output=""),
             )
 
+        def system(prefix):
+            return dict(tool("paseo"), callId=prefix + str(uuid.uuid4()))
+
         peer = self.host.world.peer(fixture.LEAD, "Hint only: go on.", str(uuid.uuid4()))
         title = "QA • SYN-2 • Independently confirm the rejected failure"
         adverse = "NOT CONFIRMED. The test passes."
@@ -1947,6 +1950,8 @@ class FailureConfirmationTests(unittest.TestCase):
             ("typed input", "claude", [say(challenge), user("Again."), say(challenge)], [challenge] * 2),
             ("hint", "claude", [say(adverse), user(title + "\nHint only: go on."), say(challenge)], [adverse, challenge]),
             ("lead message", "claude", [say(adverse), peer, say(challenge)], [adverse, challenge]),
+            ("heartbeat", "claude", [say(adverse), system("paseo-system:"), say(challenge)], [adverse, challenge]),
+            ("pull request notice", "claude", [say(adverse), system("paseo-change-request:"), say(challenge)], [adverse, challenge]),
             ("unanswered input", "claude", [say(challenge), user("Thanks.")], [challenge, None]),
             ("session error", "opencode", [tool("shell"), say("[System Error] Connection reset")], [None]),
             ("limit", "claude", [tool("shell"), say(limit)], [None]),
@@ -1980,6 +1985,7 @@ class FailureConfirmationTests(unittest.TestCase):
             ("exact", [order, call, final], True),
             ("typed input", [order, typed, call, final], False),
             ("lead message", [order, peer, call, final], False),
+            ("heartbeat", [order, dict(call, callId="paseo-system:1"), call, final], False),
             ("last row is no answer", [order, call, dict(final, type="reasoning")], False),
             ("other answer", [order, call, dict(final, text="NOT CONFIRMED.")], False),
             ("other order", [dict(order, messageId="other"), call, final], False),
@@ -1987,6 +1993,13 @@ class FailureConfirmationTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertIs(
                     reply.confirmation_proof_derivable(rows, cwd, "accepted", digest), allowed
+                )
+        restarted = [order, dict(typed, messageId="own"), call, final]
+        for resumed, allowed in (([{"accepted_id": "own"}], True), ([{}], False)):
+            with self.subTest(resumed=resumed):
+                self.assertIs(
+                    reply.confirmation_proof_derivable(restarted, cwd, "accepted", digest, resumed),
+                    allowed,
                 )
 
     def past_review_deadline(self):
@@ -2690,6 +2703,45 @@ class FailureConfirmationTests(unittest.TestCase):
             ValueError, "(?<!sealed )reproduction proof is available"
         ):
             self.record_inconclusive_owner(sealed)
+        # Nothing can seal it after the order deadline, so the review keeps a next step.
+        with self.past_review_deadline():
+            self.assertTrue(self.record_inconclusive_owner(sealed)[0]["recorded"])
+        self.start_qa(ctx, goal="qa-after-missed-seal")
+
+    def test_own_restart_after_a_session_error_still_seals_the_proof(self):
+        ctx = self.legacy_failure_fixture(goal="swe-own-restart")
+        qa = self.start_qa(ctx, goal="qa-own-restart")
+        world = self.host.world
+        seat = world.agents[qa["worker"]]
+        (self.host.cli / "node_modules/@getpaseo/client/fixture.js").write_text(lead.CLIENT)
+        world.auto_resume_answer = False
+        world.fail_turn(qa["worker"], "[System Error] The operation timed out.\n\ncode: unknown")
+        waits = []
+
+        def wait(state, attempt, labels, rows, seconds, *args, **kwargs):
+            waits.append(len(state["recovery"]["attempts"]))
+            if waits != [1]:
+                return None
+            world.process_requests()
+            world.add_entry(
+                seat,
+                self.qa_tool(
+                    status="completed",
+                    exit_code=0,
+                    command="run-checked-reproduction",
+                    output="exit=1\nexpected test failure",
+                ),
+                seat["current_turn"],
+            )
+            self.host.terminal_event(qa["worker"], qa["marker"])
+            return REAL_REPLY_WAIT(state, attempt, labels, rows, seconds, *args, **kwargs)
+
+        with patch.object(d.reply, "wait", side_effect=wait):
+            receipt = self.host.deliver(
+                qa["assignment"], qa["placement"], binding=lead.BINDING_CHECK, excluded=("red",)
+            )
+        self.assertEqual(waits[0], 1, waits)
+        self.assertIn("reply_proof", self.state(qa["goal"]), receipt)
 
     def test_inconclusive_refuses_other_owner_session_and_changed_bindings(self):
         ctx = self.legacy_failure_fixture(goal="swe-inconclusive-owner")

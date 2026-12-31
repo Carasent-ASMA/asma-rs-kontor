@@ -2258,9 +2258,11 @@ before archiving its session; an archived review session can never be
 recorded.
 Fleet accepts that only when the QA order is accepted, its native session is
 finished, closed or ended by an error without active, queued or background
-work, and no sealed proof exists or could still be sealed. Every later message
-to the reviewer starts a new turn, also a hint, and sealing then refuses the
-history. The answer of a turn is its last nonblank assistant text; a text
+work, and no sealed proof exists. While a correct answer can still be sealed,
+collect it; if that fails, record it after the QA order deadline. Every later
+message to the reviewer starts a new turn, also a hint, a heartbeat or a pull
+request notice, and sealing then refuses the history. Only Fleet's own restart
+of the review keeps its proof usable. The answer of a turn is its last nonblank assistant text; a text
 followed by a real tool call of the same turn is only a comment, a background
 notice (tool call named `task_notification`) is no real tool call, and a
 `[System Error]` or usage limit notice is no answer. If the answer of any turn
