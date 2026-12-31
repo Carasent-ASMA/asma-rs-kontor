@@ -48,7 +48,8 @@ async function received(api: PaseoApi, owner: string, messageId: string, text: s
   try {
     const page = await chat.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
     return !page.error && page.agentId === owner && (!page.agent || page.agent.id === owner)
-      && page.entries.some(({ item }) => item.type === "user_message" && item.clientMessageId === messageId && item.text === text);
+      && page.entries.some(entry => !!entry.turnId?.trim() && !("rejected" in entry && entry.rejected)
+        && entry.item.type === "user_message" && entry.item.clientMessageId === messageId && entry.item.text === text);
   } catch { return false; }
 }
 

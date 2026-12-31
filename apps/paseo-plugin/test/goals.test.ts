@@ -123,7 +123,15 @@ describe("inline goal replies", () => {
     expect((await retry.replyToLead({ ...input, text: "Something else" })).sent).toBe(false);
     expect(retry.args()).toEqual([]);
     if (source === "queue") retry.queue.mockResolvedValue({ items: [{ id: messageId, sender: { kind: "user" }, text: input.text }] });
-    else retry.timeline.mockResolvedValue({ agentId: LEAD, entries: [{ item }] });
+    else {
+      // Paseo retains rejected inputs without a turn. They cannot retire a question.
+      for (const entry of [{ item }, { item, rejected: true, turnId: "turn" }]) {
+        retry.timeline.mockResolvedValue({ agentId: LEAD, entries: [entry] });
+        expect((await retry.replyToLead(input)).sent).toBe(false);
+        expect(retry.args()).toEqual([]);
+      }
+      retry.timeline.mockResolvedValue({ agentId: LEAD, entries: [{ item, turnId: "turn" }] });
+    }
     expect((await retry.replyToLead(input)).sent).toBe(true);
     expect(retry.send).not.toHaveBeenCalled();
     expect(retry.args()).toEqual([act]);
