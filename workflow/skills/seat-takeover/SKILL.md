@@ -56,7 +56,7 @@ candidates; **no mutation** until resolved.
 
 | Situation | Action |
 | --- | --- |
-| Legitimate wait (dependency, permission, hold, operator pause) | Keep waiting while the condition is active; resume the same occupant after it is resolved and resume is authorized |
+| Legitimate wait (dependency, permission, hold, operator pause) | Preserve the seat. Pursue the dependency with its owner where permitted. Respect pauses and permissions. Verify resolution and authorization before resuming the same occupant. |
 | Seat finished, awaiting the next dispatch | Reuse the seat through the owning dispatch procedure ([idle seats are reusable](../epic-orchestration/references/paseo-direct-native-placement.md#idle-seat-reuse)); not takeover |
 | Supported same-session recovery / compaction | **Resume**; preserve native identity |
 | Confirmed unusable occupant or explicit replacement authority | **Takeover** sequence below |

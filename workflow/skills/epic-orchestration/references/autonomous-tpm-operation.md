@@ -87,7 +87,9 @@ Never initialize a second checkpoint to take over an active epic.
    fallback chain. Missing fleet selection is an owned setup gap, not authority
    to use a runtime default.
 5. For a blocker, record evidence, owner, next action and an observable
-   resumption trigger. Continue unaffected work. Do not retry an unchanged
+   resumption trigger. Restore the prerequisite or engage its owner now.
+   Arrange a dependency wake or review date and verify the change before
+   resuming. Continue unaffected work. Do not retry an unchanged
    authentication, capacity or permission failure on a timer.
 6. Reconcile the tracker at real workflow boundaries. Update the one
    authoritative plan/checkpoint with exact receipts, active work and next

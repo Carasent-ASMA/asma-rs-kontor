@@ -137,7 +137,8 @@ workflow upgrade alone never enrolls an existing goal.
   once. Hold only dependent work. Silence grants nothing.
 - Merge, build and release happen only as `{{ project.merge_authority.role }}`
   grants under `{{ project.merge_authority.policy }}`. Without a grant, prepare
-  the change and stop at the gate.
+  the change, confirm what the authorized owner must decide and keep
+  independent work moving. Verify the grant before crossing the gate.
 
 ## Planning questions during execution (both surfaces)
 

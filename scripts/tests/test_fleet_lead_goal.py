@@ -193,7 +193,7 @@ class LeadGoal(unittest.TestCase):
         def check(*paths, revision=None, where=None):
             return lead_goal.release_check(self.watch, "SYN-2", revision or self.suite.commit,
                                            list(map(str, paths)), where)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Hold publication. Reconcile"):
             check()
         qa = self.checked("QA")
         self.assertEqual(check(qa)["status"], "verified")
@@ -498,6 +498,44 @@ class LeadGoal(unittest.TestCase):
         del place["expires_at"]
         self.case.place.write_text(json.dumps(place))
         return self.case.start()["delivery"]["ceiling"]
+
+    def test_open_goal_has_no_million_run_cutoff(self):
+        self.begin()
+        identity = self.plan()["delivery_id"]
+        terms = delivery._read(identity)
+        self.assertFalse(self.goal().get("limit"))
+        self.assertFalse(lead_goal._used(self.goal(), 1_000_000))
+        self.assertEqual(set(terms["limits"]), {"financial", "compute"})
+        for cap, consumed, unit in terms["limits"].values():
+            self.assertEqual((cap, consumed, unit), (2**53 - 1, 0, 1))
+        self.assertTrue(all(v > 0 for v in delivery._budget(None, identity, terms, debit=1_000_001).values()))
+
+    def test_existing_plan_keeps_its_original_ceiling(self):
+        self.begin()
+        with patch.object(lead_goal, "UNLIMITED", [1_000_000, 0, 1]):
+            identity = self.plan()["delivery_id"]
+        earlier = delivery._read(identity)
+        self.case.start()
+        more = dict(self.order, tasks=self.second_task())
+        self.assertEqual(self.plan(more)["tasks"], ["SYN-2", "SYN-3"])
+        self.assertEqual(delivery._read(identity)["limits"], earlier["limits"])
+        self.assertEqual(self.case.charges(), 1)
+        with self.assertRaisesRegex(delivery.Hold, "exhausted"):
+            delivery._budget(None, identity, earlier, debit=1_000_001)
+
+    def test_plan_cannot_extend_a_different_budget(self):
+        self.begin()
+        identity = self.plan()["delivery_id"]
+        path = delivery._folder() / (identity + ".json")
+        record = delivery._read(identity, envelope=True)
+        more = dict(self.order, tasks=self.second_task())
+        for compute in ([1_000_000, 0, 1], [9, 1, 2]):
+            record["terms"]["limits"] = dict(financial=[9, 1, 2], compute=compute)
+            record["lifecycle"]["terms_hash"] = guidance._hash(record["terms"])
+            path.write_text(json.dumps(record))
+            before = path.read_bytes()
+            self.assertEqual(self.plan(more)["reason"], "goal_changed")
+            self.assertEqual(path.read_bytes(), before)
 
     def test_builder_deadline_defaults_to_open_through_review(self):
         self.assertEqual(self.start_without_expiry(), delivery._NO_DEADLINE)
@@ -833,7 +871,10 @@ class LeadGoal(unittest.TestCase):
         self.built()
         qa = self.checked("QA")
         aud = self.checked("AUD", "reject")
-        self.assertIn("The newest AUD check of SYN-2 is not shown", self.finish(qa)["action"])
+        missing = self.finish(qa)["action"]
+        self.assertIn("The newest AUD check of SYN-2 is not shown", missing)
+        self.assertIn("Reconcile the original", missing)
+        self.assertNotIn("without --check", missing)
         self.assertIn("AUD check of SYN-2 is not a PASS", self.finish(qa, aud)["action"])
         self.suite.reassess(*self.reviewed)
         self.assertIn("refuted", self.finish(qa, aud)["action"])
@@ -860,7 +901,10 @@ class LeadGoal(unittest.TestCase):
 
     def test_a_check_without_a_plan_asks_the_operator(self):
         self.begin()
-        self.assertIn("no planned work", self.finish(self.h.root / "any.json")["action"])
+        action = self.finish(self.h.root / "any.json")["action"]
+        self.assertIn("no planned work", action)
+        self.assertIn("eligible", action)
+        self.assertIn("operator", action)
         self.assertEqual(self.finish()["status"], "needs")
 
     def test_an_old_tap_never_starts_the_next_goal(self):
@@ -1999,6 +2043,8 @@ class LeadGoal(unittest.TestCase):
             self.assertIsNone(self.remind(quiet - 1)["notice"])
             told = self.remind(quiet)
             self.assertIn(DRAFT["result"], told["notice"])
+            for phrase in ("Reconcile", "authorized", "owner", "reserved decision", "--check"):
+                self.assertIn(phrase, told["notice"])
             ids.add(told["notice_id"])
         self.assertEqual(len(ids), 3)
         lead_goal.submit("say", dict(kind="working", text="Still at it."))  # Words alone are no progress.

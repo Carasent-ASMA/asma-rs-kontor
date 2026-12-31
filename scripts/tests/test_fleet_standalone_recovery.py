@@ -1060,10 +1060,9 @@ class StandaloneRecoveryTests(unittest.TestCase):
                 bundle_role="SWE",
                 policy_hash=self.h.policy_hash,
             )
-        self.assertEqual(
-            str(error.exception),
-            "Recovery exhausted. Keep this episode parked for human disposition.",
-        )
+        self.assertIn("No further correction", str(error.exception))
+        self.assertIn("operator", str(error.exception))
+        self.assertIn("recommendation", str(error.exception))
 
     def test_decision_shape_ceiling_and_mismatched_approach_are_refused(self):
         case = self.template

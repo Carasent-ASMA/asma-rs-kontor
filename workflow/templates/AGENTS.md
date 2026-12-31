@@ -38,16 +38,15 @@ Select the surface in the plan. Never switch silently.
 
 ## Epic and task workflow
 
-Use mini-project kickoff for a new backlog and epic-orchestration for
-a scoped epic. Keep scope, dependencies, holds and evidence in the
-owning plan or ticket.
+Use mini-project kickoff for backlogs and epic-orchestration for epics.
+Keep scope, dependencies, holds and evidence in the plan or ticket.
 
 Keep the approved goal across workers and rejections. Follow
 [goal delegation](.agents/skills/epic-orchestration/references/fleet-selection.md#delegate-from-one-approved-goal)
 on Direct and [task review cycles](.agents/skills/epic-orchestration/references/fleet-selection.md#review-cycles)
 on both surfaces.
-Reconcile uncertain effects before retry. Honor stops. Independently
-recheck fixes at their exact revision. A completed audit may reject a fix.
+Reconcile effects before retry. Honor stops. Pursue authorized remedies.
+Independently recheck fixes at their exact revision. An audit can reject.
 
 Agreed work goes to the Kontor AI team by default: a builder makes the change and
 an independent tester checks it; the lead architect (LSA) does it personally
@@ -57,8 +56,8 @@ approved, or when the team cannot start and the work is urgent, and says which
 reason applies. This gives no other role any authority. On Paseo-direct work,
 send a correction to the same worker with
 `{{ project.cli.command }} fleet dispatch` and a new goal ID; a chat message
-is only for a hint while the job is open. On a Kontor-governed epic, a
-correction goes through the TPM and the gates.
+is only for a hint while the job is open. Keep the approved Goal.
+On a Kontor-governed epic, a correction goes through the TPM and the gates.
 
 ## Checkout and change ownership
 

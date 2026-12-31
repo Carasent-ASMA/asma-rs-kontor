@@ -981,9 +981,9 @@ def _correction_validate(
     standalone_ticket = standalone.is_standalone(place)
     if round_number >= 4 and not extension:
         if not standalone_ticket:
-            raise DispatchError("Recovery exhausted. Keep this episode parked for human disposition.")
+            raise DispatchError(legacy.DISPOSITION_ACTION)
     if round_number >= 2 and not authorization:
-        raise DispatchError("Repeated rejection parked. Reconcile the original episode before bounded recovery.")
+        raise DispatchError("Repeated rejection parked. " + legacy.PARKED_ACTION)
     if authorization is not None:
         require(isinstance(authorization, dict)
                 and set(authorization) == {"owner", "worker", "goal", "evidence", "reason"}

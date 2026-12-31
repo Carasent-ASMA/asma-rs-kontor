@@ -155,8 +155,9 @@ LSA • EXM-8001 • Release readiness
   ECP with distinct LSA and TPM seats, exactly one TSW per ticket inside the
   epic project, and no project rooted at a ticket worktree.
 - A new epic needs no ECP and follows the [new-work card](#adam-desk-and-rsw-placement).
-- On mismatch, record `placement_blocked`, admit no seats, and keep existing
-  sessions and evidence.
+- On mismatch, record `placement_blocked`, admit no seats to that placement
+  and keep existing sessions and evidence. Have the placement owner restore
+  the selected binding and verify it by readback before admission.
 - Read back `projectId`, `workspaceId`, workspace kind and `cwd` after every
   create or resume. An identity or path mismatch blocks work and verdicts.
 - If project rename is unsupported, record `rename_pending` and rename through
@@ -205,7 +206,8 @@ key/value metadata and not the seat's display name:
 - For requested cleanup of a finished readiness test or after verified completion,
   the lead can use `archive_finished_roles` with the exact `agentIds` of its own
   finished direct roles. Keep reusable seats between turns. Report blocked roles
-  and their reasons. Never bypass a refusal with direct archive. Cleanup does
+  and their reasons. Reconcile outstanding work with its owner and verify
+  eligibility before cleanup. Never bypass a refusal with direct archive. Cleanup does
   not replace seat takeover, verification, or Goal closure.
 - Compact only under the [context policy](autonomous-tpm-operation.md#persistent-identity-and-fresh-working-context);
   never create a replacement just to shrink context.

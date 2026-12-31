@@ -27,6 +27,19 @@ def delegated(state):
         return False  # Preserve adverse evidence even after an explicit stop.
 
 
+PARKED_ACTION = (
+    "Reconcile the original episode and verify active authority, stops and remaining limits. "
+    "Recover missing proof with its owner. With fresh evidence and a changed strategy, "
+    "the authorized owner can approve one follow-up at a time. A count alone does not "
+    "end delegated Direct recovery."
+)
+DISPOSITION_ACTION = (
+    "No further correction under this decision. Check the original mandate and stops. "
+    "Reconcile the failures and give the operator one decision brief with evidence, "
+    "options and a recommendation if a reserved choice remains. Continue separately authorized work."
+)
+
+
 def park(db, goal, identity, digest):
     """Persist one decision per original assignment, including late adverse results."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
@@ -45,9 +58,7 @@ def park(db, goal, identity, digest):
     inserted = db.execute("INSERT OR IGNORE INTO parked_work VALUES (?,?,?)",
                           (root, proof["prior_owner"], json.dumps(failures))).rowcount
     exhausted = len(failures) >= 4 and not delegated(state)
-    action = ("Recovery exhausted. Keep parked for human disposition." if exhausted else
-              "Before a bounded follow-up, identify the new evidence and explicitly authorize "
-              "the next goal under the original limits. Otherwise leave parked.")
+    action = DISPOSITION_ACTION if exhausted else PARKED_ACTION
     return dict(status="needs_human" if exhausted else "parked", episode=root,
                 escalated=bool(inserted),
                 note=f"Repeated rejection. Owner {proof['prior_owner']}. "
