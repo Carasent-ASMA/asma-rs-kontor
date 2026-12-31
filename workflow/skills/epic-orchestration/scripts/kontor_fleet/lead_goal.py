@@ -786,7 +786,6 @@ def _prove(db, goal, identity, receipts, *, release=None):
     records = _records(goal)
     record = records.get(identity)
     need(record and {"dispatch", "pins", "results"} <= _tables(db), "This goal has no planned work with a check.")
-    d.check_challenge(db, record["terms"], record["lifecycle"])
     # A single-ticket publication proves that ticket. Completion still covers the whole Goal.
     target = release[0] if release else None
     early = db.execute("""SELECT json_extract(body,'$.attempts[#-1].work_key[1]') FROM dispatch
@@ -816,6 +815,7 @@ def _prove(db, goal, identity, receipts, *, release=None):
             repaired.add(task)
     tasks = {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}
     for task in (sorted({target} | repaired) if release else tasks):
+        d.check_challenge(db, record["terms"], record["lifecycle"], task)
         try:
             writer = lifecycle._writer(db, identity, task)[0]
         except d.Hold:
@@ -843,7 +843,7 @@ def _prove(db, goal, identity, receipts, *, release=None):
                  and qa["delivery"]["review"]["revision"] == audit["delivery"]["review"]["revision"] == prior[task]["revision"]
                  and len({goal["owner"], builder, qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 4,
                  f"Use independent QA and audit of the repaired revision of {task}.")
-        if "ticket_topic" in record["terms"]:
+        if "challenge" in record["lifecycle"].get("quality", {}).get(task, {}):
             need({"QA", "AUD"} <= reviews.keys(), f"Require both independent QA and audit for {task}.")
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
             builder = qa["delivery"]["review"]["builder"]
@@ -997,7 +997,7 @@ def _plan(root, owner, body, supervisor):
     chosen = {key: body[key] for key in options & body.keys()}
     chosen["approved_goal"] = goal
     from . import quality
-    chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
+    chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw, supervisor=supervisor)
     if body.get("initial_qa"):
         from . import prior_writer
         chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"], quality=chosen["quality"])

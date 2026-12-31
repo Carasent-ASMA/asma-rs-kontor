@@ -11,23 +11,35 @@ def _check(ok, message):
     quality.need(ok, message)
 
 
+def _matches(job, scope):
+    if "epic" in scope:
+        return not job.get("ticket") and job["epic"] in (None, scope["epic"])
+    return job["epic"] is None and job.get("ticket") in (None, scope["task"])
+
+
 def claim(place, fields, binding, owner, watch):
     """Bind the request to the original supervised lead and its current goal."""
     from . import lead_goal, supervision
 
+    topic = place.get("ticket_topic") or place.get("topic")
+    epic = "epic" in place
+    _check(bool(place.get("ticket_topic")) != epic
+           and (not epic or (lead_goal._KEY.fullmatch(place["epic"]) and place["epic"] != place["task"]
+                             and topic)),
+           "Use a task-specific topic in the original project.")
     _check(fields["role"] == "LSA" and fields["operation"] == "plan-challenge"
            and fields["risk"] == "consequential" and binding.startswith("advisor/")
            and lead_goal._LEAD.fullmatch(binding.removeprefix("advisor/"))
-           and place.get("ticket_topic") and not {"correction", "epic", "delivery_id"} & place.keys(),
-           "Use a separate supervised LSA advisor on the Tickets desk.")
+           and not {"correction", "delivery_id"} & place.keys(),
+           "Use a separate supervised LSA advisor in the original project.")
     job = lead_goal.read(lead_goal._lead(owner))
     _check(job and job["status"] in lead_goal.OPEN and job["status"] != "paused"
            and not job.get("waiting") and not job.get("halted") and job["id"] == place["lead_goal"]
-           and job["epic"] is None and job.get("ticket") in (None, place["task"])
+           and _matches(job, place)
            and lead_goal._KEY.fullmatch(place["task"])
            and watch and watch.get("parent") == owner
            and supervision.parent_identity(owner) == watch.get("parent_proof"),
-           "Use the current started standalone Goal and original parent.")
+           "Use the current started Goal and original parent.")
     d._time(place["expires_at"])
     until = (job.get("limit") or {}).get("until")
     _check(not until or d._utc(place["expires_at"]) <= d._utc(until),
@@ -35,14 +47,15 @@ def claim(place, fields, binding, owner, watch):
     plan = quality._line(fields["brief"], "Challenged plan: ")
     _check(plan.keys() == {"plan"} and quality._text(plan["plan"])
            and hashlib.sha256(plan["plan"].encode()).hexdigest() == place["plan_digest"]
-           and fields["brief"].splitlines()[0] == f"LSA • {place['task']} • {place['ticket_topic']}"
+           and fields["brief"].splitlines()[0] == f"LSA • {place['task']} • {topic}"
            and place["commit"] in fields["brief"] and place["plan_digest"] in fields["brief"],
            "Supply the exact plan, digest, baseline and consultation title.")
     return dict(owner=owner, goal=job["id"], result=guidance._hash([job["result"], job["mark"]]),
                 grant=watch["grant"], parent=watch["parent_proof"], task=place["task"],
                 project_id=place["project_id"], workspace_id=place["workspace_id"], cwd=place["cwd"],
                 commit=place["commit"], plan=place["plan_digest"], digest=place["lsa_digest"],
-                bundle=place["lsa_bundle"], topic=place["ticket_topic"], binding=binding)
+                bundle=place["lsa_bundle"], topic=topic, binding=binding,
+                **(dict(epic=place["epic"], watch=watch) if epic else {}))
 
 
 def instructions(place):
@@ -90,8 +103,7 @@ def balance(db, state, request, *, acknowledging=False):
     attempt = state["attempts"][-1]
     job = lead_goal.read(request["parent"])
     _check(job and job["status"] in lead_goal.OPEN and job["status"] != "paused"
-           and not job.get("halted") and not job.get("waiting") and job["epic"] is None
-           and job.get("ticket") in (None, scope["task"])
+           and not job.get("halted") and not job.get("waiting") and _matches(job, scope)
            and scope["goal"] == job["id"] == attempt.get("goal_run")
            and scope["result"] == guidance._hash([job["result"], job["mark"]])
            and scope["owner"] == request["parent"] and scope["parent"] == request["parent_proof"]
@@ -100,6 +112,12 @@ def balance(db, state, request, *, acknowledging=False):
            and bool(state.get("reply_proof")) == acknowledging and not db.execute(
                "SELECT 1 FROM results WHERE assignment_id=?", (attempt["assignment_id"],)).fetchone(),
            "The original supervised plan challenge is no longer active.")
+    return _limits(db, job, attempt)
+
+
+def _limits(db, job, attempt):
+    from . import lead_goal
+
     d._time(min(attempt["placement_expiry"], attempt["send_expiry"]))
     limit = job.get("limit") or {}
     if "until" in limit:
@@ -144,7 +162,7 @@ def receive(pin, fields, place, state, request):
            and info.get("Thinking") == attempt["effort"], "The architect session changed.")
 
 
-def evidence(terms, key, request, digest):
+def evidence(terms, key, request, digest, supervisor=None):
     """Validate the actual last assistant output against the supervised native terminal seal."""
     from . import archive_check, dispatch, lead_goal, supervision
 
@@ -162,10 +180,8 @@ def evidence(terms, key, request, digest):
         _check(scope and job and state.get("parent_delivery") and state["phase"] == "accepted"
                and scope["owner"] == owner and scope["goal"] == job["id"] == attempt.get("goal_run")
                and scope["result"] == guidance._hash([job["result"], job["mark"]])
-               and scope["parent"] == supervision.parent_identity(owner) and terms["grant"] == scope["grant"]
-               and scope["task"] == key and scope["commit"] == task["baseline"] and scope["plan"] == digest
-               and scope["topic"] == terms["ticket_topic"] and terms["project_id"] == scope["project_id"]
-               and task["cwd"] != scope["cwd"] and task["workspace_id"] != scope["workspace_id"]
+               and scope["parent"] == supervision.parent_identity(owner) and scope["plan"] == digest
+               and _scope_matches(terms, key, scope)
                and attempt["agent_id"] == advisor != owner and attempt["mode"] == "plan"
                and attempt["parent_input"]["owner"] == owner and attempt["parent_input"]["id"] == attempt["accepted_id"]
                and archive_check._turn(order, state, attempt, plan=True)
@@ -175,7 +191,31 @@ def evidence(terms, key, request, digest):
                     AND r.outcome='received' AND a.assignment_id IS NULL""",
                     (order, attempt["assignment_id"], attempt["prompt_hash"])).fetchone(),
                "Require a distinct, acknowledged architect turn for this exact Goal, plan, task and baseline.")
-    return _report(state), attempt["assignment_id"]
+        if "epic" in scope:
+            _limits(db, job, attempt)
+    if "epic" in scope:
+        watch = scope["watch"]
+        _check(guidance._hash(watch) == state["watch_intent"] == state["recovery"]["watch"]
+               and watch["goal_id"] == order, "Require the original watched challenge.")
+        dispatch._workspace(dict(task, project_id=terms["project_id"], task=key, epic=terms["epic"]))
+        _check(d.lifecycle._repository(Path(task["cwd"])) == d.lifecycle._repository(Path(scope["cwd"])),
+               "Keep both checkouts linked to the same repository.")
+        answer = _live(supervisor._selected(), supervisor, terms["project"], order, state, watch)
+    else:
+        answer = _report(state)
+    return answer, attempt["assignment_id"]
+
+
+def _scope_matches(terms, key, scope):
+    if (terms["project_id"] != scope["project_id"] or scope["task"] != key
+            or scope["commit"] != terms["tasks"][key]["baseline"] or terms["grant"] != scope["grant"]):
+        return False
+    if any(task["cwd"] == scope["cwd"] or task["workspace_id"] == scope["workspace_id"]
+           for task in terms["tasks"].values()):
+        return False
+    if "ticket_topic" in terms:
+        return "epic" not in scope and terms["ticket_topic"] == scope["topic"]
+    return scope.get("epic") == terms["epic"]
 
 
 def original(state, attempt):
@@ -200,6 +240,8 @@ def history(state, attempt, place, labels, rows):
 
     scope = state["plan_challenge"]
     _check(original(state, attempt) and labels["role"] == "LSA" and labels["task"] == scope["task"]
+           and labels.get("epic") == scope.get("epic") == place.get("epic")
+           and place.get("topic", place.get("ticket_topic")) == scope["topic"]
            and place["lead_goal"] == scope["goal"] and place["plan_digest"] == scope["plan"]
            and place["lsa_digest"] == scope["digest"] and place["lsa_bundle"] == scope["bundle"]
            and all(place[k] == scope[k] for k in ("task", "project_id", "workspace_id", "cwd", "commit"))
@@ -221,8 +263,10 @@ def _report(state):
     advisor, owner = attempt["agent_id"], scope["owner"]
     place = dict(scope, lead_goal=scope["goal"], plan_digest=scope["plan"],
                  lsa_bundle=scope["bundle"], lsa_digest=scope["digest"])
+    if "epic" not in scope:
+        place["ticket_topic"] = scope["topic"]
     _checkout(place, state)
-    dispatch._workspace(dict(scope, ticket_topic=scope["topic"], lsa_bundle=scope["bundle"]))
+    dispatch._workspace(place)
     info = dispatch._paseo("inspect", advisor)
     check_mode(info)
     items = dispatch._worker_timeline(advisor)["items"]
@@ -237,6 +281,8 @@ def _report(state):
     if "plan_end_turn_sha256" in proof:
         # Repeat both native reads before acknowledging or enrolling a recovered plan.
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
+        if "epic" in scope:
+            labels["epic"] = scope["epic"]
         rows = [dispatch._parent_input(r, owner) if reply.peer(r) else r
                 for r in items if r.get("type") != "reasoning"]
         _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True) == proof,
@@ -246,13 +292,27 @@ def _report(state):
 
 def _answer(scope, text):
     answer = quality._line(text, "Plan challenge: ")
-    _check(answer.get("scope") == ["ticket", scope["task"], scope["commit"], scope["plan"]],
-           "Require the exact standalone plan, task and revision in the report.")
+    _check(answer.get("scope") == [scope.get("epic", "ticket"), scope["task"], scope["commit"], scope["plan"]],
+           "Require the exact plan scope, task and revision in the report.")
     quality._require_notes(answer, ("expected", "compatibility", "edgeCases", "integration"))
     return answer
 
 
-def current(db, owner, policy):
+def reserved_scope(db, terms, task, policy, extension):
+    """An unchanged sibling still owns its workspace, even when its advice is disputed."""
+    from . import lead_goal
+
+    row = db.execute("""SELECT body FROM dispatch JOIN pins ON goal=goal_id WHERE assignment_id=?""",
+                     (policy["challenge"],)).fetchone()
+    scope = json.loads(row[0]).get("plan_challenge") if row else None
+    _check(scope and _scope_matches(terms, task, scope) and scope["owner"] == terms["owner"]
+           and scope["plan"] == policy["plan"] and scope["parent"] == extension["parent_proof"]
+           and extension["authorization"] == lead_goal._authorization({"id": scope["goal"]}),
+           "Preserve the original Goal and reserved consultation workspace.")
+    return scope
+
+
+def current(db, owner, policy, *, terms=None, task=None):
     """Recheck the pinned consultation on publication and before starting new work."""
     from . import archive_check, lead_goal
 
@@ -264,13 +324,20 @@ def current(db, owner, policy):
     """, (policy["challenge"],)).fetchone()
     state = json.loads(row[0]) if row else {}
     scope = state.get("plan_challenge") or {}
-    _check(job and scope and job["id"] == scope["goal"] and scope["owner"] == owner
+    _check(job and scope and job["id"] == scope["goal"]
+           and (terms is None or _scope_matches(terms, task, scope)) and scope["owner"] == owner
            and state["phase"] == "accepted" and state["attempts"][-1].get("goal_run") == job["id"]
            and archive_check._turn(row[1], state, state["attempts"][-1], plan=True)
            and scope["result"] == guidance._hash([job["result"], job["mark"]])
            and state["attempts"][-1]["assignment_id"] == policy["challenge"]
            and state["attempts"][-1]["agent_id"] == policy["advisor"] and scope["plan"] == policy["plan"],
            "Reconcile the architect challenge for the current goal before assigning work.")
+    if "epic" in scope:
+        _check(_matches(job, scope) and job["status"] in lead_goal.OPEN and job["status"] != "paused"
+               and not job.get("halted")
+               and state["watch_intent"] == state["recovery"]["watch"] == guidance._hash(scope["watch"]),
+               "Keep the original Goal and supervised challenge.")
+    return scope
 
 
 def retained_config(pin, watch):
@@ -305,7 +372,7 @@ def retained_config(pin, watch):
 
 def witness(pin, project, fields, payload):
     """Only the original native lead can acknowledge receipt of independent advice."""
-    from . import archive_check, dispatch, lead_goal, reply, team
+    from . import archive_check, lead_goal, reply, team
 
     owner = lead_goal._lead()
     identity = fields["assignment_id"]
@@ -331,7 +398,15 @@ def witness(pin, project, fields, payload):
             return None  # Only the identical settlement can be read back.
         watch = reply._registered(db, order, state["watch_intent"])
         balance(db, state, watch, acknowledging=True)
-    supervisor = team._supervisor(pin)
+    _live(pin, team._supervisor(pin), project, order, state, watch)
+    return order, state, watch, pin
+
+
+def _live(pin, supervisor, project, order, state, watch):
+    from . import dispatch
+
+    scope = state["plan_challenge"]
+    attempt = state["attempts"][-1]
     binding = watch["binding"]
     _check(pin == supervisor._selected(), "The selected project has changed.")
     retained = retained_config(pin, watch)
@@ -341,13 +416,13 @@ def witness(pin, project, fields, payload):
     _check(job["goal_id"] == order and attempt["brief_hash"] == guidance._hash(job["brief"])
            and binding in settings.get("watch_bindings", []), "The consultation has changed.")
     receive(pin, job, place, state, watch)
-    _report(state)
+    answer = _report(state)
     host = Path(watch["host"])
     _check(supervisor.registration(retained, binding, host, retained=True) == scope["grant"]
            and (retained == pin or supervisor.registration(pin, binding, host) == scope["grant"])
            and supervisor._selected() == pin,
            "The original supervised assignment is no longer registered.")
-    return order, state, watch, pin
+    return answer
 
 
 def acknowledge(db, witness):

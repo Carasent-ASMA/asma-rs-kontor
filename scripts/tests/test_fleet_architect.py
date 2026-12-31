@@ -6,6 +6,7 @@ import shutil
 import unittest
 import uuid
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import test_fleet_lead_goal as fixture
@@ -55,6 +56,7 @@ class Architect(unittest.TestCase):
                         plan_digest=DIGEST, lead_goal=f.goal()["id"], expires_at=f.case.hard)
         self.place.write_text(json.dumps(self.raw))
         self.project = "DESK • TICKETS"
+        self.spaces = {}
         self.mode = "Plan Mode"
         query = dispatch.direct._query
 
@@ -78,7 +80,9 @@ class Architect(unittest.TestCase):
                              isolation="worktree", cwd=str(path)) for kind, key, path in
                         [("ASW", "a", self.asw), ("TSW", "w", h.cwd)]] + [
                     dict(name=f"TSW • {TASK}", project="ESW • SYN-1", workspaceId="e",
-                         isolation="worktree", cwd=str(h.cwd))]
+                         isolation="worktree", cwd=str(h.cwd))] + [
+                    dict(name=name, project="ESW • SYN-1", workspaceId=key, isolation="worktree", cwd=str(path))
+                    for key, (name, path) in self.spaces.items()]
             return result
 
         self.enterContext(patch.object(dispatch.direct, "_query", side_effect=read))
@@ -523,7 +527,6 @@ class Architect(unittest.TestCase):
         return h.cli / "provider.json", history
 
     def test_receipt_across_pack_revision_only(self):
-        from pathlib import Path
         from kontor_fleet import architect
         from kontor_fleet.project import Project
 
@@ -840,59 +843,168 @@ class Architect(unittest.TestCase):
         request.write_text(json.dumps(dict(fields, original_evidence_path=str(path), evidence_path=str(counter))))
         self.assertTrue(guidance.record(h.root, request)["recorded"])
 
+    def epic_order(self, task=TASK, *, idle=False, order="consult", plan=PLAN):
+        h, f = self.h, self.f
+        epic = f.order["epic"]
+        key = order
+        topic = TOPIC if order != "revised" else "Review revised compatibility"
+        root = self.asw
+        pin = dict(self.raw)
+        del pin["ticket_topic"]
+        target = dict(f.terms["tasks"][TASK], workspace_id="e")
+        if order != "consult":
+            root, tsw = h.root / ("consult-" + key), h.root / ("writer-" + task)
+            for folder in ([root, tsw] if task != TASK else [root]):
+                h.git_at(h.cwd, "worktree", "add", "-q", "-b", folder.name, str(folder), h.original_commit)
+            bundle = h.root / ("bundle-" + key)
+            host.write_swe_bundle(bundle, cwd=root, commit=h.original_commit, workspace=h.workspace,
+                                  workspace_commit=h.workspace_commit, workspace_digest="1"*64, module_digest="2"*64)
+            doc = (bundle / "SWE.md").rename(bundle / "LSA.md")
+            doc.write_text(doc.read_text().replace("Verified SWE", "Verified LSA"))
+            pin.update(lsa_bundle=str(bundle), lsa_digest=verified_qa.pin(bundle, root, h.original_commit, role="LSA"))
+        if task != TASK:
+            target.update(cwd=str(tsw), workspace_id="w" + key)
+            self.spaces["w" + key] = (f"TSW • {task}", tsw)
+        self.spaces["a" + key] = (f"ASW • {task} • {topic}", root)
+        digest = hashlib.sha256(plan.encode()).hexdigest()
+        pin.update(task=task, epic=epic, topic=topic, workspace_id="a" + key, cwd=str(root), plan_digest=digest)
+        directive = verified_qa.directive(Path(pin["lsa_bundle"]), pin["lsa_digest"], role="LSA")
+        self.job = h.write_assignment(order, "LSA", "plan-challenge", "consequential",
+                                      f"LSA • {task} • {topic}\nReview {h.original_commit} {digest}\n"
+                                      f"Challenged plan: {json.dumps(dict(plan=plan))}\n{directive}")
+        self.place = h.root / (order + ".place")
+        self.place.write_text(json.dumps(pin))
+        self.answer = "Plan challenge: " + json.dumps(dict(scope=[epic, task, h.original_commit, digest],
+            expected="Result", compatibility="Old client", edgeCases="Timeout", integration="Caller"))
+        self.assertEqual(self.send()["status"], "accepted")
+        h.world.process_requests()
+        worker = h.state(order)["attempts"][-1]["agent_id"]
+        with patch.dict(os.environ, PASEO_AGENT_ID=worker):
+            proof = delegation.accept(h.root, order, f.watch)
+            self.assertEqual((proof["epic"], proof["task"], proof["topic"]), (epic, task, topic))
+            self.assertTrue(proof["read_only"])
+            self.assertNotIn("delivery_id", proof)
+
+        def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
+            h.terminal_event(worker, self.answer)
+            return f.suite.wait(state, attempt, labels, rows, 8)
+
+        if idle:
+            path, history = self.provider_history(worker)
+            path.write_text(json.dumps(history))
+        sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
+        original = sdk.read_bytes()
+        try:
+            with patch.object(dispatch.reply, "wait", side_effect=AssertionError("No listener") if idle else complete):
+                result = self.send()
+        finally:
+            sdk.write_bytes(original)
+        self.assertEqual(result["status"], "reply_observed", result)
+        proof = result["reply_proof"]
+        self.assertEqual(self.send()["reply_proof"], proof)
+        self.assertEqual(len(h.state(order)["attempts"]), 1)
+        request = dict(plan=plan, advisor=worker, challenge=order, response="Check timeout.")
+        body = dict(f.order, tasks={task: target}, quality={task: request})
+        self.assertIn("reason", f.plan(body))
+        payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=digest,
+                       result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
+        with patch.object(team, "_supervisor", return_value=f.watch):
+            for first in (True, False):
+                receipt = h.record(order, outcome="received", executor=worker, verifier=f.lead, evidence=payload)[0]
+                self.assertEqual(receipt["recorded"], first)
+        return body
+
+    def test_epic_advisor_cannot_take_a_verification_workspace(self):
+        raw = dict(self.raw, epic="SYN-1")
+        del raw["ticket_topic"]
+        for topic in ("INITIAL QA", "FAILURE VERIFICATION", "Other • topic", " Hidden"):
+            self.place.write_text(json.dumps(dict(raw, topic=topic)))
+            with self.subTest(topic=topic), self.assertRaisesRegex(ValueError, "architect topic"):
+                dispatch._placement(self.place, role="LSA")
+
+    def test_two_epic_challenges_across_enrollment(self):
+        f, h = self.f, self.h
+        first = self.epic_order(idle=True)
+        one = first["quality"][TASK]
+        for bad in (dict(one, plan="Changed"), dict(one, advisor=f.lead), "standard"):
+            self.assertIn("reason", f.plan(dict(first, quality={TASK: bad})))
+        self.assertIn("reason", f.plan(dict(first, epic="SYN-9")))
+        h.git_at(self.asw, "switch", "-q", "-c", "drift")
+        self.assertIn("reason", f.plan(first))
+        h.git_at(self.asw, "switch", "-q", "-")
+        f.watch.registration.return_value = None
+        self.assertIn("reason", f.plan(first))
+        f.watch.registration.return_value = fixture.GRANT
+        seat = h.world.agents[one["advisor"]]
+        seat["mode"] = "auto"
+        h.world.write()
+        self.assertIn("reason", f.plan(first))
+        seat["mode"] = "plan"
+        h.world.write()
+        f.tap("pause")
+        self.assertIn("reason", f.plan(first))
+        f.tap("resume")
+        enrolled = f.plan(first)
+        self.assertEqual(enrolled.get("status"), "active", enrolled)
+        self.assertEqual(enrolled["started_before"], [])
+        second = self.epic_order("SYN-3", order="second")
+        two = second["quality"]["SYN-3"]
+        for bad in (one, dict(two, challenge=one["challenge"]), dict(two, advisor=one["advisor"])):
+            self.assertIn("reason", f.plan(dict(second, quality={"SYN-3": bad})))
+        result = f.plan(second)
+        self.assertEqual(result.get("tasks"), [TASK, "SYN-3"], result)
+        self.assertEqual(f.plan(second), result)
+        self.assertEqual(enrolled["delivery_id"], result["delivery_id"])
+        saved = f.saved(result["delivery_id"])
+        checks = saved["lifecycle"]["quality"]
+        self.assertNotEqual(checks[TASK]["challenge"], checks["SYN-3"]["challenge"])
+        self.reassess_report()
+        with delivery._snapshot(h.project) as db:
+            delivery.check_challenge(db, saved["terms"], saved["lifecycle"], "SYN-3")
+            with self.assertRaises(ValueError):
+                delivery.check_challenge(db, saved["terms"], saved["lifecycle"])
+        self.assertEqual(len(h.world.agents), 2)
+        extra = f.second_task("SYN-4")
+        occupied = dict(extra["SYN-4"], cwd=str(self.asw))
+        self.assertIn("reason", f.plan(dict(f.order, tasks={"SYN-4": occupied})))
+        self.assertEqual(f.plan(dict(f.order, tasks=extra))["status"], "active")
+
+    def test_superseded_epic_advice_only_allows_newer_challenge(self):
+        f = self.f
+        old = self.epic_order()
+        current = self.epic_order(order="revised", plan="Review the compatibility risk a second time.")
+        self.assertIn("reason", f.plan(old))
+        result = f.plan(current)
+        self.assertEqual(result.get("status"), "active", result)
+        self.assertEqual(result["started_before"], [])
+
     def test_epic_planning_path_keeps_advice_outside_delivery(self):
         h, f = self.h, self.f
-        advisor = "44444444-4444-4444-8444-444444444444"
-        task = next(iter(f.order["tasks"]))
-        plan = "Compare old exports with new ones, including an empty folder."
-        request = dict(advisor=advisor, response="Include the missing case.", plan=plan)
-        tasks = {name: dict(value, workspace_id="e") for name, value in f.order["tasks"].items()}
-        order = dict(f.order, tasks=tasks, quality={task: request})
+        order = self.epic_order()
+        advisor = order["quality"][TASK]["advisor"]
         place = json.loads(f.case.place.read_text())
         f.case.place.write_text(json.dumps(dict(place, workspace_id="e")))
-        binding = [f.order["epic"], task, tasks[task]["baseline"],
-                   hashlib.sha256(plan.encode()).hexdigest()]
-        reply = dict(scope=binding, expected="exports", compatibility="old",
-                     edgeCases="empty", integration="import")
-        old = dispatch._paseo
-
-        def native(*args):
-            if args[1] != advisor:
-                return old(*args)
-            if args[0] == "inspect":
-                return dict(Id=advisor, ParentAgentId=f.lead, Status="idle")
-            return dict(agentId=advisor, items=[dict(
-                type="assistant_message", text="Plan challenge: " + json.dumps(reply))])
-
-        with patch.object(dispatch, "_paseo", native):
-            planned = f.plan(order)
-            self.assertEqual(planned["status"], "active", planned)
-            self.assertEqual(planned["epic"], f.order["epic"])
-            # Advice alone cannot admit the writer without the exact plan in the order.
-            with self.assertRaisesRegex(ValueError, "challenged plan"):
-                f.case.start()
-            self.assertFalse(h.world.agents)
-            job = json.loads(f.case.job.read_text())
-            job["brief"] = job["brief"].replace(
-                "\n", "\nChallenged plan: " + json.dumps(dict(plan=plan)) + "\n", 1)
-            f.case.job.write_text(json.dumps(job))
-            self.assertEqual(f.case.deliver()["status"], "accepted")
-            writer = f.case.worker = h.state(f.case.root)["attempts"][-1]["agent_id"]
-            h.world.process_requests()
-            self.assertNotIn(advisor, h.world.agents)
-            self.assertNotEqual(writer, advisor)
-            with patch.dict(os.environ, PASEO_AGENT_ID=writer):
-                proof = delegation.accept(h.root, f.case.root, f.watch)
-                self.assertEqual((proof["role"], proof["executor"], proof["epic"]),
-                                 ("SWE", writer, f.order["epic"]))
-            f.suite.settle(f.case.root, 0)
-            qa = f.checked("QA")
-            qa_seat = f.reviewed[0]
-            aud = f.checked("AUD")
-            aud_seat = f.reviewed[0]
-            self.assertEqual(len({f.lead, advisor, writer, qa_seat, aud_seat}), 5)
-            self.assertNotIn(advisor, (writer, qa_seat, aud_seat))
-            self.assertEqual(f.finish(qa, aud)["status"], "done")
+        planned = f.plan(order)
+        self.assertEqual(planned.get("status"), "active", planned)
+        with self.assertRaisesRegex(ValueError, "challenged plan"):
+            f.case.start()
+        self.assertEqual(list(h.world.agents), [advisor])
+        job = json.loads(f.case.job.read_text())
+        job["brief"] = job["brief"].replace(
+            "\n", "\nChallenged plan: " + json.dumps(dict(plan=PLAN)) + "\n", 1)
+        f.case.job.write_text(json.dumps(job))
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        writer = f.case.worker = h.state(f.case.root)["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        with patch.dict(os.environ, PASEO_AGENT_ID=writer):
+            proof = delegation.accept(h.root, f.case.root, f.watch)
+            self.assertEqual((proof["role"], proof["executor"], proof["epic"]), ("SWE", writer, f.order["epic"]))
+        f.suite.settle(f.case.root, 0)
+        qa = f.checked("QA")
+        qa_seat = f.reviewed[0]
+        aud = f.checked("AUD")
+        self.assertEqual(len({f.lead, advisor, writer, qa_seat, f.reviewed[0]}), 5)
+        self.assertEqual(f.finish(qa, aud)["status"], "done")
 
     def test_reassessment_stops_builder(self):
         self.enroll()

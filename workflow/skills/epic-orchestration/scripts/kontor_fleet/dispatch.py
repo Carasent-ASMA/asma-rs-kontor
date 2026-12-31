@@ -424,6 +424,7 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         ticket | {"aud_bundle", "aud_digest"},
         epic | {"swe_bundle", "swe_digest"},
         ticket | {"swe_bundle", "swe_digest"},
+        epic | {"topic", "lsa_bundle", "lsa_digest", "plan_digest", "lead_goal"},
         ticket | {"lsa_bundle", "lsa_digest", "plan_digest", "lead_goal"},
     ]
     if "supervisor_predecessor" in fields:
@@ -450,6 +451,11 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
         raise guidance.GuidanceError("Unexpected or missing guidance fields.")
     if "lsa_bundle" in fields:
         require(role == "LSA" and not intents and "delivery_id" not in fields, "Invalid plan challenge placement.")
+        if "epic" in fields:
+            topic = fields["topic"]
+            require(topic.isprintable() and len(topic) <= 120 and topic.strip() == topic and "•" not in topic
+                    and topic not in ("INITIAL QA", "FAILURE VERIFICATION"),
+                    "Use a dedicated architect topic in the epic project.")
     if "ticket_topic" in fields and "delivery_id" in fields:
         fields["epic"] = delivery.ticket_scope(fields["task"])
     if intents:
@@ -3259,28 +3265,33 @@ def _native_place(place: dict) -> dict:
 
 
 def _workspace(place: dict) -> None:
-    topic = place.get("ticket_topic")
-    project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
+    ticket = place.get("ticket_topic")
+    topic = ticket or place.get("topic")
+    project = place.get("project_name") or ("DESK • TICKETS" if ticket else "ESW • " + place["epic"])
+    if topic and not ticket:
+        require(project == "ESW • " + place["epic"], "Use the original epic project.")
     space = ("ASW • " if "lsa_bundle" in place else "TSW • ") + place["task"]
     if "pending_writer" in place:
         space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
         space = f"ASW • {place['task']} • FAILURE VERIFICATION"
-    if topic:
+    if ticket:
         require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
     projects = [r["projectId"] for r in _listed("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
+    workspaces = [r for r in _listed("workspace", "ls") if r.get("project") == project]
+    if topic and not ticket:
+        space += " • " + topic
+        require(sum(r.get("cwd") == place["cwd"] or r.get("workspaceId") == place["workspace_id"]
+                    for r in workspaces) == 1, "Require a dedicated consultation checkout.")
     rows = [
-        r
-        for r in _listed("workspace", "ls")
-        if r.get("project") == project and (
-            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • ")
+        r for r in workspaces
+        if r.get("name") == space or (ticket and str(r.get("name")).startswith(space + " • ")
             and not ("lsa_bundle" in place and str(r["name"]).startswith(space + " • INITIAL QA • ")))
-        )
     ]
     require(
         len(rows) == 1
-        and rows[0].get("name") == (space + " • " + topic if topic else space)
+        and rows[0].get("name") == (space + " • " + ticket if ticket else space)
         and rows[0].get("workspaceId") == place["workspace_id"]
         and rows[0].get("isolation") == "worktree"
         and rows[0].get("cwd") == _session_cwd(place),

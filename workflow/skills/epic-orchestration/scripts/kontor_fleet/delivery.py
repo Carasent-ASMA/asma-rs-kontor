@@ -633,12 +633,20 @@ def check_notice(project, goal, state, request):
              and state["watch_intent"] == guidance._hash(request))
 
 
-def check_challenge(db, terms, extension):
-    """Reassessment blocks new effects and proven closure, never passive settlement."""
-    if "ticket_topic" in terms:
-        from . import architect
-        task, = terms["tasks"]
-        architect.current(db, terms["owner"], extension["quality"][task])
+def check_challenge(db, terms, extension, task=None, *, unchanged=()):
+    """Check the affected task for admission, or every challenge for whole-Goal closure."""
+    from . import architect
+
+    spaces, roots = set(), set()
+    for name, policy in (extension or {}).get("quality", {}).items():
+        if "challenge" in policy and (task is None or name == task):
+            if name in unchanged:
+                scope = architect.reserved_scope(db, terms, name, policy, extension)
+            else:
+                scope = architect.current(db, terms["owner"], policy, terms=terms, task=name)
+            _require(scope["workspace_id"] not in spaces and scope["cwd"] not in roots, "checkout_owner_changed")
+            spaces.add(scope["workspace_id"])
+            roots.add(scope["cwd"])
 
 
 def check(state, *, release=False):
@@ -647,9 +655,10 @@ def check(state, *, release=False):
         terms = _read(token["id"], expected=token.get("terms_hash"))
         extension = lifecycle.extension(token["id"], expected=token["lifecycle"]) if "lifecycle" in token else None
         _time(token["ceiling"])
-        if release and ("review" in token or "ticket_topic" in terms):
+        policy = (extension or {}).get("quality", {}).get(token.get("task"), {})
+        if release and ("review" in token or "challenge" in policy):
             with _reader(terms["project"], False) as db:
-                check_challenge(db, terms, extension)
+                check_challenge(db, terms, extension, token.get("task"))
                 if "review" in token:
                     lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
         if release and now() >= token["lease_until"]:
@@ -704,7 +713,7 @@ def reserve(db, project, goal, state, phase):
     if "tasks" in terms:
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
-        check_challenge(db, terms, extension)
+        check_challenge(db, terms, extension, token["task"])
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
             lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))

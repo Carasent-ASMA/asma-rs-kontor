@@ -94,7 +94,7 @@ def _answer(agent, prefix, owner=None):
     return data
 
 
-def plan(terms, requests, previous=None):
+def plan(terms, requests, previous=None, *, supervisor=None):
     """Store only commitments in the private versioned lifecycle, never the planning text."""
     previous = previous or {}
     enrolled = dict(previous.get("lifecycle", {}).get("quality", {}))
@@ -118,17 +118,15 @@ def plan(terms, requests, previous=None):
         else:
             _require_notes(request, ("advisor", "response", "plan"))
             need(
-                set(request) == ({"plan", "advisor", "response", "challenge"} if standalone else {"plan", "advisor", "response"}),
-                "Supply plan, advisor and response. For standalone work include the supervised challenge order.",
+                set(request) == {"plan", "advisor", "response", "challenge"},
+                "Supply plan, advisor, response and the supervised challenge order.",
             )
             digest = hashlib.sha256(request["plan"].encode()).hexdigest()
             binding = [terms["epic"], key, task["baseline"], digest]
+            from . import architect
             if standalone:
-                from . import architect
                 binding[0] = "ticket"
-                answer, assignment = architect.evidence(terms, key, request, digest)
-            else:
-                answer = _answer(request["advisor"], "Plan challenge: ", terms["owner"])
+            answer, assignment = architect.evidence(terms, key, request, digest, supervisor)
             need(
                 answer.get("scope") == binding,
                 "Check this plan digest, task and baseline independently.",
@@ -140,9 +138,8 @@ def plan(terms, requests, previous=None):
                 plan=digest,
                 advisor=request["advisor"],
                 response=guidance._hash([answer, request["response"]]),
+                challenge=assignment,
             )
-            if standalone:
-                value["challenge"] = assignment
         need(
             key not in old or enrolled.get(key) == value,
             "Keep the original task and challenge pinned.",
@@ -163,11 +160,11 @@ def validate(terms, checks):
     for item in checks.values():
         need(
             isinstance(item, dict)
-            and (set(item) == fields or (not item and "ticket_topic" not in terms)),
+            and (set(item) in (fields, fields | {"challenge"}) or (not item and "ticket_topic" not in terms)),
             "Check the pinned plan challenge.",
         )
         if item:
-            if "ticket_topic" in terms:
+            if "challenge" in item:
                 guidance._sha(item["challenge"])
             guidance._sha(item["plan"])
             guidance._sha(item["response"])

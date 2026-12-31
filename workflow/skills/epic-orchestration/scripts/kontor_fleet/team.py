@@ -120,6 +120,7 @@ def publish(
         },
     )
     if quality:
+        d._require(all(not item or "challenge" in item for item in quality.values()), "goal_changed")
         extension["quality"] = quality
     if initial_qa is not None:
         extension["initial_qa"] = initial_qa
@@ -156,13 +157,8 @@ def publish(
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
                 )
-            challenge = None
-            if "ticket_topic" in terms:
-                from . import architect
-                policy, = quality.values()
-                architect.current(db, terms["owner"], policy)
-                challenge = policy["challenge"]
-            before = _ordered(db, epic, terms["tasks"], challenge=challenge) | audited
+            d.check_challenge(db, terms, extension)
+            before = _ordered(db, epic, terms["tasks"], quality) | audited
             prior = prior_writers or {}
             d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys(), "existing_order")
             if prior:
@@ -200,16 +196,36 @@ def _overlap(db, key, other, shared, terms, prior, goal, authorization):
         prior_writer.interrupted_audit(db, key, terms, task, prior[task], goal, authorization)
 
 
-def _ordered(db, epic, tasks, *, challenge=None):
-    """Tasks that already have an order in this epic, or under one of these names anywhere."""
+def _ordered(db, epic, tasks, quality):
+    """Only an enrolled challenge can account for earlier settled advice on that task."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return set()
-    return {name for (name,) in db.execute(
-        """SELECT DISTINCT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
-            WHERE (json_type(body,'$.plan_challenge') IS NULL OR json_extract(body,'$.attempts[#-1].assignment_id') IS NOT ?)
-              AND (json_extract(a.value,'$.writer_epic')=?
-               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?)))""",
-        (challenge, epic, json.dumps(tasks))) if name}
+    challenges = {key: policy["challenge"] for key, policy in (quality or {}).items() if "challenge" in policy}
+    before = set()
+    for name, consultation in db.execute(
+        """WITH selected AS (
+             SELECT q.key AS task, d.rowid AS latest, d.body AS chosen
+             FROM json_each(?) q JOIN pins p ON p.assignment_id=q.value JOIN dispatch d ON d.goal=p.goal_id
+           )
+           SELECT DISTINCT json_extract(a.value,'$.work_key[1]'), json_type(d.body,'$.plan_challenge')
+           FROM dispatch d, json_each(d.body,'$.attempts') a
+           WHERE (json_extract(a.value,'$.writer_epic')=?
+                  OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?)))
+             AND NOT EXISTS (
+               SELECT 1 FROM selected s JOIN results r ON r.assignment_id=json_extract(a.value,'$.assignment_id')
+               WHERE s.task=json_extract(a.value,'$.work_key[1]') AND json_extract(a.value,'$.work_key[0]')='LSA'
+                 AND r.outcome='received' AND d.rowid<=s.latest
+                 AND (d.rowid=s.latest OR json_extract(d.body,'$.plan_challenge.epic') IS NOT NULL)
+                 AND json_extract(d.body,'$.plan_challenge.project_id')=json_extract(s.chosen,'$.plan_challenge.project_id')
+                 AND json_extract(d.body,'$.plan_challenge.goal')=json_extract(s.chosen,'$.plan_challenge.goal')
+                 AND json_extract(d.body,'$.plan_challenge.epic') IS json_extract(s.chosen,'$.plan_challenge.epic')
+                 AND json_extract(d.body,'$.plan_challenge.owner')=json_extract(s.chosen,'$.plan_challenge.owner')
+             )""", (json.dumps(challenges), epic, json.dumps(tasks))):
+        # A prior builder for this same key can never account for a missing or newer challenge.
+        d._require(not consultation or name not in tasks, "existing_order")
+        if name:
+            before.add(name)
+    return before
 
 
 def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
@@ -246,6 +262,9 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
                      parent_proof=supervision.parent_identity(grown["owner"]),
                      reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
     if quality:
+        previous = pinned.get("quality", {})
+        d._require(previous.items() <= quality.items() and all(
+            not item or name in previous or "challenge" in item for name, item in quality.items()), "goal_changed")
         extension["quality"] = quality
     if prior:
         extension["prior_writers"] = prior
@@ -266,7 +285,9 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(held, "publisher_busy")
         with guidance._history(grown["project"], wait=False) as db:
             added = tasks.keys() - old["tasks"].keys()
-            d._require(_ordered(db, None, dict.fromkeys(added)) == new_prior.keys(), "existing_order")
+            unchanged = old["tasks"] if added and record["status"] == "active" and "ticket_topic" not in old else ()
+            d.check_challenge(db, grown, extension, unchanged=unchanged)
+            d._require(_ordered(db, None, dict.fromkeys(added), quality) == new_prior.keys(), "existing_order")
             for key, other, names in _others(grown["project"], identity) if added else ():
                 _overlap(db, key, other, added & names, grown, new_prior, approved_goal, authorization)
             for name in added:
