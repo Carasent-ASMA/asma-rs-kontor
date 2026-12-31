@@ -412,13 +412,9 @@ def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
 
 
 def confirmation_reproduction(
-    rows: list[dict], cwd: str, accepted_id: str, review_digest: str, resumed=()
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
 ) -> str:
-    """Return the sealing reproduction hash, or refuse exactly like sealing does.
-
-    Fleet's own recorded restarts of this review are no later input.
-    """
-    own = {step.get("accepted_id") for step in resumed} - {None}
+    """Return the sealing reproduction hash, or refuse exactly like sealing does."""
     start = next(
         (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
         None,
@@ -426,8 +422,7 @@ def confirmation_reproduction(
     if start is None:
         raise ValueError("Require the accepted confirmation review input.")
     if any(
-        new_input(row) and row.get("messageId") not in own
-        for row in rows[start + 1:]
+        new_input(row) for row in rows[start + 1:]
     ):
         raise ValueError("Later input prevents sealing this confirmation review.")
     if not rows or rows[-1].get("type") != "assistant_message":
@@ -453,11 +448,11 @@ def confirmation_reproduction(
 
 
 def confirmation_proof_derivable(
-    rows: list[dict], cwd: str, accepted_id: str, review_digest: str, resumed=()
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
 ) -> bool:
     """Return whether sealing would accept this exact native timeline."""
     try:
-        confirmation_reproduction(rows, cwd, accepted_id, review_digest, resumed)
+        confirmation_reproduction(rows, cwd, accepted_id, review_digest)
     except (KeyError, TypeError, ValueError):
         return False
     return True
@@ -606,7 +601,6 @@ def proof(
             place["cwd"],
             attempt["accepted_id"],
             state["confirmation_review"],
-            previous,
         )
     admission = None
     if previous:

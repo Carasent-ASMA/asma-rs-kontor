@@ -1994,13 +1994,6 @@ class FailureConfirmationTests(unittest.TestCase):
                 self.assertIs(
                     reply.confirmation_proof_derivable(rows, cwd, "accepted", digest), allowed
                 )
-        restarted = [order, dict(typed, messageId="own"), call, final]
-        for resumed, allowed in (([{"accepted_id": "own"}], True), ([{}], False)):
-            with self.subTest(resumed=resumed):
-                self.assertIs(
-                    reply.confirmation_proof_derivable(restarted, cwd, "accepted", digest, resumed),
-                    allowed,
-                )
 
     def past_review_deadline(self):
         """After the review order's own deadline, before the original one."""
@@ -2708,7 +2701,7 @@ class FailureConfirmationTests(unittest.TestCase):
             self.assertTrue(self.record_inconclusive_owner(sealed)[0]["recorded"])
         self.start_qa(ctx, goal="qa-after-missed-seal")
 
-    def test_own_restart_after_a_session_error_still_seals_the_proof(self):
+    def test_own_restart_after_a_session_error_keeps_a_next_step(self):
         ctx = self.legacy_failure_fixture(goal="swe-own-restart")
         qa = self.start_qa(ctx, goal="qa-own-restart")
         world = self.host.world
@@ -2741,7 +2734,9 @@ class FailureConfirmationTests(unittest.TestCase):
                 qa["assignment"], qa["placement"], binding=lead.BINDING_CHECK, excluded=("red",)
             )
         self.assertEqual(waits[0], 1, waits)
-        self.assertIn("reply_proof", self.state(qa["goal"]), receipt)
+        self.assertNotIn("reply_proof", self.state(qa["goal"]), receipt)
+        self.assertTrue(self.record_inconclusive_owner(qa)[0]["recorded"])
+        self.start_qa(ctx, goal="qa-after-own-restart")
 
     def test_inconclusive_refuses_other_owner_session_and_changed_bindings(self):
         ctx = self.legacy_failure_fixture(goal="swe-inconclusive-owner")

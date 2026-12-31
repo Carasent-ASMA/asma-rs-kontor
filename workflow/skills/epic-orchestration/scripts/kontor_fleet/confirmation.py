@@ -1358,7 +1358,6 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
         binding["cwd"],
         qa_attempt["accepted_id"],
         qa_state["confirmation_review"],
-        (qa_state.get("recovery") or {}).get("attempts") or (),
     ):
         raise ConfirmationError(
             "A reproduction proof is available. Collect the reply and record the verified "
