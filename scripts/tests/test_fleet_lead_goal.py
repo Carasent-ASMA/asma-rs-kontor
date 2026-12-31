@@ -325,6 +325,26 @@ class LeadGoal(unittest.TestCase):
             self.assertEqual(delivery._enrolled(db, self.h.project, "SYN-1", "SYN-2"), (None, None))
             self.assertEqual(delivery._enrolled(db, self.h.project, "SYN-1", "SYN-3")[0], result["delivery_id"])
 
+    def start_without_expiry(self, **draft):
+        self.begin(**draft)
+        self.assertIn("Omit expires_at", self.plan()["action"])
+        place = json.loads(self.case.place.read_text())
+        del place["expires_at"]
+        self.case.place.write_text(json.dumps(place))
+        return self.case.start()["delivery"]["ceiling"]
+
+    def test_builder_deadline_defaults_to_open_through_review(self):
+        self.assertEqual(self.start_without_expiry(), delivery._NO_DEADLINE)
+        self.suite.settle(self.case.root, 0)
+        self.assertEqual(self.suite.propose("QA")["placement"]["expires_at"], delivery._NO_DEADLINE)
+
+    def test_builder_deadline_inherits_goal_date_without_manual_copy(self):
+        self.assertEqual(self.start_without_expiry(limit=dict(until=self.case.hard)), self.case.hard)
+
+    def test_builder_deadline_never_invents_a_date_from_run_count(self):
+        self.assertEqual(self.start_without_expiry(limit=dict(runs=1)), delivery._NO_DEADLINE)
+        self.assertEqual(self.remind(quiet=120)["goal"]["button"], "limit")
+
     def test_pause_limit_and_end_hold_new_orders(self):
         self.begin()
         self.plan()

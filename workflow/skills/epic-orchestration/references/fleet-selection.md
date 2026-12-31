@@ -751,7 +751,10 @@ Use the following terms exactly.
 | `deadline` | Hard UTC deadline such as `2030-01-12T14:30:00Z`, or JSON null for an explicitly open-ended goal |
 | `limits` | Both `financial` and `compute`, each an array of three nonnegative integers giving total allocation, prior spend and positive maximum cost per effect |
 
-Omit `expires_at` to inherit the hard ceiling. Internally an open-ended
+For a new planned builder omit `expires_at` to inherit the approved Goal
+date automatically. A run count is not a date. With no date, leave the
+order open-ended. Never turn an estimate, shift end or worker lease into
+an expiry. Preserve any earlier binding limit. Internally an open-ended
 ceiling uses `9999-12-31T23:59:59Z`. An explicit earlier expiry binds that
 placement and its correction chain permanently. Never put the worker lease
 in that field. Preserve any earlier operator limit, the original rejection

@@ -338,7 +338,7 @@ def _behind(record):
 
 
 def review_expiry(record, ceiling):
-    """A fresh review can fit a shorter goal. Its writer's original ceiling never moves."""
+    """A fresh order can fit a shorter goal. The original ceiling never moves."""
     goal = _behind(record)
     end = min(ceiling, ((goal or {}).get("limit") or {}).get("until", ceiling))
     if end < ceiling and d._utc(end) <= d.now():
@@ -844,8 +844,9 @@ def _plan(root, owner, body, supervisor):
           if raw is None or len(raw["terms"]["tasks"]) != len(record["terms"]["tasks"]) else None)
     return dict(status="active", delivery_id=identity, epic=terms["epic"], tasks=sorted(record["terms"]["tasks"]),
                 started_before=record["lifecycle"].get("before", []),
-                action="Dispatch the first builder. Kontor finds this goal by its epic and task. Tasks in "
-                       "started_before keep their original orders and limits. Name a new ticket for further work on them.")
+                action="Dispatch the first builder by epic and task. Omit expires_at to inherit the approved "
+                       "goal date or no deadline. Never invent a cutoff from a lease or estimate. Preserve any "
+                       "earlier binding limit. Tasks in started_before keep their original orders and limits.")
 
 
 def _audit(root, goal, body, base, pin, supervisor):

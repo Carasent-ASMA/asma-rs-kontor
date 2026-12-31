@@ -326,6 +326,11 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False)
     terms = record["terms"]
     _require(terms["project"] == project and terms["epic"] == raw.get("epic")
              and (raw["task"] in terms["tasks"] or raw["task"] in record.get("lifecycle", {}).get("planned", {})))
+    if intent is None and "expires_at" not in raw and role not in lifecycle.OPERATIONS:
+        # Fresh builders inherit the approved date (open-ended by default).
+        # Existing reservations and tighter explicit placements never move.
+        from . import lead_goal
+        raw["expires_at"] = lead_goal.review_expiry(record, terms["deadline"] or _NO_DEADLINE)
     if intent is not None:
         ceiling = terms["deadline"] or _NO_DEADLINE
         if previous:
