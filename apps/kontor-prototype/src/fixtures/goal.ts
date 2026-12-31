@@ -1,9 +1,9 @@
 import type { Goal, GoalDraft } from "../../../paseo-plugin/shared/goal";
 
 /** Fictional goal states for the goal prototype. Nothing here is read from a host. */
-export type GoalState = "none" | "start" | "working" | "needs" | "change" | "long" | "waiting" | "closed" | "checking" | "paused" | "done" | "stopped";
+export type GoalState = "none" | "start" | "working" | "needs" | "completion" | "change" | "long" | "waiting" | "closed" | "checking" | "paused" | "done" | "stopped";
 export const GOAL_STATES: readonly { id: GoalState; label: string }[] = [
-  { id: "none", label: "No goal" }, { id: "start", label: "Start?" }, { id: "working", label: "Working" }, { id: "needs", label: "Needs you" }, { id: "change", label: "Change" }, { id: "long", label: "Long change" },
+  { id: "none", label: "No goal" }, { id: "start", label: "Start?" }, { id: "working", label: "Working" }, { id: "needs", label: "Needs you" }, { id: "completion", label: "Review completion" }, { id: "change", label: "Change" }, { id: "long", label: "Long change" },
   { id: "waiting", label: "Waiting" }, { id: "closed", label: "Closed" }, { id: "checking", label: "Checking" }, { id: "paused", label: "Paused" }, { id: "done", label: "Done" }, { id: "stopped", label: "Stopped" },
 ];
 const draft: GoalDraft = {
@@ -19,6 +19,9 @@ export function goalIn(state: GoalState): Goal | null {
   if (state === "none") return null;
   if (state === "start") return { ...base, status: "start", now: "The lead suggests this goal. Your tap on Start approves all of its work.", runs: 0, started: null, epic: null, history: [] };
   if (state === "needs") return { ...base, status: "needs", now: "The same sign-in error came back three times. May the lead use the test account? Answer in the chat.", button: null };
+  if (state === "completion") return { ...base, name: "Test five teams", status: "needs", button: "done", runs: 0, merge: false, release: false,
+    now: "The lead reports completion. All 19 specialists replied ready and are idle. Close without independent proof?",
+    result: "Set up five teams for a readiness test. Each specialist replies once. No delivery assignments or code changes." };
   if (state === "long") {
     const result = "The dashboard opens on my Mac and shows each project, its latest result and the next action. I can inspect all the evidence, including the original build and the full tester report. The tester checks both portrait and landscape, long names and messages that wrap across many lines. The lead corrects each issue, asks for another check and installs the reviewed version on this Mac.";
     return { ...base, result, suggested: {

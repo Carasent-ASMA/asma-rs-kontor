@@ -213,3 +213,102 @@ it("holds the first tap on a goal that appears where the person saw none", async
   expect(sent).toEqual([]);
   expect(page()).toContain("Read it again before you tap");
 });
+
+const QUESTION: Goal = { ...GOAL, status: "needs", now: "Which option did you mean?" };
+const questionLabel = "View question · Dashboard";
+
+it("focuses the exact lead composer from Questions and leaves the draft and the decision alone", async () => {
+  const focus = vi.fn(async () => {}), setPrompt = vi.fn(), navigate = vi.fn(() => null);
+  const composers = vi.fn(() => [{ context: "agent", focus, setPrompt }]);
+  const stop = contributeGoalControl({ composers } as never, navigate);
+  const tap = vi.fn(async () => ({ saved: false, message: null }));
+  runtime.tap = tap;
+  try {
+    await show(QUESTION);
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead chat", colors: {} as never }));
+    await press(questionLabel);
+    await press("Reply in chat");
+    expect(composers).toHaveBeenCalledExactlyOnceWith({ agentId: "lead" });
+    expect(focus).toHaveBeenCalledOnce();
+    expect(setPrompt).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(tap).not.toHaveBeenCalled();
+    expect(find("Close sheet")).toBeNull();
+    expect(find(questionLabel)).not.toBeNull();
+  } finally { stop(); }
+});
+
+it("returns to the current chat or opens only the owning chat when focus is unavailable", async () => {
+  const navigate = vi.fn(() => "The chat is unavailable.");
+  const stop = contributeGoalControl({} as never, navigate);
+  try {
+    await show(QUESTION);
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never }));
+    await press(questionLabel);
+    await press("Reply in chat");
+    expect(find("Close sheet")).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead chat", colors: {} as never }));
+    await press(questionLabel);
+    await press("Reply in chat");
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("lead");
+    expect(page()).toContain("The chat is unavailable.");
+    expect(find("Close sheet")).not.toBeNull();
+  } finally { stop(); }
+});
+
+it("acknowledges only the versioned question, never a decision, limit, completion or dependency", async () => {
+  const tap = vi.fn(async () => ({ saved: true, message: null }));
+  runtime.tap = tap;
+  await show(QUESTION);
+  await mount(runtime.React.createElement(GoalPanel, { key: "answer", agentId: "lead", colors: {} as never }));
+  expect(page()).toContain("It grants no permissions.");
+  await press("I replied");
+  expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "answered", version: 3 });
+  await show({ ...QUESTION, version: 4, now: "A different question" });
+  await press("I replied");
+  expect(tap).toHaveBeenCalledOnce();
+  expect(page()).toContain("Read it again before you tap");
+  for (const change of [
+    { suggested: CHANGED.suggested }, { button: "limit" }, { button: "done" }, { button: "resume" },
+    { waiting: { owner: "other", epic: "KEY-1", task: "KEY-2", role: "QA" } },
+    { now: "Waiting for goal KEY-1 to finish" }, { now: "Waiting for KEY-1 to finish" }, { status: "paused" }, { owner: "other" },
+  ] as const) {
+    await show({ ...QUESTION, ...change });
+    expect(find("I replied")).toBeNull();
+    expect(find("Reply in chat")).toBeNull();
+  }
+});
+
+it("keeps completion beside the explanation and separates messaging from closure", async () => {
+  const focus = vi.fn(async () => {}), tap = vi.fn(async () => ({ saved: true, message: null }));
+  const stop = contributeGoalControl({ composers: () => [{ context: "agent", focus }] } as never);
+  runtime.tap = tap;
+  try {
+    await show({ ...QUESTION, button: "done", now: "All five teams are ready." });
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead", colors: {} as never }));
+    const open = () => press("Review completion · Dashboard");
+    await open();
+    expect(page()).toContain("Closed by you");
+    expect(page()).toContain("A message leaves this decision open.");
+    expect(find("Close goal").closest("#goal-actions")).not.toBeNull();
+    expect(find("I replied")).toBeNull();
+    await press("Message lead");
+    expect(focus).toHaveBeenCalledOnce();
+    expect(tap).not.toHaveBeenCalled();
+    await open();
+    await press("Stop");
+    expect(find("Close goal")).toBeNull();
+    await press("Keep going");
+    await press("Close goal");
+    expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "done", version: 3 });
+  } finally { stop(); }
+});
+
+it("never offers closure alongside a change proposal", async () => {
+  await press("Cancel");
+  await show({ ...QUESTION, button: "done", suggested: CHANGED.suggested });
+  await mount(runtime.React.createElement(GoalPanel, { agentId: "lead", colors: {} as never, sheet: true }));
+  expect(find("Use new goal")).not.toBeNull();
+  expect(find("Close goal")).toBeNull();
+});
