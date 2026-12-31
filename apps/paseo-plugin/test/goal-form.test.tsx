@@ -24,15 +24,16 @@ vi.mock("react/jsx-runtime", () => {
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (input: { version?: number }) => runtime.tap(input) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => {
   const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, children);
-  return { Icon: () => null, ScrollView: Plain, Modal: Object.assign(({ children, onOpenChange }: { children?: ReactNode; onOpenChange(open: boolean): void }) =>
+  const TextInput = ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
+    runtime.React.createElement("input", { "aria-label": accessibilityLabel, "data-sheet-input": true, value, onChange: (event: { target: { value: string } }) => onChangeText(event.target.value) });
+  return { Icon: () => null, ScrollView: Plain, TextInput, Modal: Object.assign(({ children, onOpenChange }: { children?: ReactNode; onOpenChange(open: boolean): void }) =>
     runtime.React.createElement("section", null, runtime.React.createElement("button", { "aria-label": "Close sheet", onClick: () => onOpenChange(false) }), children), { Content: Plain }) };
 });
 vi.mock("react-native", () => {
   const Plain = ({ children, testID }: { children?: ReactNode; testID?: string }) => runtime.React.createElement("div", { id: testID }, children);
   return { View: Plain, Text: Plain, useWindowDimensions: () => ({ width: 390, height: 800 }),
     Pressable: ({ accessibilityLabel, children, onPress }: { accessibilityLabel: string; children?: ReactNode; onPress(): void }) =>
-      runtime.React.createElement("button", { "aria-label": accessibilityLabel, onClick: onPress }, children), TextInput: ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
-    runtime.React.createElement("input", { "aria-label": accessibilityLabel, value, onChange: (event: { target: { value: string } }) => onChangeText(event.target.value) }) };
+      runtime.React.createElement("button", { "aria-label": accessibilityLabel, onClick: onPress }, children) };
 });
 vi.mock("../client/page-controls", () => {
   const Button = ({ label, disabled, onPress }: { label: string; disabled?: boolean; onPress(): void }) => runtime.React.createElement("button", { "aria-label": label, disabled, onClick: onPress }, label);
@@ -69,6 +70,23 @@ beforeEach(async () => {
   await press("Edit goal"); await type("Result", TEXT);
 });
 afterEach(async () => { await act(() => root.unmount()); vi.unstubAllGlobals(); });
+
+it("uses Paseo inputs so the iOS sheet tracks focus on every Goal field", async () => {
+  await press("Cancel");
+  await mount(runtime.React.createElement(GoalPanel, { key: "sheet", agentId: "lead", colors: {} as never, sheet: true }));
+  await press("Edit goal");
+  const check = (label: string) => expect(find(label)?.hasAttribute("data-sheet-input"), label).toBe(true);
+  check("Short name");
+  check("Result");
+  const result = "Long goal. ".repeat(50);
+  await type("Result", result);
+  check("Release to");
+  await press("Fleet runs");
+  check("Most Fleet runs");
+  await press("Date");
+  check("End date");
+  expect(find("Result").value).toBe(result);
+});
 
 it("keeps the text when the lead suggests a change, and says that Save replaces it", async () => {
   expect(moved()).toBeNull();
