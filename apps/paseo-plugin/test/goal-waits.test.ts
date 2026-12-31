@@ -17,6 +17,17 @@ const project = (patch: Partial<Goal> = {}) => goalRows(directory, feed({ ...cur
 const questions = (rows: typeof directory | ReturnType<typeof goalRows>) => rows.filter(row => matchesStatus(row, "needs_input")).map(row => row.id);
 
 describe("Visible dependencies and independent decisions", () => {
+  it("keeps the linked Goal's own decision separate from the source's wait", () => {
+    const other: Goal = { ...current, status: "needs", now: "Which target?" };
+    const waiting = goalSchema.parse({ ...a, status: "checking", now: "Waiting on the other lead.",
+      waiting: { role: "lead", owner: other.owner, source: other.id, key: "TEST-12", text: "Waiting on TEST-12." } });
+    const rows = goalRows(directory, feed(other, waiting), true);
+    expect(questions(rows)).toEqual(["source"]);
+    expect(rows[1]?.goal?.waitingFor).toMatchObject({ owner: source.id, key: "TEST-12" });
+    expect(goalActionLabel(waiting)).toBe("Waiting on TEST-12");
+    expect(goalLinks(directory, feed({ ...other, id: "replacement" }, waiting)).size).toBe(0);
+    expect(goalActionLabel({ ...a, now: "No activity", button: "resume", status: "checking" })).toBe("Reminders idle");
+  });
   it("shows each direction of two waits without inventing a decision", () => {
     const rows = project();
     expect(rows[0]?.goal).toMatchObject({ neededBy: "TEST-20, TEST-21", label: "Goal · Working · Needed by TEST-20, TEST-21" });
@@ -58,7 +69,8 @@ describe("Visible dependencies and independent decisions", () => {
       expect(goalLinks(directory, goals).size).toBe(0);
       expect(goalRows(directory, goals, true)[1]?.goal?.waitingFor).toBeUndefined();
     }
-    expect(goalLinks(directory, feed(current, { ...check, waiting: { ...check.waiting!, source: undefined } })).size).toBe(0);
+    if (check.waiting?.role !== "AUD") throw new Error("Missing audit wait");
+    expect(goalLinks(directory, feed(current, { ...check, waiting: { ...check.waiting, source: undefined } })).size).toBe(0);
   });
   it("keeps the check visible while the waiting goal has a local decision", () => {
     const waiting = { epic: "TEST-12", task: "TEST-18", role: "QA" as const, owner: source.id, source: current.id };

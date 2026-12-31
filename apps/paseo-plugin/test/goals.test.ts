@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -34,11 +34,11 @@ function setup() {
   const hooks: Record<string, (event: object, context: object) => Promise<void>> = {};
   const server = { handle: (contract: { name: string }, handler: never) => { handlers.set(contract.name, handler); },
     addHook: (name: string, handler: (typeof hooks)[string]) => { hooks[name] = handler; return () => {}; } } as unknown as PluginServerContext;
-  const goals = contributeGoals(server, { root, runEdit, now: () => clock, timers: false });
+  const goals = contributeGoals(server, { root, creationRoot: root, runEdit, now: () => clock, timers: false });
   stops.push(goals.stop);
   const events: Goal[][] = [];
   const follow = () => handlers.get("goals.feed")!({}, { paseo, signal: new AbortController().signal, push: async (event: { goals: Goal[] }) => { events.push(event.goals); } });
-  return { root, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, pass: (ms: number) => { clock += ms; },
+  return { root, agents, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, pass: (ms: number) => { clock += ms; },
     answer: (next: typeof reply) => { reply = next; }, tap: (input: object) => handlers.get("goals.tap")!({ agentId: LEAD, ...input }, { paseo }) as Promise<{ goal: Goal | null; saved: boolean; message: string | null }>,
     timeline, turn: (part: "before" | "after", turnId?: string) => hooks[`agent.turn.${part}`]!({ agent: { id: LEAD }, turnId }, { paseo }), args: () => runEdit.mock.calls.map((call) => call[1]) };
 }
@@ -46,6 +46,52 @@ function setup() {
 describe("contributeGoals", () => {
   const asked = { status: "needs" as const, now: "Which roles?", history: [{ at: "2026-12-31T00:00:00Z", text: "The lead: Which roles?" }] };
   const reply = { turnId: "answer", timestamp: "2026-12-31T00:00:01Z", item: { type: "user_message", text: "Standard", clientMessageId: "msg_123_ab" } };
+
+  it("requires a verified launch, current lead labels and a newer started Goal before pinning a handoff", async () => {
+    const f = setup(), key = "TEST-12", workspaceId = "work", id = "2da269a8-f31f-41cb-a6eb-5e921ba6df82";
+    const requestId = "0bcde362-adf5-4026-86d0-a418097437c2";
+    const parent = { ...asked, now: "In the TEST-12 chat, please send “Propose a Goal to test TEST-12.” Can you send that there?",
+      started: "2026-12-30T00:00:00Z", askedAt: "2026-12-31T00:00:00Z" };
+    const child = { ...GOAL, owner: WORKER, id: "child", status: "needs", now: "Which target?", started: "2026-12-31T01:00:00Z" };
+    const labels = { role: "LSA", "create.request": requestId, "jira.issue": key };
+    const put = (name: string, data: object) => writeFileSync(join(f.root, name), JSON.stringify(data));
+    const outcome = { state: "verified", requestId, agentId: WORKER };
+    const saved = { id, kind: "opened", agentId: WORKER, at: "2026-12-30T18:00:00Z", outcome };
+    mkdirSync(join(f.root, "topics"));
+    put("topics/" + id, { id, key, agentId: LEAD, createId: requestId, createdAt: "2026-12-30T17:00:00Z" });
+    put(requestId + ".json", { request: { requestId, workspaceId }, outcome });
+    f.write(parent);
+    put(WORKER + ".json", child);
+    f.follow();
+    const handoff = async () => {
+      f.runEdit.mockClear();
+      await f.goals.look();
+      await f.goals.remind();
+      return f.runEdit.mock.calls.find(([, args]) => args.includes("--handoff"));
+    };
+    put("topics/" + id + ".result", saved);
+    for (const change of [{ "jira.issue": "TEST-13" }, { "create.request": "other" }, { "paseo.parent-agent-id": LEAD }]) {
+      f.agents[WORKER] = { ...f.lead, id: WORKER, workspaceId, labels: { ...labels, ...change } };
+      expect(await handoff()).toBeUndefined();
+    }
+    f.agents[WORKER] = { ...f.lead, id: WORKER, workspaceId, labels };
+    for (const change of [{ kind: "sent" }, { keyFailed: true }, { outcome: { ...outcome, requestId: id } }]) {
+      put("topics/" + id + ".result", { ...saved, ...change });
+      expect(await handoff()).toBeUndefined();
+    }
+    put("topics/" + id + ".result", saved);
+    put(WORKER + ".json", { ...child, started: null, status: "start" });
+    expect(await handoff()).toBeUndefined();
+    put(WORKER + ".json", child);
+    const call = await handoff();
+    expect(call?.[1]).toEqual(["goal", "remind", "--lead", LEAD, "--handoff", "-"]);
+    expect(JSON.parse(call![2])).toEqual({ id: GOAL.id, version: GOAL.version, owner: WORKER, source: "child", key });
+    f.write({ ...parent, handoffKey: key, now: "Please start the other Goal." });
+    expect(await handoff()).toBeDefined();
+    f.write({ ...parent, button: "limit" });
+    expect(await handoff()).toBeUndefined();
+    expect(f.sent).toHaveLength(0);
+  });
 
   it("retires only a plain question on the same lead's newer chat reply, without sending a notice", async () => {
     const f = setup();

@@ -485,13 +485,24 @@ A question in chat cannot change permissions.
 For a pending check of a planned task, use
 `kontor-fleet goal say --waiting "Review the new build" --epic KEY-100 --task KEY-101 --role QA`
 (or `AUD`). Kontor checks the owning goal and delivery, task and role.
-A verified reply wakes only the waiting lead. It may be a rejection.
-Check the verdict, revision and remaining gates. An existing answer is
-reported immediately. To wait for a newer reply, repeat with the returned
+The waiting lead receives a notice for a verified, inconclusive, failed,
+intervention or reassessed result. Even a verified reply may be a rejection.
+Check the verdict, revision and remaining gates. Follow the supported
+recovery procedure within the current mandate. No notice grants approval.
+An existing answer is reported immediately. To wait for a newer reply, repeat with the returned
 `--after SEQUENCE`. An owner change requires a fresh ownership check.
 A pause defers notification and Stop ends the wait. An independent question
 with `--needs` can coexist with the wait in either order. A chat reply
 clears only the question. A verified check leaves the question open.
+
+After a confirmed offer opens a new keyed lead chat, if your only question
+is for the operator to start its Goal, use
+`kontor-fleet goal say --needs "Please start the Goal in KEY-102." --handoff KEY-102`.
+Kontor checks both native leads and the exact launch. Once the other Goal
+starts, this question becomes a wait on that specific Goal. Its completion,
+stop or replacement wakes the original lead to check the result. Each Goal
+retains its own authority, limits, approvals and independent verification.
+For any separate decision use an ordinary question without the handoff flag.
 Use `--now` or `--checking` only when the watch can end. A chat message never proves installation.
 
 Every refusal gives `reason`, `owner`, `action` and `human_decision`.

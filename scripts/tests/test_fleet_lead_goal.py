@@ -1656,6 +1656,130 @@ class LeadGoal(unittest.TestCase):
         self.assertIsNone(self.remind(9999)["notice"])
         self.assertEqual(self.goal()["button"], "done")
 
+    def terminal_fixture(self):
+        """Small disposable ledger entries. The notices are not proof of a verdict."""
+        self.begin()
+        key = self.plan()["delivery_id"]
+        goal = self.goal()
+        wait = dict(kind="waiting", text="Check it.", epic="SYN-1", task="SYN-2", role="QA")
+        self.assertEqual(lead_goal.submit("say", wait)["status"], "waiting")
+        state = dict(phase="accepted", delivery=dict(id=key),
+                     attempts=[dict(goal_run=goal["id"], assignment_id="pin", work_key=["QA", "SYN-2"])])
+        with guidance._history(self.h.project) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS dispatch (goal TEXT PRIMARY KEY, revision INTEGER, body TEXT)")
+            db.execute("INSERT INTO dispatch VALUES ('review', 1, ?)", (json.dumps(state),))
+            db.execute("INSERT INTO pins(assignment_id,goal_id) VALUES ('pin','review')")
+        return wait
+
+    def test_terminal_wait_detects_non_pass_outcomes_and_late_reassessment(self):
+        wait = self.terminal_fixture()
+        for sequence, outcome in enumerate(("inconclusive", "failed", "intervention"), start=1):
+            with guidance._history(self.h.project) as db:
+                if sequence > 1:
+                    assignment = f"pin-{sequence}"
+                    db.execute("UPDATE dispatch SET body=json_set(body,'$.attempts[0].assignment_id',?)", (assignment,))
+                    db.execute("INSERT INTO pins(assignment_id,goal_id) VALUES (?,'review')", (assignment,))
+                else:
+                    assignment = "pin"
+                db.execute("INSERT INTO results(sequence,assignment_id,outcome) VALUES (?,?,?)", (sequence, assignment, outcome))
+            reply = self.remind()
+            self.assertIn(outcome, reply["notice"])
+            self.assertEqual(self.remind()["notice_id"], reply["notice_id"])
+            self.remind(received=reply["notice_id"])
+            self.assertNotIn("waiting", self.goal())
+            self.assertEqual((self.goal()["status"], self.goal()["verified"]), ("working", 0))
+            self.assertIsNone(self.remind()["notice"])
+            result = lead_goal.submit("say", wait)
+            self.assertEqual((result["status"], result["sequence"], result["outcome"]), ("answer_available", sequence, outcome))
+            self.assertEqual(lead_goal.submit("say", dict(wait, after=sequence))["status"], "waiting")
+            self.assertIsNone(self.remind()["notice"])
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO reassessments VALUES (1, ?, 'old', 'new', 'payload', 'request')", (assignment,))
+        reply = self.remind()
+        self.assertIn("reassessed", reply["notice"])
+        self.remind(received=reply["notice_id"])
+        self.assertFalse(self.goal()["merge"] or self.goal()["release"])
+        self.assertNotEqual(self.goal()["status"], "done")
+
+    def test_reassessed_result_replaces_stale_wake_before_ack(self):
+        self.terminal_fixture()
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO results(assignment_id,outcome) VALUES ('pin','verified')")
+        first = self.remind()
+        self.assertIn("verified reply", first["notice"])
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO reassessments VALUES (1, 'pin', 'old', 'new', 'payload', 'request')")
+        self.remind(received=first["notice_id"])
+        second = self.remind()
+        self.assertNotEqual(first["notice_id"], second["notice_id"])
+        self.assertIn("reassessed", second["notice"])
+        self.remind(received=second["notice_id"])
+        self.assertNotIn("waiting", self.goal())
+
+    def test_terminal_outcomes_and_reassessment_restart_quiet_reminders(self):
+        self.terminal_fixture()
+        lead_goal.submit("say", dict(kind="working", text="Following up."))
+        self.remind()
+        for query in ("INSERT INTO results(assignment_id,outcome) VALUES ('pin','inconclusive')",
+                      "INSERT INTO reassessments VALUES (1, 'pin', 'old', 'new', 'payload', 'request')"):
+            for gap in lead_goal.GAPS:
+                self.assertTrue(self.remind(gap)["notice"])
+            self.assertEqual(self.remind(9999)["goal"]["button"], "resume")
+            with guidance._history(self.h.project) as db:
+                db.execute(query)
+            self.assertTrue(self.remind(9999)["progress"])
+            self.assertEqual((self.goal()["verified"], self.goal()["button"]), (0, None))
+            self.assertIsNone(self.remind()["notice"])
+
+    def test_started_handoff_only_retires_the_pinned_start_question(self):
+        self.begin()
+        lead = self.goal()
+        peer = "00000000-0000-4000-8000-000000000001"
+        question = "Independent review is needed. In the SYN-9 chat, please send “Propose a Goal to check SYN-9.” Can you send that there?"
+        lead_goal.submit("say", dict(kind="needs", text=question))
+        source = self.goal()
+        self.case.now += 1
+        with patch.dict(os.environ, PASEO_AGENT_ID=peer), patch.object(self, "lead", peer):
+            self.begin(merge=True, release=True)
+            lead_goal.submit("say", dict(kind="needs", text="Which target?"))
+            child = self.goal()
+        link = dict(id=lead["id"], version=source["version"], owner=peer, source=child["id"], key="SYN-9")
+        for change in (dict(key="SYN-8"), dict(source="wrong"), dict(version=source["version"]-1), dict(id="wrong")):
+            self.remind(handoff=dict(link, **change))
+            self.assertEqual(self.goal()["now"], question)
+        self.remind(handoff=link)
+        self.assertEqual((self.goal()["status"], self.goal()["waiting"]["source"]), ("checking", child["id"]))
+        self.assertFalse(self.goal()["merge"] or self.goal()["release"])
+        self.assertEqual(lead_goal.read(peer), child)
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered", version=source["version"])
+        with patch.dict(os.environ, PASEO_AGENT_ID=peer), patch.object(self, "lead", peer):
+            self.tap("stop")
+        wake = self.remind()
+        self.assertIn("stopped", wake["notice"])
+        self.assertEqual(self.remind()["notice_id"], wake["notice_id"])
+        self.remind(received=wake["notice_id"])
+        self.assertNotIn("waiting", self.goal())
+        self.assertEqual(self.goal()["status"], "working")
+
+    def test_explicit_handoff_never_replaces_a_different_question(self):
+        self.begin()
+        lead_goal.submit("say", dict(kind="needs", handoff="SYN-9", text="Please start the other goal."))
+        source = self.goal()
+        self.assertEqual(source["handoffKey"], "SYN-9")
+        self.case.now += 1
+        child = dict(source, id="child", owner="00000000-0000-4000-8000-000000000001", started=delivery.stamp(self.case.now))
+        lead_goal._write(lead_goal.folder() / (child["owner"] + ".json"), child)
+        link = dict(id=source["id"], version=source["version"], owner=child["owner"], source=child["id"], key="SYN-9")
+        self.remind(handoff=link)
+        self.assertEqual(self.goal()["waiting"]["key"], "SYN-9")
+        self.assertNotIn("handoffKey", self.goal())
+        lead_goal.submit("say", dict(kind="working", text="Checked."))
+        lead_goal.submit("say", dict(kind="needs", text="In the SYN-9 chat, review the change?"))
+        self.remind(handoff=dict(link, version=self.goal()["version"]))
+        self.assertEqual(self.goal()["status"], "needs")
+        self.assertNotIn("waiting", self.goal())
+
     def test_wait_cycle_and_owner_end_before_dispatch(self):
         self.begin()
         a = self.goal()

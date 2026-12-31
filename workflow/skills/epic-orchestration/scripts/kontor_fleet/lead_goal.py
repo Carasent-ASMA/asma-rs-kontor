@@ -212,6 +212,7 @@ def _save(root, goal, text=None):
         goal.pop("wake", None)
     if not _question(goal) and not goal.get("paused_question"):
         goal.pop("askedAt", None)
+        goal.pop("handoffKey", None)
     if text:
         _log(goal, text)
     _write(root / (goal["owner"] + ".json"), goal)
@@ -272,23 +273,26 @@ def _count(db, goal, *, apart=None):
     return runs
 
 
-def _verified(db, goal_id, wait=None):
+def _activity(db, goal_id, wait=None):
     """Sequence is a progress marker, never evidence of a PASS or authority to act."""
     if not {"dispatch", "pins", "results", "reassessments"} <= _tables(db):
-        return 0
+        return 0, 0, 0, None
     match, params = "", [goal_id]
     if wait:
         match = """AND json_extract(d.body,'$.delivery.id')=?
                    AND json_extract(a.value,'$.work_key[1]')=? AND json_extract(a.value,'$.work_key[0]')=?
                    AND a.key=json_array_length(d.body,'$.attempts')-1"""
         params.extend((wait["delivery"], wait["task"], wait["role"]))
-    return db.execute(f"""SELECT coalesce(max(r.sequence),0)
+    # Reassessment can change an existing result without increasing its sequence.
+    return db.execute(f"""SELECT r.sequence, coalesce(max(x.sequence) OVER (), 0),
+        coalesce(max(r.sequence) FILTER (WHERE r.outcome='verified' AND x.sequence IS NULL) OVER (), 0),
+        iif(x.sequence IS NULL, r.outcome, 'reassessed')
         FROM dispatch d, json_each(d.body,'$.attempts') a
         JOIN pins p ON p.goal_id=d.goal AND p.assignment_id=json_extract(a.value,'$.assignment_id')
         JOIN results r ON r.assignment_id=p.assignment_id
         LEFT JOIN reassessments x ON x.assignment_id=r.assignment_id
-        WHERE json_extract(a.value,'$.goal_run')=? AND r.outcome='verified' AND x.assignment_id IS NULL
-        {match}""", params).fetchone()[0]
+        WHERE json_extract(a.value,'$.goal_run')=? AND r.outcome IN ('verified','inconclusive','failed','intervention')
+        {match} ORDER BY r.sequence DESC LIMIT 1""", params).fetchone() or (0, 0, 0, None)
 
 
 def _mark(supervisor):
@@ -544,11 +548,12 @@ def _wait(root, goal, body, supervisor):
         if _cycle(root, goal, source):
             raise _hold("goal_waiting", "These goals would wait for each other. Coordinate the next check with its owner.")
         wait = dict(epic=epic, task=task, role=role, delivery=identity, owner=owner, source=source["id"])
-        latest = _verified(db, source["id"], wait)
+        latest, revised, _, outcome = _activity(db, source["id"], wait)
         if latest and latest != body.get("after"):
-            return dict(status="answer_available", sequence=latest,
-                        action=f"Inspect the existing verdict and revision. To wait for a newer reply, repeat with --after {latest}.")
-    wait["after"] = latest
+            return dict(status="answer_available", sequence=latest, outcome=outcome,
+                        action=f"Inspect the {outcome} result and revision. No pass is implied. "
+                               f"To wait for a newer reply, repeat with --after {latest}.")
+    wait.update(after=latest, revised=revised)
     wait["text"] = f"Waiting for {role} on {task} in {epic} from {source['name']}. " + _line(body["text"], 240)
     if goal.get("waiting") != wait:
         goal.pop("wake", None)
@@ -562,12 +567,28 @@ def _wait(root, goal, body, supervisor):
 def _check_wait(root, db, goal):
     wait = goal["waiting"]
     owner = read(_lead(wait["owner"]), root)
+    if wait["role"] == "lead":
+        key = wait["key"]
+        if not owner or owner["id"] != wait["source"] or owner["status"] in ("start", "stopped"):
+            return f"The linked goal for {key} stopped or changed. Recheck the dependency with its owner."
+        if owner["status"] == "done":
+            status = "reported verified completion" if owner.get("proven") else "closed without proof"
+            return f"The linked goal for {key} {status}. Check the result independently before relying on it."
+        if _cycle(root, goal, owner):
+            return f"The goals are waiting for each other on {key}. Coordinate the next check with its owner."
+        return None
     label = f"{wait['role']} on {wait['task']} in {wait['epic']}"
-    if _verified(db, wait["source"], wait) > wait["after"]:
-        return f"A verified reply is available for {label}. It may be a rejection."
+    latest, revised, _, outcome = _activity(db, wait["source"], wait)
+    if latest > wait["after"] or revised > wait.get("revised", 0):
+        if outcome == "reassessed" or latest <= wait["after"]:
+            return f"A result for {label} was reassessed. Inspect the changed evidence before continuing."
+        if outcome == "verified":
+            return f"A verified reply is available for {label}. It may be a rejection."
+        return (f"Fleet recorded {outcome} for {label}. No pass is confirmed. "
+                "Check the evidence and use the supported recovery path within existing authority.")
     if _cycle(root, goal, owner):
         return f"The goals are waiting for each other on {label}. Coordinate the next check with its owner."
-    if owner and (owner["id"] != wait["source"] or owner["status"] in ("done", "stopped", "start")):
+    if not owner or owner["id"] != wait["source"] or owner["status"] in ("done", "stopped", "start"):
         return f"The owning goal ended or changed without a confirmed reply for {label}. Check ownership before continuing."
     return None
 
@@ -578,10 +599,17 @@ def _say(root, owner, body, supervisor):
         raise _hold("goal_paused", "Wait until the operator taps Resume.", human=True)
     if body.get("kind") == "waiting":
         return _wait(root, goal, body, supervisor)
-    d._require(body.keys() == {"kind", "text"} and body["kind"] in ("working", "needs", "checking"), "goal_invalid")
+    d._require(body.keys() == {"kind", "text"} or body.keys() == {"kind", "text", "handoff"} and body["kind"] == "needs",
+               "goal_invalid")
+    d._require(body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     if body["kind"] == "needs":
         if goal["button"] == "limit":
             raise _hold("goal_waiting", "Resolve the limit before asking another question.")
+        goal.pop("handoffKey", None)
+        if "handoff" in body:
+            key = guidance._text(body["handoff"])
+            d._require(re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key) and not goal.get("waiting"), "goal_invalid")
+            goal["handoffKey"] = key
         goal["askedAt"] = d.stamp(d.now())
     else:
         goal.pop("waiting", None)
@@ -591,6 +619,9 @@ def _say(root, owner, body, supervisor):
     goal.update(status=body["kind"], now=_line(body["text"], 300), button=None)
     _save(root, goal, "The lead: " + goal["now"] if body["kind"] != "working" else None)
     if body["kind"] == "needs":
+        if goal.get("handoffKey"):
+            return dict(status="needs", action="Kontor checks the launch and the other goal automatically. "
+                        "Its start retires this request only and grants no authority.")
         if goal.get("waiting"):
             return dict(status="needs", action="A reply clears only the question and grants nothing. Keep the check. "
                         "Repeat --needs only if the question remains open. Use --now or --checking only to end the watch.")
@@ -620,7 +651,7 @@ def _finish(root, owner, body, supervisor):
     with d._reader(_project(supervisor), False) as db:
         proven, doubt = _prove(db, goal, d.goal_id(_project(supervisor), goal["epic"] or ""), body["check"])
         goal["runs"] = _count(db, goal)
-        goal["verified"] = _verified(db, goal["id"])
+        goal["verified"] = _activity(db, goal["id"])[2]
     if doubt:  # Only the operator can overrule an earlier verdict.
         return _ask(root, goal, f"{text} The newest checks passed, but {doubt} did not. Close it anyway?")
     _set_records(goal, "completed", proven=proven)
@@ -997,7 +1028,7 @@ def run(owner, supervisor):
 
 
 def _begin(goal, supervisor):
-    goal.update(status="working", started=d.stamp(d.now()), mark=_mark(supervisor), verified=0, runs=0, reminded=0, button=None,
+    goal.update(status="working", started=d.stamp(d.now()), mark=_mark(supervisor), verified=0, settled=0, revised=0, runs=0, reminded=0, button=None,
                 now="The lead plans the work and hires the team.")
 
 
@@ -1030,7 +1061,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
         d._require(status in allowed.get(action, ()) and (action not in ("accept", "keep") or goal["suggested"]), "goal_moved")
         if action == "answered":
             # A chat reply updates attention only. It never grants or changes authority.
-            d._require(_question(goal) and not goal.get("suggested")
+            d._require(_question(goal) and not goal.get("suggested") and not goal.get("handoffKey")
                        and (not goal.get("waiting") or goal["waiting"].get("text") not in (None, "", goal["now"]))
                        and not goal.get("halted") and draft is None
                        and not re.search(r"^Waiting for (?:goal |the )?[A-Z][A-Z0-9_]*-[1-9][0-9]*\b|"
@@ -1137,25 +1168,26 @@ def _told(root, goal, text):
 
 
 def _quiet_wait(root, goal):
-    goal.update(status="checking", button="resume", now="Waiting for new Fleet activity after three reminders. "
-                "A new run or verified result restarts reminders automatically.")
+    goal.update(status="checking", button="resume", now="Reminders are idle. A new run, result or reassessment restarts them automatically.")
     return _save(root, goal, goal["now"])
 
 
 def _wake(root, goal, message, used, received):
     # A lost send or acknowledgment retries the same Paseo message ID. A result
     # can be inspected even if the last run was spent. No order is released.
-    if "wake" not in goal:
+    if "wake" not in goal or (message and message != goal["wake"]["message"]):
         goal["notices"] += 1
         goal["wake"] = dict(notice_id=f"kontor-goal-{goal['id']}-{goal['notices']}", message=message)
         _save(root, goal)
     pending = goal["wake"]
+    if received and received != pending["notice_id"]:
+        return dict(status="quiet", goal=goal, notice=None)
     text = pending["message"]
     if used:
         text += " " + used + " No new orders are permitted."
     if received == pending["notice_id"]:
         goal.pop("waiting")
-        if not _question(goal):
+        if goal["status"] != "needs" or goal["button"] in ("limit", "resume"):
             goal.update(status="needs" if used else "working", now=text, reminded=0, button="limit" if used else None)
         return dict(status="quiet", goal=_save(root, goal, text), notice=None)
     if _question(goal):
@@ -1164,7 +1196,39 @@ def _wake(root, goal, message, used, received):
                 notice=NOTICE + text + " Recheck the verdict and all gates under your own goal.")
 
 
-def remind(owner, supervisor, *, quiet=0, archived=False, received=None):
+def _handoff(root, goal, link):
+    """The plugin verifies the native launch. Recheck both goals inside the source lock.
+
+    Only the request to start the other goal retires. This is never a delegation,
+    a tap on a card, or evidence that the dependency passed.
+    """
+    if (not _question(goal) or goal["suggested"] or goal.get("waiting") or goal["halted"]
+            or not goal.get("askedAt") or link["version"] != goal["version"] or link["id"] != goal["id"]):
+        return
+    key = link["key"]
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key):
+        return
+    if goal.get("handoffKey") != key:
+        # Narrow compatibility for existing start requests. Never retire a
+        # general question or an instruction to decide anything in another chat.
+        text = goal["now"]
+        if (goal.get("handoffKey") or text.count("?") != 1
+                or not re.search(r"\b(?:Can|Could|Would) you (?:please )?send (?:that|it|this)(?: there)?\?", text)
+                or not re.search(rf"\b[Ii]n the {key} chat, (?:please )?send [“\"']?[Pp]ropose a [Gg]oal\b", text)):
+            return
+    child = read(_lead(link["owner"]), root)
+    if (not child or child["id"] != link["source"] or child["owner"] == goal["owner"]
+            or child["status"] not in (*OPEN, "done", "stopped") or not child["started"]
+            or child["started"] <= goal["askedAt"] or child["started"] > d.stamp(d.now())
+            or _cycle(root, goal, child)):
+        return
+    text = f"Waiting on the goal in {key}. Its lead handles the next step."
+    wait = dict(role="lead", owner=child["owner"], source=child["id"], key=key, text=text)
+    goal.update(status="checking", now=text, waiting=wait, reminded=0, version=goal["version"] + 1)
+    _save(root, goal, f"The goal in {key} started. The original request to start it is no longer needed.")
+
+
+def remind(owner, supervisor, *, quiet=0, archived=False, received=None, handoff=None):
     """Plugin only. Fixed rules, no model: count the runs, hold at a limit, remind a quiet lead."""
     _outside_agents()
     with _custody(owner) as root:
@@ -1175,19 +1239,25 @@ def remind(owner, supervisor, *, quiet=0, archived=False, received=None):
             return dict(status="stopped", goal=_save(root, goal, "Stopped, because the chat was archived."), notice=None)
         if not goal or goal["status"] not in OPEN or goal["status"] == "paused" or goal["button"] == "worker":
             return dict(status="quiet", goal=goal, notice=None)
+        if handoff:
+            _handoff(root, goal, handoff)
         with d._reader(_project(supervisor), False) as db:
             runs = _count(db, goal)
-            verified = _verified(db, goal["id"])
+            latest, revised, verified, _ = _activity(db, goal["id"])
             wake = _check_wait(root, db, goal) if goal.get("waiting") else None
-        # Establish a baseline on upgrade. A past result must not wake an idle lead.
-        progress = runs > goal["runs"] or verified > goal.get("verified", verified)
-        if runs != goal["runs"] or "verified" not in goal or progress:
-            goal.update(runs=runs, verified=max(verified, goal.get("verified", 0)))
+        # Existing quiet holds tracked only verified replies. Recover once if a newer
+        # terminal result or a reassessment went unobserved under the old rules.
+        previous = goal.get("verified", latest)
+        progress = (runs > goal["runs"] or latest > goal.get("settled", previous)
+                    or revised > goal.get("revised", 0))
+        if runs != goal["runs"] or "settled" not in goal or progress:
+            goal.update(runs=runs, verified=max(verified, goal.get("verified", 0)),
+                        settled=max(latest, goal.get("settled", 0)), revised=max(revised, goal.get("revised", 0)))
             if progress:
                 goal["reminded"] = 0
                 if goal["button"] == "resume":
                     goal.update(status="working", button=None, version=goal["version"] + 1,
-                                now="Fleet recorded progress. The lead can continue.")
+                                now="Fleet recorded activity. Check the latest outcome and remaining gates.")
             _save(root, goal)
         used = _used(goal, runs)
         if received and (goal.get("wake") or {}).get("notice_id") != received:

@@ -111,7 +111,8 @@ def _commands() -> argparse.ArgumentParser:
     kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --epic, --task and --role.")
     say.add_argument("--epic", action=_Once)
     say.add_argument("--task", action=_Once)
-    say.add_argument("--after", type=int, help="Wait past the existing verified sequence returned by this command.")
+    say.add_argument("--after", type=int, help="Wait past the existing result sequence returned by this command.")
+    say.add_argument("--handoff", action=_Once, help="With --needs, retire only a request to start the Goal in this new lead chat key.")
     say.add_argument("--role", choices=("QA", "AUD"), action=_Once)
     kinds.add_argument("--needs", help="Ask only the operator. A pending check continues independently.")
     steps.add_parser(
@@ -144,6 +145,7 @@ def _commands() -> argparse.ArgumentParser:
     tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
     tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
     ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")
+    ping.add_argument("--handoff", choices=("-",), action=_Once, help="Read a verified launch link from the plugin.")
     ping.add_argument("--received", help="Acknowledge a delivered dependency notice by its exact message ID.")
     ping.add_argument("--quiet", type=int, default=0, help="Seconds since the lead's last turn ended.")
     ping.add_argument("--archived", action="store_true")
@@ -544,6 +546,10 @@ def run(args: argparse.Namespace):
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
             return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
         if args.step == "say":
+            if args.handoff is not None:
+                if not args.needs or any((args.epic, args.task, args.role)) or args.after is not None:
+                    raise ValueError("Use --handoff KEY only with --needs for a request to start the other Goal.")
+                return lead_goal.submit("say", dict(kind="needs", text=args.needs, handoff=args.handoff))
             if args.waiting is not None:
                 return lead_goal.submit("say", dict(kind="waiting", text=args.waiting, epic=args.epic, task=args.task, role=args.role, after=args.after))
             if any((args.epic, args.task, args.role)) or args.after is not None:
@@ -570,7 +576,8 @@ def run(args: argparse.Namespace):
         if args.step == "run":
             return lead_goal.run(args.lead, owner)
         if args.step == "remind":
-            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived, received=args.received)
+            return lead_goal.remind(args.lead, owner, quiet=args.quiet, archived=args.archived, received=args.received,
+                                    handoff=json.load(sys.stdin) if args.handoff else None)
         return lead_goal.act(args.lead, args.tap, owner, version=args.version,
                              draft=json.load(sys.stdin) if args.draft else None)
     if args.action in ("accept", "team"):
