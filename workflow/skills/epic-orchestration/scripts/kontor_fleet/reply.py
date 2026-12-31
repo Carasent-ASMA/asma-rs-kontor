@@ -724,6 +724,20 @@ _COMPARISON = re.compile(_FILTER + r"[ \t]+" + _FILTER
                          + r"(?=[ \t]*(?:>[ \t]*/dev/null[ \t]*)?(?:&&|[;\n]|\Z))")
 
 
+# The process scan cannot disprove a queued job. For this exceptional
+# retirement only, hold even ambiguous mentions of service/scheduler tools
+# anywhere in a shell command, including wrappers and embedded scripts.
+_JOB_LAUNCH = re.compile(
+    r"(?<![a-z0-9_.-])(?:launchctl|launchd|crontab|cron|at|batch|systemctl|systemd-run|"
+    r"osascript|automator|shortcuts|xpcproxy|open(?!\())(?![a-z0-9_-])"
+)
+
+
+def _scheduled(command):
+    text = command.lower().replace("\\\n", "")
+    return _JOB_LAUNCH.search(text.translate(str.maketrans("", "", "'\"\\")))
+
+
 def _check_shell(text, depth=0, pos=0, end="", *, scope=None):
     """Check explicit detach syntax only. Never expand words, source files or run commands."""
     if depth > 8 or "\0" in text or not depth and ("\x01" in text or "\x02" in text):
@@ -1017,6 +1031,9 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
                 raise ReviewRefusal("Review tool has no confirmed terminal state.")
     if tabs:
         raise ReviewRefusal("Review browser is still open.")
+    if comparisons and any(_scheduled(row["detail"]["command"]) for row in calls
+                           if row.get("detail", {}).get("type") == "shell"):
+        raise ReviewRefusal("Scheduled work cannot be excluded. Keep the original review pending.")
     return continuation.pool_hash(activity), retire_only
 
 

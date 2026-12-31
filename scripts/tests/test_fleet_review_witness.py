@@ -835,6 +835,25 @@ class NativeEvent(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 check(*args)
 
+    def test_comparison_cannot_retire_a_turn_with_scheduled_work(self):
+        # A completed submitter can leave work that has not even started.
+        # The scheduling call can precede or follow the comparison.
+        pair = "diff <(sed 's/old/new/' a) <(sed 's/old/new/' b)"
+        def call(key, command):
+            return dict(type="tool_call", name="Bash", callId=key, status="completed", error=None,
+                        detail=dict(type="shell", command=command, output="done"))
+
+        for command in ("launchctl submit job", "env /bin/launchctl kickstart job",
+                        "bash -c 'crontab jobs'", "at noon", "batch", "open file",
+                        "python -c 'print(\"launchctl\")'", "laun'chct'l submit job"):
+            for before in (True, False):
+                rows = [call("submit", command), call("comparison", pair)]
+                with self.subTest(command=command, before=before), self.assertRaisesRegex(
+                        ValueError, "Scheduled work"):
+                    dispatch.reply._review_activity([None]*3 + (rows if before else rows[::-1]),
+                                                    "claude", comparisons=[])
+        self.assertFalse(dispatch.reply._scheduled("python -c 'print(open(path))'"))
+
     def test_comparison_scope_is_limited_to_two_plain_sed_inputs(self):
         pair = "<(sed 's/old/new/' a) <(sed 's/old/new/' b)"
         self.assertTrue(dispatch.reply._detached("diff " + pair))
