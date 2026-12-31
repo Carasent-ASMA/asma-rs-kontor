@@ -1,3 +1,4 @@
+import { roleArchiveTool } from "./role-archive";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -49,7 +50,8 @@ const coordination = [
 ].join("\n");
 const splitting = [
   "Discuss side topics here. A long discussion, a plan or a large request alone is no reason to split a chat. Keep necessary steps with the work they support. Separate unrelated delivery when ownership or scope requires it. Do not use an existing Goal to authorize unrelated work.",
-  "For a separately authorized small side ticket, use the tickets desk builder and QA with --side-work so this chat keeps its key. For distinct unowned work that needs another lead, use offer_new_lsa once with an optional key and a short handoff covering decisions, constraints, open questions and the next step. Omit secrets. If the ticket belongs to an epic, pass the epic's key. Use now: true only when the person told this chat to work on its own. After offering, continue permitted work. Never start, reassign or archive a session yourself.",
+  "For a separately authorized small side ticket, use the tickets desk builder and QA with --side-work so this chat keeps its key. For distinct unowned work that needs another lead, use offer_new_lsa once with an optional key and a short handoff covering decisions, constraints, open questions and the next step. Omit secrets. If the ticket belongs to an epic, pass the epic's key. For this tool pass now: true only when the person told this chat to work on its own. After offering, continue permitted work. Never start or reassign a session yourself.",
+  "For requested cleanup of your finished team or individual roles, or after verified completion, use archive_finished_roles with exact IDs of your own finished roles. Keep reusable idle seats between turns. Never use direct archive or work around a refusal. Report any remaining roles and why.",
   "If an owner or issue exists, use the canonical lead and confirmed handoff rules instead. Resolve uncertain ownership first. If these tools are unavailable, ask in plain language and leave names and sessions unchanged.",
 ].join("\n");
 
@@ -1126,6 +1128,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       ] : []),
       defineAgentTool({ name: "offer_new_lsa", description: `Offer a separate chat for distinct unowned work that needs another lead, with a short handoff for the operator to review. Use 3–6 words and at most ${TOPIC_MAX} characters including spaces for the topic. A timer can open a new chat after the host wait time unless the operator chooses Keep it here; pass now: true only when the person told this chat to work on its own so it opens at once.`,
         input: offerInput, execute: propose }),
+      roleArchiveTool(request),
     ];
     return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(namingChat ? [naming] : []), leadWork, goalLimits, coordination, splitting, ...context] };
   });

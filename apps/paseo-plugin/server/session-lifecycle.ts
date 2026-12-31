@@ -235,11 +235,20 @@ async function inventory(client: { agents: Pick<LifecycleClient["agents"], "list
 }
 
 /** Host-local durable intents. An interrupted/unknown dispatch is held, never replayed. */
-export function createLifecycleService(client: LifecycleClient, root: string, options: { budgetMs?: number; executeBudgetMs?: number; readConcurrency?: number } = {}) {
+type RoleArchive = {
+  lead: string;
+  signal: AbortSignal;
+  check(agent: Agent): Promise<void>;
+  confirm(agent: Agent, inventory: Agent[]): void;
+};
+export function createLifecycleService(client: LifecycleClient, root: string, options: { roleArchive?: RoleArchive; budgetMs?: number; executeBudgetMs?: number; readConcurrency?: number } = {}) {
   const budgetMs = options.budgetMs ?? LIFECYCLE_BUDGET_MS;
   const executeBudgetMs = options.executeBudgetMs ?? LIFECYCLE_EXECUTE_BUDGET_MS;
   const readConcurrency = Math.max(1, options.readConcurrency ?? LIFECYCLE_READ_CONCURRENCY);
   const ready = () => mkdir(root, { recursive: true, mode: 0o700 });
+  // Lead receipts share the native dispatch fence, but never enter a person's review queue.
+  const role = options.roleArchive;
+  const storedReview = lifecycleReviewSchema.extend({ archiveLead: z.string().uuid().optional() });
   const reviewPath = (id: string) => join(root, `${id}.json`);
   const resultPath = (reviewId: string, agentId: string) => join(root, `result-${reviewId}-${hash(agentId)}.json`);
   const removedPath = (agentId: string) => join(root, `local-absence-${hash(agentId)}.json`);
@@ -254,12 +263,13 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
     await ready();
     const file = reviewPath(review.id), temporary = `${file}.${randomUUID()}.tmp`;
     const output = await open(temporary, "wx", 0o600);
-    try { await output.writeFile(JSON.stringify(review)); await output.sync(); } finally { await output.close(); }
+    try { await output.writeFile(JSON.stringify(role ? { ...review, archiveLead: role.lead } : review)); await output.sync(); } finally { await output.close(); }
     await rename(temporary, file);
+    if (role) return;
     const pointer = join(root, `latest-${randomUUID()}.tmp`);
     await writeFile(pointer, JSON.stringify({ id: review.id }), { mode: 0o600 }); await rename(pointer, join(root, "latest.json"));
   }
-  async function read(id?: string): Promise<LifecycleReview | null> {
+  async function read(id?: string, executing = false): Promise<LifecycleReview | null> {
     await ready();
     if (!id) {
       let latest: { id: string } | undefined;
@@ -268,6 +278,10 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       // The latest pointer moves with every review, so recovery comes from the durable fences instead.
       const unresolved = await unresolvedArchives();
       if (!latest) {
+        if (unresolved.length) {
+          const owner = await read(unresolved[0]!.reviewId);
+          if (owner && "archiveLead" in owner && owner.archiveLead) return { ...owner, unresolved };
+        }
         if (unresolved.length) throw new Error(`${unresolved.length} archive fence(s) are not confirmed, but no review pointer exists. No fence was changed.`);
         return null;
       }
@@ -275,7 +289,8 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       return review && { ...review, unresolved };
     }
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid review ID");
-    const review = lifecycleReviewSchema.parse(JSON.parse(await readFile(reviewPath(id), "utf8")));
+    const review = storedReview.parse(JSON.parse(await readFile(reviewPath(id), "utf8")));
+    if (executing && review.archiveLead !== role?.lead) throw new Error("Only the original archive caller can execute this review.");
     review.rows = await Promise.all(review.rows.map(async (row) => {
       try { return lifecycleRowSchema.parse(JSON.parse(await readFile(resultPath(id, row.id), "utf8"))); }
       catch (error) { if (error instanceof Error && "code" in error && error.code === "ENOENT") return row; throw error; }
@@ -360,7 +375,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
         row.category = "candidate"; row.eligible = true;
         row.reason = "All active managed children are selected. They must archive successfully before this parent; native preflight still blocks any remaining child.";
       }
-      if (!observed.agent) { row.eligible = observed.availability.state === "missing"; row.category = "unknown"; row.reason = observed.availability.reason; }
+      if (!observed.agent) { row.eligible = !role && observed.availability.state === "missing"; row.category = "unknown"; row.reason = observed.availability.reason; }
       if (archivedMembership(observed.agent)) row.eligible = true;
       rows.push(row);
     }
@@ -554,7 +569,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
   async function execute(reviewId: string, agentId: string): Promise<LifecycleRow> {
     const deadline = budgetDeadline(executeBudgetMs), expired = () => Date.now() >= deadline;
     const guard = () => { if (expired()) throw new BudgetExceeded(`The ${executeBudgetMs} ms archive execute budget ran out. Nothing further was written or dispatched.`); };
-    const review = await read(reviewId);
+    const review = await read(reviewId, true);
     const row = review?.rows.find((entry) => entry.id === agentId);
     if (!review || !row) throw new Error("Exact session ID is not in this review.");
     // An earlier Resume receipt is history: it is never executed or replayed, and nothing is read or written for it.
@@ -612,6 +627,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       alreadyArchived = archivedMembership(found.agent);
       if (found.agent.archivedAt != null) throw new Error(alreadyArchived ? "Already archived on this host. No archive request was sent." : "Archive is recorded but runtime retirement is not confirmed. Check the existing native outcome; no duplicate request was sent.");
       if (archiveRevision(found.agent) !== row.fingerprint) throw new Error("Session changed or disappeared while review was open. Nothing dispatched; create a fresh review.");
+      if (role) await withinBudget(role.check(found.agent), deadline, executeBudgetMs);
       // A leaf can gain a child between items. A label filter misses children linked only by parentAgentId.
       const all = await withinBudget(inventory(client, deadline), deadline, executeBudgetMs);
       const current = lifecycleRow(found.agent, all);
@@ -625,13 +641,20 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       if (archiveRevision(final.agent) !== row.fingerprint) throw new Error("Session changed during preflight. Nothing dispatched; review again.");
       const finalDecision = lifecycleRow(final.agent, all);
       if (!finalDecision.eligible) throw new Error(finalDecision.reason);
+      if (role) {
+        if (lifecycleRevision(found.agent) !== lifecycleRevision(final.agent)) throw new Error("The role changed during cleanup. Check its work again.");
+        role.confirm(final.agent, all);
+        if (role.signal.aborted) throw new Error("Cleanup cancelled.");
+      }
       row.outcome = "intent"; row.message = "Durable intent saved. An interrupted dispatch must be reconciled before retry.";
       const intent = JSON.stringify({ reviewId, agentId, action: review.action, phase: "intent", fingerprint: row.fingerprint, token });
       if (!await whileOwned(lockPath, ours, async () => { guard(); await saveRow(reviewId, row); guard(); await writeFile(lockPath, intent, { mode: 0o600 }); }))
         throw new Error("Another action took this session's fence before dispatch. Nothing was sent; review again.");
       ours = intent;
       // The fence is written; only now is the native effect sent. A timed-out dispatch keeps this fence for reconcile.
-      guard(); dispatchStarted = true;
+      guard();
+      if (role?.signal.aborted) throw new Error("Cleanup cancelled.");
+      dispatchStarted = true;
       {
         // A rejected reply can follow a persisted archive, so read before classifying. A rejection is untyped here:
         // a lost acknowledgement looks the same as a close error, so neither is reported as a proven close failure.
@@ -649,7 +672,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       }
     } catch (error) {
       const budgetHit = error instanceof BudgetExceeded;
-      row.outcome = dispatchStarted ? "uncertain" : row.availability?.state === "missing" ? "absent" : alreadyArchived ? "already_archived" : "blocked";
+      row.outcome = dispatchStarted ? "uncertain" : !role && row.availability?.state === "missing" ? "absent" : alreadyArchived ? "already_archived" : "blocked";
       row.message = errorText(error);
       if (budgetHit) {
         // A timeout before dispatch records its truthful block and releases its own preflight fence; a dispatched
@@ -901,7 +924,7 @@ function orchestratedOwnerBindingRevision(owner: Agent): string {
 }
 type WakeRead = { wakes: "clear" | "unknown"; gap?: string; hostId?: string };
 /** A live source needs the host's source-scoped reader or a complete, host-qualified public host inventory. */
-async function readDirectWakeState(client: TakeoverClient, completeSchedules: CompleteScheduleReader | undefined, agentId: string): Promise<WakeRead> {
+export async function readDirectWakeState(client: Pick<TakeoverClient, "schedules">, completeSchedules: CompleteScheduleReader | undefined, agentId: string): Promise<WakeRead> {
   if (client.schedules?.forAgent) {
     try {
       const page = await client.schedules.forAgent(agentId);
@@ -2045,8 +2068,9 @@ export async function readOperatorFleetDiscovery(): Promise<{ choices: ProfileCh
   if (!built) throw new Error("The operator fleet source names no verifiable configured account aliases.");
   return { choices, catalog: built };
 }
+export const lifecycleRoot = () => join(dirname(readConfig().paseoWorktreesRoot), "plugin-state", "kontor", "session-lifecycle-v1");
 export function contributeSessionLifecycle(server: PluginServerContext) {
-  const root = join(dirname(readConfig().paseoWorktreesRoot), "plugin-state", "kontor", "session-lifecycle-v1");
+  const root = lifecycleRoot();
   server.handle(previewLifecycle, (input, { paseo }) => createLifecycleService(paseo, root).preview(input));
   server.handle(readLifecycleReview, (input, { paseo }) => createLifecycleService(paseo, root).read(input.reviewId));
   server.handle(executeLifecycleItem, (input, { paseo }) => createLifecycleService(paseo, root).execute(input.reviewId, input.agentId));
