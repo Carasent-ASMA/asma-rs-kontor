@@ -154,10 +154,17 @@ other work moving and ask once with a recommendation.
   original session when safe. Use eligible fallback or a verified takeover
   where configured and authorized. Preserve one writer, the approved scope
   and reviewer independence. Respect recovery budgets and stop conditions.
-- **Wait or escalate.** Record a temporary blocker and its resumption trigger.
-  Continue unaffected work and resume when the trigger is verified. Route
-  missing evidence or operational capability to its responsible role. An
-  internal hold alone gives the human team no decision to make.
+- **Resolve blockers.** The lead owns the outcome across holds and handoffs.
+  Respect the full scope of a stop. Reconcile prior effects, identify what
+  would unblock the action and recover it yourself within authority. Otherwise
+  engage the responsible role and follow through. Try a different authorized
+  approach that meets the same requirements. Verify the result. Continue
+  independent work that remains authorized.
+- **Follow up.** If a dependency cannot be resolved now, use the existing
+  [hold](#5-holds) with its owner, lift condition and dependency wake or review
+  date. On that signal check what changed. Resume promptly under valid
+  authority, or pursue the next remedy. Never loop on identical evidence.
+  An internal hold alone gives the human team no decision to make.
 
 Before asking the human team, give one decision brief. State the outcome,
 the exact blocker, the constraint and the interest it protects. Explain why
@@ -435,8 +442,9 @@ clear an audit or supply formal acceptance. An epic-level completion rejection i
 designs a bounded repair and the TPM dispatches it. A rejection counter is not
 reset by renaming a seat, starting another run or replaying old evidence.
 
-A second rejection by the same gate parks the work. Keep the parked gate, the
-same independent gate, retained provenance, history, all failed findings, and
+A second rejection by the same gate parks that attempt. The lead investigates
+the failure and pursues recovery. Keep the same independent gate, retained
+provenance, history, all failed findings, and
 all rejection and retry counters intact. Preserve selected workflow reviewer
 eligibility and any explicit original-signer requirement under existing policy.
 Where existing policy does not require the same named person, allow only an
@@ -449,9 +457,11 @@ per parked episode. Only a qualified and authorized existing route may run.
 Advice grants nothing. It cannot approve a gate, waive a finding, reset a
 counter, or supply missing authority. Only fresh evidence addressing the
 rejected findings on a verified revision can return the work to the same
-independent gate under existing or explicit authority. If that bounded route is
-unavailable, unqualified, or unauthorized, routing stays procedural only and
-the original gate stays parked. Apply [P12](PRINCIPLES.md#current-engineering-and-workflow-commitments)
+independent gate under existing or explicit authority. When the advisor route
+fails, reconcile its receipt and remaining allowance. Restore eligibility or
+capacity through the responsible role. Use only a qualified, authorized route.
+If required advice is still missing, pursue the prerequisite and other eligible
+work without reopening the rejected attempt or spending twice. Apply [P12](PRINCIPLES.md#current-engineering-and-workflow-commitments)
 under the selected recovery policy. Record what changed in the diagnosis,
 approach and expected evidence before dispatching another correction. A new
 assignment never resets the counter. Keep an enforced terminal decision in
@@ -501,7 +511,7 @@ Every hold records four fields:
 | Field | Requirement |
 | --- | --- |
 | **Reason** | One of the closed values: waiting on a named dependency, on capacity, on a named decision, on an external party, or deprioritised by the operator |
-| **Owner** | The one identity that acts when the hold ends |
+| **Owner** | One identity responsible for pursuing the remedy, checking the condition and resuming eligible work |
 | **Lift condition** | A checkable condition; within existing standing authorization, when it is met, the hold lifts by itself |
 | **Review date** | At most 30 days ahead |
 

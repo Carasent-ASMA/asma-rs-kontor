@@ -229,12 +229,19 @@ with new evidence where policy permits. For delegated lifecycle recovery,
 show fresh evidence and a changed repair strategy. Keeping the design
 can still mean replacing a failing migration step.
 
-The existing overall rejection count, parked state, advisor and follow-up
-budgets still apply. Use the existing episode consultation when applicable.
-Never spend a second consultation outside its limit. Keep work parked if a
-required consultation is unavailable. With incomplete area evidence use
-the stricter full correction chain. Hold for missing rejection history.
-Never reset a count by relabelling. Continue unrelated work.
+The lead owns recovery while the rejected attempt stays parked. Preserve
+the rejection count and all advisor and follow-up budgets. Reconcile the
+existing episode consultation first. Recover its answer with the owner.
+If delivery is uncertain, locate the original request and receipt before
+any retry. If proven unsent, restore capacity or use an eligible alternative
+only where policy and the remaining allowance permit. Never spend twice.
+If required advice is still missing, pursue the prerequisite, agree a wake
+or review date with its owner and continue independent authorized work.
+Verify the advice and authority before resuming the affected step.
+
+Recover missing history from the original assignments and results before
+another correction. With incomplete area evidence use the stricter full
+correction chain. Never reset a count by relabelling.
 
 **Before QA of a correction.** The implementer owns a failing example on
 the rejected revision, root cause, adjacent cases, a regression test and
@@ -252,7 +259,8 @@ dependencies, configuration, target, criteria and policy. Repeat affected
 or uncertain checks. A new revision alone need not restart unrelated
 tests. Each required gate needs a fresh independent verdict on the exact
 revision. Keep mandatory checks, including security, release and required
-mutation reruns on the accepted tree. Missing required evidence stays pending.
+mutation reruns on the accepted tree. Locate missing evidence with its owner
+and verify it before accepting the work.
 
 Give evidence of the violated requirement, defect, regression or concrete
 risk for each blocker. Protect security and data integrity. If the intended
@@ -299,8 +307,9 @@ in the checkout under review.
 Use supervised dispatch, exclude the lead's vendor and all other
 contributors, and keep the exact approved host and watcher. A qualified
 Claude xhigh route must advertise Plan Mode and confirm the effective
-mode and parent before receiving work. Stop if no such route exists.
-Do not substitute a scope specialist or change the provider to recover.
+mode and parent before receiving work. If no such route exists, have the
+fleet owner restore the required capability and recheck eligibility before
+placement. Do not substitute a scope specialist or change the provider.
 Use risk `consequential` and operation `plan-challenge`. Keep a unique
 order ID. The placement contains `project_id`, `workspace_id`, `cwd`,
 `commit`, `task`, `ticket_topic`, `expires_at`, `lead_goal` (the ID
@@ -311,8 +320,9 @@ the reply above with the literal `"ticket"` in place of the epic key.
 End with the exact bundle directive. The receiving advisor runs
 `python -I -B -m kontor_fleet accept --goal "$GOAL"` and requires
 `read_only`, `mode=plan`, the exact task, parent, revision and plan digest.
-If the adapter cannot perform the check, stop. Reconcile interrupted
-delivery by repeating the same supervised order. Preserve the original limits.
+If the adapter cannot perform the check, have its owner restore it and
+verify the same intake before work begins. Reconcile interrupted delivery
+through the same supervised order. Preserve the original limits.
 
 If the advisor finished before the listener saw the completion, keep
 the original session idle and repeat the **same** supervised order.
@@ -479,7 +489,7 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue discussing and doing independently authorized work. Wait for Start before acting under the proposal. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes, and a ticket belongs to one plan. |
 | `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it. Use `--now` for progress only when no watch needs to stay active. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
-| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Add the receipt that Kontor asks for. If that answer was no PASS, the operator decides whether to close the goal anyway. Without `--check` the operator can close the goal manually. That stops outstanding orders without proving any check or satisfying a release gate. |
+| `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Recover missing receipts from the original orders with their owners. Correct rejected work and obtain fresh independent checks. Only the operator may decide whether to close despite an unresolved earlier verdict. Manual closure without `--check` stops outstanding orders. It proves no check and satisfies no release gate. |
 
 **A question with a recommendation**
 
@@ -656,8 +666,11 @@ steps, checks and approvals of the project still apply.
 
 The goal can hold a new order but never grants one beyond the ordinary
 dispatch. Provider limits, independent checks, release gates and runtime
-permissions stay as they are. No limit applies unless the operator sets
-one. At a limit, a pause or a stop nothing new starts, also outside the
+permissions stay as they are. With **No limit**, do not invent a run count,
+deadline or reason to give up on the Goal. Investigate obstacles, change an
+ineffective approach and verify progress. Use the original plan and history.
+The setting grants no additional authority. Earlier plans retain their
+recorded budgets. At a limit, a pause or a stop nothing new starts, also outside the
 plan. The last allowed work continues, and Kontor asks for a higher limit
 only when the lead is quiet. After a stop only a tap on Start lifts this.
 Running work keeps its order. Only Fleet attempts attributed to this goal count toward its
@@ -944,7 +957,13 @@ a verdict, charging a new failure or opening a same-revision retry. Confirm
 the defect separately and reconcile the writer result as described above.
 A correction still needs its own authority, original worker, remaining
 budget and deadline. Require fresh independent checks on the corrected
-revision. Missing evidence and conflicting histories remain held.
+revision. When a native answer lacks a receipt or histories conflict, the
+lead traces the exact order, watch, queue and return with the original owner.
+Recover and verify the seal through the supported reader. If that reader
+cannot prove the return, route the gap to its maintainer, preserve the
+original files and arrange a check on repair. Use a fresh review only when
+the original effect is reconciled and policy permits. Never infer a receipt
+from chat, duplicate an order or accept a missing verdict.
 
 Continue to [formal review](#supervised-formal-review) through its own
 authorized operation where required. Keep approval, release, installation,
@@ -1185,15 +1204,19 @@ by its original assignment, records the failed goals and evidence digests,
 and reports `escalated=true` once. Replays return the same episode. Keep
 one decision brief with the owner. Do not post running review updates.
 A changed goal, worker, role or provider cannot reset the counter. The live
-placement owner makes the bounded recovery decision under P12. On a goal
-with lifecycle delegation, record fresh evidence, the diagnosis, what
-will change in the repair strategy and how to test it. Use a new reason
-for each such decision. Authorize one follow-up at a time while those
-conditions and the original limits hold. A count alone requires no new
-human decision. Hold unchanged or inconclusive attempts for evidence.
-Without lifecycle delegation the original two-follow-up bound still
-applies. Respect the existing terminal hold after the fourth rejection
-until the operator approves recovery for the affected scope through the governing workflow.
+placement owner makes the bounded recovery decision under P12. On a
+supervised Direct Goal with lifecycle delegation, record fresh evidence,
+the diagnosis, what will change in the repair strategy and how to test it.
+Authorize one follow-up at a time while those conditions and the original
+limits hold. Continue beyond the ordinary two follow-ups on that basis.
+A count alone requires no new human decision. For inconclusive evidence,
+reproduce the failure or obtain the missing observation before a new attempt.
+
+Without lifecycle delegation the original two-follow-up bound still applies.
+After the fourth rejection preserve the terminal decision. Check the original
+mandate, owner and stops. For a still-needed recovery prepare one decision
+brief with evidence, options and a recommendation for the operator through
+the governing workflow. Continue separately authorized work.
 Adoption covers every current and planned task in this goal. Before
 adoption, inventory every parked or running episode and unresolved
 effect. Require coverage of the entire goal, including episodes that
@@ -1251,12 +1274,14 @@ have separate `Baseline: <commit>` and `Expires: <UTC deadline>` lines in
 the pinned original order. For earlier placements missing the exact baseline
 or deadline, retain the worker, original order, ledger and failed result.
 Hand the evidence to the original placement owner to reconcile against the
-immutable record. Keep the correction on hold if either limit cannot be
-verified. Never infer those limits from the current checkout or extend them.
+immutable record. Recover missing proof from the retained order or approved
+record with that owner. Verify both limits before correcting. Never infer
+those limits from the current checkout or extend them.
 Fleet checks the original task, worker, pinned orders and effective results.
 A different risk, route or policy cannot erase a rejection. A later adverse
 review supersedes a verified result, including for the current job. Keep an
-unknown relationship or unsettled result on hold. A verified correction
+unknown relationship or unsettled result out of admission while the owner
+reconciles the authoritative timeline and receipts. A verified correction
 closes only the failures linked to it by the accepted dispatch record.
 A direct success on the same commit cannot close an earlier failure.
 Before readiness and again before sending work, Fleet compares the
@@ -1269,8 +1294,9 @@ the brief. It reconciles adverse results and reassessments even if the
 original worker moved or its labels changed. It never follows a moved
 worker into another workspace. A missing legacy digest requires a matching
 order in authorized history or the original immutable evidence. An absent
-verdict is not proof of non-delivery. Uncertain orders remain held. Only
-a proven unused reservation can be excluded on that basis.
+verdict is not proof of non-delivery. Trace uncertain orders through the
+original queue and worker history before another send. Only a proven unused
+reservation can be excluded on that basis.
 
 Before installing over an existing project, inventory its unresolved orders and
 rehearse the recovery procedure below against an isolated copy of the ledger.
@@ -1431,7 +1457,8 @@ the original lead’s hints and exact configured restart inputs against
 the preceding order and checks them again before sending. The exact
 ZeroSub continuation requires a quota event in the same order. Unknown
 user input, missing recovery evidence and ambiguous assignments stop
-the correction.
+the correction. Trace the input to its owner and reconcile the pinned order,
+queue and delivery history before rechecking eligibility.
 Fleet restores the exact parent link its ledger proves when both Paseo
 parent labels are missing after a lead chat is archived and reopened.
 It sends nothing and changes no order, cost or deadline; another parent,
@@ -1599,7 +1626,8 @@ been retired. In that case accepted parent inputs and their recorded
 watch commitments, effective results and the rejection proofs remain
 required. Keep the original route and policy. Missing baseline, task,
 prior decision or watch proof, ambiguous provider history and changed
-policy remain held for independently verified evidence. A settled
+policy require the original owner to reconcile the authoritative records.
+Verify that evidence independently before admission. A settled
 verified reader in the same workspace is allowed. An unsettled
 assignment still blocks admission. Strict clean checkout applies
 before sending. The same admitted writer can resume only with
@@ -1684,8 +1712,10 @@ must remain valid through the last check. No other limit changes.
 
 Once reserved, even an unsent or interrupted order consumes this
 decision. Reconcile the exact operation. Do not replace its files or
-automatically issue another attempt. If that order expires, keep the
-episode parked for operator reconciliation.
+automatically issue another attempt. If that order expires, reconcile
+delivery and any late effects. Preserve the spent decision and deadline.
+Prepare the verified history and a recommended next step for any new
+decision reserved to the operator. Continue independent authorized work.
 
 The disposition is one-use for one goal. Its digest is persisted in the
 new order's correction proof in the same reservation transaction as
@@ -1813,8 +1843,9 @@ tool activity can advance to another eligible account. Even with all recovery
 lists empty, a readiness refusal on Claude or an account in a multi-account
 domain holds the placement. A refusal from one login cannot prove that
 its pool is exhausted. This also applies to single aliases explicitly
-managed by ZeroSub. Wait for the pool owner and reconcile the existing
-seat. The terminal pool check below applies only after task admission.
+managed by ZeroSub. Ask the pool owner to restore or confirm capacity.
+Reconcile the existing seat and verify eligibility before resuming. The
+terminal pool check below applies only after task admission.
 Exclude failed accounts for this goal when advancing. A retry uses the
 original files and arguments with the pinned `--config-dir` before `fleet`.
 Every dispatch that can start, send or resume work holds the same
@@ -1980,8 +2011,10 @@ requires its own evidence even if the reply is visible. A qualified host
 can recover the digest of the actual successful queue response from a
 separate read of the committed turn. The binding must match the original
 server, reviewer, input ID, prompt and completion. If the feature is
-unavailable, the response is missing or the evidence conflicts, hold
-the attempt. Never reconstruct a receipt from message text or send again.
+unavailable, the response is missing or the evidence conflicts, preserve
+the attempt. Have the host owner restore access to the committed turn and
+verify the same binding before resuming. Never reconstruct a receipt from
+message text or send again.
 The current adapter projects peer inputs as tool calls without a matching committed
 turn. Preserve sender provenance. Peer launch stops before placement.
 
@@ -2112,6 +2145,8 @@ standalone line `KONTOR_CHECKPOINT GOAL_ID` with the actual goal ID in
 the brief and request that exact reply after saving partial work. A
 `checkpoint` is unfinished. One such continuation requires changed
 files. Repeated worktree evidence stops recovery with `no_progress`.
+Inspect the original order and checkout with the owner. Diagnose the stall
+and choose a different permitted remedy without replaying that continuation.
 
 The qualified local Paseo client must confirm the same provider
 session, started turn, empty queue and absence of pending permissions.
@@ -2217,15 +2252,16 @@ qualified runtime's handoff formatter. On Paseo 0.21.6 the formatter's
 `HANDOFF_TAIL_LIMIT` is 80 projected entries. Longer or truncated
 history and an unavailable formatter hold the switch. Observe the source session, segment marker,
 target configuration and first admitted turn on the same host. A settings
-change alone leaves `switch_unconfirmed`. Wait for late evidence without
-issuing the operation again. For Claude and Codex, independently read the first
+change alone leaves `switch_unconfirmed`. Arrange readback with the host
+owner on the original turn without issuing the operation again. For Claude and Codex, independently read the first
 native user input and model from the destination SDK session. Its ordered
 handoff and continuation blocks must match the reservation. For fleet recovery,
 OpenCode v2 also supports a destination read through its local API. Match the
 first joined input, directory, session, model, effort and first assistant action.
 A listed route grants no spending or permission change. Keep only
 digests and identifiers. SDK readback proves the recorded input, not the
-remote provider's internal processing. Missing evidence holds recovery.
+remote provider's internal processing. Recover missing proof with the host
+owner and verify it before resuming.
 
 Watchers must retain the original private configuration and input files.
 Do not schedule a new watcher. A notification-only grant provides no

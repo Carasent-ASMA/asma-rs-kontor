@@ -318,6 +318,8 @@ class RenderTests(PackCase):
             "before the first handoff", "same cause", "rejected revision",
             "different wording", "changed inputs", "low severity",
             "mandatory checks", "mutation", "independent verdict",
+            "recover its answer", "proven unsent", "never spend twice",
+            "wake or review date", "verify the advice and authority",
         ):
             self.assertIn(duty, rules)
 

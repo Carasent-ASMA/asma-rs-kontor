@@ -149,7 +149,12 @@ class TemplateFilesTests(unittest.TestCase):
         for path in TEMPLATES.glob("*.md"):
             for target in relative_links(path):
                 with self.subTest(path=path.name, target=target):
-                    resolved = (path.parent / target.split("#")[0]).resolve()
+                    link = target.split("#")[0]
+                    if path.name == "AGENTS.md" and link.startswith(".agents/skills/"):
+                        # Installed project links point to the rendered workflow tree.
+                        resolved = TEMPLATES.parent / link.removeprefix(".agents/")
+                    else:
+                        resolved = path.parent / link
                     self.assertTrue(resolved.exists(), f"{path.name}: {target}")
 
     def test_the_examples_readme_links_resolve(self) -> None:
@@ -321,7 +326,7 @@ class ContentContractTests(unittest.TestCase):
     def test_the_agents_template_pins_the_team_default_and_lsa_only_exception(self) -> None:
         text = re.sub(r"\s+", " ", read(TEMPLATES / "AGENTS.md"))
         for phrase in (
-            "Agreed work goes to a Kontor team by default",
+            "Agreed work goes to the Kontor AI team by default",
             "the lead architect (LSA) does it personally only when the owner "
             "asks in the same session",
             "for merging, release or installation that the owner has approved",

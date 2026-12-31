@@ -1168,6 +1168,36 @@ class SupervisedCorrectionTests(unittest.TestCase):
         with d.guidance._history(self.project) as db:
             self.assertIn(pin["assignment_id"], d._unresolved_work(db, "DEV", "SYN-9", None, set()))
 
+    def test_parked_message_preserves_authority_and_one_episode(self):
+        from kontor_fleet import lifecycle
+        for count in (2, 3, 4):
+            for delegation in (True, False, "stopped"):
+                with self.subTest(count=count, delegation=delegation):
+                    db = sqlite3.connect(":memory:")
+                    self.addCleanup(db.close)
+                    db.execute("CREATE TABLE dispatch(goal TEXT, body TEXT)")
+                    lineage = [[str(i), "prior", "digest"] for i in range(count - 1)]
+                    state = dict(phase="accepted", attempts=[dict(assignment_id="last")],
+                                 delivery=dict(id="plan"),
+                                 correction_proof=dict(lineage=lineage, prior_owner="lead"))
+                    db.execute("INSERT INTO dispatch VALUES (?,?)", ("order", json.dumps(state)))
+                    with patch.object(lifecycle, "extension", return_value=delegation,
+                                      side_effect=ValueError("stopped") if delegation == "stopped" else None):
+                        first, again = [d.legacy.park(db, "order", "last", "failure") for _ in range(2)]
+                    self.assertTrue(first["escalated"])
+                    self.assertEqual(again, dict(first, escalated=False))
+                    self.assertEqual(db.execute("SELECT count(*) FROM parked_work").fetchone(), (1,))
+                    if count >= 4 and delegation is not True:
+                        self.assertEqual(first["status"], "needs_human")
+                        self.assertIn("No further correction", first["note"])
+                        self.assertIn("recommendation", first["note"])
+                        self.assertNotIn("exhausted", first["note"])
+                    else:
+                        self.assertEqual(first["status"], "parked")
+                        self.assertIn("active authority", first["note"])
+                        self.assertIn("changed strategy", first["note"])
+                        self.assertIn("one follow-up", first["note"])
+
     def test_second_rejection_parks_once(self):
         self.consecutive_rejections("park")
 
@@ -1508,7 +1538,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             placement2.write_text(json.dumps(data))
             sent = len(self.world.requests())
             for _ in range(2):
-                with self.assertRaisesRegex(ValueError, "parked"):
+                with self.assertRaisesRegex(ValueError, "parked.*changed strategy"):
                     self.deliver(assignment2, placement2)
             self.assertEqual(len(self.world.requests()), sent)
             return

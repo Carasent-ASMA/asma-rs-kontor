@@ -168,10 +168,11 @@ replays.
 - Advice grants nothing. Only fresh evidence addressing the rejected findings
   on a verified revision can return the work to the same independent gate under
   existing or explicit authority.
-- If that existing bounded route is unavailable, unqualified, or unauthorized,
-  routing stays procedural only and the original gate stays parked.
-- When escalating to a human, send one actionable brief naming the missing
-  evidence, the owner, the decision needed, and the resume trigger.
+- If the route fails, the lead reconciles the original consultation, pursues
+  missing evidence or qualified capacity and verifies eligibility before
+  proceeding. Preserve the original parked decision and consultation budget.
+- Only for a reserved decision, send the authorized owner one actionable brief
+  with the evidence, options, recommendation and resume trigger.
 - Add no new mechanism, profile, permission, or grant. Gate measurement stays
   with its existing owner.
 

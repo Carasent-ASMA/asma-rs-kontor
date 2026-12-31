@@ -326,7 +326,8 @@ Before using it:
    the initiative or create a replacement task to hide the fallback.
 
 If evidence cannot be recorded and a direct write would create dual authority,
-stop and report the blocker instead of mutating the tracker.
+leave the tracker unchanged. Have the responsible owner restore the evidence
+path, reconcile prior writes and verify the checkpoint before continuing.
 
 ## Verification
 

@@ -242,7 +242,8 @@ for the findings and attribution. A comment can contain blocking findings.
 - Authors keep unfinished or held PRs draft under the shared
   [PR readiness rule](../long-task-commit-checkpoints/SKILL.md#pull-request-readiness).
   A hold such as "do not merge" or "review only" blocks merge even on a
-  ready PR. Keep the hold until its recorded conditions are met.
+  ready PR. Pursue any permitted prerequisites with the owner. Verify the
+  specified lift or explicit release of the hold before merge.
 - Admit only recorded, confirmed `blocking` and `should fix` findings with
   stable PR-local IDs and persisted `root_cause` strings. Keep every finding
   and its disposition; no numeric quota.
@@ -323,7 +324,8 @@ assignee never establishes acceptance, permission or writer vacancy.
   required CI and scoped tests passing at the accepted revision; still needed;
   readable, not-closed tracker ticket; required external approvals;
   no veto, unresolved actionable finding
-  or uncertain publication. Missing or unavailable evidence remains pending.
+  or uncertain publication. Recover missing proof with its owner and recheck
+  the affected criteria before merge.
 - The deciding record's `pr_acceptance.verdict` must be `yes`, with its
   criteria revision, whole/partial scope and criterion-to-proof mapping.
   This is [review-checklist.md](references/review-checklist.md) check (11).

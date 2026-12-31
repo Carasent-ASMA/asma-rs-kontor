@@ -38,8 +38,10 @@ OPEN = ("working", "needs", "checking", "paused")
 FRESH = 30  # Seconds. The plugin renews its sign of life every few seconds.
 WAIT = 60
 GAPS = (120, 600, 1800)  # Quiet seconds before the first, second and third reminder.
-# ponytail: a record needs numbers, so "no limit" is a number nobody reaches. The goal holds the real limit.
-UNLIMITED = [1_000_000, 0, 1]
+# Lead plans require numeric terms. Use the largest safe JSON integer for new
+# records. The approved Goal separately enforces any real run or time limit.
+UNLIMITED = [2**53 - 1, 0, 1]
+_LEGACY_LIMITS = dict(financial=[1_000_000, 0, 1], compute=[1_000_000, 0, 1])
 LEASE = 300
 NOTICE = "Automatic Kontor notice, not from a person. "
 COMMAND = "kontor-fleet goal "
@@ -770,9 +772,16 @@ def _prove(db, goal, identity, receipts, *, release=None):
     """
     def need(value, what):
         if not value:
-            if release:
-                raise _hold("check_unproven", f"{what} Hold publication. Supply the sealed receipts or repeat the independent check.")
-            raise _hold("check_unproven", f"{what} Finish without --check to ask the operator instead.")
+            action = "Hold publication. " if release else ""
+            if not record:
+                action += "Check the approved plan and arrange an eligible independent check."
+                if not release:
+                    action += " Only the operator can decide manual closure without proof."
+            else:
+                action += ("Reconcile the original orders and sealed receipts with their owners. "
+                           "Recover missing proof or correct the rejected work. Arrange a fresh independent "
+                           "check only when needed and authorized.")
+            raise _hold("check_unproven", f"{what} {action}")
 
     records = _records(goal)
     record = records.get(identity)
@@ -981,6 +990,10 @@ def _plan(root, owner, body, supervisor):
     d._require(all(task.keys() == d._TASK for task in terms["tasks"].values()), "goal_invalid")
     identity = d.goal_id(terms["project"], terms["epic"])
     raw, earlier = _other_owner(root, identity, goal)
+    # Only the original pair of placeholders qualifies. Keep extend's exact
+    # comparison for every explicit budget, including mixed limits.
+    if raw is not None and raw["terms"]["limits"] == _LEGACY_LIMITS:
+        terms["limits"] = _LEGACY_LIMITS
     chosen = {key: body[key] for key in options & body.keys()}
     chosen["approved_goal"] = goal
     from . import quality
@@ -1390,8 +1403,12 @@ def remind(owner, supervisor, *, quiet=0, archived=False, received=None, handoff
         if goal["reminded"] >= len(GAPS):
             return dict(status="quiet", goal=_quiet_wait(root, goal), notice=None)
         goal["reminded"] += 1
-        return _told(root, goal, f"The goal is not reached yet: {goal['result']} Continue with the next step. "
-                     f"If you need the operator, run: {COMMAND}say --needs \"question\". If it is reached, run: {COMMAND}finish.")
+        return _told(root, goal, f"The goal is not reached yet: {goal['result']} "
+                     "Reconcile prior effects. Try the next authorized approach and verify progress. "
+                     "If blocked, pursue the missing input with its owner, arrange a wake or review "
+                     "date and continue independent work. Respect stops and limits. "
+                     f'For a reserved decision use {COMMAND}say --needs "question". '
+                     f"After verified delivery use {COMMAND}finish --check with the sealed receipts.")
 
 
 def status(supervisor, epic=None, task=None):
