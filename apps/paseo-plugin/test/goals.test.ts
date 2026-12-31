@@ -64,7 +64,7 @@ describe("contributeGoals", () => {
     const f = setup();
     f.write(asked);
     await f.goals.look();
-    for (const entry of [{ ...reply, turnId: "other" }, { ...reply, timestamp: "2026-12-30T00:00:00Z" },
+    for (const entry of [{ ...reply, turnId: "other" }, { ...reply, timestamp: "2026-12-31T00:00:00.150Z" }, { ...reply, timestamp: "2026-12-30T00:00:00Z" },
       ...["Automatic Kontor notice, not from a person. Continue.", "<paseo-message>answer"].map(text => ({ ...reply, item: { ...reply.item, text } }))]) {
       f.timeline.mockResolvedValue({ agentId: LEAD, entries: [entry] });
       await f.turn("after", "answer");

@@ -186,13 +186,15 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     if (!turnId || stopped) return;
     const question = goals.find(g => g.owner === owner);
     if (!question || question.status !== "needs" || question.button || question.suggested || question.waiting) return;
-    const since = Date.parse(question.history[0]?.at ?? "");
+    // Fleet stores whole seconds. A message earlier in the same second might
+    // have caused the question. Keep the explicit acknowledgment in that case.
+    const since = Date.parse(question.history[0]?.at ?? "") + 1000;
     if (!Number.isFinite(since)) return;
     const agent = await lead(owner);
     if (!agent || agent.archivedAt) return;
     const page = await api.agents.ref(owner).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1, wholeTurns: true });
     if (page.error || page.agentId !== owner || (page.agent && page.agent.id !== owner)
-      || !page.entries.some(entry => entry.turnId === turnId && Date.parse(entry.timestamp) > since && isPersonMessage(entry))) return;
+      || !page.entries.some(entry => entry.turnId === turnId && Date.parse(entry.timestamp) >= since && isPersonMessage(entry))) return;
     await inTurn(owner, async () => {
       readGoals(names());
       const latest = goals.find(g => g.owner === owner);

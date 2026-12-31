@@ -268,7 +268,7 @@ it("acknowledges only the versioned question, never a decision, limit, completio
   for (const change of [
     { suggested: CHANGED.suggested }, { button: "limit" }, { button: "done" }, { button: "resume" },
     { waiting: { owner: "other", epic: "KEY-1", task: "KEY-2", role: "QA" } },
-    { now: "Waiting for goal KEY-1 to finish" }, { status: "paused" }, { owner: "other" },
+    { now: "Waiting for goal KEY-1 to finish" }, { now: "Waiting for KEY-1 to finish" }, { status: "paused" }, { owner: "other" },
   ] as const) {
     await show({ ...QUESTION, ...change });
     expect(find("I replied")).toBeNull();
