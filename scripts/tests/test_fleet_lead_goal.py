@@ -138,6 +138,36 @@ class LeadGoal(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check()
 
+    def test_release_check_other_earlier_builder_does_not_authorize_or_block_this_ticket(self):
+        from kontor_fleet import publication
+
+        self.begin(merge=True)
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        with guidance._history(self.h.project) as db:
+            body = json.loads(db.execute("SELECT body FROM dispatch WHERE goal=?", (self.case.root,)).fetchone()[0])
+            body.pop("delivery")
+            body["attempts"][-1].update(work_key=["SWE", "SYN-6"], assignment_id="9" * 64)
+            db.execute("INSERT INTO dispatch VALUES ('apart',1,?)", (json.dumps(body),))
+        with patch.dict(os.environ, KONTOR_RELEASE_CHECKS=json.dumps([str(qa)])):
+            def check(title):
+                return publication.check(self.watch, title, self.suite.commit)
+            self.assertEqual(check("  SYN-2 verified")["status"], "verified")
+            with self.assertRaises(ValueError):
+                check("SYN-6 unrelated")
+            self.assertIn("SYN-6 outside the plan", self.finish(qa)["action"])
+            with patch.object(lead_goal, "read", return_value=None):
+                for title in ("   SYN-2 managed", "unknown"):
+                    with self.assertRaises(ValueError):
+                        check(title)
+            with guidance._history(self.h.project) as db:
+                body["attempts"][-1]["work_key"][1] = "SYN-2"
+                db.execute("UPDATE dispatch SET body=? WHERE goal='apart'", (json.dumps(body),))
+            with self.assertRaises(ValueError):
+                check("SYN-2 same task outside plan")
+
     def test_transient_read_busy(self):
         project = lead_goal._project(self.watch)
         path = guidance._state_file(project, create=True)

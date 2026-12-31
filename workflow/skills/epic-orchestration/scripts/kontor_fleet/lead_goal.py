@@ -524,11 +524,15 @@ def _question(goal):
     return goal["status"] == "needs" and goal["button"] is None
 
 
+def _task_scope(epic, task):
+    return _KEY.fullmatch(guidance._text(task)) and (_KEY.fullmatch(guidance._text(epic)) or epic == d.ticket_scope(task))
+
+
 def _wait(root, goal, body, supervisor):
     """Pin the task's actual owner and delivery. A wait never delegates or authorizes anything."""
     d._require(body.keys() - {"after"} == {"kind", "text", "epic", "task", "role"}
                and (body.get("after") is None or type(body["after"]) is int and body["after"] > 0)
-               and all(_KEY.fullmatch(guidance._text(body[k])) for k in ("task", "epic"))
+               and _task_scope(body["epic"], body["task"])
                and body["role"] in ("QA", "AUD"), "goal_invalid")
     if goal["status"] == "needs" and goal["button"] not in (None, "resume"):
         raise _hold("goal_waiting", "Resolve the completion request or limit before waiting for a check.")
@@ -547,14 +551,20 @@ def _wait(root, goal, body, supervisor):
             raise _hold("goal_missing", "No active lead goal owns this exact task. Check the task with its existing owner.")
         if _cycle(root, goal, source):
             raise _hold("goal_waiting", "These goals would wait for each other. Coordinate the next check with its owner.")
-        wait = dict(epic=epic, task=task, role=role, delivery=identity, owner=owner, source=source["id"])
+        standalone = epic == d.ticket_scope(task)
+        if standalone:
+            d._require(source.get("ticket") == task and source["epic"] is None and terms.get("ticket_topic"), "goal_missing")
+        wait = dict(epic=task if standalone else epic, task=task, role=role, delivery=identity, owner=owner, source=source["id"])
+        if standalone:
+            wait["standalone"] = True
         latest, revised, _, outcome = _activity(db, source["id"], wait)
         if latest and latest != body.get("after"):
             return dict(status="answer_available", sequence=latest, outcome=outcome,
                         action=f"Inspect the {outcome} result and revision. No pass is implied. "
                                f"To wait for a newer reply, repeat with --after {latest}.")
     wait.update(after=latest, revised=revised)
-    wait["text"] = f"Waiting for {role} on {task} in {epic} from {source['name']}. " + _line(body["text"], 240)
+    location = "" if standalone else f" in {epic}"
+    wait["text"] = f"Waiting for {role} on {task}{location} from {source['name']}. " + _line(body["text"], 240)
     if goal.get("waiting") != wait:
         goal.pop("wake", None)
         goal["waiting"] = wait
@@ -577,7 +587,9 @@ def _check_wait(root, db, goal):
         if _cycle(root, goal, owner):
             return f"The goals are waiting for each other on {key}. Coordinate the next check with its owner."
         return None
-    label = f"{wait['role']} on {wait['task']} in {wait['epic']}"
+    label = f"{wait['role']} on {wait['task']}"
+    if not wait.get("standalone"):
+        label += f" in {wait['epic']}"
     latest, revised, _, outcome = _activity(db, wait["source"], wait)
     if latest > wait["after"] or revised > wait.get("revised", 0):
         if outcome == "reassessed" or latest <= wait["after"]:
@@ -731,7 +743,10 @@ def release_check(supervisor, task, revision, receipts, destination=None):
         # A release consumes no Fleet run, but a time bound still applies.
         d._require(not _used(goal, -1), "goal_expired")
         identity, expected = d._enrolled(db, project, goal["epic"], task)
-        d._require(identity, "outside_goal")
+        if not identity:
+            raise _hold("outside_goal", f"{task} has no authorized delivery plan. For an eligible earlier builder "
+                        "use goal plan with initial_qa. For settled work without that proof, use a separately "
+                        "authorized integration ticket, with its own builder and independent checks before publication.")
         record = d._read(identity, expected=expected, envelope=True)
         d._require(_belongs(record, goal) and record["terms"]["owner"] == owner, "outside_goal")
         _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
@@ -759,12 +774,15 @@ def _prove(db, goal, identity, receipts, *, release=None):
     record = records.get(identity)
     need(record and {"dispatch", "pins", "results"} <= _tables(db), "This goal has no planned work with a check.")
     d.check_challenge(db, record["terms"], record["lifecycle"])
+    # A single-ticket publication proves that ticket. Completion still covers the whole Goal.
+    target = release[0] if release else None
     early = db.execute("""SELECT json_extract(body,'$.attempts[#-1].work_key[1]') FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]') IN (SELECT value FROM json_each(?))
+          AND (? IS NULL OR json_extract(body,'$.attempts[#-1].work_key[1]')=?)
           AND json_type(body,'$.attempts[#-1].parent_input') IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
-                       (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
+                       (json.dumps(record["lifecycle"].get("before", [])), target, target)).fetchone()
     need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
     given, fresh, mark, earlier, unshown = {}, False, goal["mark"], [], []
     for path in receipts:
@@ -892,10 +910,11 @@ def _prove(db, goal, identity, receipts, *, release=None):
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?
+          AND (? IS NULL OR json_extract(a.value,'$.work_key[1]')=?)
           AND NOT EXISTS (SELECT 1 FROM json_each(?) prior
                           WHERE prior.key=json_extract(a.value,'$.work_key[1]')
                             AND json_extract(prior.value,'$.assignment')=json_extract(a.value,'$.assignment_id'))""",
-                       (goal["id"], identity, json.dumps(record["lifecycle"].get("prior_writers", {})))).fetchone()
+                       (goal["id"], identity, target, target, json.dumps(record["lifecycle"].get("prior_writers", {})))).fetchone()
     need(not apart, f"A builder also worked on {apart and apart[0]} outside the plan of this goal.")
     return proven, " and ".join(dict.fromkeys(earlier))
 
@@ -940,7 +959,7 @@ def _plan(root, owner, body, supervisor):
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
     if body.get("initial_qa"):
         from . import prior_writer
-        chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"])
+        chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"], quality=chosen["quality"])
     if raw is None:
         team.publish(supervisor, terms, authorization=_authorization(goal), takeover=True, **chosen)
     else:
@@ -959,7 +978,9 @@ def _plan(root, owner, body, supervisor):
           if raw is None or len(raw["terms"]["tasks"]) != len(record["terms"]["tasks"]) else None)
     if standalone:
         return dict(status="active", delivery_id=identity, ticket=ticket, ticket_topic=terms["ticket_topic"],
-                    tasks=[ticket], action="Keep ticket_topic and task on the Tickets desk. Omit expires_at to inherit the Goal date.")
+                    tasks=[ticket], started_before=record["lifecycle"].get("before", []),
+                    action="For earlier builders with initial_qa, use cycle --standalone --role QA --pending-writer. "
+                           "Keep ticket_topic and task on the Tickets desk. Omit expires_at to inherit the Goal date.")
     return dict(status="active", delivery_id=identity, epic=terms["epic"], tasks=sorted(record["terms"]["tasks"]),
                 started_before=record["lifecycle"].get("before", []),
                 action="For earlier builders with initial_qa, use cycle --role QA --pending-writer. "
@@ -1388,7 +1409,7 @@ def status(supervisor, epic=None, task=None):
     if goal and goal["halted"] and state in ("start", "stopped"):
         answer["next"] = "The operator stopped the goal. Start nothing new. " + answer["next"]
     if epic and task:
-        d._require(_KEY.fullmatch(guidance._text(epic)) and _KEY.fullmatch(guidance._text(task)), "goal_invalid")
+        d._require(_task_scope(epic, task), "goal_invalid")
         project = _project(supervisor)
         with d._reader(project, False) as db:
             try:

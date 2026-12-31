@@ -88,6 +88,7 @@ def _commands() -> argparse.ArgumentParser:
     find = steps.add_parser("status", help="Lead: show the goal, what it allows and the next step.")
     for name in ("epic", "task"):
         find.add_argument("--" + name, action=_Once, help="Also show which approval covers this task.")
+    find.add_argument("--standalone", action="store_true", help="Look up --task on the Tickets desk without an epic.")
     offer = steps.add_parser("propose", help="Lead: suggest a goal or the smallest change needed. The operator decides on the goal card.")
     offer.add_argument("--name", action=_Once, help="A short name, at most 48 characters.")
     offer.add_argument("--result", action=_Once, help="What must be true at the end.")
@@ -108,7 +109,8 @@ def _commands() -> argparse.ArgumentParser:
     kinds = say.add_mutually_exclusive_group(required=True)
     kinds.add_argument("--now", help="What the team does now.")
     kinds.add_argument("--checking", help="What the independent tester checks now.")
-    kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --epic, --task and --role.")
+    kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --task, --role and either --epic or --standalone.")
+    say.add_argument("--standalone", action="store_true", help="Look up --task on the Tickets desk without an epic.")
     say.add_argument("--epic", action=_Once)
     say.add_argument("--task", action=_Once)
     say.add_argument("--after", type=int, help="Wait past the existing result sequence returned by this command.")
@@ -543,6 +545,15 @@ def run(args: argparse.Namespace):
     if args.action == "goal":
         from . import lead_goal
 
+        if args.step in ("say", "status"):
+            if args.standalone:
+                if (args.epic is not None or not args.task or not lead_goal._KEY.fullmatch(args.task)
+                        or args.step == "say" and args.waiting is None):
+                    raise ValueError("Use --standalone with --task and no --epic for status or say --waiting.")
+                from .delivery import ticket_scope
+                args.epic = ticket_scope(args.task)
+            elif args.epic and not lead_goal._KEY.fullmatch(args.epic):
+                raise ValueError("Use a Jira epic key or --standalone with --task.")
         if args.step == "propose":
             draft = {key: getattr(args, key) for key in ("name", "result", "merge", "release") if getattr(args, key) is not None}
             if args.runs is not None or args.until or args.no_limit:

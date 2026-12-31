@@ -5775,6 +5775,27 @@ def _check_watch(db, goal, watch):
     )
 
 
+def _order_scope(fields, place, owner, binding, path, modes, policy_hash, host_hash, entry,
+                 unavailable, excluded, initial_identity):
+    """Common immutable scope of a new order and a check of an earlier one."""
+    scope_fields = [
+        fields,
+        place,
+        owner,
+        binding,
+        str(path),
+        modes,
+        policy_hash,
+        host_hash,
+        hashlib.sha256(entry).hexdigest(),
+        sorted(unavailable),
+        sorted(excluded),
+    ]
+    if initial_identity is not None:
+        scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
+    return scope_fields
+
+
 def _dispatch(
     path: Path,
     host: Path,
@@ -6131,21 +6152,8 @@ def _dispatch(
             and recovery.get("watch") == state.get("watch_intent")
         )
 
-    scope_fields = [
-        fields,
-        place,
-        owner,
-        binding,
-        str(path),
-        modes,
-        policy_hash,
-        host_hash,
-        hashlib.sha256(entry).hexdigest(),
-        sorted(unavailable),
-        sorted(excluded),
-    ]
-    if initial_identity is not None:
-        scope_fields.append(["kontor/verified-swe-writer@1", initial_identity])
+    scope_fields = _order_scope(fields, place, owner, binding, path, modes, policy_hash, host_hash, entry,
+                                unavailable, excluded, initial_identity)
     state = _read_state(project, goal, observe)
     if challenge:
         if not observe:

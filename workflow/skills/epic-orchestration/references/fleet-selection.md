@@ -325,7 +325,12 @@ ID) to that task's quality object alongside `plan`, `advisor` and
 refuses a reassessed result. Advice gives no implementation, merge or
 release authority. The original Goal and mandatory gates still apply.
 Use the same ticket topic on the builder placement, and pass
-`--standalone --task KEY-101` to `team` and `cycle`. Keep all independent
+`--standalone --task KEY-101` to `team` and `cycle`. Inspect the mandate with
+`kontor-fleet goal status --standalone --task KEY-101`. To follow a check use
+`kontor-fleet goal say --waiting "Check the contract" --standalone --task KEY-101 --role QA`
+or specify `--role AUD`. The wait follows that exact owner, delivery and role.
+In `kontor-fleet quality report` the ticket key groups its own reviews.
+Keep all independent
 QA, audit and correction requirements. Before adopting the format
 update all readers together. To roll back before first use, restore
 the previous catalog pin and matching readers. After enrollment keep
@@ -445,6 +450,21 @@ for another commit, including a separate catalog change. A build, verbal PASS,
 manual closure or inconclusive result cannot authorize publication. Repeat
 an inconclusive check independently. Keep the original result in the ledger.
 
+The publication check covers one planned ticket, its exact revision and the
+required audits. A different unfinished builder still matters for whole-goal
+completion. An order in `started_before` is not permission to publish. For
+an eligible earlier builder use `initial_qa` as described below. For settled
+work with no eligible plan, keep its evidence intact and integrate it through
+a separately authorized planned ticket with its own builder, independent
+checks and release permission. Do not rename the old change to bypass checks.
+A closed Goal permits discussion but grants no new publication rights.
+Identify the ticket first in every managed title. Verify installed dependencies
+against the lockfile separately from the plugin source check.
+
+Changing the wanted result of an enrolled standalone ticket invalidates
+its original challenge. For a different result start a separately authorized
+ticket and obtain its own plan challenge before assigning work.
+
 If the worker changes after a readiness probe, keep the placement reservation
 and recheck it before sending. If the predecessor changed, reconcile the
 reserved attempt. Record a confirmed failure with its evidence before opening
@@ -509,7 +529,7 @@ Add `routes` keyed by reviewer role when the approved work limits them,
 `excluded_vendors` for other contributors, and `initial_qa` keyed by task
 with `cwd` and `workspace_id` when QA must pass before the writer settles.
 
-A task that already had orders before the first plan keeps them with their
+An epic task that already had orders before the first plan keeps them with their
 results and limits. `plan` lists it under `started_before`. If your newest
 direct builder has finished without a recorded result and still holds its
 checkout, add that task to `plan` with its original binding, operation,
@@ -518,6 +538,28 @@ that task. Use a separate registered worktree at the builder’s exact clean
 commit for `initial_qa`. This also works when adding tasks to an existing
 plan. Only the original lead can order the check. The builder keeps its
 reservation and earlier deadline. The plan allows no new build on that task.
+
+For a standalone ticket, use this check only for a direct builder under
+the same started Goal. The independent architect’s sealed challenge must
+have been received **before** Fleet pinned the original builder brief.
+Keep the exact challenged plan line, Tickets desk topic, task, placement,
+policy and original watch. Include the original challenge in `quality`,
+use `ticket_topic` and supply `initial_qa` for the one task. Register the
+separate review checkout as `ASW • KEY-101 • INITIAL QA • Topic`.
+Keep the builder’s reservation and earlier deadline. Prepare the check
+with the original assignment ID.
+
+```sh
+python -I -B -m kontor_fleet --config-dir "$CONFIG" cycle --standalone --task "$TASK" \
+  --role QA --pending-writer "$ASSIGNMENT_ID" --brief "$BRIEF" --bundle "$BUNDLE_DIRECTORY"
+```
+
+Use `--standalone` on the subsequent AUD cycle with the builder receipt.
+An earlier order keeps its original authority. Never add a challenge
+after the fact, rename the ticket or invent an epic. If proof is missing,
+preserve the original work, watch and limits. Reconcile the original
+order under its own authority. For new work, use a new authorized ticket,
+obtain the challenge and enroll the plan before dispatch.
 
 Run the initial check below with the original assignment ID. After a sealed
 QA pass, record the builder result, then order a separate independent AUD
@@ -1334,6 +1376,17 @@ only when the original work should continue. The operator can choose
 including “continue”, cannot lift this hold. The tap applies to the exact
 worker, task, goal and observed intervention history. A new intervention
 or stop needs a new decision. All normal dispatch checks still apply.
+
+For a direct builder assigned before planning, keep its latest watched
+order, owner, grant, reservation rules and original limits. Check the
+worker and task against that order. Without an open Goal, propose the
+same scope, wait for Start and then request the worker decision. Use the
+matching epic or a dedicated epic-free Goal for one standalone ticket.
+After settlement Fleet may retire the watch. In that case verify the
+original order and its current binding without restoring the watch.
+Missing evidence, a different parent or an expired order cannot be
+repaired by a tap. The decision does not enroll the ticket or
+authorize a new assignment, merge or release.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`
