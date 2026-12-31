@@ -519,6 +519,7 @@ class SessionRead(unittest.TestCase):
         titled = said(self.owner, order + "\nHint only: use the exact form.")
         check(history(hint))
         check(history(titled, hint))
+        check(history(said(self.owner, "LSA • SYN-1 • Lead topic\nPlease continue your open order.")))
         report = self.renumber([*history(hint), self.entry(1, "turn-1", said(self.worker, "I am done."))])
         check(history(hint), report)  # The builder's own message to somebody is no input.
         self.agent.update(status="closed", attentionReason="finished")
