@@ -541,7 +541,7 @@ fn a_lead_cannot_merge_on_an_unconfirmed_or_different_head() {
         view_ok(&fixture, &gh, good.clone());
         gh.set_command("pr merge", json!([{"exit":0}]));
         let response = json!({"revision":revision,"status":status,"destination":null});
-        std::fs::write(&script, format!("#!/bin/sh\n[ \"$*\" = 'goal publication --title EXM-60 Merge me --revision {sha}' ] || exit 2\necho '{response}'\n")).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n[ -d \"$KONTOR_CONFIG_DIR\" ] || exit 2\n[ \"$*\" = 'goal publication --title EXM-60 Merge me --revision {sha}' ] || exit 2\necho '{response}'\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = gh
             .command(&fixture, &module)

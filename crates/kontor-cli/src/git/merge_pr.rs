@@ -27,8 +27,9 @@ struct Options {
     state_root: Option<String>,
 }
 
-fn fleet_publication(facts: &PullRequestFacts) -> bool {
+fn fleet_publication(facts: &PullRequestFacts, config: &Path) -> bool {
     let mut command = std::process::Command::new("kontor-fleet");
+    command.env("KONTOR_CONFIG_DIR", config);
     command.args([
         "goal",
         "publication",
@@ -360,7 +361,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         commit::say("Dry run: Kontor publication attestation was not requested or checked");
         return ExitClass::Success;
     }
-    if std::env::var_os("PASEO_AGENT_ID").is_some() && !fleet_publication(&facts) {
+    if std::env::var_os("PASEO_AGENT_ID").is_some() && !fleet_publication(&facts, &selected.root) {
         return ExitClass::Code(1);
     }
     if runner::interrupted() {
