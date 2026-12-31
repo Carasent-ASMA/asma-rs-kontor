@@ -427,10 +427,22 @@ Add `routes` keyed by reviewer role when the approved work limits them,
 `excluded_vendors` for other contributors, and `initial_qa` keyed by task
 with `cwd` and `workspace_id` when QA must pass before the writer settles.
 
-A task that already had orders before this goal keeps them with their
-results and limits. `plan` lists it under `started_before`. Continue it
-with the ordinary dispatch or name a new ticket for further work. An old
-failed result stays in history. One read-only audit can check it under
+A task that already had orders before the first plan keeps them with their
+results and limits. `plan` lists it under `started_before`. If your newest
+direct builder has finished without a recorded result and still holds its
+checkout, add that task to `plan` with its original binding, operation,
+role, workspace, path and baseline. Include `quality` and `initial_qa` for
+that task. Use a separate registered worktree at the builder’s exact clean
+commit for `initial_qa`. This also works when adding tasks to an existing
+plan. Only the original lead can order the check. The builder keeps its
+reservation and earlier deadline. The plan allows no new build on that task.
+
+Run the initial check below with the original assignment ID. After a sealed
+QA pass, record the builder result, then order a separate independent AUD
+check with the builder receipt. Both checks must pass. Keep all other gates.
+For further building under this plan use a new ticket.
+
+An old failed result stays in history. One read-only audit can check it under
 the goal. Add the returned `delivery_id` to the placement file and
 dispatch it as usual.
 
@@ -587,7 +599,7 @@ spent. An independently delegated goal can cover the next check without
 extending that grant. On upgrade use [read-only inspection](#read-only-inspection)
 to verify the workflow pair and pending work before switching readers.
 
-For an initial check explicitly covered by the original publication,
+For an initial check explicitly covered by the plan,
 keep the writer's reservation. Use its exact clean revision in the
 approved linked checkout of the same repository. Its registered name is
 `ASW • <task> • INITIAL QA`. Prepare the verified QA bundle there and an

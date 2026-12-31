@@ -738,14 +738,14 @@ def _prove(db, goal, identity, receipts, *, release=None):
         need(reviews, f"Nobody checked the newest builder result of {task}.")
         if release:
             required = {"QA"} | {state["delivery"]["review"]["role"] for _, state in orders}
-            if task in record["lifecycle"].get("prior_writers", {}):
-                required.add("AUD")
             need(required <= reviews.keys(), f"Missing {', '.join(sorted(required - reviews.keys()))} for {task}.")
             for role, (_, state) in reviews.items():
                 review = state["delivery"]["review"]
                 need(review["revision"] == release[1], f"{role} reviewed a different revision of {task}.")
                 need(state["attempts"][-1]["agent_id"] not in (goal["owner"], review["builder"]),
                      f"{role} must be independent of the lead and builder.")
+        if task in record["lifecycle"].get("prior_writers", {}):
+            need({"QA", "AUD"} <= reviews.keys(), f"The earlier builder of {task} needs both QA and an independent audit.")
         newest = {order: state["delivery"]["review"]["revision"] for order, state in reviews.values()}
         for role, (order, state) in reviews.items():
             missing = _unproven(db, state, given)
@@ -866,6 +866,9 @@ def _plan(root, owner, body, supervisor):
     chosen = {key: body[key] for key in options & body.keys()}
     from . import quality
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
+    if body.get("initial_qa"):
+        from . import prior_writer
+        chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"])
     if raw is None:
         team.publish(supervisor, terms, authorization=_authorization(goal), takeover=True, **chosen)
     else:
@@ -882,7 +885,8 @@ def _plan(root, owner, body, supervisor):
           if raw is None or len(raw["terms"]["tasks"]) != len(record["terms"]["tasks"]) else None)
     return dict(status="active", delivery_id=identity, epic=terms["epic"], tasks=sorted(record["terms"]["tasks"]),
                 started_before=record["lifecycle"].get("before", []),
-                action="Dispatch the first builder by epic and task. Omit expires_at to inherit the approved "
+                action="For earlier builders with initial_qa, use cycle --role QA --pending-writer. "
+                       "For new work dispatch by epic and task. Omit expires_at to inherit the approved "
                        "goal date or no deadline. Never invent a cutoff from a lease or estimate. Preserve any "
                        "earlier binding limit. Tasks in started_before keep their original orders and limits.")
 

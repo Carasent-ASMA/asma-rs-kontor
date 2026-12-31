@@ -1048,10 +1048,10 @@ def record(config_dir: Path, result: Path) -> dict:
                     inconclusive_marker = confirmation.validate_inconclusive(
                         db, project, goal, state, fields, payload, digest
                     )
-                if outcome == "verified" and state.get("delivery"):
+                if outcome == "verified" and state.get("attempts"):
                     from . import lifecycle, team
 
-                    team.require_initial(db, state, fields, payload, initial)
+                    team.require_initial(db, state, fields, payload, initial, project=project)
                     lifecycle.writer_result(state, payload)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality

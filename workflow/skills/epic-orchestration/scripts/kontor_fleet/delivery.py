@@ -243,8 +243,10 @@ def _enrolled(db, project, epic, task):
                 continue
             _require(candidate is None, "overlapping_goals")
             candidate = key
-        if candidate == identity and task in _raw(identity).get("lifecycle", {}).get("before", []):
-            return None, None
+        if candidate == identity:
+            extension = _raw(identity).get("lifecycle", {})
+            if task in extension.get("before", []) and task not in extension.get("prior_writers", {}):
+                return None, None
     if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         if epic:
             planned = lifecycle.planned_owner(db, project, epic, task)
@@ -372,6 +374,7 @@ def fence(db, project, state):
             _require(token["review"]["slot"] == state["slot"], "checkout_owner_changed")
             lifecycle.fence(db, identity, task, token["goal"], token["review"])
         else:
+            _require(task not in (lifecycle.extension(identity) or {}).get("prior_writers", {}), "existing_order")
             _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
 
 
@@ -455,6 +458,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
                      review=review, routes=spec["routes"])
         return child
+    _require(name not in (extension or {}).get("prior_writers", {}), "existing_order")
     _require("writer_receipt" not in place)
     intent = json.loads(place.get("correction", "{}"))
     if "checkpoint_path" in intent:
