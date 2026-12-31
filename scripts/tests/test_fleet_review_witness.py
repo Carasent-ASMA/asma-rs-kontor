@@ -848,9 +848,17 @@ class NativeEvent(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin process inventory")
     def test_comparison_process_inventory_includes_live_caller_and_rejects_partial_listing(self):
-        births, _, _ = review_processes._starts()
-        self.assertIn(os.getpid(), births)
-        self.assertIn(1, births)
+        # Check the live kernel and ps independently. Other tests can
+        # spawn new processes between snapshots on a busy build host.
+        fixed = {1, os.getpid()}
+        self.assertLessEqual(fixed, review_processes._pids())
+        with patch.object(review_processes, "_pids", return_value=fixed):
+            births, _, _ = review_processes._starts()
+            self.assertLessEqual(fixed, births.keys())
+        with patch.object(review_processes, "_inventory", return_value=None) as changing:
+            with self.assertRaises(ValueError):
+                review_processes._starts()
+            self.assertEqual(changing.call_count, 3)
         with patch.object(review_processes, "_pids", return_value={1, os.getpid(), 2**31}):
             with self.assertRaises(ValueError):
                 review_processes._starts()
