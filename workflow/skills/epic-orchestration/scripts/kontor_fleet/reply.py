@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import sqlite3
 import time
 from collections.abc import Callable
@@ -22,6 +23,15 @@ def peer(item: dict) -> bool:
         "agentMessage" in item
         or item.get("name") == "agent_message"
         or str(item.get("callId", "")).startswith("paseo-agent-message:")
+    )
+
+
+def new_input(item: dict) -> bool:
+    """Any message to the session, also a heartbeat or pull request notice from Paseo."""
+    return (
+        item.get("type") in INPUT_TYPES
+        or peer(item)
+        or str(item.get("callId", "")).startswith(("paseo-system:", "paseo-change-request:"))
     )
 
 
@@ -277,6 +287,175 @@ def watched_resume(state):
 _TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
               WebFetch="fetch", WebSearch="search", ToolSearch="unknown", TaskStop="unknown")
 _BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
+_CONFIRMATION_SUFFIX = " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
+
+
+def _single_quoted_word(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _confirmation_word(value: str) -> str | None:
+    """Decode one shell word made only of single-quoted pieces and allowed quote joins."""
+    if not value:
+        return None
+    pieces = []
+    index = 0
+    while True:
+        if index >= len(value) or value[index] != "'":
+            return None
+        end = value.find("'", index + 1)
+        if end == -1:
+            return None
+        pieces.append(value[index + 1:end])
+        index = end + 1
+        if index == len(value):
+            break
+        if value.startswith("\\'", index):
+            pieces.append("'")
+            index += 2
+        elif value.startswith("\"'\"", index):
+            pieces.append("'")
+            index += 3
+        else:
+            return None
+        if index >= len(value) or value[index] != "'":
+            return None
+    return "".join(pieces)
+
+
+def confirmation_shell_command(cwd: str, command: str) -> str:
+    """Return the exact shell wrapper that captures status without a native exit field."""
+    return (
+        "cd "
+        + shlex.quote(cwd)
+        + " && { sh -c "
+        + _single_quoted_word(command)
+        + _CONFIRMATION_SUFFIX
+    )
+
+
+def _confirmation_output(output: str) -> bool:
+    lines = output.splitlines()
+    if not lines:
+        return False
+    match = re.fullmatch(r"exit=([1-9][0-9]{0,2})", lines[-1])
+    if not match or not 1 <= int(match.group(1)) <= 255:
+        return False
+    if any(line.startswith("exit=") for line in lines[:-1]):
+        return False
+    if not any(line.strip() for line in lines[:-1]):
+        return False
+    return "CONFIRM-FAILURE-V1" not in output and not _BACKGROUND.search(output)
+
+
+def _confirmation_check(row: dict, cwd: str):
+    detail = row.get("detail")
+    if not isinstance(detail, dict) or detail.get("type") != "shell":
+        return None
+    detail_cwd = detail.get("cwd")
+    detail_exit = detail.get("exitCode")
+    command = detail.get("command")
+    output = detail.get("output")
+    if "cwd" in detail or "exitCode" in detail:
+        if (
+            "cwd" not in detail
+            or "exitCode" not in detail
+            or type(detail_exit) is not int
+            or detail_exit != 0
+            or detail_cwd != cwd
+            or not isinstance(command, str)
+            or not command
+            or not isinstance(output, str)
+        ):
+            return None
+        if (
+            re.search(r"(?m)^exit=[1-9][0-9]{0,2}$", output)
+            and re.sub(r"(?m)^exit=[0-9]+$", "", output).strip()
+            and "CONFIRM-FAILURE-V1 " not in output
+        ):
+            return [row.get("callId"), cwd, command, output]
+        return None
+    if not isinstance(command, str) or not isinstance(output, str):
+        return None
+    prefix = "cd " + shlex.quote(cwd) + " && { sh -c "
+    if not command.startswith(prefix):
+        return None
+    if not command.endswith(_CONFIRMATION_SUFFIX):
+        return None
+    word = command[len(prefix):len(command) - len(_CONFIRMATION_SUFFIX)]
+    inner = _confirmation_word(word)
+    if (
+        inner is None
+        or not inner.strip()
+        or "exit=" in inner
+        or "CONFIRM-FAILURE-V1" in inner
+    ):
+        return None
+    if not _confirmation_output(output):
+        return None
+    return [row.get("callId"), cwd, command, output]
+
+
+def confirmation_checks(rows: list[dict], start: int, cwd: str) -> list[list]:
+    checks = []
+    for row in rows[start + 1:]:
+        if (
+            row.get("type") != "tool_call"
+            or row.get("status") != "completed"
+            or row.get("error") is not None
+        ):
+            continue
+        check = _confirmation_check(row, cwd)
+        if check is not None:
+            checks.append(check)
+    return checks
+
+
+def confirmation_reproduction(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> str:
+    """Return the sealing reproduction hash, or refuse exactly like sealing does."""
+    start = next(
+        (i for i, row in enumerate(rows) if row.get("messageId") == accepted_id),
+        None,
+    )
+    if start is None:
+        raise ValueError("Require the accepted confirmation review input.")
+    if any(
+        new_input(row) for row in rows[start + 1:]
+    ):
+        raise ValueError("Later input prevents sealing this confirmation review.")
+    if not rows or rows[-1].get("type") != "assistant_message":
+        raise ValueError("Require the final confirmation review answer.")
+    text = rows[-1].get("text")
+    if not isinstance(text, str) or not text.strip() or _digest(text) != review_digest:
+        raise ValueError("Require the exact sealed failure confirmation answer.")
+    calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
+    if any(
+        row.get("status") != "completed" or row.get("error") is not None
+        for row in calls
+    ):
+        raise ValueError("Unresolved reproduction tool call.")
+    try:
+        identities = {_id(row["callId"]) for row in calls}
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Repeated reproduction tool identity.") from None
+    if len(identities) != len(calls):
+        raise ValueError("Repeated reproduction tool identity.")
+    if not confirmation_checks(rows, start, cwd):
+        raise ValueError("Require captured evidence of the independent reproduction.")
+    return continuation.pool_hash(calls)
+
+
+def confirmation_proof_derivable(
+    rows: list[dict], cwd: str, accepted_id: str, review_digest: str
+) -> bool:
+    """Return whether sealing would accept this exact native timeline."""
+    try:
+        confirmation_reproduction(rows, cwd, accepted_id, review_digest)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _ended_commands(calls: list[dict]) -> list[dict]:
@@ -417,27 +596,12 @@ def proof(
     if state.get("confirmation_findings") and last_hash == state["confirmation_review"]:
         # Commit the observed command and diagnostic to the reply. Only an
         # independent verifier can judge their technical sufficiency.
-        start = next((i for i, row in enumerate(rows)
-                      if row.get("messageId") == attempt["accepted_id"]), None)
-        checks = []
-        for row in rows[start + 1:] if start is not None else ():
-            detail = row.get("detail") or {}
-            if (row.get("type") != "tool_call" or row.get("status") != "completed"
-                    or row.get("error") is not None or detail.get("type") != "shell"
-                    or detail.get("exitCode") != 0 or detail.get("cwd") != place["cwd"]
-                    or not detail.get("command") or not isinstance(detail.get("output"), str)):
-                continue
-            output = detail["output"]
-            if (re.search(r"(?m)^exit=[1-9][0-9]{0,2}$", output)
-                    and re.sub(r"(?m)^exit=[0-9]+$", "", output).strip()
-                    and "CONFIRM-FAILURE-V1 " not in output):
-                checks.append([row.get("callId"), detail["cwd"], detail["command"], output])
-        if not checks:
-            raise ValueError("Require captured evidence of the independent reproduction.")
-        calls = [row for row in rows[start + 1:] if row.get("type") == "tool_call"]
-        if len({_id(row["callId"]) for row in calls}) != len(calls):
-            raise ValueError("Repeated reproduction tool identity.")
-        reproduction = continuation.pool_hash(calls)
+        reproduction = confirmation_reproduction(
+            rows,
+            place["cwd"],
+            attempt["accepted_id"],
+            state["confirmation_review"],
+        )
     admission = None
     if previous:
         transport = active.get("resume") or active.get("switch")

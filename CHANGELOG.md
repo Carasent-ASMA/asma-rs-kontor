@@ -24,6 +24,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fleet can confirm a lead-recorded failure reviewed by Claude or OpenCode through the exact single-quoted shell wrapper when the reviewer account's provider family stores command and output, refuses unknown families before starting a session with this host's capable routes, judges every review turn and treats each later message as a new one, counts a session error or usage limit as no answer, requires the exact closure, counts no failed or errored tool call, requires the owner to record before archiving, reports the plain expiry sentence on correction and confirmation, and allows one owner-recorded inconclusive review without proof plus exactly one successor review (ASMA-9932).
+
 - A completed builder turn can receive its first independent check and settlement when the runtime opens a later inert turn after a background job ends, and also when Paseo has unloaded its finished session. Its correction proof stays readable after such a turn. Later input, tools, queued or running work, a permission question or a changed seat still hold.
 
 - A builder that got a hint from its own lead can still receive its first independent check and be settled. Before, the hint counted as an unfinished order and every check was held. A message from anybody else, a new order or an open answer still holds it.

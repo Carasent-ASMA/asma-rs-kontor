@@ -329,8 +329,15 @@ def inspect(db, place, *, fresh_checkpoint=None):
         )
         try:
             confirmation.verify_expected(db, expected)
-        except confirmation.ExpiredConfirmation:
-            return gap("hard_deadline_expired", "explicit_new_authority", "retain_stop_and_resolve_goal", terminal=True)
+        except confirmation.ExpiredConfirmation as error:
+            result = gap(
+                "hard_deadline_expired",
+                "explicit_new_authority",
+                "retain_stop_and_resolve_goal",
+                terminal=True,
+            )
+            result["message"] = str(error)
+            return result
         except confirmation.MissingConfirmation:
             attempts = recorded.get("attempts") or [{}]
             if (not attempts[-1].get("placement_commit")

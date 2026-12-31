@@ -2028,7 +2028,10 @@ own outcome is not `verified`, a missing or contradictory QA reply, a
 lead-written verdict or findings, and a claimed reviewer name alone never
 qualify. An expired original failure cannot be proposed or newly confirmed;
 an already recorded confirmation preserves the original deadline and both
-preflight and dispatch refuse after expiry.
+preflight and dispatch refuse after expiry. A correction or confirmation
+dispatch after the original deadline refuses with the same plain message
+that the failure stays recorded as failed and further work needs a new
+ticket planned under the lead's goal.
 
 First derive the exact challenge bound to the original failure. This writes
 nothing to the history:
@@ -2082,6 +2085,9 @@ Use a positive assertion that the exact expected failure was reproduced; never s
 Capture the expected failing command so the command itself exits 0 while preserving the real exit status and observed output.
 Every other command must also exit 0, so guard lookups that may find nothing.
 Capture exit=<nonzero status> on its own line and the diagnostic in the same shell output. Never include secrets.
+Run the reproduction in one shell call with this exact whole-command form:
+cd <checkout> && { sh -c QUOTED_COMMAND 2>&1; printf '\nexit=%s\n' "$?"; }
+QUOTED_COMMAND must be one single-quoted shell word, with single-quoted pieces joined by \' or '"'"' for a quote inside the command; it must be nonempty, contain no exit= and no CONFIRM-FAILURE-V1, and the tool call must complete without error.
 Return only line two if the failure is confirmed; otherwise report why it is not.
 ```
 
@@ -2122,6 +2128,34 @@ Verified QA: before reviewing, read <bundle>/QA.md and its linked instructions; 
 No other trailing line is allowed. An unpinned QA order must not add a
 bundle directive. The bundle pin, checkout cleanliness, digest, placement
 and all stored confirmation identity checks remain enforced.
+
+The new directive puts the exact whole-command form on a line of its own,
+with the real canonical checkout path quoted for the shell including a path
+with spaces:
+
+```sh
+cd <quoted checkout> && { sh -c QUOTED_COMMAND 2>&1; printf '\nexit=%s\n' "$?"; }
+```
+
+`QUOTED_COMMAND` must be one single-quoted shell word built only from
+single-quoted pieces joined by `\'` or `'"'"'` for a quote inside the
+command, for example `'grep -c '\''x'\'' file'`. Everything before and after
+that word must match exactly; other command forms, a changed wrapper and
+breakout attempts are refused. Fleet accepts either a provider's native
+shell `exitCode` and `cwd` fields when both are present and correct, or this
+exact wrapper with a shell tool detail that stores only the command and
+output (for example Claude and OpenCode). A call with only one native field
+or a wrong native value cannot fall back to the wrapper. The wrapper's
+output must end with exactly one `exit=N` line where N is 1 through 255,
+have other nonblank diagnostic text before it, contain no other `exit=` line
+and no background-command marker, and the tool call itself must complete
+with no error. A failed or errored tool call cannot supply reproduction
+proof. Before any session starts, Fleet resolves the selected account's
+provider family from the host file's `provider_accounts` entry. Families
+`codex`, `claude` and `opencode` are known to store shell command and
+output even under a host's own alias; a family whose stored shape is unknown
+is refused with reason `reviewer_cannot_prove` naming the capable routes
+this host has.
 
 The QA tool call itself must exit 0 only when the exact expected failure is
 positively reproduced. A raw failing test command, a failed assertion, a
@@ -2215,7 +2249,35 @@ observed reply proof seal:
 ```
 
 The `fleet guidance-result` command refuses a missing or contradictory
-reply, a wrong verifier, or any lead-invented verdict or findings. Only after
+reply, a wrong verifier, or any lead-invented verdict or findings. If the
+confirmation review supplied no sealed proof, the original owner in its
+original live parent session may record that existing QA review as
+`inconclusive` through the same result command, with the original owner as
+`verifier` and the QA worker as `executor`. The owner records the review
+before archiving its session; an archived review session can never be
+recorded.
+Fleet accepts that only when the QA order is accepted, its native session is
+finished, closed or ended by an error without active, queued or background
+work, and no sealed proof exists. While a correct answer can still be sealed,
+collect it; if that fails, record it after the QA order deadline. Every later
+message to the reviewer starts a new turn, also a hint, a heartbeat, a pull
+request notice or Fleet's own restart, and sealing then refuses the history.
+The answer of a turn is its last nonblank assistant text; a text
+followed by a real tool call of the same turn is only a comment, a background
+notice (tool call named `task_notification`) is no real tool call, and a
+`[System Error]` or usage limit notice is no answer. If the answer of any turn
+is not exactly the challenge line it is adverse: the failure stays recorded,
+no other review is allowed, and further work needs a new ticket. If the last
+turn has no answer, ask the reviewer to finish or wait for the QA order
+deadline. Archive a session that ended with an error after recording it and
+before ordering the next review. Write nothing to a reviewer after its answer;
+even a reply to thanks counts as an answer.
+The inconclusive record changes nothing in the original failure, review,
+deadline or spending and never becomes a confirmation. It admits exactly one
+successor confirmation review with a new goal ID under the same original
+deadline and controls; the derived successor brief names the earlier review,
+says it supplied no proof and requires reading its findings. A third review,
+or a successor while the first review is still open, is refused. Only after
 that QA result is recorded, append the separate confirmation with the same
 command. For an original failure use:
 

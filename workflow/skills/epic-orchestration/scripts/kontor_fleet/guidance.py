@@ -570,6 +570,8 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
     row = db.execute("""SELECT d.body FROM pins p JOIN dispatch d ON p.goal_id=d.goal
                         WHERE p.assignment_id=?""", (fields["assignment_id"],)).fetchone()
     state = json.loads(row[0]) if row else {}
+    if state.get("confirmation_review") and fields["outcome"] == "inconclusive":
+        return
     correction = state.get("correction_proof") or {}
     attempt = (state.get("attempts") or [{}])[-1]
     review = state.get("delivery", {}).get("review")
@@ -1031,6 +1033,7 @@ def record(config_dir: Path, result: Path) -> dict:
         if previous is not None and row[1:] != (_hash(fields), digest):
             raise GuidanceError("The assignment already has a different result.")
         _verify_supervised_result(db, fields, payload, replay=previous is not None)
+        inconclusive_marker = None
         if previous is None:
             # A continuation may have reached the worker before its reply
             # reached us. Keep the slot until the exact input is reconciled.
@@ -1039,6 +1042,12 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
+                if state.get("confirmation_review") and outcome == "inconclusive":
+                    from . import confirmation
+
+                    inconclusive_marker = confirmation.validate_inconclusive(
+                        db, project, goal, state, fields, payload, digest
+                    )
                 if outcome == "verified" and state.get("delivery"):
                     from . import lifecycle, team
 
@@ -1193,6 +1202,10 @@ def record(config_dir: Path, result: Path) -> dict:
                         VALUES (?,?,?,?,?)""",
                         (identity, outcome, digest, payload_hash, _hash(fields)),
                     )
+                    if inconclusive_marker is not None:
+                        confirmation.mark_inconclusive(
+                            db, goal, state, inconclusive_marker
+                        )
             except sqlite3.IntegrityError:
                 raise GuidanceError("Evidence already recorded for another assignment.") from None
         return {
