@@ -322,32 +322,33 @@ def inactive_advice(db, order, state, task, challenge):
             and newer_review(db, order, scope, challenge)):
         return False
     attempts = state["attempts"]
+    failed = dispatch._settled_unsent(db, order, state)
     for index, attempt in enumerate(attempts):
-        pin = db.execute("""SELECT p.prompt_hash FROM pins p LEFT JOIN results r USING(assignment_id)
-                            WHERE p.goal_id=? AND p.assignment_id=? AND r.assignment_id IS NULL""",
+        final = index == len(attempts) - 1
+        pin = db.execute("""SELECT p.prompt_hash,r.outcome FROM pins p LEFT JOIN results r USING(assignment_id)
+                            WHERE p.goal_id=? AND p.assignment_id=?""",
                          (order, attempt["assignment_id"])).fetchone()
         if not (pin and pin[0] and pin[0] == attempt.get("prompt_hash")
-                and attempt.get("work_key") == ["LSA", task] and attempt.get("mode") == "plan"):
+                and (pin[1] is None or (failed and failed["assignment_id"] == attempt["assignment_id"]))
+                and attempt.get("work_key") == ["LSA", task] and attempt.get("mode") == "plan"
+                and attempt.get("goal_run") == scope["goal"]):
             return False
-        if index < len(attempts) - 1 or state.get("phase") == "capacity":
-            if "parent_input" in attempt or not dispatch._unused_readiness(attempt, pin[0]):
-                return False
-    if state.get("phase") == "capacity":
-        return not state.get("reply_proof")
-    last = attempts[-1]
-    if not (state.get("phase") == "accepted" and state.get("parent_delivery")
-            and last.get("goal_run") == scope["goal"] and last.get("accepted_id")
-            and last.get("parent_input") == dict(owner=scope["owner"], id=last["accepted_id"])
-            and archive_check._turn(order, state, last, plan=True)):
-        return False
-    owner, identity = lead_goal._lead(scope["owner"]), lead_goal._lead(scope["goal"])
-    job = lead_goal.read(owner)
-    if job and job["id"] == identity:
-        return (job["status"] in ("stopped", "done")
-                or guidance._hash([job["result"], job["mark"]]) != scope["result"])
-    prior = lead_goal._load(lead_goal.folder() / f"{owner}-{identity}.json")
-    return bool(prior and prior["schema"] == lead_goal.SCHEMA and prior["owner"] == owner
-                and prior["id"] == identity and prior["status"] in ("stopped", "done"))
+        if final and state.get("phase") == "accepted":
+            # The report may have been sealed just before the session was unloaded.
+            # Only the new receipt counts. Never synthesize an acknowledgment for the old one.
+            return bool(state.get("parent_delivery") and attempt.get("accepted_id")
+                        and attempt.get("parent_input") == dict(owner=scope["owner"], id=attempt["accepted_id"])
+                        and archive_check._turn(order, state, attempt, plan=True))
+        # Native readiness can reserve a future parent input without sending it.
+        parent = attempt.get("parent_input")
+        if "parent_input" in attempt and not (attempt.get("parent_probe") and isinstance(parent, dict)
+                and parent.get("owner") == scope["owner"] and lead_goal._LEAD.fullmatch(str(parent.get("id")))):
+            return False
+        if "send_expiry" in attempt or "accepted_id" in attempt:
+            return False
+        if not (final and failed) and not dispatch._unused_readiness(attempt, pin[0]):
+            return False
+    return bool(attempts and (failed or state.get("phase") == "capacity") and not state.get("reply_proof"))
 
 
 def renewal(db, terms, task, old, new, job, authorization):

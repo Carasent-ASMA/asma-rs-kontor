@@ -1063,9 +1063,10 @@ class Architect(unittest.TestCase):
         import sqlite3
         from kontor_fleet import architect
 
-        scope = dict(project_id="project", epic="SYN-1", task=TASK, goal="job")
+        scope = dict(project_id="project", epic="SYN-1", task=TASK, goal="job", owner="lead")
         prior = dict(work_key=["LSA", TASK], mode="plan", assignment_id="old", goal_run="job",
-                     prompt_hash="hash", agent_id="first", stopped_id="probe")
+                     prompt_hash="hash", agent_id="first", stopped_id="probe", parent_probe=True,
+                     parent_input=dict(owner="lead", id=str(uuid.uuid4())))
         state = dict(phase="capacity", revision=1, plan_challenge=scope, attempts=[prior])
         chosen = dict(plan_challenge=scope, attempts=[dict(work_key=["LSA", TASK], assignment_id="new")])
         with closing(sqlite3.connect(":memory:")) as db:
@@ -1092,6 +1093,23 @@ class Architect(unittest.TestCase):
                         team._ordered(*args)
                 db.execute("UPDATE dispatch SET body=? WHERE goal='first'", (json.dumps(state),))
 
+            # A recorded failure is terminal even if the last placement never reached the readiness probe.
+            db.execute("INSERT INTO results VALUES('old','failed')")
+            placing = dict(state, phase="placing", attempts=[{k: v for k, v in prior.items() if k != "stopped_id"}])
+            db.execute("UPDATE dispatch SET body=? WHERE goal='first'", (json.dumps(placing),))
+            self.assertEqual(team._ordered(*args), set())
+            db.execute("UPDATE dispatch SET body=? WHERE goal='first'", (json.dumps(dict(placing, phase="sending")),))
+            with self.assertRaisesRegex(ValueError, "existing_order"):
+                team._ordered(*args)
+
+    def test_terminal_advice_does_not_block_a_fresh_epic_review(self):
+        f = self.f
+        self.epic_order(receive=False)
+        state = self.h.state("consult")
+        fresh = self.epic_order(order="revised")
+        self.assertEqual(f.plan(fresh).get("status"), "active")
+        self.assertEqual(self.h.state("consult"), state)
+
     def test_unreceived_advice_needs_retired_approval_or_unused_readiness(self):
         f = self.f
         self.epic_order(receive=False)
@@ -1110,7 +1128,13 @@ class Architect(unittest.TestCase):
         f = self.f
         self.epic_order(receive=False)
         newer = self.epic_order(order="revised")
-        self.assertIn("reason", f.plan(newer))
+        from kontor_fleet import architect
+        last = self.h.state("revised")["attempts"][-1]["assignment_id"]
+        previous = self.h.state("consult")
+        with guidance._history(self.h.project) as db:
+            self.assertTrue(architect.inactive_advice(db, "consult", previous, TASK, last))
+            for change in ({"reply_proof": {}}, {"phase": "sending"}, {"delivery": {}}):
+                self.assertFalse(architect.inactive_advice(db, "consult", dict(previous, **change), TASK, last))
         f.tap("save", draft=dict(fixture.DRAFT, result="Check both endpoints after approval.", limit=dict(runs=5)))
         revised = self.epic_order(order="renewed")
         self.assertIn("reason", f.plan(newer))
