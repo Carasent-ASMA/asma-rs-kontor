@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { bands, hourly, threads, timeline, type Band, type Thread } from "./mission-data";
+import { bandLabel, bands, evidenceTime, hourly, threads, timeline, type Band, type Thread } from "./mission-data";
 import { Action, CONTROL_HEIGHT, Copy, type Colors } from "./page-controls";
 import { sessionRole, TASK_JIRA_LABELS } from "./session-organization";
 import { confirmedEpic } from "./page-data";
@@ -34,8 +34,8 @@ type Props = {
   evidence?: MissionEvidence;
 };
 const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-const darkInk = ["#ffcc74", "#ff9991", "#c0a4ff", "#5ce4ad", "#abbab7"];
-const lightInk = ["#805009", "#b22727", "#713bad", "#086b51", "#485a57"];
+const darkInk = ["#ffcc74", "#ff9991", "#5ce4ad", "#c0a4ff", "#abbab7"];
+const lightInk = ["#805009", "#b22727", "#086b51", "#713bad", "#485a57"];
 function role(entry: DirectoryEntry) {
   const tasks = [...new Set(TASK_JIRA_LABELS.map(k => entry.labels[k]?.trim().toUpperCase()).filter(Boolean))];
   const code = sessionRole(entry).code ?? "Role unknown";
@@ -49,7 +49,7 @@ function age(end: number | null, time?: number) {
   return " · " + (minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h");
 }
 
-export function MissionControl({ priority, evidence, entries, directory, colors, onOpen, unknown, wide, narrow, initial = initialMission, onView }: Props) {
+export function MissionControl({ priority, evidence, entries, directory, colors, onOpen, unknown, wide, initial = initialMission, onView }: Props) {
   const [view, setView] = useState(initial);
   const { filter, open, limit, seen, eventLimit } = view;
   const update = (patch: Partial<MissionView>) => {
@@ -61,15 +61,15 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
   const all = threads(unknown ? [] : entries);
   const status = (thread: Thread): Status | null => {
     if (thread.band === "Needs you") return "Needs you";
-    if (thread.band === "Errors" || thread.band === "Review") return "At risk";
+    if (thread.band === "Errors") return "At risk";
     if (evidence?.stale?.has(thread.root.id)) return "Stale";
     if (evidence?.advanced?.has(thread.root.id)) return "Advanced";
     return null;
   };
   const selected = all.filter(t => !filter || status(t) === filter);
-  const adamOnly = all.every(t => ["LSA", "ADAM"].includes(sessionRole(t.root).code ?? ""));
-  const title = adamOnly ? "Adam chats" : "Chat groups";
-  const end = directory.lastUpdatedAt;
+  const leadOnly = all.every(t => ["LSA", "ADAM"].includes(sessionRole(t.root).code ?? ""));
+  const title = leadOnly ? "Lead chats" : "Chat groups";
+  const end = evidenceTime(entries, directory);
   const complete = !unknown && directory.inventoryComplete === true && directory.live && directory.status === "ready" && !directory.staleReason;
   const count = (n: number) => complete ? String(n) : n ? n + "+" : "—";
   const shade = (key: Band) => readableInk(inks[bands.indexOf(key)]!, colors, 4.5);
@@ -87,12 +87,12 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
   if (unknown) return <>{priority}<Copy colors={colors}>Session labels unavailable for this scope.</Copy></>;
   if (!all.length) return <>{priority}<Copy colors={colors}>{complete ? "No current chats." : "Waiting for a complete session inventory."}</Copy></>;
   return <View style={{ gap: 12 }}>
-    <Copy small muted colors={colors}>{count(all.length)} {title.toLowerCase()} · {end == null ? "Time unknown" : new Date(end).toLocaleDateString() + " · " + clock(end) + " local"}{complete ? "" : " · partial"}</Copy>
+    <Copy small muted colors={colors}>{count(all.length)} {title.toLowerCase()} · {end == null ? "Time unknown" : "latest evidence " + new Date(end).toLocaleDateString() + " · " + clock(end) + " local"}{complete ? "" : " · partial"}</Copy>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {groups.map(({ key, size, known }) => <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: key === filter, disabled: !known }}
         disabled={!known} aria-pressed={key === filter} accessibilityLabel={key + " · " + (known ? count(size) : "Unknown")}
         onPress={() => update({ filter: filter === key ? null : key, limit: 5, open: null, eventLimit: 3 })}
-        style={{ flexGrow: 1, flexBasis: narrow ? "44%" : 70, minHeight: CONTROL_HEIGHT + 26, justifyContent: "center", padding: 5, borderRadius: 12,
+        style={{ flexGrow: 0, flexShrink: 0, minHeight: CONTROL_HEIGHT + 26, minWidth: CONTROL_HEIGHT + 4, justifyContent: "center", paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12,
           backgroundColor: colors.surface1, borderWidth: 1, borderColor: filter === key ? statusInk(key) : colors.border }}>
         <Text style={{ color: statusInk(key), fontWeight: "700", fontSize: 22 }}>{known ? count(size) : "—"}</Text>
         <Copy colors={colors} small muted>{key}</Copy>
@@ -101,17 +101,17 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
     {priority}
     <View style={{ flexDirection: wide ? "row" : "column", alignItems: "stretch", gap: 12 }}>
       <View style={{ ...panel, ...(wide ? { flex: 3 } : {}) }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <Text accessibilityRole="header" style={{ ...heading, fontSize: 18 }}>{filter ?? title}</Text>
           <Pressable accessibilityRole="button" onPress={() => update({ filter: null, limit: all.length })}
-            style={{ minHeight: CONTROL_HEIGHT + 4, justifyContent: "center" }}>
+            style={{ minHeight: CONTROL_HEIGHT + 4, minWidth: CONTROL_HEIGHT + 4, alignItems: "center", justifyContent: "center", paddingHorizontal: 8 }}>
             <Text style={{ color: shade("Running"), fontWeight: "600", fontSize: 13 }}>All {count(all.length)}</Text>
           </Pressable>
         </View>
-        <View style={{ flexDirection: "row", gap: 10 }}>
-          <View style={{ flex: 1 }}><Copy colors={colors} small muted>Goal / role</Copy></View>
-          <View style={{ flex: 1, flexDirection: "row", justifyContent: "space-between" }}>
-            {["−24h", "−12h", "Now"].map(label => <Copy key={label} colors={colors} small muted>{label}</Copy>)}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+          <View style={{ flex: 1, minWidth: 110 }}><Copy colors={colors} small muted>Goal / role</Copy></View>
+          <View style={{ flex: 1, minWidth: 130, flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8 }}>
+            {["−24h", "−12h", end == null ? "Time unknown" : clock(end) + " local"].map(label => <Copy key={label} colors={colors} small muted>{label}</Copy>)}
           </View>
         </View>
         {selected.slice(0, limit).map(thread => {
@@ -123,13 +123,16 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
           const row = hourly(signals, end ?? 0);
           const latest = signals[0];
           const summary = latest ? latest.label + " · " + clock(latest.at) : "No timed events in 24h";
+          const goal = root.goal?.label ?? (next !== root ? next.goal?.label : undefined);
+          const rowState = signal ?? bandLabel(next);
           return <View key={root.id} style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 6 }}>
             <Pressable accessibilityRole="button" accessibilityState={{ expanded: active }} aria-expanded={active}
-              accessibilityLabel={root.title + " · " + role(next) + " · " + (signal ?? band) + " · " + members.length + " sessions · " + summary}
+              accessibilityLabel={[root.title, goal, role(next), rowState, members.length + " sessions", summary].filter(Boolean).join(" · ")}
               onPress={() => update({ open: active ? null : root.id })} style={{ gap: 3, minHeight: CONTROL_HEIGHT + 4, paddingVertical: 4 }}>
               <View style={{ flexDirection: "row", gap: 10, alignItems: "center" }}>
                 <View style={{ flex: 1, gap: 4 }}>
                   <Text numberOfLines={active ? undefined : 2} style={heading}>{root.title}</Text>
+                  {goal ? <Copy colors={colors} small>{goal}</Copy> : null}
                   <Copy colors={colors} small muted>{role(next)}{age(end, latest?.at)}</Copy>
                 </View>
                 <View style={{ flex: 1, gap: 5 }}>
@@ -138,7 +141,7 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
                       backgroundColor: n ? ink : colors.border }} />)}
                   </View>
                   <Text style={{ color: ink, fontSize: 13, fontWeight: "600" }}>
-                    {signal ?? band}{members.length > 1 ? " · " + members.length : ""} {active ? "▴" : "▾"}
+                    {rowState}{members.length > 1 ? " · " + members.length : ""} {active ? "▴" : "▾"}
                   </Text>
                 </View>
               </View>
@@ -170,16 +173,16 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
             <Copy small muted colors={colors}>−24h</Copy><Copy small muted colors={colors}>−12h</Copy>
             <Copy small muted colors={colors}>{clock(end)} local</Copy>
           </View>
-          <Copy colors={colors} small>{count(changes.length)} recorded{seen ? " since " + clock(seen) : ""}</Copy>
+          <Copy colors={colors} small>{count(changes.length)} recorded{seen !== null ? " since " + clock(seen) : ""}</Copy>
           {changes.slice(0, eventLimit).map(({ at, label, entry }) => <Pressable key={entry.id + label}
             accessibilityRole="button" onPress={() => onOpen(entry)}
             style={{ minHeight: CONTROL_HEIGHT + 4, borderTopWidth: 1, borderColor: colors.border, paddingVertical: 6 }}>
             <Copy colors={colors} small muted>{clock(at)} · {label}</Copy>
             <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 14 }}>{entry.title} ›</Text>
           </Pressable>)}
-          {changes.length > eventLimit ? <Action label={"Show more events · " + (changes.length - eventLimit)} colors={colors} onPress={() => update({ eventLimit: eventLimit + 20 })} />
-            : complete && !filter && changes.length ? <Action label="Mark seen" colors={colors} onPress={() => { update({ seen: end, eventLimit: 3 }); }} /> : null}
-          {seen ? <Action colors={colors} label="Show full day" onPress={() => update({ seen: null })} /> : null}
+          {changes.length > eventLimit ? <Action label={"Show more events · " + (changes.length - eventLimit)} colors={colors} onPress={() => update({ eventLimit: eventLimit + 20 })} /> : null}
+          {complete && !filter && changes.length ? <Action label="Mark seen" colors={colors} onPress={() => { update({ seen: end, eventLimit: 3 }); }} /> : null}
+          {seen !== null ? <Action colors={colors} label="Show full day" onPress={() => update({ seen: null })} /> : null}
         </>}
       </View>
     </View>

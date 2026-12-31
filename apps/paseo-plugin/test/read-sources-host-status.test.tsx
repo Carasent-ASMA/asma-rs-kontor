@@ -52,7 +52,7 @@ function text(node: ReactNode): string {
   if (typeof node.type === "function") return text((node.type as (props: Record<string, unknown>) => ReactNode)(node.props));
   return text(node.props.children as ReactNode);
 }
-function screen(tab: "Delivery" | "Decisions" | "Plan" | "Overview" | "Search") {
+function screen(tab: "Delivery" | "Decisions" | "Plan" | "Overview" | "Portfolio" | "Search") {
   navigate("source-host", { tab, projectId: null, epicKey: null, sourceId: tab === "Plan" ? "canonical" : null, originAgentId: null });
   const props: PluginScreenProps = { host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
   const outer = KontorScreen(props); const tree = (outer.type as (props: PluginScreenProps) => ReactNode)(props);
@@ -153,9 +153,9 @@ describe("summary-present exact reads are Reading, never unavailable before they
     model.data = { ...model.data!, sources: [planSource], reads: { canonical: planSummary } };
     expect(screen("Search").visible).toContain("Reading…");
   });
-  it("shows Reading on Overview while context plans await their exact read", () => {
+  it("shows Reading on Portfolio while context plans await their exact read", () => {
     model.data = { ...model.data!, sources: [planSource], reads: { canonical: planSummary } };
-    const reading = screen("Overview");
+    const reading = screen("Portfolio");
     expect(reading.visible).toContain("Reading…");
     expect(reading.visible).not.toContain("Plan unavailable");
   });

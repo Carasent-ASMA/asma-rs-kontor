@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { band, threads, timeline, hourly } from "../client/mission-data";
+import { band, bandLabel, evidenceTime, threads, timeline, hourly } from "../client/mission-data";
 import { primaryDestinations, destinationLabel, INITIAL_ROUTE, DESTINATIONS, navigate, goBack, tabScope } from "../client/navigation-state";
 import { sessionEntry } from "./session-fixtures";
 
@@ -53,4 +53,45 @@ it("does not rank a date-only stamp as a timed intervention", () => {
   const a = { ...sessionEntry("a"), attentionTimestamp: "2026-12-28T00:03:00Z" };
   const b = { ...sessionEntry("b"), attentionTimestamp: "2026-12-30" };
   expect(threads([b, a]).map(t => t.root.id)).toEqual(["a", "b"]);
+});
+
+it("treats reported running background work as running, while a non-running heartbeat stays quiet", () => {
+  const running = sessionEntry("bg", { status: "idle", backgroundWork: { count: 2, runningCount: 2 } });
+  const waiting = sessionEntry("heartbeat", { status: "idle", backgroundWork: { count: 1, runningCount: 0 } });
+  expect(band(running)).toBe("Running");
+  expect(bandLabel(running)).toBe("Running");
+  expect(band(waiting)).toBe("Quiet");
+});
+
+it("keeps a finished unread turn distinct from a current failure", () => {
+  const finished = sessionEntry("done", { requiresAttention: true, attentionReason: "finished" });
+  const failed = sessionEntry("failed", { status: "error", requiresAttention: true, attentionReason: "error" });
+  expect(band(finished)).toBe("Review");
+  expect(bandLabel(finished)).toBe("Turn finished");
+  expect(band(failed)).toBe("Errors");
+  expect(bandLabel(failed)).toBe("At risk");
+  expect(bandLabel(sessionEntry("attention", { requiresAttention: true }))).toBe("Attention");
+});
+
+it("ranks the newest chats first in every band so a recent chat is not hidden behind More groups", () => {
+  const running = ["a", "b", "c", "d", "e", "f", "z-newest"].map(id =>
+    sessionEntry(id, { status: "running", updatedAt: id === "z-newest" ? "2026-12-31T08:00:00Z" : "2026-01-01T00:00:00Z" }));
+  expect(threads(running)[0]?.root.id).toBe("z-newest");
+  expect(threads(running).slice(0, 5).map(t => t.root.id)).toContain("z-newest");
+  const quiet = ["a", "b", "z-newest"].map(id =>
+    sessionEntry(id, { status: "idle", updatedAt: id === "z-newest" ? "2026-12-31T08:00:00Z" : "2026-01-01T00:00:00Z" }));
+  expect(threads(quiet)[0]?.root.id).toBe("z-newest");
+});
+
+it("uses the newest directory or entry timestamp as evidence, including live updates after the full read", () => {
+  const walked = Date.parse("2026-12-31T08:00:00Z");
+  const live = { ...sessionEntry("live", { updatedAt: "2026-12-31T10:00:00Z" }), attentionTimestamp: "2026-12-31T10:00:00Z" };
+  expect(evidenceTime([live], { lastUpdatedAt: walked })).toBe(Date.parse("2026-12-31T10:00:00Z"));
+  expect(evidenceTime([sessionEntry("old")], { lastUpdatedAt: walked })).toBe(walked);
+  expect(evidenceTime([live], { lastUpdatedAt: walked, directKnownThrough: Date.parse("2026-12-31T10:05:00Z") })).toBe(Date.parse("2026-12-31T10:05:00Z"));
+  expect(evidenceTime([{ ...sessionEntry("date-only"), updatedAt: "2026-12-30", createdAt: "2026-12-29" }], { lastUpdatedAt: null })).toBeNull();
+  expect(evidenceTime([{ ...sessionEntry("prompt"), lastUserMessageAt: "2026-12-31T10:10:00Z" }], { lastUpdatedAt: walked })).toBe(Date.parse("2026-12-31T10:10:00Z"));
+  expect(evidenceTime([sessionEntry("turn", { activeTurnStartedAt: "2026-12-31T10:20:00Z" })], { lastUpdatedAt: walked })).toBe(Date.parse("2026-12-31T10:20:00Z"));
+  expect(evidenceTime([sessionEntry("created", { createdAt: "2026-12-31T10:30:00Z" })], { lastUpdatedAt: walked })).toBe(Date.parse("2026-12-31T10:30:00Z"));
+  expect(evidenceTime([], { lastUpdatedAt: walked, sourceAsOf: "2026-12-31T09:00:00Z" })).toBe(Date.parse("2026-12-31T09:00:00Z"));
 });

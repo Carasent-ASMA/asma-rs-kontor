@@ -1,16 +1,25 @@
-import { hasSessionAttention, isArchivedSession, type DirectoryEntry } from "./session-directory";
+import { hasSessionAttention, isArchivedSession, isSessionRunning, type DirectoryEntry, type DirectoryState } from "./session-directory";
 
-export const bands = ["Needs you", "Errors", "Review", "Running", "Quiet"] as const;
+export const bands = ["Needs you", "Errors", "Running", "Review", "Quiet"] as const;
 export type Band = (typeof bands)[number];
 export type Signal = { at: number; label: string; entry: DirectoryEntry };
 export type Thread = { root: DirectoryEntry; next: DirectoryEntry; members: DirectoryEntry[]; band: Band };
+type EvidenceDirectory = Pick<DirectoryState, "lastUpdatedAt"> & Partial<Pick<DirectoryState, "sourceAsOf" | "directKnownThrough">>;
 
 export function band(entry: DirectoryEntry): Band {
   if (entry.goal?.question || entry.needsInput || entry.pendingPermissionCount > 0) return "Needs you";
   if (entry.status === "error" || entry.providerBlocked) return "Errors";
+  if (isSessionRunning(entry) || entry.status === "initializing" || entry.activeTurn) return "Running";
   if (hasSessionAttention(entry)) return "Review";
-  if (entry.status === "running" || entry.status === "initializing" || entry.activeTurn) return "Running";
   return "Quiet";
+}
+
+/** The row's visible signal: a failed session is "At risk"; a finished turn is never called a risk. */
+export function bandLabel(entry: DirectoryEntry): string {
+  const value = band(entry);
+  if (value === "Errors") return "At risk";
+  if (value === "Review") return entry.attentionReason === "finished" ? "Turn finished" : "Attention";
+  return value;
 }
 
 export function eventTime(stamp: string | null | undefined) {
@@ -19,11 +28,41 @@ export function eventTime(stamp: string | null | undefined) {
   return Number.isFinite(at) ? at : null;
 }
 
+function recency(entry: DirectoryEntry) {
+  return Math.max(
+    eventTime(entry.updatedAt) ?? 0,
+    eventTime(entry.attentionTimestamp) ?? 0,
+    eventTime(entry.lastUserMessageAt) ?? 0,
+    eventTime(entry.activeTurnStartedAt) ?? 0,
+    eventTime(entry.createdAt) ?? 0,
+  );
+}
+
 function rank(a: DirectoryEntry, b: DirectoryEntry) {
   return bands.indexOf(band(a)) - bands.indexOf(band(b))
     || Number(b.pendingPermissionCount > 0) - Number(a.pendingPermissionCount > 0)
+    || recency(b) - recency(a)
     || (eventTime(b.attentionTimestamp) ?? 0) - (eventTime(a.attentionTimestamp) ?? 0)
     || a.id.localeCompare(b.id);
+}
+
+/** The 24h window ends at the newest time evidence, including live updates after the last full directory walk. */
+export function evidenceTime(entries: readonly DirectoryEntry[], directory: EvidenceDirectory): number | null {
+  let end: number | null = null;
+  const take = (value: number | null | undefined) => {
+    if (value !== null && value !== undefined && Number.isFinite(value) && (end === null || value > end)) end = value;
+  };
+  take(directory.lastUpdatedAt);
+  take(directory.directKnownThrough);
+  take(eventTime(directory.sourceAsOf));
+  for (const entry of entries) {
+    take(eventTime(entry.updatedAt));
+    take(eventTime(entry.lastUserMessageAt));
+    take(eventTime(entry.activeTurnStartedAt));
+    take(eventTime(entry.attentionTimestamp));
+    take(eventTime(entry.createdAt));
+  }
+  return end;
 }
 
 /** Only link through native parents visible in this scope. A missing parent never assigns an owner. */

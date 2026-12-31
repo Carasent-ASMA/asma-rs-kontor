@@ -190,7 +190,7 @@ try {
   }
   {
     const { context, page } = await open(1440, "light", "board-tasks");
-    for (const name of ["Overview", "Plan", "Board"]) {
+    for (const name of ["Mission Control", "Portfolio", "Plan", "Board"]) {
       await page.getByRole("tab", { name, exact: true }).click();
       await page.waitForTimeout(100);
     }

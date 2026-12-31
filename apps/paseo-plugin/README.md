@@ -172,7 +172,7 @@ Live provider trials remain outstanding.
 
 ## AI capacity
 
-**Overview → AI capacity** covers all projects on the current host. **More →
+**Portfolio → AI capacity** covers all projects on the current host. **More →
 Settings** opens the same card. Expand an account for its observed time, used
 and remaining percentages, reset times and measured balances. **Refresh** asks
 for a new snapshot. It does not force manual sources to refresh in Paseo.
@@ -1140,8 +1140,8 @@ reconcile any late workspace with the operator before trying another start.
   metadata and diagnostics without Markdown content, a canonical graph or JSON
   records. The historical Jira projection stays complete, because Sessions reads
   captured epics at mount. Plan, Board and Graph demand the selected source and
-  its explicitly linked plan associations; Overview, Search, Delivery, Decisions
-  and AI teams & sessions demand their context sources progressively. Full
+  its explicitly linked plan associations; Mission Control, Portfolio, Search,
+  Delivery, Decisions and AI teams & sessions demand their context sources progressively. Full
   reads keep at most three workers and are keyed by source ID, catalog policy,
   path and revision, so a changed revision, pin or replacement path is read
   again and an unchanged identity is reused. A returned read is accepted only
@@ -1195,7 +1195,7 @@ reconcile any late workspace with the operator before trying another start.
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The
   Sessions tab retains the host's saved list settings when you return through
-  Overview. A live agent with
+  Mission Control or Portfolio. A live agent with
   no workspace has no composer pill and keeps the sidebar and Command Center
   paths. The plugin does not add or control the native top-left Back button.
 - **Back shortcut (web and desktop).** Settings › **Keyboard** offers **Off**
@@ -1308,9 +1308,9 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   orders by the newest prompt or running turn start and never by metadata
   updates, attention or Mark as unread. Other states show at most 20 matches.
   The footer reads **N of M**; **Clear recent** appears on **Last visited**.
-- **Return to Overview.** **Kontor** in the sidebar, composer popover or
-  switcher opens **Overview** for all projects, as do **Open Kontor** and
-  **Back to Kontor**. **Filter → Open in Sessions** carries the saved project,
+- **Return to Mission Control.** **Kontor** in the sidebar, composer popover or
+  switcher opens **Mission Control** for all projects, as do **Open Kontor** and
+  **Back to Kontor**. Legacy **Overview** links still open Mission Control. **Filter → Open in Sessions** carries the saved project,
   state and search into Sessions. The list follows the project's current folders
   and linked workspaces. A missing shortcut or a host mismatch leaves the list
   unavailable. **All sessions** clears the folder scope without replacing the
@@ -1922,7 +1922,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 
 ## Organization and read-only pages
 
-The plugin body has Overview, Sessions, Plan, Board and More on compact clients.
+The plugin body starts on **Mission Control**, followed by **Portfolio** and
+**Sessions**; the remaining views sit in **More**, and on the narrowest screens
+Sessions also moves into More. Legacy **Overview** links open Mission Control.
 On desktop the header has two rows: Back, the project control, Start or switch
 and the native status, then the views as one line of tabs. The tabs show as many
 views as fit the width, in the same order, and More holds only the rest; with
@@ -1930,7 +1932,7 @@ room for all of them there is no More. The compact context picker
 offers All projects, observed native projects, confirmed epic keys and configured
 plans on every main view, including Sessions. Native project identity is separate
 from the selected epic or plan; the selector names both when applicable. Sessions,
-Overview, Plan, Board, Graph and Delivery retain that selection. Sessions filters
+Mission Control, Portfolio, Plan, Board, Graph and Delivery retain that selection. Sessions filters
 by native project and epic, not by exact plan links: two plans in the same epic
 share its sessions, counts and filters. The selector says Epic sessions while
 retaining the plan for the other views. All projects explicitly clears the selection.
@@ -2153,20 +2155,49 @@ ASMA-8548 component without editing its owned files: nodes start visible; native
 dependency navigation, centre-selected and the wave-list alternate are available.
 Graph controls: − / + zoom, 100% Reset, Fit graph, and Fit as wave list. Pinch is not implemented; device, keyboard, text-scale and runtime qualification remains open.
 
-The all-projects Overview starts with session input, an Inbox shortcut, recorded
-decisions and delivery evidence. **Sessions by project** groups the current
-host’s non-archived sessions by Paseo project ID, including linked workspaces
-and sessions without a tracker link. A finished turn means the worker replied.
-Delivery verification is separate. Choose **Sessions** on a project row to
-open its sessions. **Back** restores the expanded list. The epic portfolio
-opens on request in groups of eight and opens automatically in a scoped view.
+**Mission Control** opens first. Its priority card shows live waiting first
+(a pending permission, then a goal question, then other input) with a direct
+open action, and keeps recorded open decisions beside it with owner, deadline
+or **Deadline unknown**, source read time and a safe HTTPS link or **Review
+decisions** fallback. **Waiting on other chats** sits above the chat and event
+panels and links the waiting chat and, when it is in this scope, the lead it
+waits on. Chat rows show the title, goal status such as **Goal · Paused by
+you**, role/task/epic and the signal: **Needs you**; **At risk** only for an
+error or blocked provider; **Turn finished** for a successfully finished
+unread turn; **Attention** for other native attention; **Running** for a native
+turn, starting session or reported running background work; and **Quiet**.
+Threads rank by urgent child, pending permission and then newest evidence
+timestamp rather than session ID. The 24-hour strips, hourly events and **Mark
+seen** end at the newest evidence, including live updates after the last full
+read; **Show more events** and **Mark seen** can both appear, and **Show full
+day** clears the seen mark. Status tiles size to their content and **All N** is
+a 44 px target for enlarged text. Advanced, Stale, Keeper and deadlines stay
+**Unknown** unless scoped verified evidence is supplied. When labels are
+unavailable for the scope, Mission Control says so and shows no host chats;
+partial inventory counts keep a `+` and never claim completeness.
+
+**Portfolio** is the second tab and keeps the qualified epic overview: six
+summary filters, epic rows with plan, task, session, decision and delivery
+evidence, pilot **Effectiveness**, and **Sources and coverage**. It renders the
+current reports directly — **AI capacity**, the unscoped PR review desk with its
+recent review history, and **Sessions by project** — and one action row reaches
+**Inbox**, **Decisions**, **Delivery evidence** and **Tokenomics role usage**
+(inheriting the current epic path when scoped). **Sessions by project** groups
+the current host’s non-archived sessions by Paseo project ID, including linked
+workspaces and sessions without a tracker link. A finished turn means the worker
+replied; delivery verification is separate. Choose **Sessions** on a project row
+to open its sessions; **Back** restores the expanded list. Unqualified Delivery,
+Capacity or Effort sub-tabs are not shown, and capacity and the review desk are
+not repeated on Mission Control. Epic rows show in groups of eight with **Show
+more epics**. Scoped Portfolio keeps its scope and the capacity and Tokenomics
+paths; the host-wide review desk stays global.
 
 Searching within a project can hide selected sessions. If a selected session
 leaves that project before archive confirmation, review the remaining selection
 again. Confirmed operations keep their progress and recovery controls.
 
-On a host with a configured Tokenomics root, Overview reads the local PR desk
-through `pr-desk.read` once per minute while mounted. The server accepts no
+On a host with a configured Tokenomics root, the unscoped Portfolio reads the
+local PR desk through `pr-desk.read` once per minute while mounted. The server accepts no
 client path or mutation. It resolves `PR_DESK_DIR`, the folder of the review
 desk inside `kontord` once that holds a `state.json`, or the PR-REVIEW folder
 under the XDG data home. The desk inside `kontord` sends no readiness and no
@@ -2197,8 +2228,10 @@ merges of PRs seen by the desk and median calendar days from creation to
 merge. Days outside the observation window stay unknown. No merge counts as
 a release. The panel never answers, retries, acknowledges or merges work.
 
-Overview separates native runtime/attention from task progress, lifecycle,
-decisions and delivery. The canonical export supplies task declarations but no
+Mission Control and Portfolio separate native runtime/attention from task
+progress, lifecycle, decisions and delivery; Mission Control reads only the
+session directory while Portfolio joins it with captured sources. The canonical
+export supplies task declarations but no
 completion numerator. A configured historical Jira projection may supply captured
 status/category counts for exact task and parent keys; current completion stays
 Unknown. Missing or conflicting observations remain Unknown. Decisions require actual
@@ -2241,7 +2274,7 @@ The plugin also reads the host-local Kontor work catalog through the existing
 observer `kontor-mcp` boundary (`--credential-tier observer`; no credential is
 forwarded). `work-catalog.read` takes the exact host `serverId`, asks for the
 composite per-source status, the native status, up to six bounded native
-inventory pages and up to three bounded entry pages. The Overview **Sources and coverage** disclosure
+inventory pages and up to three bounded entry pages. The Portfolio **Sources and coverage** disclosure
 shows each source's state, generation, source `asOf`, coverage, retry deadline,
 conflicts and pending verification.
 
@@ -2419,9 +2452,9 @@ workspace carries no labels, so a project's unmapped workspaces without sessions
 No epic linked group that says so beside the project's known epics. A capture
 cannot see a later move in Jira, so a label and a capture that agree can both be
 stale. Other label keys, project names, titles and sibling labels never assign
-an epic. The tree, results, Overview counts, the context picker and project
-scope all read this one resolver.
-Overview, the plan picker, Plan, Board, Graph and recorded Delivery use this scope.
+an epic. The tree, results, Mission Control and Portfolio counts, the context
+picker and project scope all read this one resolver.
+Mission Control, Portfolio, the plan picker, Plan, Board, Graph and recorded Delivery use this scope.
 Source edits trigger fresh hash-checked exports; parse failures retain readable
 plan text without a graph, while missing files and revision mismatches stay
 unavailable. No source cache or fallback graph hides these changes.
@@ -2624,7 +2657,7 @@ resolver's dated epic source; the current identity export below is preferred
 for every key it covers.
 The projection retains the original observation time, source hash and selected
 keys; reading it later never makes it live. Exact parent/issue keys supply
-historical workflow observations in Overview, Board and Graph, and the epic of a
+historical workflow observations in Portfolio, Board and Graph, and the epic of a
 session whose labels name a captured key. The numerator is
 captured Jira `done` categories; the coverage denominator is all tasks in each
 canonical plan, including missing/unbound tasks. Neither capture coverage nor a

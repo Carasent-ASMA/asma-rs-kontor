@@ -73,7 +73,7 @@ describe("native projects on Overview", () => {
     labelsComplete: false, inventoryComplete: false };
   it.each([true, false])("keeps the exact session scope and opens each same-name project independently (compact=%s)", compact => {
     const onProjectSessions = vi.fn();
-    const tree = overview({}, { compact, scoped: true, onProjectSessions, directory: snapshot, entries: [
+    const tree = overview({}, { tab: "Portfolio", compact, scoped: true, onProjectSessions, directory: snapshot, entries: [
       sessionEntry("first", { projectKey: "native-a", projectName: "One", workspaceId: null, status: "closed" }),
       sessionEntry("second", { projectKey: "native-b", projectName: "One", status: "initializing" }),
       { ...sessionEntry("no-id"), projectKey: null },
@@ -90,20 +90,20 @@ describe("native projects on Overview", () => {
   });
   it("keeps missing and unavailable reads distinct from an empty project list", () => {
     for (const directory of [snapshot, { ...snapshot, status: "error" as const, source: "unavailable" as const, lastUpdatedAt: null }]) {
-      const tree = overview({}, { directory, entries: [], scoped: true, epicScoped: true });
+      const tree = overview({}, { tab: "Portfolio", directory, entries: [], scoped: true, epicScoped: true });
       const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
       expect(text(section)).toContain("Project count unknown");
       expect(text(section)).not.toMatch(/No projects|0 projects|Outside/);
     }
     const directory = { ...snapshot, source: "direct" as const, status: "ready" as const, live: true, staleReason: null, inventoryComplete: true };
-    expect(text(overview({}, { directory, entries: [] }))).toContain("No project sessions in this read");
-    expect(text(overview({}, { directory, entries: [{ ...sessionEntry("hidden"), projectKey: null }] }))).toContain("Project count unknown");
-    expect(text(overview({}, { directory, entries: [], epicScoped: true }))).toContain("partial scope · labels unavailable");
+    expect(text(overview({}, { tab: "Portfolio", directory, entries: [] }))).toContain("No project sessions in this read");
+    expect(text(overview({}, { tab: "Portfolio", directory, entries: [{ ...sessionEntry("hidden"), projectKey: null }] }))).toContain("Project count unknown");
+    expect(text(overview({}, { tab: "Portfolio", directory, entries: [], epicScoped: true }))).toContain("partial scope · labels unavailable");
   });
   it("keeps a compact preview with access to remaining projects regardless of the portfolio filter", () => {
     const entries = [1, 2, 3, 4].map(id => sessionEntry(String(id), { projectName: `Project ${id}`, projectKey: String(id) }));
     const onProjectLimit = vi.fn();
-    const tree = overview({}, { entries, query: "completed", compact: true, onProjectLimit });
+    const tree = overview({}, { tab: "Portfolio", entries, query: "completed", compact: true, onProjectLimit });
     const shown = text(elements(tree).find(node => node.props.testID === "overview-projects")!);
     expect(shown).toContain("4 projects observed");
     expect(shown).toContain("Project 3");
@@ -112,12 +112,12 @@ describe("native projects on Overview", () => {
     const more = elements(tree).find(node => String(node.props.accessibilityLabel).startsWith("Show more projects") && node.props.accessibilityRole === "button")!;
     (more.props.onPress as () => void)();
     expect(onProjectLimit).toHaveBeenCalledWith(15);
-    const restored = overview({}, { entries, initialProjectLimit: onProjectLimit.mock.calls[0]![0] });
+    const restored = overview({}, { tab: "Portfolio", entries, initialProjectLimit: onProjectLimit.mock.calls[0]![0] });
     expect(text(restored)).toContain("Project 4");
     expect(text(restored)).not.toContain("Show more projects");
   });
   it("shows tracker-free sessions without creating epic records or requiring a click handler", () => {
-    const tree = overview({}, { entries: [sessionEntry("first", { projectName: "Atlas", requiresAttention: true, attentionReason: "finished", labels: { epic: "EXT-2" } })] });
+    const tree = overview({}, { tab: "Portfolio", entries: [sessionEntry("first", { projectName: "Atlas", requiresAttention: true, attentionReason: "finished", labels: { epic: "EXT-2" } })] });
     const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
     expect(text(section)).toContain("Atlas");
     expect(text(section)).toContain("1 idle");
@@ -293,15 +293,18 @@ describe("compact Overview source evidence", () => {
     (target.props.onPress as () => void)();
     expect(onOpen).toHaveBeenCalledWith(permission);
   });
-  it("starts global supervision with inbox and decisions while keeping the epic portfolio one action away", () => {
+  it("starts Mission Control with supervision and keeps report links in Portfolio", () => {
     const onTab = vi.fn(), setQuery = vi.fn();
     const tree = overview({ plan, jira: read }, { onTab, setQuery, scoped: false });
     expect(tile(tree, "Epics")).toBeUndefined();
     expect(text(tree)).not.toContain("ASMA-8190");
-    const press = (name: string) => (elements(tree).find(e => String(e.props.accessibilityLabel).startsWith(name))!.props.onPress as () => void)();
-    press("Open inbox"); expect(onTab).toHaveBeenCalledWith("Inbox");
-    press("Open decisions"); expect(onTab).toHaveBeenCalledWith("Decisions");
-    press("Epic portfolio"); expect(onTab).toHaveBeenCalledWith("Portfolio");
+    expect(text(tree)).toContain("Keeper · Unknown");
+    const press = (node: ReactNode, name: string) => (elements(node).find(e => String(e.props.accessibilityLabel).startsWith(name))!.props.onPress as () => void)();
+    const portfolio = overview({ plan, jira: read }, { tab: "Portfolio", onTab, setQuery, scoped: false });
+    press(portfolio, "Open inbox"); expect(onTab).toHaveBeenLastCalledWith("Inbox");
+    press(portfolio, "Open decisions"); expect(onTab).toHaveBeenLastCalledWith("Decisions");
+    press(portfolio, "Open Tokenomics role usage"); expect(onTab).toHaveBeenLastCalledWith("Tokenomics");
+    expect(text(portfolio)).toContain("Portfolio");
   });
   it("lists the historical selection's epics only in an unscoped portfolio and keeps ad-hoc sessions as inventory", () => {
     const entries = [sessionEntry("idle", { status: "idle", labels: { epic: "ASMA-8539" } }), sessionEntry("loose", { status: "running" })];
@@ -347,12 +350,13 @@ describe("Mission Control evidence", () => {
     (action.props.onPress as () => void)();
     expect(onExternalLink).toHaveBeenCalledWith("https://example.org/request");
   });
-  it("restores the work list filter when coming back from capacity", () => {
+  it("keeps the epic filter on Portfolio without unqualified sub-tab routes", () => {
     const setQuery = vi.fn();
-    const tree = overview({}, { tab: "Portfolio", query: "capacity/review", setQuery });
-    const tab = elements(tree).find(x => x.props.accessibilityLabel === "Delivery")!;
-    (tab.props.onPress as () => void)();
-    expect(setQuery).toHaveBeenCalledWith("review");
+    const tree = overview({}, { tab: "Portfolio", query: "review", setQuery });
+    expect(tile(tree, "Needs attention").props.accessibilityState).toEqual({ selected: true });
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Delivery")).toBeUndefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Capacity & cost")).toBeUndefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Effort & effectiveness")).toBeUndefined();
   });
 });
 it("shows only source-matched deadlines and actual Keeper measurements", () => {
