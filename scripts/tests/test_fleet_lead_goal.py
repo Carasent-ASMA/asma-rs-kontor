@@ -971,7 +971,7 @@ class LeadGoal(unittest.TestCase):
     def test_a_pass_after_a_rejection_and_a_new_goal_needs_the_operator(self):
         self.rejected_then_passed(lambda: (self.tap("stop"), self.begin(name="Next goal"), self.plan()))
 
-    def real_audit(self, number, verdict, claimed=None, *, outcome="verified", fixed=False, **evidence):
+    def real_audit(self, number, verdict, claimed=None, *, outcome="verified", fixed=False, separation=False, **evidence):
         """One planned audit in its own checkout. The auditor answers `verdict`, the lead records the rest."""
         h, goal, other = self.h, f"audit-{number}", self.h.root / "audit-room"
         raw = json.loads(self.case.place.read_text())
@@ -998,8 +998,9 @@ class LeadGoal(unittest.TestCase):
         doc.chmod(0o600)
         digest = verified_qa.pin(bundle, other, commit, role="AUD")
         job, place = h.root / "audit-job.json", h.root / "audit-place.json"
+        purpose = "Review legacy separation" if separation else f"Round {number}"
         job.write_text(json.dumps(dict(goal_id=goal, role="AUD", operation="evidence-audit", risk="consequential",
-                                       brief=f"AUD • SYN-7 • Round {number}\nReview.\n" + verified_qa.directive(bundle, digest, role="AUD"))))
+                                       brief=f"AUD • SYN-7 • {purpose}\nReview.\n" + verified_qa.directive(bundle, digest, role="AUD"))))
         order = dict(project_id=raw["project_id"], workspace_id="wks_audit", cwd=str(other), commit=commit, epic="SYN-1",
                      task="SYN-7", expires_at=self.case.hard, aud_bundle=str(bundle), aud_digest=digest)
         place.write_text(json.dumps(order))
@@ -1139,13 +1140,38 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.finish(qa, self.real_audit(2, "pass"))["status"], "needs")
 
     def test_a_separation_audit_answers_only_with_its_recorded_decision(self):
-        qa, audit = self.audited("pass", outcome="inconclusive")
+        self.begin(epic="SYN-1")
+        audit = self.real_audit(1, "pass", outcome="inconclusive")
+        self.plan()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.case.worker = self.h.state(self.case.root)["attempts"][-1]["agent_id"]
+        self.h.world.process_requests()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
         with guidance._history(self.h.project) as db:
             db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','decision') WHERE goal='audit-1'")
         self.assertIn("The audit of SYN-7 that you planned has no confirmed result", self.finish(qa, audit)["action"])
         with guidance._history(self.h.project) as db:
             db.execute("UPDATE results SET outcome='verified' WHERE assignment_id=(SELECT assignment_id FROM pins WHERE goal_id='audit-1')")
         self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_substantive_audit_cannot_answer_a_planned_separation(self):
+        self.begin(epic="SYN-1")
+        self.real_audit(1, None, separation=True)
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        ordinary = self.real_audit(2, "pass")
+        self.assertIn("Record the separation decision", self.finish(qa, ordinary)["action"])
+
+    def test_separation_cannot_answer_a_planned_substantive_audit(self):
+        qa, decision = self.audited("pass")  # audit-0 was planned but never dispatched.
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','decision') WHERE goal='audit-1'")
+        self.assertIn("has no confirmed result", self.finish(qa, decision)["action"])
+        substantive = self.real_audit(2, "pass")
+        self.assertEqual(self.finish(qa, substantive)["status"], "done")
 
     def test_a_passed_audit_of_the_corrected_version_settles_a_rejection(self):
         qa, _ = self.audited("reject")
