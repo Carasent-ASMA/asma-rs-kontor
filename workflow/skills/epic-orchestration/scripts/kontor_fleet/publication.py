@@ -31,6 +31,7 @@ def _plugin(directory):
         observed = set()
         for base, dirs, names in os.walk(root):
             if Path(base) == root and "node_modules" in dirs:
+                d._require(not (root / "node_modules").is_symlink(), "checkout_changed")
                 dirs.remove("node_modules")
             d._require(not any((Path(base) / name).is_symlink() for name in dirs), "checkout_changed")
             for name in names:
@@ -50,8 +51,10 @@ def check(supervisor, title, revision, plugin=None):
     if plugin:
         title, revision = _plugin(plugin)
     lead = g._lead()
-    ticket = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*-[1-9]\d*)(?:\s|:|$)", title or "")
+    ticket = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*-[1-9]\d*)(?:\s|:|$)", (title or "").strip())
     task = ticket and ticket[1]
+    if not task:
+        raise g._hold("outside_goal", "Identify the reviewed ticket at the start of the change title.")
     try:
         goal = g.read(lead)
     except FileNotFoundError:
@@ -59,20 +62,23 @@ def check(supervisor, title, revision, plugin=None):
     if not goal:
         # A worker or another chat may not publish an enrolled ticket as free-form work.
         with d._reader(g._project(supervisor), False) as db:
-            if task:
-                identity, _ = d._enrolled(db, g._project(supervisor), "", task)
-                d._require(not identity, "outside_goal")
-                for path in d._folder().glob("?" * 64 + ".json"):
-                    record = d._raw(path.stem)
-                    d._require(task not in record["terms"].get("tasks", {})
-                               and task not in record.get("lifecycle", {}).get("planned", {}), "outside_goal")
+            identity, _ = d._enrolled(db, g._project(supervisor), "", task)
+            d._require(not identity, "outside_goal")
+            for path in d._folder().glob("?" * 64 + ".json"):
+                record = d._raw(path.stem)
+                d._require(task not in record["terms"].get("tasks", {})
+                           and task not in record.get("lifecycle", {}).get("planned", {}), "outside_goal")
         return dict(status="unmanaged", revision=revision)
-    if not task:
-        raise g._hold("outside_goal", "The reviewed change must identify its planned task in the title.")
+    if goal["status"] == "done":
+        raise g._hold("goal_done", "This Goal is closed. Free discussion remains available. "
+                      "Start a new approved Goal and plan before publishing new work.")
     try:
         receipts = json.loads(os.environ.get("KONTOR_RELEASE_CHECKS", "[]"))
         if not isinstance(receipts, list) or not receipts or not all(isinstance(x, str) and x for x in receipts):
             raise ValueError
     except ValueError:
         raise g._hold("check_unproven", "Set KONTOR_RELEASE_CHECKS to a JSON list of independent review receipt paths.") from None
-    return g.release_check(supervisor, task, revision, receipts, g.THIS_MAC if plugin else None)
+    result = g.release_check(supervisor, task, revision, receipts, g.THIS_MAC if plugin else None)
+    if plugin:
+        result["dependencies"] = "Not verified here. Check installed packages against the release lockfile separately."
+    return result

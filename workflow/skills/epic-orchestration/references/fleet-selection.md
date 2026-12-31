@@ -450,6 +450,21 @@ for another commit, including a separate catalog change. A build, verbal PASS,
 manual closure or inconclusive result cannot authorize publication. Repeat
 an inconclusive check independently. Keep the original result in the ledger.
 
+The publication check covers one planned ticket, its exact revision and the
+required audits. A different unfinished builder still matters for whole-goal
+completion. An order in `started_before` is not permission to publish. For
+an eligible earlier builder use `initial_qa` as described below. For settled
+work with no eligible plan, keep its evidence intact and integrate it through
+a separately authorized planned ticket with its own builder, independent
+checks and release permission. Do not rename the old change to bypass checks.
+A closed Goal permits discussion but grants no new publication rights.
+Identify the ticket first in every managed title. Verify installed dependencies
+against the lockfile separately from the plugin source check.
+
+Changing the wanted result of an enrolled standalone ticket invalidates
+its original challenge. For a different result start a separately authorized
+ticket and obtain its own plan challenge before assigning work.
+
 If the worker changes after a readiness probe, keep the placement reservation
 and recheck it before sending. If the predecessor changed, reconcile the
 reserved attempt. Record a confirmed failure with its evidence before opening
@@ -1361,6 +1376,15 @@ only when the original work should continue. The operator can choose
 including “continue”, cannot lift this hold. The tap applies to the exact
 worker, task, goal and observed intervention history. A new intervention
 or stop needs a new decision. All normal dispatch checks still apply.
+
+For a direct builder assigned before planning, keep its latest watched
+order, owner, grant, reservation rules and original limits. Check the
+worker and task against that order. Without an open Goal, propose the
+same scope, wait for Start and then request the worker decision. Use the
+matching epic or a dedicated epic-free Goal for one standalone ticket.
+Missing watch evidence, a different parent or an expired order cannot
+be repaired by a tap. The decision does not enroll the ticket or
+authorize a new assignment, merge or release.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`

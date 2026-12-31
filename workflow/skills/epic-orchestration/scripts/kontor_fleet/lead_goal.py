@@ -743,7 +743,10 @@ def release_check(supervisor, task, revision, receipts, destination=None):
         # A release consumes no Fleet run, but a time bound still applies.
         d._require(not _used(goal, -1), "goal_expired")
         identity, expected = d._enrolled(db, project, goal["epic"], task)
-        d._require(identity, "outside_goal")
+        if not identity:
+            raise _hold("outside_goal", f"{task} has no authorized delivery plan. For an eligible earlier builder "
+                        "use goal plan with initial_qa. For settled work without that proof, use a separately "
+                        "authorized integration ticket, with its own builder and independent checks before publication.")
         record = d._read(identity, expected=expected, envelope=True)
         d._require(_belongs(record, goal) and record["terms"]["owner"] == owner, "outside_goal")
         _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
@@ -771,12 +774,15 @@ def _prove(db, goal, identity, receipts, *, release=None):
     record = records.get(identity)
     need(record and {"dispatch", "pins", "results"} <= _tables(db), "This goal has no planned work with a check.")
     d.check_challenge(db, record["terms"], record["lifecycle"])
+    # A single-ticket publication proves that ticket. Completion still covers the whole Goal.
+    target = release[0] if release else None
     early = db.execute("""SELECT json_extract(body,'$.attempts[#-1].work_key[1]') FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]') IN (SELECT value FROM json_each(?))
+          AND (? IS NULL OR json_extract(body,'$.attempts[#-1].work_key[1]')=?)
           AND json_type(body,'$.attempts[#-1].parent_input') IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
-                       (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
+                       (json.dumps(record["lifecycle"].get("before", [])), target, target)).fetchone()
     need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
     given, fresh, mark, earlier, unshown = {}, False, goal["mark"], [], []
     for path in receipts:
@@ -904,10 +910,11 @@ def _prove(db, goal, identity, receipts, *, release=None):
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?
+          AND (? IS NULL OR json_extract(a.value,'$.work_key[1]')=?)
           AND NOT EXISTS (SELECT 1 FROM json_each(?) prior
                           WHERE prior.key=json_extract(a.value,'$.work_key[1]')
                             AND json_extract(prior.value,'$.assignment')=json_extract(a.value,'$.assignment_id'))""",
-                       (goal["id"], identity, json.dumps(record["lifecycle"].get("prior_writers", {})))).fetchone()
+                       (goal["id"], identity, target, target, json.dumps(record["lifecycle"].get("prior_writers", {})))).fetchone()
     need(not apart, f"A builder also worked on {apart and apart[0]} outside the plan of this goal.")
     return proven, " and ".join(dict.fromkeys(earlier))
 
