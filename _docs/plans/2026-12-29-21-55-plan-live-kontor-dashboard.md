@@ -1,5 +1,5 @@
 ---
-goal: 'Release each independently useful feature on the approved Mac as soon as it passes integration, independent review, testing and rollback checks. Verify every release on the running plugin. Finish when Mission Control opens by default and Portfolio traces live delivery, capacity, takeovers and team effort to evidence on desktop and mobile.'
+goal: 'Each independently useful feature ships to the approved Mac as soon as it passes release checks, and the completed plugin opens Mission Control by default and traces live delivery, capacity, takeovers and team effort to evidence in Portfolio on desktop and mobile.'
 version: '6'
 delivery_strategy: milestone
 date_created: '2026-12-29'
