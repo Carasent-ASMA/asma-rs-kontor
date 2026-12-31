@@ -873,6 +873,7 @@ describe("Start or switch sheet", () => {
       const s = sheet({ directory: directory(entries) });
       const cards = () => s.tree.filter(node => node.type === GoalQuestion).map(node => node.props);
       expect(cards()).toMatchObject([{ agentId: "proposal", shortcut: true }]);
+      expect(s.tree.find(node => node.type === GoalQuestion)).toMatchObject({ key: "proposal" }); // An open review never moves to another chat.
       measure(s, 366);
       choose(s, "kontor-switch-state-needs_input");
       expect(cards().map(c => c.agentId).sort()).toEqual(["message", "proposal"]);
