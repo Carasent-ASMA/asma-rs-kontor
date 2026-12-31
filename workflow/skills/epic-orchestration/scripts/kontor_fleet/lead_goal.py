@@ -213,6 +213,7 @@ def _save(root, goal, text=None):
     if not _question(goal) and not goal.get("paused_question"):
         goal.pop("askedAt", None)
         goal.pop("handoffKey", None)
+        goal.pop("recommendation", None)
     if text:
         _log(goal, text)
     _write(root / (goal["owner"] + ".json"), goal)
@@ -611,13 +612,16 @@ def _say(root, owner, body, supervisor):
         raise _hold("goal_paused", "Wait until the operator taps Resume.", human=True)
     if body.get("kind") == "waiting":
         return _wait(root, goal, body, supervisor)
-    d._require(body.keys() == {"kind", "text"} or body.keys() == {"kind", "text", "handoff"} and body["kind"] == "needs",
-               "goal_invalid")
+    d._require(body.keys() == {"kind", "text"} or body.get("kind") == "needs" and
+               body.keys() in ({"kind", "text", "handoff"}, {"kind", "text", "recommendation"}), "goal_invalid")
     d._require(body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     if body["kind"] == "needs":
         if goal["button"] == "limit":
             raise _hold("goal_waiting", "Resolve the limit before asking another question.")
         goal.pop("handoffKey", None)
+        goal.pop("recommendation", None)
+        if "recommendation" in body:
+            goal["recommendation"] = _line(body["recommendation"], 300)
         if "handoff" in body:
             key = guidance._text(body["handoff"])
             d._require(re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key) and not goal.get("waiting"), "goal_invalid")
@@ -1134,9 +1138,9 @@ def act(owner, action, supervisor, *, version=None, draft=None):
                        and not re.search(r"^Waiting for (?:goal |the )?[A-Z][A-Z0-9_]*-[1-9][0-9]*\b|"
                                          r"\b[Ii]n the [A-Z][A-Z0-9_]*-[1-9][0-9]* chat\b", goal["now"]), "goal_moved")
             progress = (goal["waiting"]["text"] if goal.get("waiting")
-                        else "Reply in chat. The lead checks whether anything is still needed.")
+                        else "Question answered. The lead is checking.")
             goal.update(status="checking", now=progress, reminded=0, version=goal["version"] + 1)
-            return dict(status="saved", goal=_save(root, goal, "Reply in chat. Goal permissions unchanged."), notice=None)
+            return dict(status="saved", goal=_save(root, goal, "Question cleared. Goal permissions unchanged."), notice=None)
         if action == "done":
             d._require(status == "needs" and goal["button"] == "done", "goal_moved")
         if action == "resume":

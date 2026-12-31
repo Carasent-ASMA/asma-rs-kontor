@@ -114,6 +114,7 @@ def _commands() -> argparse.ArgumentParser:
     say.add_argument("--epic", action=_Once)
     say.add_argument("--task", action=_Once)
     say.add_argument("--after", type=int, help="Wait past the existing result sequence returned by this command.")
+    say.add_argument("--recommend", action=_Once, help="With --needs, offer one editable reply and a brief reason. Never an approval.")
     say.add_argument("--handoff", action=_Once, help="With --needs, retire only a request to start the Goal in this new lead chat key.")
     say.add_argument("--role", choices=("QA", "AUD"), action=_Once)
     kinds.add_argument("--needs", help="Ask only the operator. A pending check continues independently.")
@@ -560,6 +561,10 @@ def run(args: argparse.Namespace):
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
             return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
         if args.step == "say":
+            if args.recommend is not None:
+                if not args.needs or args.handoff is not None or any((args.epic, args.task, args.role)) or args.after is not None:
+                    raise ValueError("Use --recommend only with a direct question in --needs.")
+                return lead_goal.submit("say", dict(kind="needs", text=args.needs, recommendation=args.recommend))
             if args.handoff is not None:
                 if not args.needs or any((args.epic, args.task, args.role)) or args.after is not None:
                     raise ValueError("Use --handoff KEY only with --needs for a request to start the other Goal.")

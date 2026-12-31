@@ -31,7 +31,7 @@ export const goalSchema = goalDraft.extend({
     z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string(), source: z.string().optional(), text: z.string().optional() }),
     z.object({ role: z.literal("lead"), key: z.string(), owner: z.string(), source: z.string(), text: z.string() }),
   ]).optional(),
-  handoffKey: z.string().optional(),
+  handoffKey: z.string().optional(), recommendation: z.string().optional(),
   askedAt: z.string().optional(), now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
   /** A change the lead suggests. Work continues under the current goal until the person answers. */
   suggested: z.object({ draft: goalDraft, why: z.string() }).nullable(),
@@ -57,6 +57,11 @@ export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", 
 export type GoalAction = z.infer<typeof goalAction>;
 
 export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });
+/** An ordinary reply to one current question. Only the calling owner's session may send it. */
+export const goalReply = defineRpc({ name: "goals.reply",
+  input: z.object({ agentId: z.uuid(), goalId: z.string().min(1).max(128), version: z.number().int().positive(),
+    question: z.string().min(1).max(4000), text: z.string().min(1).max(4000).refine(text => !!text.trim()) }).strict(),
+  output: z.object({ sent: z.boolean(), message: z.string().nullable() }) });
 export const goalTap = defineRpc({ name: "goals.tap",
   input: z.object({ agentId: z.uuid(), action: goalAction, version: z.number().int().optional(), draft: goalDraft.optional() }).strict(),
   /** The goal after the tap, whether the tap was saved, and a sentence only when something needs the person's attention. */

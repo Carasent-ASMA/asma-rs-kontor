@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeGoals } from "../server/goals";
 import type { EditOutcome } from "../server/fleet";
-import type { Goal } from "../shared/goal";
+import { goalReply, type Goal } from "../shared/goal";
 
 const LEAD = "538b2b51-e681-4f12-a1ae-1ed3644518ca", WORKER = "638b2b51-e681-4f12-a1ae-1ed3644518cb";
 const GOAL: Goal = { owner: LEAD, id: "goal-1", version: 1, status: "start", name: "Dashboard", result: "The dashboard runs.", merge: false, release: false,
@@ -13,17 +13,19 @@ const GOAL: Goal = { owner: LEAD, id: "goal-1", version: 1, status: "start", nam
 const roots: string[] = [], stops: (() => void)[] = [];
 afterEach(() => { for (const stop of stops.splice(0)) stop(); for (const root of roots.splice(0)) rmSync(root, { recursive: true }); });
 
-function setup() {
-  const root = mkdtempSync(join(tmpdir(), "goals-"));
-  roots.push(root);
+function setup(existing?: string) {
+  const root = existing ?? mkdtempSync(join(tmpdir(), "goals-"));
+  if (!existing) roots.push(root);
   let clock = 1_000_000;
   const lead = { id: LEAD, status: "idle", labels: { role: "LSA" } as Record<string, string>, archivedAt: null as string | null, activeTurn: null as object | null,
     pendingPermissions: [] as object[], backgroundWork: undefined as { runningCount: number } | undefined };
   const agents: Record<string, object> = { [LEAD]: lead, [WORKER]: { id: WORKER, status: "running", labels: { role: "SWE", "paseo.parent-agent-id": LEAD }, archivedAt: null } };
   const workers: { status: string }[] = [], sent: { id: string; text: string; options: object }[] = [], cards: object[] = [];
   const timeline = vi.fn(async () => ({ agentId: LEAD, entries: [] as unknown[] }));
+  const send = vi.fn(async (id: string, text: string, options: object) => { sent.push({ id, text, options }); });
+  const queue = vi.fn(async () => ({ items: [] as unknown[] }));
   const paseo = { agents: { ref: (id: string) => ({ refresh: async () => agents[id] ? { agent: { ...agents[id] } } : null,
-    send: async (text: string, options: object) => { sent.push({ id, text, options }); }, timeline: { refetch: timeline, append: async (item: object) => { cards.push(item); } } }),
+    send: (text: string, options: object) => send(id, text, options), queue: { list: queue }, timeline: { refetch: timeline, append: async (item: object) => { cards.push(item); } } }),
     list: vi.fn(async () => ({ entries: workers.map((agent) => ({ agent })) })) } };
   const write = (goal: Partial<Goal>) => writeFileSync(join(root, `${LEAD}.json`), JSON.stringify({ ...GOAL, ...goal, extra: "kept private" }));
   const order = (owner = LEAD) => writeFileSync(join(root, "order-1-aa.json"), JSON.stringify({ owner, step: "propose", body: {} }));
@@ -38,10 +40,106 @@ function setup() {
   stops.push(goals.stop);
   const events: Goal[][] = [];
   const follow = () => handlers.get("goals.feed")!({}, { paseo, signal: new AbortController().signal, push: async (event: { goals: Goal[] }) => { events.push(event.goals); } });
-  return { root, agents, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, pass: (ms: number) => { clock += ms; },
+  const replyToLead = (input: object, extra: object = {}) => handlers.get(goalReply.name)!(input, {
+    paseo, account: { service: false }, origin: { sessionId: "owner", transport: "local_ipc" }, ...extra,
+  }) as Promise<{ sent: boolean; message: string | null }>;
+  return { root, agents, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, replyToLead, send, queue, pass: (ms: number) => { clock += ms; },
     answer: (next: typeof reply) => { reply = next; }, tap: (input: object) => handlers.get("goals.tap")!({ agentId: LEAD, ...input }, { paseo }) as Promise<{ goal: Goal | null; saved: boolean; message: string | null }>,
     timeline, turn: (part: "before" | "after", turnId?: string) => hooks[`agent.turn.${part}`]!({ agent: { id: LEAD }, turnId }, { paseo }), args: () => runEdit.mock.calls.map((call) => call[1]) };
 }
+
+describe("inline goal replies", () => {
+  const question = { status: "needs" as const, now: "Which roles?", version: 17 };
+  const input = { agentId: LEAD, goalId: GOAL.id, version: 17, question: question.now, text: "QA and audit." };
+  const act = ["goal", "act", "--lead", LEAD, "--action", "answered", "--version", "17"];
+
+  it.each(["local_ipc", "relay", "direct", "hub"])("queues in the owner chat via %s before answering only this question", async transport => {
+    const f = setup();
+    f.lead.status = "running";
+    f.write({ ...question, waiting: { owner: LEAD, epic: "T-1", task: "T-2", role: "QA", text: "QA pending." } });
+    f.answer(() => {
+      expect(f.sent).toEqual([{ id: LEAD, text: input.text, options: { activeTurnBehavior: "queue", messageId: expect.stringMatching(/^kontor-reply-/) } }]);
+      f.write({ version: 18, status: "checking" });
+      return { status: "saved" };
+    });
+    const answer = await f.replyToLead(input, { origin: { transport, sessionId: "owner" } });
+    expect(answer).toEqual({ sent: true, message: null });
+    expect(f.args()).toEqual([act]);
+    expect(f.runEdit.mock.calls[0]?.[2]).toBe("");
+    const dir = join(f.root, "replies");
+    expect(readFileSync(join(dir, readdirSync(dir)[0]!), "utf8")).not.toContain(input.text);
+  });
+
+  it("refuses stale scope, wrong lead, decisions, stops, empty text and non-person calls", async () => {
+    const f = setup();
+    f.write(question);
+    expect(goalReply.input.safeParse({ ...input, text: "a".repeat(4000) }).success).toBe(true);
+    for (const patch of [{ version: 16 }, { question: "Old?" }, { goalId: "old" }, { agentId: WORKER }, { text: " " },
+      { text: "a".repeat(4001) }, { action: "start" }, { agentId: "../other" }])
+      expect((await f.replyToLead({ ...input, ...patch })).sent).toBe(false);
+    for (const context of [{ account: { service: true } }, { account: undefined }, { origin: undefined },
+      ...[{ sessionId: "" }, { agentId: WORKER }, { scheduleId: "job" }, { transport: "plugin" }].map(overrides => ({
+        origin: { sessionId: "owner", transport: "direct", ...overrides } }))])
+      expect((await f.replyToLead(input, context)).sent).toBe(false);
+    for (const patch of [{ owner: WORKER }, { status: "paused" }, { status: "stopped" }, { handoffKey: "T-1" },
+      { button: "worker" }, { button: "resume" }, { button: "limit" }, { button: "done" }, { suggested: { draft: GOAL, why: "why" } },
+      { waiting: { owner: LEAD, task: "T-1", epic: "T-2", role: "QA", text: input.question } }]) {
+      f.write({ ...question, ...patch } as Partial<Goal>);
+      expect((await f.replyToLead(input)).sent).toBe(false);
+    }
+    f.write(question);
+    for (const patch of [{ id: WORKER }, { archivedAt: "today" }, { background: true }, { parentAgentId: WORKER },
+      { labels: { role: "LSA", "paseo.parent-agent-id": WORKER } }, { labels: { role: "QA" } }]) {
+      f.agents[LEAD] = { ...f.lead, ...patch };
+      expect((await f.replyToLead(input)).sent).toBe(false);
+    }
+    expect(f.args()).toEqual([]);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("serializes duplicate submissions and never clears a newer question in flight", async () => {
+    const f = setup();
+    f.write(question);
+    f.send.mockImplementationOnce(async () => f.write({ ...question, now: "Next?" }));
+    const [sent, again] = await Promise.all([f.replyToLead(input), f.replyToLead(input)]);
+    expect(sent).toEqual({ sent: true, message: expect.stringMatching(/sent/i) });
+    expect(again.sent).toBe(false);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.args()).toEqual([]);
+  });
+
+  it.each(["queue", "timeline"])("checks uncertain delivery in the %s across reloads without resending", async source => {
+    const f = setup();
+    f.write(question);
+    f.send.mockRejectedValue(new Error("timeout"));
+    expect(await f.replyToLead(input)).toMatchObject({ sent: false, message: expect.stringMatching(/unconfirmed/i) });
+    const { messageId } = f.send.mock.calls[0]![2] as { messageId: string };
+    expect(f.args()).toEqual([]);
+    f.goals.stop();
+    const retry = setup(f.root);
+    const item = { type: "user_message", clientMessageId: messageId, text: input.text };
+    retry.timeline.mockResolvedValue({ agentId: WORKER, entries: [{ item }] });
+    expect((await retry.replyToLead(input)).sent).toBe(false);
+    expect((await retry.replyToLead({ ...input, text: "Something else" })).sent).toBe(false);
+    expect(retry.args()).toEqual([]);
+    if (source === "queue") retry.queue.mockResolvedValue({ items: [{ id: messageId, sender: { kind: "user" }, text: input.text }] });
+    else retry.timeline.mockResolvedValue({ agentId: LEAD, entries: [{ item }] });
+    expect((await retry.replyToLead(input)).sent).toBe(true);
+    expect(retry.send).not.toHaveBeenCalled();
+    expect(retry.args()).toEqual([act]);
+  });
+
+  it("retries the versioned acknowledgment alone when Fleet was unavailable", async () => {
+    const f = setup();
+    f.write(question);
+    f.answer({ status: "held" });
+    expect(await f.replyToLead(input)).toMatchObject({ sent: true, message: expect.stringMatching(/sent/i) });
+    f.answer({ status: "saved" });
+    expect(await f.replyToLead(input)).toEqual({ sent: true, message: null });
+    expect(f.args()).toEqual([act, act]);
+    expect(f.send).toHaveBeenCalledOnce();
+  });
+});
 
 describe("contributeGoals", () => {
   const asked = { status: "needs" as const, now: "Which roles?", history: [{ at: "2026-12-31T00:00:00Z", text: "The lead: Which roles?" }] };

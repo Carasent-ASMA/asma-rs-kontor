@@ -114,19 +114,21 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, m
 
 /** The whole goal: read it, edit it with the pen, and answer it. The host draws the popover, sheet or card around it. */
 /** Composer popovers are bounded canvases. Only the Paseo scroller shares native sheet gestures. */
-export function GoalSurface({ sheet, colors, children, actions }: {
-  sheet?: boolean; colors: Colors; children: ReactNode; actions?: ReactNode;
+export function GoalSurface({ sheet, colors, children, actions, replying }: {
+  sheet?: boolean; colors: Colors; children: ReactNode; actions?: ReactNode; replying?: boolean;
 }) {
   const { height, width } = useWindowDimensions();
   if (!sheet) return <>{children}{actions}</>;
   // Leave space for the host title, handle and bottom inset, including on a short landscape screen.
   const maxHeight = Math.max(144, Math.min(width < 600 ? 680 : 412, height * 0.8 - 112));
+  const scrollActions = replying && maxHeight < 315;
   return <View testID="goal-surface" style={{ minHeight: 0, flexShrink: 1, maxHeight }}>
     <ScrollView testID="goal-scroll" keyboardShouldPersistTaps="handled" style={{ minHeight: 0, flexShrink: 1 }}
       contentContainerStyle={{ padding: 12, paddingBottom: 18, gap: 10 }}>
       {children}
+      {scrollActions ? <View testID="goal-actions">{actions}</View> : null}
     </ScrollView>
-    {actions ? <View testID="goal-actions" style={{ padding: 12, borderTopWidth: 1, borderColor: colors.border }}>{actions}</View> : null}
+    {actions && !scrollActions ? <View testID="goal-actions" style={{ padding: 12, borderTopWidth: 1, borderColor: colors.border }}>{actions}</View> : null}
   </View>;
 }
 
@@ -166,9 +168,12 @@ export function GoalReviewCard({ goal, colors, children, chat, shortcut }: { goa
   </View>;
 }
 
-export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply, onHold, sheet, message, connections }: { onReply?(): Promise<void>; connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onHold?(held: boolean): void; onAction(action: GoalAction): unknown }) {
+export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply, onAnswer, onHold, sheet, message, connections }: { onAnswer?(text: string): Promise<{ sent: boolean; message: string | null }>; onReply?(): Promise<void>; connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onHold?(held: boolean): void; onAction(action: GoalAction): unknown }) {
   // The goal and version the person started to edit. Their text stays until it is saved or cancelled, also when a new goal follows.
   const shown = `${goal.id} ${goal.version}`, [editing, setEditing] = useState<string | null>(null), [asked, setAsked] = useState<string | null>(null);
+  const questionKey = JSON.stringify([goal.owner, goal.id, goal.version, goal.now]);
+  const [draft, setDraft] = useState<{ key: string; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ key: string; sent: boolean; message: string } | null>(null);
   const stopping = asked === goal.id, setStopping = (stop: boolean) => setAsked(stop ? goal.id : null); // A question about one goal never stops the next one.
   useEffect(() => () => onHold?.(false), []); // Closing the sheet also ends the editing.
   if (editing !== null) return <GoalSurface colors={colors} sheet={sheet}><GoalForm goal={goal} colors={colors} busy={busy} moved={shown !== editing} onCancel={() => { setEditing(null); if (shown === editing) onHold?.(false); }}
@@ -178,6 +183,48 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";
   const ordinary = canReplyToGoal(goal);
   const completion = goal.status === "needs" && goal.button === "done" && !goal.suggested;
+  const moved = !!draft && (draft.key !== questionKey || !ordinary);
+  const text = draft?.text ?? "";
+  const feedbackHere = feedback?.key === questionKey ? feedback : null;
+  const canSend = !!text.trim() && text.length <= 4000 && !busy && !moved && !feedbackHere?.sent;
+  const answer = async () => {
+    if (!canSend || !onAnswer) return;
+    const result = await onAnswer(text.trim());
+    if (result.sent) setDraft(null);
+    setFeedback({ ...result, key: questionKey, message: result.message || (result.sent ? "Reply sent." : "Couldn’t send your reply. Try again.") });
+  };
+  const composer = <View testID="goal-inline-reply" style={{ gap: 6 }}>
+    {moved ? <Copy small colors={colors}>The question changed. Check your draft before answering again.</Copy> : null}
+    {feedbackHere && !(feedbackHere.sent && message) ? <Text accessibilityLiveRegion="polite" style={{ fontSize: 14, color: feedbackHere.sent ? colors.foreground : colors.statusWarning }}>{feedbackHere.message}</Text> : null}
+    {feedbackHere && onReply ? <View style={{ alignSelf: "flex-start" }}>
+      <Action colors={colors} label="Open chat" icon="MessageCircle" disabled={busy} onPress={onReply} />
+    </View> : null}
+    {!feedbackHere?.sent ? <>
+      <TextInput accessibilityLabel="Reply to lead" placeholder="Reply to the lead…" placeholderTextColor={colors.foregroundMuted}
+        multiline editable={!busy && !moved} value={text}
+        style={{ ...field(colors), minHeight: 58, maxHeight: 106, textAlignVertical: "top" }}
+        onChangeText={(value) => {
+          if (busy || moved) return;
+          setDraft(value ? { key: questionKey, text: value } : null);
+          setFeedback(null);
+          onHold?.(!!value);
+        }} />
+      {text.length > 4000 ? <Copy small colors={colors}>Shorten your reply by {text.length - 4000} characters.</Copy> : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        {moved ? <Action colors={colors} label="Discard draft" disabled={busy} onPress={() => { setDraft(null); setFeedback(null); onHold?.(false); }} /> : <>
+          <View style={{ flex: 1 }}><Copy small muted colors={colors}>Replies don’t change permissions.</Copy></View>
+          <Pressable accessibilityRole="button" accessibilityLabel="Send reply" accessibilityState={{ disabled: !canSend }}
+            disabled={!canSend} onPress={answer} style={({ pressed }) => ({
+              flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, borderRadius: 10,
+              minHeight: 44, paddingHorizontal: 15, backgroundColor: colors.accent, opacity: !canSend ? 0.45 : pressed ? 0.75 : 1
+            })}>
+            <Icon name="Send" color={colors.accentForeground} size={16} />
+            <Text style={{ color: colors.accentForeground, fontWeight: "600", fontSize: 14 }}>{busy ? "Sending…" : "Send reply"}</Text>
+          </Pressable>
+        </>}
+      </View>
+    </> : null}
+  </View>;
   const decision = goal.suggested ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}
   </View> : goal.status === "start" ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -187,26 +234,59 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
   </View> : completion && !stopping ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Close goal", "done", "Archive", true)}
     {onReply ? <Action small colors={colors} label="Message lead" disabled={busy} onPress={onReply} /> : null}
-  </View> : ordinary && onReply ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+  </View> : ordinary && onAnswer && !stopping && !moved ? composer : ordinary && onReply && !stopping && !moved ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     <Action small colors={colors} selected label="Reply in chat" icon="MessageCircle" disabled={busy} onPress={onReply} />
     {button("I replied", "answered")}
   </View> : null;
+  const controls = <>
+    <Copy colors={colors} muted small>{[goal.status === "done" || goal.status === "stopped" ? "No new work" : `Team may: ${may(goal)}`,
+      goal.status === "done" || goal.status === "stopped" ? "" : limitText(goal),
+      goal.started ? `${runsText(goal.runs)} under this goal since ${when(goal.started, false)}` : "", goal.verified ? `Last verified Fleet result ${goal.verified}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
+    {ordinary && onAnswer && !draft && !stopping && !feedbackHere ? <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+      {onReply ? <Action small colors={colors} label="Open chat" icon="MessageCircle" disabled={busy} onPress={onReply} /> : null}
+      {button("Already replied", "answered")}
+      <Copy small muted colors={colors}>“Already replied” clears the question without sending a message. It grants no permissions.</Copy>
+    </View> : null}
+    {stopping ? <View style={{ gap: 8 }}>
+      <Copy colors={colors}>Stop this goal? Your approval ends and nothing new starts. Finished work stays.</Copy>
+      <View style={{ flexDirection: "row", gap: 8 }}>{button("Stop goal", "stop", "CircleStop", true)}<Action small colors={colors} label="Keep going" onPress={() => setStopping(false)} /></View>
+    </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      {goal.status === "stopped" ? button(goal.started ? "Start again" : "Start", "start", "Play", true) : null}
+      {goal.status === "paused" || goal.button === "resume" ? button("Resume", "resume", "Play", true) : null}
+      {open && goal.status !== "paused" ? button("Pause", "pause", "Pause") : null}
+      {open ? <Action small colors={colors} label="Stop" icon="CircleStop" onPress={() => setStopping(true)} /> : null}
+    </View>}
+    {goal.history.length ? <Disclosure small colors={colors} label={`History (${goal.history.length})`}>
+      <View style={{ gap: 6 }}>{goal.history.map((row) => <Copy key={row.at + row.text} colors={colors} muted small>{`${when(row.at)} · ${row.text}`}</Copy>)}</View>
+    </Disclosure> : null}
+  </>;
   const question = !goal.suggested && status === "needs";
-  return <GoalSurface sheet={sheet} colors={colors} actions={decision}>
+  return <GoalSurface sheet={sheet} colors={colors} actions={decision} replying={ordinary}>
     {message}
     <View testID="kontor-goal" style={{ gap: 10 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <GoalMark status={status} colors={colors} />
       <Text style={{ flex: 1, color: STATUS[status].ink(colors), fontSize: 13, fontWeight: "600" }}>{completion ? "Your decision on completion" : goalWord(goal)}</Text>
-      {goal.button === "worker" ? null : <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(shown); onHold?.(true); }} />}
+      {goal.button === "worker" || busy ? null : <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(shown); onHold?.(true); }} />}
     </View>
     <View style={{ gap: 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 17, lineHeight: 22, fontWeight: "600" }}>{goal.name}</Text>
       {question ? <View testID="goal-question" style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
         <Text style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>{reviewPrompt(goal).kind}</Text>
         <Copy colors={colors}>{goal.now}</Copy>
+        {ordinary && onAnswer && goal.recommendation ? <View style={{ gap: 6, paddingTop: 8, marginTop: 3, borderTopWidth: 1, borderColor: colors.border }}>
+          <Text style={{ fontSize: 14, color: colors.foreground, fontWeight: "600" }}>Lead’s recommendation</Text>
+          <Copy colors={colors}>{goal.recommendation}</Copy>
+          {!text && !feedbackHere?.sent ? <View style={{ alignSelf: "flex-start" }}>
+            <Action colors={colors} label="Use suggestion" icon="Pencil" disabled={busy} onPress={() => {
+              setDraft({ key: questionKey, text: goal.recommendation! });
+              setFeedback(null);
+              onHold?.(true);
+            }} />
+          </View> : null}
+        </View> : null}
         {completion ? <Copy colors={colors}>Tap Close goal to record “Closed by you” and stop any outstanding orders. No check is recorded as passed. For verification or changes, ask the lead. A message leaves this decision open.</Copy> : null}
-        {ordinary ? <Copy small muted colors={colors}>{onReply
+        {ordinary && !onAnswer ? <Copy small muted colors={colors}>{onReply
           ? "Already answered? “I replied” clears only this question. It grants no permissions."
           : "Reply in this chat. Changes to a goal require a separate proposal."}</Copy> : null}
       </View> : null}
@@ -214,7 +294,8 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
       {status === "needs" && goal.waiting?.text && goal.waiting.text !== goal.now
         ? <Copy colors={colors} small muted>{goal.waiting.text}</Copy> : null}
       {connections}
-      {!goal.suggested ? <Copy colors={colors}>{goal.result}</Copy> : null}
+      {moved ? composer : null}
+      {!goal.suggested && !(ordinary && onAnswer) ? <Copy colors={colors}>{goal.result}</Copy> : null}
     </View>
     {goal.suggested ? <View testID="kontor-goal-change" style={{ gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
       <Text style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>Proposed change</Text>
@@ -233,21 +314,12 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
       </Disclosure>
     </View> : null}
     {!question && status !== "waiting" ? <Copy colors={colors}>{goal.now}</Copy> : null}
-    <Copy colors={colors} muted small>{[goal.status === "done" || goal.status === "stopped" ? "No new work" : `Team may: ${may(goal)}`,
-      goal.status === "done" || goal.status === "stopped" ? "" : limitText(goal),
-      goal.started ? `${runsText(goal.runs)} under this goal since ${when(goal.started, false)}` : "", goal.verified ? `Last verified Fleet result ${goal.verified}` : "", goal.epic ?? ""].filter(Boolean).join(" · ")}</Copy>
-    {stopping ? <View style={{ gap: 8 }}>
-      <Copy colors={colors}>Stop this goal? Your approval ends and nothing new starts. Finished work stays.</Copy>
-      <View style={{ flexDirection: "row", gap: 8 }}>{button("Stop goal", "stop", "CircleStop", true)}<Action small colors={colors} label="Keep going" onPress={() => setStopping(false)} /></View>
-    </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-      {goal.status === "stopped" ? button(goal.started ? "Start again" : "Start", "start", "Play", true) : null}
-      {goal.status === "paused" || goal.button === "resume" ? button("Resume", "resume", "Play", true) : null}
-      {open && goal.status !== "paused" ? button("Pause", "pause", "Pause") : null}
-      {open ? <Action small colors={colors} label="Stop" icon="CircleStop" onPress={() => setStopping(true)} /> : null}
-    </View>}
-    {goal.history.length ? <Disclosure small colors={colors} label={`History (${goal.history.length})`}>
-      <View style={{ gap: 6 }}>{goal.history.map((row) => <Copy key={row.at + row.text} colors={colors} muted small>{`${when(row.at)} · ${row.text}`}</Copy>)}</View>
-    </Disclosure> : null}
+    {ordinary && onAnswer ? <Disclosure colors={colors} label="Goal details">
+      <View style={{ gap: 10 }}>
+        <Copy colors={colors}>{goal.result}</Copy>
+        {controls}
+      </View>
+    </Disclosure> : controls}
     </View>
   </GoalSurface>;
 }

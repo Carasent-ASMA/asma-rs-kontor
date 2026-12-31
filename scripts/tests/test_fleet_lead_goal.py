@@ -353,6 +353,30 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(lead_goal.submit("start", {})["reason"], "goal_invalid")
         self.assertEqual(self.goal()["status"], "start")
 
+    def test_question_recommendation(self):
+        from kontor_fleet import __main__ as program
+
+        self.begin()
+        with patch.object(program, "_target", return_value=(Mock(), True, self.h.root)), \
+                patch.object(program, "enrolled", return_value=self.h.root):
+            def ask(*args):
+                return program.run(program._commands().parse_args(["goal", "say", *args]))
+            for invalid in (["--needs", "Open it?", "--handoff", "SYN-2"], ["--now", "Working"]):
+                with self.assertRaises(ValueError):
+                    ask(*invalid, "--recommend", "Choose B.")
+            self.assertIn("reason", ask("--needs", "Choose?", "--recommend", "a"*301))
+            self.assertEqual(ask("--needs", "Choose?", "--recommend", "Choose B.")["status"], "needs")
+            previous = self.goal()
+            self.assertEqual(previous["recommendation"], "Choose B.")
+            ask("--needs", "Different?")
+            self.assertNotIn("recommendation", self.goal())
+            self.assertGreater(self.goal()["version"], previous["version"])
+            ask("--needs", "Choose?", "--recommend", "Choose A.")
+            self.tap("answered")
+            self.assertNotIn("recommendation", self.goal())
+            self.assertFalse(self.goal()["merge"])
+            self.assertFalse(self.goal()["release"])
+
     def test_every_command_reaches_its_step(self):
         from kontor_fleet import __main__ as program
 
