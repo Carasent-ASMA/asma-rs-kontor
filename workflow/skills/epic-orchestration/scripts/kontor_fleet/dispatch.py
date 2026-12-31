@@ -3496,6 +3496,10 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
     # Never queue a validated continuation behind another writer. On contention
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
+        if phase == "placing" and revision and state.get("plan_challenge"):
+            from . import architect
+            require(not architect.newer_review(db, goal, state["plan_challenge"]),
+                    "A newer architect review supersedes this reservation.")
         if phase == "placing":
             standalone.fence(db, goal, state, project=project, watch=enrollment or watch)
         if state.get("confirmation_findings") and phase in ("placing","sending"):

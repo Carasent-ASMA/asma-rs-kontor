@@ -232,6 +232,10 @@ def _ordered(db, epic, tasks, quality):
                                  (order, attempt["assignment_id"])).fetchone()
                 d._require(pin and pin[0] and dispatch._unused_readiness(attempt, pin[0]), "existing_order")
             continue
+        if consultation and name in tasks and name in challenges:
+            from . import architect
+            if architect.inactive_advice(db, order, json.loads(raw), name, challenges[name]):
+                continue
         # A prior builder for this same key can never account for a missing or newer challenge.
         d._require(not consultation or name not in tasks, "existing_order")
         if name:

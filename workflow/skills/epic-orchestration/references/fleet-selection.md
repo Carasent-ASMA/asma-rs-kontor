@@ -315,9 +315,18 @@ Use the supervised LSA procedure below with these epic fields.
   enrollment. A retry uses the identical order. If the plan changes
   before enrollment, use a fresh consultation with a distinct topic,
   checkout and order. Enroll only the latest settled plan for that task.
+  A newer received review fences earlier readiness retries on that
+  epic task. When you select the new receipt, Fleet can set aside a
+  proven unused probe, a recorded pre-send failure, or an earlier
+  read-only consultation with a sealed terminal reply. This includes
+  a reply sealed before the advisor was unloaded or its Goal ended.
+  It preserves the old order and never counts that advice as approval.
+  Reconcile an uncertain send or an unanswered order with its owner.
   Enrolled plans stay fixed. When a new approved Goal continues the
-  epic or the approved result changes, submit the enrolled tasks again
-  with fresh supervised challenges for the same plans and baselines.
+  epic or the approved result changes, repeat the enrolled task entries
+  in `tasks` and give fresh supervised challenges in `quality` for
+  the same plans and baselines in one request. Keep the delivery
+  worktrees registered for as long as the epic may need renewal.
   Use a distinct consultation checkout and order for each. Previous
   advice cannot authorize the new Goal. Reconcile disputes and any
   earlier builder outside the epic separately before continuing.
