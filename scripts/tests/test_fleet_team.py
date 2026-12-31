@@ -360,6 +360,14 @@ class Team(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare()
         late.unlink()
+        # A hint of the lead and its answer leave the finished writer ready.
+        h.world.add_entry(writer, h.world.peer(self.terms["owner"], "Please name the test.", str(uuid.uuid4())), "hint")
+        with self.assertRaises(ValueError):
+            h.world.write()
+            prepare()
+        h.world.add_entry(writer, dict(type="assistant_message", messageId="named", text="test_new"), "hint", metrics=True)
+        h.world.write()
+        self.assertEqual(prepare()["placement"], proposal["placement"])
         # Paseo unloads the finished writer before its check and settlement.
         h.world.agents[self.case.worker].update(status="closed", attentionReason="finished")
         h.world.write()

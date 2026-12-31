@@ -384,6 +384,32 @@ def pending(db, identity, task, assignment, revision):
     return lifecycle._next(db, identity, review)
 
 
+def _hinted(agent, owner, accepted, latest):
+    """Whether the lead's own hints are the only inputs after the accepted one."""
+    from . import dispatch
+
+    inputs = []
+    for row in dispatch._worker_timeline(agent)["items"]:
+        if row.get("type") == "user_message":
+            inputs.append((None, row.get("text"), row.get("messageId")))
+        elif str(row.get("callId", "")).startswith("paseo-agent-message:"):
+            message = dispatch._structured_parent_text(row)
+            d._require(message, "writer_unsettled")
+            if message[0] != agent:  # Its own outgoing message is no input.
+                inputs.append(message)
+    start = [row[2] for row in inputs].index(accepted)
+    title = inputs[start][1].splitlines()[0]
+    later = inputs[start + 1 :]
+    return (
+        bool(later)
+        and later[-1][2] == latest
+        and all(
+            sender == owner and dispatch._hint_text(text, title)
+            for sender, text, _ in later
+        )
+    )
+
+
 def idle(state, terms):
     """Require the last accepted input to be complete under the pinned session."""
     from . import continuation, dispatch
@@ -400,7 +426,12 @@ def idle(state, terms):
         # The bridge admits a closed session only when Paseo marked it as finished.
         and proof.get("status") in ("idle", "closed")
         and proof.get("session") == guidance._sha(recovery["session"])
-        and proof.get("input") == guidance._text(last["accepted_id"])
+        and (
+            proof.get("input") == guidance._text(last["accepted_id"])
+            or _hinted(
+                attempt["agent_id"], terms["owner"], last["accepted_id"], proof.get("input")
+            )
+        )
         and proof.get("workspace_id")
         == terms["tasks"][state["delivery"]["task"]]["workspace_id"]
         and all(

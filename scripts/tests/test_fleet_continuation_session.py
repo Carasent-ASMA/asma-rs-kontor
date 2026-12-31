@@ -7,9 +7,10 @@ import shutil
 import unittest
 import uuid
 from copy import deepcopy
+from unittest.mock import patch
 
 from test_fleet_native_handoff import fake_cli
-from kontor_fleet import continuation, team
+from kontor_fleet import continuation, dispatch, team
 
 
 def session_hash(values):
@@ -188,7 +189,7 @@ class SessionRead(unittest.TestCase):
             recovery=dict(session=proof, attempts=list(recovered)),
             delivery=dict(task="SYN-2"),
         )
-        team.idle(state, terms or dict(tasks={"SYN-2": dict(workspace_id="w")}))
+        team.idle(state, terms or dict(owner=self.owner, tasks={"SYN-2": dict(workspace_id="w")}))
 
     def assert_refused(self, **options):
         try:
@@ -492,6 +493,58 @@ class SessionRead(unittest.TestCase):
         self.idle(recovered=[self.attempt()])
         with self.assertRaises(ValueError):
             self.idle(recovered=[dict(self.attempt(), accepted_id=str(uuid.uuid4()))])
+
+    def test_a_builder_stays_ready_after_a_hint_of_its_lead(self):
+        order = "SWE • SYN-2 • Work"
+
+        def said(sender, text, identity=None):
+            row = self.peer(identity or str(uuid.uuid4()), text)
+            row["agentMessage"]["sender"]["id"] = sender
+            return row
+
+        def history(*messages):
+            """The order and its answer, then each message with its own finished turn."""
+            rows = [*self.entries()[:2]]
+            answer = dict(type="assistant_message", messageId="answer", text="Done.")
+            for n, item in enumerate((said(self.owner, order, self.accepted_id), *messages)):
+                rows += [self.entry(1, f"turn-{n}", item), self.entry(1, f"turn-{n}", answer, metrics=self.metrics)]
+            return self.renumber(rows)
+
+        def check(rows, logged=None):
+            log = dict(agentId=self.worker, items=[row["item"] for row in logged or rows])
+            with patch.object(dispatch, "_paseo", return_value=log):
+                self.idle(entries=rows)
+
+        hint = said(self.owner, "Please add the proof line.")
+        titled = said(self.owner, order + "\nHint only: use the exact form.")
+        check(history(hint))
+        check(history(titled, hint))
+        report = self.renumber([*history(hint), self.entry(1, "turn-1", said(self.worker, "I am done."))])
+        check(history(hint), report)  # The builder's own message to somebody is no input.
+        self.agent.update(status="closed", attentionReason="finished")
+        check(history(hint))
+        refused = dict(
+            other_chat=[said(str(uuid.uuid4()), "Please add the proof line.")],
+            other_chat_first=[said(str(uuid.uuid4()), "Do more."), hint],
+            person=[dict(type="user_message", messageId="typed", text="Do more.")],
+            person_first=[dict(type="user_message", messageId="typed", text="Do more."), hint],
+            new_order=[said(self.owner, "SWE • SYN-3 • Other work\nBuild it.")],
+            changed_order=[said(self.owner, order + "\nBuild something else.")],
+            repeated_order=[said(self.owner, order, self.accepted_id)],
+        )
+        for name, messages in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    check(history(*messages))
+        # Both views must show the same confirmed messages.
+        unconfirmed = dict(said(self.owner, "And more."), status="running")
+        for logged in ([], [titled], [unconfirmed, hint]):
+            with self.assertRaises(ValueError):
+                check(history(hint), history(*logged))
+        unfinished = history(hint)
+        del unfinished[-1]["turnMetrics"]
+        with self.assertRaises(ValueError):
+            check(unfinished)
 
     def test_other_closed_sessions_are_refused(self):
         closed = dict(self.agent, status="closed", attentionReason="finished")
