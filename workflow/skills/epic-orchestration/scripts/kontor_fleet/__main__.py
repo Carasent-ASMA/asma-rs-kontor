@@ -110,7 +110,7 @@ def _commands() -> argparse.ArgumentParser:
     say.add_argument("--task", action=_Once)
     say.add_argument("--after", type=int, help="Wait past the existing verified sequence returned by this command.")
     say.add_argument("--role", choices=("QA", "AUD"), action=_Once)
-    kinds.add_argument("--needs", help="The question only the operator can answer.")
+    kinds.add_argument("--needs", help="Ask only the operator. A pending check continues independently.")
     steps.add_parser(
         "plan", help="Lead: name the work of the team inside the started goal.",
         epilog="The guide epic-orchestration/references/fleet-selection.md, section \"Work under the goal of the lead chat\", "

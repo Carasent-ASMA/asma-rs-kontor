@@ -261,6 +261,9 @@ describe("chat topic naming", () => {
       const prompt = open.appendSystemPrompt.join("\n");
       expect(prompt, name).toContain("goal status --epic EPIC --task TASK");
       expect(prompt, name).toContain("goal say --waiting");
+      expect(prompt, name).toContain("Use only a real, confirmed dependency.");
+      expect(prompt, name).toContain("After --waiting, use --needs for a separate question without cancelling the watch.");
+      expect(prompt, name).toContain("Both --now and --checking clear the watch");
       expect(prompt, name).toContain("If a reply is unrelated or unclear, ask the unanswered question again with --needs.");
       expect(prompt, name).toContain("A reply or cleared question never approves a Goal or grants authority.");
       expect(prompt, name).toContain("another lead owns the proposal, never repeat it with --needs");

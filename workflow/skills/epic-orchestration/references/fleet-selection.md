@@ -344,7 +344,7 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | --- | --- |
 | `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue discussing and doing independently authorized work. Wait for Start before acting under the proposal. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes, and a ticket belongs to one plan. |
-| `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it and report progress with `--now`. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
+| `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it. Use `--now` for progress only when no watch needs to stay active. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Add the receipt that Kontor asks for. If that answer was no PASS, the operator decides whether to close the goal anyway. Without `--check` the operator can close the goal manually. That stops outstanding orders without proving any check or satisfying a release gate. |
 
 **When a setting prevents completion**
@@ -458,8 +458,10 @@ A verified reply wakes only the waiting lead. It may be a rejection.
 Check the verdict, revision and remaining gates. An existing answer is
 reported immediately. To wait for a newer reply, repeat with the returned
 `--after SEQUENCE`. An owner change requires a fresh ownership check.
-A pause defers notification and Stop ends the wait. Reporting a new
-status replaces the wait. A chat message never proves installation.
+A pause defers notification and Stop ends the wait. An independent question
+with `--needs` can coexist with the wait in either order. A chat reply
+clears only the question. A verified check leaves the question open.
+Use `--now` or `--checking` only when the watch can end. A chat message never proves installation.
 
 Every refusal gives `reason`, `owner`, `action` and `human_decision`.
 Follow `action`. Ask the operator only when `human_decision` is true.

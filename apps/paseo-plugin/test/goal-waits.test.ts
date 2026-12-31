@@ -70,6 +70,23 @@ describe("Visible dependencies and independent decisions", () => {
       expect(rows[1]?.goal?.waitingFor?.owner).toBe(source.id);
     }
   });
+  it("keeps the question local through an audit wait, reply and verified wake", () => {
+    const waiting = { epic: "TEST-12", task: "TEST-18", role: "AUD" as const, owner: source.id, source: current.id, text: "Waiting for AUD on TEST-18." };
+    const asked: Goal = { ...a, waiting, status: "needs", now: "Which version?" };
+    const rows = (goal: Goal) => goalRows(directory, feed(current, goal), true);
+    expect(questions(rows(asked))).toEqual([first.id]);
+    expect(rows(asked)[0]?.goal?.neededBy).toBe("TEST-20");
+    expect(rows(asked)[1]?.goal?.waitingFor?.owner).toBe(source.id);
+    const local = rows({ ...asked, waiting: { ...waiting, owner: first.id, source: a.id } });
+    expect(local[1]?.goal?.label).toContain("View question · Waiting for AUD · TEST-18");
+    expect(local[1]?.goal?.waitingFor).toBeUndefined();
+    const replied = rows({ ...asked, status: "checking", now: waiting.text });
+    expect(questions(replied)).toEqual([]);
+    expect(replied[1]?.goal?.waitingFor?.owner).toBe(source.id);
+    const woke = rows({ ...asked, waiting: undefined });
+    expect(questions(woke)).toEqual([first.id]);
+    expect(woke[1]?.goal?.waitingFor).toBeUndefined();
+  });
   it("drops old and unverified relationships while preserving human decisions", () => {
     for (const status of ["paused", "done", "stopped", "needs"] as const)
       expect(goalLinks(directory, feed(current, { ...a, status })).size).toBe(0);

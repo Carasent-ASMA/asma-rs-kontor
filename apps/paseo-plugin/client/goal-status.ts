@@ -1,4 +1,4 @@
-import type { Goal } from "../shared/goal";
+import { reportedDependency, type Goal } from "../shared/goal";
 import type { DirectoryEntry } from "./session-directory";
 
 export type Display = Goal["status"] | "closed" | "waiting";
@@ -11,8 +11,7 @@ export function relatedChat(goal: Goal) {
   if (goal.waiting)
     return goal.waiting.owner === goal.owner ? null : { owner: goal.waiting.owner, key: goal.waiting.epic };
   if (goal.suggested) return null;
-  const key = goal.now.match(/^Waiting for (?:goal |the )?([A-Z][A-Z0-9_]*-[1-9][0-9]*)\b/)?.[1]
-    ?? goal.now.match(/\b[Ii]n the ([A-Z][A-Z0-9_]*-[1-9][0-9]*) chat\b/)?.[1];
+  const key = reportedDependency(goal.now);
   return key ? { owner: null, key } : null;
 }
 
@@ -122,7 +121,8 @@ export function goalRows(entries: readonly DirectoryEntry[], goals: ReadonlyMap<
     const ref = waitingOn(goal);
     const question = goalNeedsInput(goal);
     const description = ref || question || goal.waiting ? goalActionLabel(goal) : goalWord(goal);
-    const wait = ref && goal.waiting ? (link?.lead ? `Waiting on ${ref.key}` : "Check owner") : null;
+    const wait = ref && goal.waiting ? (link?.lead ? `Waiting on ${ref.key}` : "Check owner")
+      : question && goal.waiting?.owner === entry.id ? `Waiting for ${goal.waiting.role} · ${goal.waiting.task}` : null;
     const label = [`Goal · ${description}`, wait, waiting.length ? `Needed by ${waitingLabel(waiting)}` : null].filter(Boolean).join(" · ");
     const waitingFor = ref && (!goal.waiting || link?.lead) ? { key: ref.key, owner: link?.lead?.id ?? null, name: link?.lead ? goals.get(link.lead.id)?.name ?? link.lead.title : null,
       from: [chatKey(entry, goal), goal.name].filter(Boolean).join(" · ") } : null;
