@@ -393,8 +393,12 @@ def idle(state, terms):
     last = (recovery.get("attempts") or [attempt])[-1]
     proof = continuation._native(attempt, {"step": "session", "requireIdle": True})
     d._require(
-        proof.get("started") is True
-        and proof.get("status") == "idle"
+        (
+            proof.get("started") is True
+            or proof.get("inert") is True
+        )
+        # The bridge admits a closed session only when Paseo marked it as finished.
+        and proof.get("status") in ("idle", "closed")
         and proof.get("session") == guidance._sha(recovery["session"])
         and proof.get("input") == guidance._text(last["accepted_id"])
         and proof.get("workspace_id")
@@ -458,6 +462,13 @@ def witness(config, project, assignment):
         {"QA": ext["reviewers"]["QA"]["binding"]},
     )
     idle(state, terms)
+    from . import reconciliation, verified_qa
+
+    task = token["task"]
+    frozen = Path(ext["initial_qa"][task]["cwd"])
+    revision = reconciliation._git(frozen, "rev-parse", "HEAD").decode().strip()
+    verified_qa.checkout(frozen, revision)
+    lifecycle._writer_checkout(lifecycle._workspace(record, task), revision, state)
     return guidance._hash([record, state])
 
 

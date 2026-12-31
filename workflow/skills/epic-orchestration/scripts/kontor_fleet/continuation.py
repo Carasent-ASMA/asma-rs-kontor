@@ -1396,8 +1396,49 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
-  if (operation?.requireIdle && (agent.status!=="idle" || agent.lastError || agent.providerUnavailable ||
+  // Paseo unloads a finished session after a while. Both views must agree on that end.
+  // "finished" is also the unread mark, so the last entry must carry the completion marker.
+  const unloaded=a=>a?.status==="closed" && a.attentionReason==="finished" && !a.archivedAt && !a.internal &&
+    a.runtimeInfo?.sessionId===sid;
+  if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent) &&
+        Array.isArray(tail.turnMetrics) && tail.turnMetrics.length>0) ||
+      agent.lastError || agent.providerUnavailable ||
       (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0)) throw Error();
+  let inert=false;
+  if (operation?.step==="session" && operation?.requireIdle) {
+    const named=value=>typeof value==="string" && !!value.trim();
+    const acceptedAt=accepted ? interval.indexOf(accepted) : -1;
+    const acceptedTurn=accepted?.turnId;
+    const turnEnd=named(acceptedTurn)
+      ? interval.findLastIndex(e=>e.turnId===acceptedTurn) : -1;
+    const ended=turnEnd>=0 ? interval[turnEnd] : undefined;
+    const trailing=turnEnd>=0 ? interval.slice(turnEnd+1) : [];
+    const peer=item=>item.agentMessage!==undefined || item.name==="agent_message" ||
+      item.callId?.startsWith("paseo-agent-message:");
+    const priorTurns=new Set(interval.slice(0,turnEnd+1).map(e=>e.turnId));
+    if (acceptedAt>=0 && acceptedAt<=turnEnd && ended &&
+        !interval.slice(0,acceptedAt).some(e=>e.turnId===acceptedTurn) &&
+        interval.slice(acceptedAt,turnEnd+1).every(e=>e.turnId===acceptedTurn) &&
+        interval.slice(acceptedAt,turnEnd).every(e=>e.turnMetrics===undefined) &&
+        ended.item.type==="assistant_message" && named(ended.item.text) &&
+        named(ended.item.messageId) && Array.isArray(ended.turnMetrics) &&
+        ended.turnMetrics.length>0 && !ended.rejected && trailing.length>0) {
+      let cursor=ended.seqEnd;
+      inert=Number.isSafeInteger(cursor) && trailing.every(e=>{
+        const item=e.item, contiguous=Number.isSafeInteger(e.seqStart) &&
+          Number.isSafeInteger(e.seqEnd) && e.seqStart===cursor+1 && e.seqStart<=e.seqEnd;
+        cursor=e.seqEnd;
+        return contiguous &&
+          (item.type==="reasoning" || item.type==="assistant_message") &&
+          !["plugin","provider_switch"].includes(item.type) && named(e.turnId) &&
+          e.turnId!==acceptedTurn && !priorTurns.has(e.turnId) &&
+          e.provider===agent.provider && !e.rejected && !item.images?.length && !peer(item);
+      });
+      const final=trailing.at(-1);
+      inert=inert && final?.item.type==="assistant_message" &&
+        Array.isArray(final.turnMetrics) && final.turnMetrics.length>0;
+    }
+  }
   const anchor=reuse ? reuseBoundary(page,agent) : 0;
   const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
@@ -1413,6 +1454,7 @@ try {
       !e.rejected && !e.item.images?.length).map(e=>e.item.messageId),
     quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
+  if (operation?.step==="session" && operation?.requireIdle) evidence.inert=inert;
   if (operation?.step==="reply") {
     // The logs CLI omits native provider, turn and sequence provenance.
     const rows=interval, segment=rows.slice(rows.indexOf(accepted));
