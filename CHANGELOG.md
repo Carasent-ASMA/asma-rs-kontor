@@ -29,7 +29,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Text that the operator writes on the goal stays when the lead suggests a change meanwhile or when it could not be saved. The card says that the goal changed, so nobody replaces a suggestion unseen. The review in the chat stays open until the reason of a refused tap was read. When the goal changed or appeared while it was open, the first tap only asks to read it again, also when it is a double tap.
 
-- A finished review that also used reading, writing or search tools can be settled after its observer missed the end. Before, only shell commands were accepted. Subagents, background commands and other tools stay held, and a changed checkout still holds the review.
+- A finished review that also used reading, writing or search tools can be settled after its observer missed the end. Before, only shell commands were accepted. A command that moved to the background no longer holds the review once the runtime itself recorded that it ended, failed or was stopped. The same notice after a builder's last turn is no new work. Subagents, monitors, open background commands and other tools stay held, and a changed checkout still holds the review.
 
 - The server line of Kontor's sidebar keeps its height above a long list, so the list no longer jumps when another filter tile is chosen.
 

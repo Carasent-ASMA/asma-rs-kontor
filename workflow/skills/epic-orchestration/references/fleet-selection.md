@@ -554,7 +554,8 @@ by itself when a background job ends. Kontor also accepts the session when
 every entry after that complete turn is only reasoning or assistant text
 in a distinct new turn, with no input, tool call, image, agent message,
 plugin or provider switch, rejection or sequence gap, and the last entry
-is an assistant message with the native completion marker. Paseo can
+is an assistant message with the native completion marker. Claude's own
+notice that a command of the accepted turn ended is no tool call. Paseo can
 unload a finished session. It counts as idle only when the agent and its
 timeline both say closed and finished, the last entry has the completion
 marker and there is no error, queue, running work or open question.
@@ -639,7 +640,9 @@ parent to Claude, Fleet can report `review_unconfirmed` if both histories
 agree on the finished turn. The reviewer can be idle or closed with
 a finished status. Both histories must agree on the shell activity.
 A failed shell command with exit code 1 or 2 needs a later successful
-command. A context compaction must start and complete in the same turn. This preserves an observation without certifying
+command. A command that moved to the background is over only when the
+runtime's own notice names the same command and says completed, failed
+or stopped. A stop call alone is no proof. A context compaction must start and complete in the same turn. This preserves an observation without certifying
 the result. A passive read cannot create that observation. Use the
 existing authorized watch or reattach as the original lead. Keep the
 original assignment and placement. Do not send another input.
