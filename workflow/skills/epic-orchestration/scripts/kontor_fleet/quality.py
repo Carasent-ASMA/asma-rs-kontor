@@ -119,7 +119,8 @@ def plan(terms, requests, previous=None, *, supervisor=None):
             _require_notes(request, ("advisor", "response", "plan"))
             need(
                 set(request) == {"plan", "advisor", "response", "challenge"},
-                "Supply plan, advisor, response and the supervised challenge order.",
+                "Supply plan, advisor, response and the supervised challenge order. "
+                "Omit existing legacy epic tasks from the quality entries.",
             )
             digest = hashlib.sha256(request["plan"].encode()).hexdigest()
             binding = [terms["epic"], key, task["baseline"], digest]
@@ -141,7 +142,9 @@ def plan(terms, requests, previous=None, *, supervisor=None):
                 challenge=assignment,
             )
         need(
-            key not in old or enrolled.get(key) == value,
+            key not in old or enrolled.get(key) == value
+            or (not standalone and "challenge" in value and "challenge" in enrolled.get(key, {})
+                and value["plan"] == enrolled[key]["plan"] and value["challenge"] != enrolled[key]["challenge"]),
             "Keep the original task and challenge pinned.",
         )
         enrolled[key] = value
@@ -253,7 +256,7 @@ def before_order(project, terms, place, fields, token):
             if "challenge" in policy:
                 from . import architect
                 with d._reader(project, False) as db:
-                    architect.current(db, terms["owner"], policy)
+                    architect.current(db, terms["owner"], policy, terms=terms, task=terms["task"])
             plan_text = _line(fields["brief"], "Challenged plan: ").get("plan")
             need(
                 _text(plan_text)

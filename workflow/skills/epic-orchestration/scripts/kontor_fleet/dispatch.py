@@ -2450,16 +2450,21 @@ def _closed_orders(db):
     return closed
 
 
+def _unused_readiness(attempt, prompt):
+    """One positively identified refusal before any work input was reserved."""
+    return (attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
+            and attempt.get("agent_id") and "send_expiry" not in attempt
+            and any(isinstance(attempt.get(field), str) and attempt[field].strip()
+                    for field in ("refusal_id", "stopped_id")))
+
+
 def _unused_refusal(state, identity, prompt):
     """A readiness refusal leaves no work on that route, even after fallback."""
     matches = [a for a in state.get("attempts", []) if a.get("assignment_id") == identity]
     # Accounts with the same provider/model share a guidance pin. Every
     # attempt using it must independently prove a pre-work refusal.
     return bool(matches) and all(
-        attempt.get("prompt_hash") == prompt and "accepted_id" not in attempt
-        and attempt.get("agent_id") and "send_expiry" not in attempt
-        and any(isinstance(attempt.get(field), str) and attempt[field].strip()
-                for field in ("refusal_id", "stopped_id"))
+        _unused_readiness(attempt, prompt)
         and (attempt is not state["attempts"][-1] or state.get("phase") == "capacity")
         for attempt in matches
     )
