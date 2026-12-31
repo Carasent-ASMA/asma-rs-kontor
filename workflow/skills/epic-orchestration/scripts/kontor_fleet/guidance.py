@@ -1044,6 +1044,9 @@ def record(config_dir: Path, result: Path) -> dict:
 
                     team.require_initial(db, state, fields, payload, initial)
                     lifecycle.writer_result(state, payload)
+                if (state.get("delivery") or {}).get("review"):
+                    from . import quality
+                    quality.capture(db, identity, state, payload)
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]
                     proof = state.get("reply_proof") or {}

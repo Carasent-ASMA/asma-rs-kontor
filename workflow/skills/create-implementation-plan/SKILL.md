@@ -5,6 +5,8 @@ description: "Write a durable, executable plan for scoped feature, refactor, des
 
 # Create Implementation Plan
 
+Use [review cycles](../epic-orchestration/references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
+
 Write one plan file that an agent or a human can execute. State outcomes,
 constraints, acceptance evidence and decision owners. Link the governing
 contracts instead of copying them, and mark unverified assumptions. Leave
