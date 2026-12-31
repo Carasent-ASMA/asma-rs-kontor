@@ -1,0 +1,177 @@
+"""Review preparation on real Fleet fixtures and isolated synthetic evidence."""
+
+import json
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(
+    0,
+    str(
+        Path(__file__).resolve().parents[2]
+        / "workflow/skills/epic-orchestration/scripts"
+    ),
+)
+from kontor_fleet import delivery, dispatch, quality as q  # noqa: E402
+
+
+class Preparation(unittest.TestCase):
+    def test_quality_challenge_must_be_an_independent_native_answer(self):
+        advisor = "aabbccdd-aaaa-4aaa-8aaa-000000000000"
+        with patch.object(
+            dispatch,
+            "_paseo",
+            return_value=dict(Id=advisor, ParentAgentId="lead", Status="idle"),
+        ):
+            for owner in (advisor, "different"):
+                with self.assertRaises(delivery.Hold):
+                    q._answer(advisor, "Plan challenge: ", owner)
+        with patch.object(
+            dispatch,
+            "_paseo",
+            return_value=dict(
+                agentId=advisor,
+                items=[
+                    dict(type="user_message", text='Correction proof: {"test":"pass"}')
+                ],
+            ),
+        ):
+            with self.assertRaises(delivery.Hold):
+                q._answer(advisor, "Correction proof: ")
+        with self.assertRaises(delivery.Hold):
+            q.independent(
+                {"quality": {"issue": {"advisor": advisor}}},
+                {"task": "issue"},
+                {"agent_id": advisor},
+            )
+
+    def test_quality_repeated_rejections(self):
+        terms = dict(owner="lead", epic="SYN-1", task="SYN-2")
+        data = dict(
+            reproduce="missing folder", cause="stale", related="reload", test="restore"
+        )
+        intent = dict(round=1, evidence="d" * 64, agent_id="builder")
+
+        def check():
+            return q.correction(intent, "Correction plan: " + json.dumps(data), terms)
+
+        self.assertIsNone(check())
+        intent.update(round=2)
+        with self.assertRaises(delivery.Hold):
+            check()
+        data.update(design="use the current selection", advisor="advisor")
+        answer = dict(
+            scope=["SYN-1", "SYN-2", "d" * 64], risk="stale", recommendation="restore"
+        )
+        with patch.object(q, "_answer", return_value=answer):
+            self.assertEqual(check(), "advisor")
+            answer["scope"][-1] = "e" * 64
+            with self.assertRaises(delivery.Hold):
+                check()
+        intent.update(round=3)
+        with self.assertRaises(delivery.Hold):
+            check()
+        data.update(
+            architecture="shared resolver",
+            approach="new fixture",
+            implementer="keep after review",
+        )
+        check()
+        intent.update(round=4)
+        with self.assertRaises(delivery.Hold):
+            check()
+        data.update(strategyDecision="continue", justification="new reproduction")
+        check()
+        data["strategyDecision"] = "change"
+        with self.assertRaises(delivery.Hold):
+            check()
+        data.update(newStrategy="replace the parser")
+        check()
+
+    def test_quality_correction_proof(self):
+        state = dict(correction_proof=dict(lineage=[["id", "goal", "evidence"]]))
+        review = dict(writer="writer", builder="builder", revision="corrected")
+        proof = dict(
+            scope=["writer", "evidence", "old"],
+            cause="alias",
+            reproduction="two folders",
+            related="rebind",
+            test="missing folder",
+            before="refused",
+            after="recovered",
+        )
+        with (
+            patch.object(delivery, "_reader") as reader,
+            patch.object(q, "_answer", return_value=proof),
+        ):
+            reader.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = [
+                json.dumps(state)
+            ]
+            with self.assertRaises(delivery.Hold):
+                q.proof_note("project", review)
+            proof["scope"][-1] = "corrected"
+            self.assertIn("recovered", q.proof_note("project", review))
+            del proof["related"]
+            with self.assertRaises(delivery.Hold):
+                q.proof_note("project", review)
+
+
+class Metrics(unittest.TestCase):
+    def test_quality_measurements(self):
+        def read(*rows):
+            return q.summarize("SYN-1", "SYN-2", rows)
+
+        hold = dict(revision="base", role="QA", verdict="hold")
+        bad = dict(hold, verdict="reject", findings=["a"], regressions=[])
+        good = dict(
+            bad, verdict="pass", findings=[], revision="new", seconds=23, costUsd=0.1
+        )
+        audit = dict(role="AUD", revision="base", confirmed=["a"], verdict="reject")
+        self.assertIsNone(read(hold)["firstPass"])
+        self.assertIsNone(read(audit, bad)["confirmed"])
+        self.assertEqual(read(bad, audit)["confirmed"], 1)
+        self.assertIsNone(read(bad, dict(audit, revision="other"))["confirmed"])
+        val = read(hold, bad, audit, good, good)
+        self.assertEqual(
+            (val["rounds"], val["repeats"], val["seconds"], val["costUsd"]),
+            (1, 2, 23, 0.1),
+        )
+        self.assertFalse(val["firstPass"])
+        self.assertEqual(read(bad, dict(bad, revision="new"))["recurring"], 1)
+        self.assertIsNone(read(dict(hold, verdict="pass"))["regressions"])
+        self.assertEqual(
+            q._annotations('Review data: {"findings":[],"findings":["x"]}', "QA"), {}
+        )
+
+    def test_quality_counts_each_area_separately(self):
+        with sqlite3.connect(":memory:") as db:
+            db.execute("create table reassessments(assignment_id)")
+            terms = dict(epic="SYN-1", task="SYN-2")
+            intent = dict(round=0, rejection_history=[])
+            for index, (name, count) in enumerate(
+                [("first", 1), ("other", 1), ("first", 2)], 1
+            ):
+                review = dict(role="QA", revision=str(index) * 40)
+                state = dict(
+                    delivery=dict(task="SYN-2", quality_tracking="SYN-1", review=review)
+                )
+                q.capture(
+                    db,
+                    str(index),
+                    state,
+                    dict(
+                        verdict="reject",
+                        answer="Review data: " + json.dumps(dict(areas=[name])),
+                    ),
+                )
+                intent["rejection_history"].append(
+                    dict(
+                        assignment_id=str(index) * 64,
+                        rejected_commit=str(index) * 40,
+                        evidence="1" * 64,
+                    )
+                )
+                intent["round"] = index
+                self.assertEqual(q._level(db, terms, intent), count)

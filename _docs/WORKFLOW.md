@@ -391,6 +391,9 @@ authority stays workflow policy, not kernel logic.
 
 ### 3.5 Review and gates
 
+On both surfaces follow [review cycles](../workflow/skills/epic-orchestration/references/fleet-selection.md#review-cycles)
+at planning, correction and QA handoff. The existing gate owners retain their decisions.
+
 Every task passes the gates its work profile requires. A review has three
 properties:
 

@@ -561,6 +561,9 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
                 _require(token.setdefault(key, terms[key]) == terms[key], "goal_changed")
             else:
                 _require(key not in token, "goal_changed")
+        if not prior and "lifecycle" in token:
+            from . import quality
+            quality.before_order(project, terms, place, fields, token)
     return terms
 
 
@@ -661,6 +664,8 @@ def reserve(db, project, goal, state, phase):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
             lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))
         else:
+            from . import quality
+            quality.independent(extension, token, _effective(state))
             check_route(terms, _effective(state))
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_spend (
         mandate TEXT NOT NULL, effect TEXT NOT NULL, goal TEXT NOT NULL,

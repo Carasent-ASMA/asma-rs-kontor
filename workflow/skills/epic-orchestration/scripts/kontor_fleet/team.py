@@ -85,6 +85,7 @@ def publish(
     excluded_vendors=(),
     initial_qa=None,
     takeover=False,
+    quality=None,
 ):
     """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
@@ -115,6 +116,8 @@ def publish(
             for role, key in bindings.items()
         },
     )
+    if quality:
+        extension["quality"] = quality
     if initial_qa is not None:
         extension["initial_qa"] = initial_qa
     if excluded_vendors:
@@ -182,7 +185,7 @@ def _ordered(db, epic, tasks):
         (epic, json.dumps(tasks))) if name}
 
 
-def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None):
+def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None, quality=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
     An existing task never changes. Runs, results and stops stay with this record, and every
@@ -208,6 +211,8 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     extension = dict(pinned, terms_hash=guidance._hash(grown), authorization=guidance._sha(authorization),
                      parent_proof=supervision.parent_identity(grown["owner"]),
                      reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
+    if quality:
+        extension["quality"] = quality
     checks = {**(initial_qa or {}), **pinned.get("initial_qa", {})}
     if checks:
         extension["initial_qa"] = checks

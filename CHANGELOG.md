@@ -9,6 +9,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Challenge complex plans before implementation, check correction evidence before QA and reassess repeated rejections. Epic Portfolio shows effectiveness with coverage for newly planned Direct work.
+
 - Each lead chat has one visible goal in a chip above the message box, the same on phone and desktop. One tap on Start approves all of its work. The operator can change, pause or stop it there. The lead can suggest any change, such as a limit or the right to release, and each one waits for a tap. The goal names each place where the team may release, for example dev, stage, production or this Mac. An open goal reminds a quiet lead. Kontor saves the approval of a full Fleet delivery from this goal. The separate "trusted publisher" is gone, and a lead cannot start its own goal or give itself more rights.
 
 ### Changed
