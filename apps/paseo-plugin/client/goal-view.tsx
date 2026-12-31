@@ -175,10 +175,14 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
     <Action key={action} small colors={colors} label={label} icon={icon} disabled={busy} {...(main ? { selected: true } : {})} onPress={() => { setStopping(false); return onAction(action); }} />;
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";
   const ordinary = goal.status === "needs" && !goal.suggested && !goal.button && !goal.waiting && !relatedChat(goal);
+  const completion = goal.status === "needs" && goal.button === "done" && !goal.suggested;
   const decision = goal.suggested ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}
   </View> : goal.status === "start" ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Start", "start", "Play", true)}{button("Not now", "decline")}
+  </View> : completion && !stopping ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+    {button("Close goal", "done", "Archive", true)}
+    {onReply ? <Action small colors={colors} label="Message lead" disabled={busy} onPress={onReply} /> : null}
   </View> : ordinary && onReply ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     <Action small colors={colors} selected label="Reply in chat" icon="MessageCircle" disabled={busy} onPress={onReply} />
     {button("I replied", "answered")}
@@ -189,7 +193,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
     <View testID="kontor-goal" style={{ gap: 10 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <GoalMark status={status} colors={colors} />
-      <Text style={{ flex: 1, color: STATUS[status].ink(colors), fontSize: 13, fontWeight: "600" }}>{goalWord(goal)}</Text>
+      <Text style={{ flex: 1, color: STATUS[status].ink(colors), fontSize: 13, fontWeight: "600" }}>{completion ? "Your decision on completion" : goalWord(goal)}</Text>
       <IconButton label="Edit goal" icon="Pencil" colors={colors} onPress={() => { setStopping(false); setEditing(shown); onHold?.(true); }} />
     </View>
     <View style={{ gap: 4 }}>
@@ -197,6 +201,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
       {question ? <View testID="goal-question" style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.statusWarning }}>
         <Text style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>{reviewPrompt(goal).kind}</Text>
         <Copy colors={colors}>{goal.now}</Copy>
+        {completion ? <Copy colors={colors}>Tap Close goal to record “Closed by you” and stop any outstanding orders. No check is recorded as passed. For verification or changes, ask the lead. A message leaves this decision open.</Copy> : null}
         {ordinary ? <Copy small muted colors={colors}>{onReply
           ? "Already answered? “I replied” clears only this question. It grants no permissions."
           : "Reply in this chat. Changes to a goal require a separate proposal."}</Copy> : null}
@@ -230,7 +235,6 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
       <View style={{ flexDirection: "row", gap: 8 }}>{button("Stop goal", "stop", "CircleStop", true)}<Action small colors={colors} label="Keep going" onPress={() => setStopping(false)} /></View>
     </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
       {goal.status === "stopped" ? button(goal.started ? "Start again" : "Start", "start", "Play", true) : null}
-      {goal.status === "needs" && goal.button === "done" ? button("Close goal", "done", "CircleStop") : null}
       {goal.status === "paused" || goal.button === "resume" ? button("Resume", "resume", "Play", true) : null}
       {open && goal.status !== "paused" ? button("Pause", "pause", "Pause") : null}
       {open ? <Action small colors={colors} label="Stop" icon="CircleStop" onPress={() => setStopping(true)} /> : null}

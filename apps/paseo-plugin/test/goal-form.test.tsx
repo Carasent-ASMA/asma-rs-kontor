@@ -275,3 +275,36 @@ it("acknowledges only the versioned question, never a decision, limit, completio
     expect(find("Reply in chat")).toBeNull();
   }
 });
+
+it("keeps completion beside the explanation and separates messaging from closure", async () => {
+  const focus = vi.fn(async () => {}), tap = vi.fn(async () => ({ saved: true, message: null }));
+  const stop = contributeGoalControl({ composers: () => [{ context: "agent", focus }] } as never);
+  runtime.tap = tap;
+  try {
+    await show({ ...QUESTION, button: "done", now: "All five teams are ready." });
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead", colors: {} as never }));
+    const open = () => press("Review completion · Dashboard");
+    await open();
+    expect(page()).toContain("Closed by you");
+    expect(page()).toContain("A message leaves this decision open.");
+    expect(find("Close goal").closest("#goal-actions")).not.toBeNull();
+    expect(find("I replied")).toBeNull();
+    await press("Message lead");
+    expect(focus).toHaveBeenCalledOnce();
+    expect(tap).not.toHaveBeenCalled();
+    await open();
+    await press("Stop");
+    expect(find("Close goal")).toBeNull();
+    await press("Keep going");
+    await press("Close goal");
+    expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "done", version: 3 });
+  } finally { stop(); }
+});
+
+it("never offers closure alongside a change proposal", async () => {
+  await press("Cancel");
+  await show({ ...QUESTION, button: "done", suggested: CHANGED.suggested });
+  await mount(runtime.React.createElement(GoalPanel, { agentId: "lead", colors: {} as never, sheet: true }));
+  expect(find("Use new goal")).not.toBeNull();
+  expect(find("Close goal")).toBeNull();
+});
