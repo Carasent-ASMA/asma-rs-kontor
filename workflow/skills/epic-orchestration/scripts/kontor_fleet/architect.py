@@ -112,6 +112,13 @@ def balance(db, state, request, *, acknowledging=False):
            and bool(state.get("reply_proof")) == acknowledging and not db.execute(
                "SELECT 1 FROM results WHERE assignment_id=?", (attempt["assignment_id"],)).fetchone(),
            "The original supervised plan challenge is no longer active.")
+    if acknowledging and "epic" in scope:
+        for prior in state["attempts"][:-1]:
+            _check(db.execute("""SELECT 1 FROM pins p LEFT JOIN results r USING(assignment_id)
+                      WHERE p.goal_id=? AND p.assignment_id=? AND p.brief_hash=? AND p.prompt_hash=?
+                        AND r.assignment_id IS NULL""", (request["goal_id"], prior["assignment_id"],
+                      attempt["brief_hash"], prior["prompt_hash"])).fetchone(),
+                   "Verify every prior readiness pin before acknowledging the consultation.")
     return _limits(db, job, attempt)
 
 
@@ -218,11 +225,34 @@ def _scope_matches(terms, key, scope):
     return scope.get("epic") == terms["epic"]
 
 
+def _only_input(attempts, final, scope):
+    """Ignore only proven pre-work probes of the same epic order, never another work input."""
+    from . import dispatch, lead_goal
+
+    if not attempts or attempts[-1] != final:
+        return False
+    for probe in attempts[:-1]:
+        parent = probe.get("parent_input")
+        # Alternate routes can have different prompt pins. Receipt checks every pin in the ledger.
+        shared = probe.get("assignment_id") == final["assignment_id"]
+        prompt = final["prompt_hash"] if shared else probe.get("prompt_hash")
+        if not ("epic" in scope and probe.get("agent_id") not in (scope["owner"], final["agent_id"])
+                and not {"reuse", "correction"} & probe.keys() and probe.get("parent_probe") is True
+                and all(probe.get(k) and probe[k] == final.get(k) for k in
+                        ("work_key", "goal_run", "mode", "brief_hash", "placement_commit", "effort"))
+                and probe.get("assignment_id") and prompt and dispatch._unused_readiness(probe, prompt)):
+            return False
+        if "parent_input" in probe and not (isinstance(parent, dict) and parent.get("owner") == scope["owner"]
+                and lead_goal._LEAD.fullmatch(str(parent.get("id"))) and parent["id"] != final["accepted_id"]):
+            return False
+    return True
+
+
 def original(state, attempt):
     """Only this one accepted advisory turn can use the provider's historical end marker."""
     scope = state.get("plan_challenge") or {}
     watch = state.get("recovery") or {}
-    return bool(scope and state.get("phase") == "accepted" and state["attempts"] == [attempt]
+    return bool(scope and state.get("phase") == "accepted" and _only_input(state["attempts"], attempt, scope)
                 and state.get("parent_delivery") is True and state.get("watch_rechecks") is True
                 and watch.get("watch") and watch["watch"] == state.get("watch_intent") and not watch["attempts"]
                 and not {"delivery", "review_required", "review_binding", "review_end", "separation_review",
