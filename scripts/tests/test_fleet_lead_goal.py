@@ -341,6 +341,20 @@ class LeadGoal(unittest.TestCase):
     def test_builder_deadline_inherits_goal_date_without_manual_copy(self):
         self.assertEqual(self.start_without_expiry(limit=dict(until=self.case.hard)), self.case.hard)
 
+    def test_builder_deadline_replay_keeps_the_reservation_after_goal_edit(self):
+        self.assertEqual(self.start_without_expiry(limit=dict(until=self.case.hard)), self.case.hard)
+        before = self.h.state(self.case.root)
+        self.tap("save", draft=DRAFT)
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        after = self.h.state(self.case.root)
+        self.assertEqual(after["delivery"]["ceiling"], self.case.hard)
+        self.assertEqual(after["attempts"], before["attempts"])
+        place = json.loads(self.case.place.read_text())
+        self.case.place.write_text(json.dumps(dict(place, expires_at=delivery._NO_DEADLINE)))
+        with self.assertRaises(ValueError):
+            self.case.deliver()
+        self.assertEqual(self.h.state(self.case.root)["delivery"]["ceiling"], self.case.hard)
+
     def test_builder_deadline_never_invents_a_date_from_run_count(self):
         self.assertEqual(self.start_without_expiry(limit=dict(runs=1)), delivery._NO_DEADLINE)
         self.assertEqual(self.remind(quiet=120)["goal"]["button"], "limit")

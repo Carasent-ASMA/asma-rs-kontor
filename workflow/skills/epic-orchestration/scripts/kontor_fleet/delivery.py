@@ -293,7 +293,7 @@ def _reader(project, inspection):
         yield db
 
 
-def inherit(project, raw, intent, *, role=None, observed=None, inspection=False):
+def inherit(project, raw, intent, *, role=None, observed=None, inspection=False, order=None):
     """The issuer publishes once. Discovery, child bounds and retries are automatic."""
     if role in lifecycle.OPERATIONS and "writer_receipt" not in raw and "delivery_id" not in raw:
         # Formal, separation and legacy work have their own records. The
@@ -308,6 +308,13 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False)
         return
     with _reader(project, inspection) as db:
         identity, expected = _enrolled(db, project, raw.get("epic"), raw["task"])
+        # A replay must use the reserved date even after the operator edits the Goal.
+        # Re-read only the ceiling. Scope, ownership and all live gates still bind below.
+        if expected and order and intent is None and "expires_at" not in raw and role in ("DEV", "SWE"):
+            row = db.execute("SELECT body FROM dispatch WHERE goal=?", (order,)).fetchone()
+            if row and (prior := json.loads(row[0]).get("delivery")):
+                _require(prior["id"] == identity and prior["goal"] == order, "mandate_mismatch")
+                raw["expires_at"] = prior["ceiling"]
         previous = None
         if expected and intent:
             row = db.execute("SELECT body FROM dispatch WHERE goal=?", (intent.get("failed_goal_id"),)).fetchone()
@@ -857,7 +864,7 @@ def preflight(config_dir, binding, assignment, placement, *, route=None):
         project = guidance._config(config_dir)[0]
         settings = dispatch._policy(config_dir, binding, fields["role"], live=False)
         place = dispatch._resolved_place(placement, settings, inspection=True,
-                                         project=project, role=fields["role"])
+                                         project=project, role=fields["role"], order=fields["goal_id"])
         _require(fields["brief"].startswith(f"{fields['role']} • {place['task']} • "))
         if route is not None and "delivery_id" in place:
             actual = dict(route, mode=settings["modes"][route["provider"]])

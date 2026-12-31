@@ -580,8 +580,8 @@ def _say(root, owner, body, supervisor):
         return _wait(root, goal, body, supervisor)
     d._require(body.keys() == {"kind", "text"} and body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     if body["kind"] == "needs":
-        if goal["button"] in ("limit", "done"):
-            raise _hold("goal_waiting", "Resolve the completion request or limit before asking another question.")
+        if goal["button"] == "limit":
+            raise _hold("goal_waiting", "Resolve the limit before asking another question.")
         goal["askedAt"] = d.stamp(d.now())
     else:
         goal.pop("waiting", None)

@@ -389,7 +389,7 @@ def _correction_normalize(raw) -> dict:
     return result
 
 
-def _placement(placement, *, inspection=False, project=None, role=None, observed=None):
+def _placement(placement, *, inspection=False, project=None, role=None, observed=None, order=None):
     raw, _ = guidance._json(Path(placement))
     intents = []
     for key in ("correction", "correction_intent"):
@@ -398,7 +398,7 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
     if len(intents) == 2 and intents[0] != intents[1]:
         raise guidance.GuidanceError("Conflicting correction intent fields.")
     if project and role in ("SWE", "DEV", "QA", "AUD") and "task" in raw:
-        delivery.inherit(project, raw, intents[0] if intents else None, role=role, observed=observed, inspection=inspection)
+        delivery.inherit(project, raw, intents[0] if intents else None, role=role, observed=observed, inspection=inspection, order=order)
     if "delivery_id" in raw and "expires_at" not in raw:
         # An omitted operational timeout inherits only the independently
         # authorized hard ceiling. Legacy orders must still carry their limit.
@@ -5348,7 +5348,7 @@ def dispatch(
         "Watcher enrollment requires supervision; nothing was started.",
     )
     # Fail closed before creating a host copy, owner lease, pin or readiness probe.
-    candidate = _placement(placement, inspection=True, project=project, role=fields["role"])
+    candidate = _placement(placement, inspection=True, project=project, role=fields["role"], order=goal)
     if "checkpoint_path" in (_correction(candidate) or {}):
         decision = delivery.preflight(path, binding, assignment, placement)
         if decision.get("status") != "ready" and decision.get("reason") != "existing_order":
@@ -5408,7 +5408,7 @@ def dispatch(
                 raise DispatchError(
                     "Cannot verify the parent Paseo agent; nothing was started."
                 ) from None
-            _require_clean_checkout(_resolved_place(placement, settings, project=project, role=fields["role"]))
+            _require_clean_checkout(_resolved_place(placement, settings, project=project, role=fields["role"], order=goal))
             request.update(grant=grant, parent=parent, parent_proof=parent_proof)
         elif grant:
             request["grant"] = grant
@@ -5556,7 +5556,7 @@ def _dispatch(
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     project, _ = guidance._config(path)
     observed = _read_state(project, fields["goal_id"], True) if observe else None
-    declared = _placement(placement, project=project, role=fields["role"], observed=observed)
+    declared = _placement(placement, project=project, role=fields["role"], observed=observed, order=fields["goal_id"])
     if "instruction_digest" in declared:
         require(
             bind_review is None and sealed_review is None and (observe or watch)
@@ -5763,7 +5763,7 @@ def _dispatch(
             and _policy(path, binding, role, live=live) == settings
             and direct._sources(path, host)[1:] == (entry, policy, host_data)
             and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
-            and _placement(placement, project=project, role=role, observed=observed) == declared
+            and _placement(placement, project=project, role=role, observed=observed, order=goal) == declared
             and os.environ.get("PASEO_AGENT_ID") == (None if orphan is not None else owner),
             "Original assignment changed.",
         )
