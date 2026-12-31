@@ -1421,6 +1421,8 @@ def proof(
                 data.get("reviewWindow"), source["review_end_sha256"])
         except (OSError, ValueError, KeyError, AttributeError, subprocess.SubprocessError, OverflowError):
             raise ReviewRefusal("Cannot exclude surviving review processes. Keep the original review pending.") from None
+        if continuation.snapshot(place) != (recovery["checkout"], recovery["initial"]):
+            raise ReviewRefusal("Review checkout changed during process verification.")
     if notices is not None:
         if data.get("reviewNotices") != notices or "review_end_sha256" not in source:
             raise ReviewRefusal("Review end notices differ between the CLI and SDK.")

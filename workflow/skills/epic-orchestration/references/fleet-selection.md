@@ -1059,6 +1059,12 @@ complete command history and terminal response. It compares a local process
 snapshot with kernel process lists on both sides of the snapshot. Any
 survivor born from acceptance through the reply, including an unrelated
 process or one within two seconds of either edge, keeps the order pending.
+For later processes Fleet traces each parent chain back to a process
+that predates the review or a separate job. A later process with parent
+PID 1 must be a service listed by launchd before and after the scan or a
+group leader whose real and effective IDs both belong to other accounts.
+The review runs without elevated privileges. An unexplained orphan holds
+the review. Fleet rechecks the checkout after the scan.
 Missing timestamps, an incomplete scan, a different boot or unsupported
 command syntax also keep it pending. Fleet retains only a digest of the
 check. Record an inconclusive result and obtain a fresh independent review

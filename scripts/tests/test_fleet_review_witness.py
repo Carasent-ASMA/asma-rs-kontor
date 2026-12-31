@@ -722,7 +722,7 @@ class NativeEvent(unittest.TestCase):
         path.write_text(json.dumps(doc))
         return path
 
-    @patch.object(review_processes, "_starts", return_value={1: 100})
+    @patch.object(review_processes, "_starts", return_value=({1: 100}, {}, set()))
     @patch.object(review_processes.sys, "platform", "darwin")
     def test_closed_comparison_requires_local_evidence_and_cannot_grant_a_verdict(self, starts):
         for verdict in ("PASS", "REJECT"):
@@ -744,19 +744,19 @@ class NativeEvent(unittest.TestCase):
                         lifecycle.verify_reply(state, self.case.attempt, dict(payload, verdict=verdict.lower()))
         self.assertTrue(starts.called)
 
-    @patch.object(review_processes, "_starts", return_value={1: 100})
+    @patch.object(review_processes, "_starts", return_value=({1: 100}, {}, set()))
     @patch.object(review_processes.sys, "platform", "darwin")
     def test_comparison_holds_on_idle_survivor_bad_clock_later_input_or_incomplete_scan(self, starts):
         path = self.comparison()
         self.assertEqual(self.scan(closed=False, witnessed=False)[0]["status"], "history_unconfirmed")
         starts.assert_not_called()
         for birth in (1609459200, 1609459203, 1609459207):
-            starts.return_value = {1: 100, 42: birth}
+            starts.return_value = ({1: 100, 42: birth}, {42: 1}, {42})
             self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
         starts.side_effect = OSError
         self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
         starts.side_effect = None
-        starts.return_value = {1: 100}
+        starts.return_value = ({1: 100}, {}, set())
         starts.reset_mock()
         original = json.loads(path.read_text())
         for changed in (None, "2021-01-01", "2021-01-01T00:00:08.000Z", "later"):
@@ -769,6 +769,71 @@ class NativeEvent(unittest.TestCase):
             path.write_text(json.dumps(doc))
             self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
         starts.assert_not_called()
+
+    @patch.object(review_processes.sys, "platform", "darwin")
+    def test_comparison_late_descendants_and_post_scan_checkout(self):
+        self.comparison()
+        births = {1: 100, 2: 101, 3: 1609459210, 4: 1609459211}
+        for parent, services, expected in (
+                ({3: 2, 4: 3}, set(), "review_unconfirmed"),
+                ({3: 1, 4: 3}, {3}, "review_unconfirmed"),
+                ({3: 1, 4: 3}, set(), "history_unconfirmed"),
+                ({3: 1, 4: 3}, {4}, "history_unconfirmed"),
+                ({3: 5, 4: 3}, set(), "history_unconfirmed"),
+                ({3: 4, 4: 2}, set(), "history_unconfirmed"),
+                ({3: 2, 4: 4}, set(), "history_unconfirmed")):
+            with self.subTest(parent=parent, services=services), patch.object(
+                    review_processes, "_starts", return_value=(births, parent, services)):
+                self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], expected)
+
+        # Change only the final snapshot while the process inventory runs.
+        original = dispatch.continuation.snapshot
+        changed = False
+
+        def inventory():
+            nonlocal changed
+            changed = True
+            return {1: 100}, {}, set()
+
+        def snapshot(place):
+            return ("other", "work") if changed else original(place)
+
+        with patch.object(dispatch.continuation, "snapshot", side_effect=snapshot), patch.object(
+                review_processes, "_starts", side_effect=inventory):
+            result, state = self.scan(closed=True, witnessed=False)
+            self.assertTrue(changed)
+            self.assertEqual(result["status"], "history_unconfirmed")
+            self.assertNotIn("review_end", state)
+
+    def test_comparison_ancestry_requires_matching_service_or_independent_account(self):
+        # No live commands. Process 5 started late and is now parented by PID 1.
+        def check(group, real, effective, first, last):
+            listing = (
+                "1 0 1 0 0 Mon Jan 01 00:00:00 2018\n"
+                "2 1 2 501 501 Tue Jan 01 00:00:00 2019\n"
+                "3 2 2 501 501 Sat Jan 01 00:00:00 2022\n"
+                f"5 1 {group} {real} {effective} Fri Jan 01 00:00:20 2021\n"
+            )
+            with (patch.object(review_processes.os, "getuid", return_value=501),
+                  patch.object(review_processes.os, "geteuid", return_value=501),
+                  patch.object(review_processes.os, "getpid", return_value=2),
+                  patch.object(review_processes.time, "time", return_value=1640995200),
+                  patch.object(review_processes, "_pids", return_value={1, 2, 5}),
+                  patch.object(review_processes, "_services", side_effect=[first, last]),
+                  patch.object(review_processes.subprocess, "Popen") as mock):
+                child = mock.return_value.__enter__.return_value
+                child.pid, child.returncode = 3, 0
+                child.communicate.return_value = listing, ""
+                births, parents, services = review_processes._starts()
+                review_processes._lineage(births, parents, services, 1609459200)
+
+        check(5, 501, 501, {5}, {5})
+        check(5, 502, 502, set(), set())
+        for args in ((5, 501, 501, set(), {5}), (5, 501, 501, {5}, set()),
+                     (5, 501, 502, set(), set()), (5, 502, 501, set(), set()),
+                     (2, 502, 502, set(), set())):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                check(*args)
 
     def test_comparison_scope_is_limited_to_two_plain_sed_inputs(self):
         pair = "<(sed 's/old/new/' a) <(sed 's/old/new/' b)"
@@ -783,7 +848,7 @@ class NativeEvent(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin process inventory")
     def test_comparison_process_inventory_includes_live_caller_and_rejects_partial_listing(self):
-        births = review_processes._starts()
+        births, _, _ = review_processes._starts()
         self.assertIn(os.getpid(), births)
         self.assertIn(1, births)
         with patch.object(review_processes, "_pids", return_value={1, os.getpid(), 2**31}):
