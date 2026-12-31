@@ -174,6 +174,10 @@ class Architect(unittest.TestCase):
                 self.assertEqual(self.send()["status"], "reply_observed")
         finally:
             sdk.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "independent native verifier"):
+            h.record("consult", outcome="verified", executor=worker, verifier=f.lead, evidence={"revision": h.original_commit})
+        with self.assertRaisesRegex(ValueError, "sealed reply"):
+            h.record("consult", outcome="verified", executor=worker, evidence={"revision": "a"*40})
         h.record("consult", outcome="verified", executor=worker, evidence={"revision": h.original_commit})
         self.assertEqual(h.git_at(self.asw, "status", "--porcelain"), "")
         self.assertEqual(h.git_at(h.cwd, "status", "--porcelain"), "")
@@ -200,7 +204,27 @@ class Architect(unittest.TestCase):
             self.f.case.deliver()
         self.assertEqual(len(self.h.world.agents), 1)
 
+    def test_reassessment_after_send_stops_release_and_receiver(self):
+        h, f = self.h, self.f
+        self.enroll()
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        state = h.state(f.case.root)
+        h.world.process_requests()
+        delivery.check(state, release=True)
+        h.reassess("consult")
+        with self.assertRaisesRegex(ValueError, "architect challenge"):
+            delivery.check(state, release=True)
+        with patch.dict(os.environ, PASEO_AGENT_ID=state["attempts"][-1]["agent_id"]):
+            with self.assertRaisesRegex(ValueError, "architect challenge"):
+                delegation.accept(h.root, f.case.root, f.watch)
+
+    def test_reassessment_prevents_proven_finish(self):
+        self.delivered(reassess=True)
+
     def test_matching_proof_enrolls_one_ticket_with_independent_qa(self):
+        self.delivered(reassess=False)
+
+    def delivered(self, *, reassess):
         h, f = self.h, self.f
         worker = self.enroll()
         self.assertEqual(f.case.deliver()["status"], "accepted")
@@ -223,4 +247,9 @@ class Architect(unittest.TestCase):
         with patch.object(lifecycle, "cycle", standalone_cycle):
             qa = f.checked("QA")
             audit = f.checked("AUD")
-        self.assertEqual(f.finish(qa, audit)["status"], "done")
+        if reassess:
+            h.reassess("consult")
+            self.assertEqual(f.finish(qa, audit)["reason"], "review_preparation")
+            self.assertNotEqual(f.goal()["status"], "done")
+        else:
+            self.assertEqual(f.finish(qa, audit)["status"], "done")

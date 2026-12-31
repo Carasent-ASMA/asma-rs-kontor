@@ -758,6 +758,7 @@ def _prove(db, goal, identity, receipts, *, release=None):
     records = _records(goal)
     record = records.get(identity)
     need(record and {"dispatch", "pins", "results"} <= _tables(db), "This goal has no planned work with a check.")
+    d.check_challenge(db, record["terms"], record["lifecycle"])
     early = db.execute("""SELECT json_extract(body,'$.attempts[#-1].work_key[1]') FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]') IN (SELECT value FROM json_each(?))

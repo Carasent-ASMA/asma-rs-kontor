@@ -195,7 +195,7 @@ def _ordered(db, epic, tasks, *, challenge=None):
         return set()
     return {name for (name,) in db.execute(
         """SELECT DISTINCT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
-            WHERE (json_type(body,'$.plan_challenge') IS NULL OR json_extract(a.value,'$.assignment_id') IS NOT ?)
+            WHERE (json_type(body,'$.plan_challenge') IS NULL OR json_extract(body,'$.attempts[#-1].assignment_id') IS NOT ?)
               AND (json_extract(a.value,'$.writer_epic')=?
                OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?)))""",
         (challenge, epic, json.dumps(tasks))) if name}

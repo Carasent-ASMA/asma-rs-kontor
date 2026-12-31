@@ -578,7 +578,9 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
     key = attempt.get("work_key") or []
     writer = key[:1] in (["SWE"], ["DEV"])
     failed_writer = writer and fields["outcome"] == "failed" and not replay
-    if not (review or correction or state.get("supervisor_scope") or attempt.get("consequential_writer") or failed_writer):
+    challenge = state.get("plan_challenge")
+    if not (review or correction or state.get("supervisor_scope") or challenge
+            or attempt.get("consequential_writer") or failed_writer):
         return
     if state.get("phase") != "accepted":
         from .dispatch import _never_sent
@@ -591,6 +593,12 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         raise GuidanceError("Reconcile supervised delivery before recording a result.")
     verifier = fields["verifier"]
     owner = (attempt.get("parent_input") or {}).get("owner")
+    if challenge and fields["outcome"] == "verified":
+        from . import archive_check
+        order = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (fields["assignment_id"],)).fetchone()
+        if (payload.get("revision") != challenge["commit"] or owner != challenge["owner"]
+                or not order or not archive_check._turn(order[0], state, attempt)):
+            raise GuidanceError("Require the architect's sealed reply at the assigned revision.")
     if review:
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.

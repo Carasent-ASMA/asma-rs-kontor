@@ -633,16 +633,25 @@ def check_notice(project, goal, state, request):
              and state["watch_intent"] == guidance._hash(request))
 
 
+def check_challenge(db, terms, extension):
+    """Reassessment blocks new effects and proven closure, never passive settlement."""
+    if "ticket_topic" in terms:
+        from . import architect
+        task, = terms["tasks"]
+        architect.current(db, terms["owner"], extension["quality"][task])
+
+
 def check(state, *, release=False):
     token = state.get("delivery")
     if token:
-        _read(token["id"], expected=token.get("terms_hash"))
-        if "lifecycle" in token:
-            lifecycle.extension(token["id"], expected=token["lifecycle"])
+        terms = _read(token["id"], expected=token.get("terms_hash"))
+        extension = lifecycle.extension(token["id"], expected=token["lifecycle"]) if "lifecycle" in token else None
         _time(token["ceiling"])
-        if release and "review" in token:
-            with _reader(_read(token["id"])["project"], False) as db:
-                lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
+        if release and ("review" in token or "ticket_topic" in terms):
+            with _reader(terms["project"], False) as db:
+                check_challenge(db, terms, extension)
+                if "review" in token:
+                    lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
         if release and now() >= token["lease_until"]:
             raise Hold("lease_expired", "Reconcile this exact operation before renewal.", notify=True)
 
@@ -695,6 +704,7 @@ def reserve(db, project, goal, state, phase):
     if "tasks" in terms:
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
+        check_challenge(db, terms, extension)
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
             lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))

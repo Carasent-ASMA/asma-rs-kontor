@@ -188,13 +188,16 @@ def current(db, owner, policy):
 
     job = lead_goal.read(owner)
     row = db and db.execute("""
-        SELECT d.body FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+        SELECT d.body, d.goal FROM dispatch d JOIN pins p ON p.goal_id=d.goal
         JOIN results r USING(assignment_id) LEFT JOIN reassessments a USING(assignment_id)
         WHERE p.assignment_id=? AND r.outcome='verified' AND a.assignment_id IS NULL
     """, (policy["challenge"],)).fetchone()
     state = json.loads(row[0]) if row else {}
     scope = state.get("plan_challenge") or {}
+    from . import archive_check
     _check(job and scope and job["id"] == scope["goal"] and scope["owner"] == owner
+           and state["phase"] == "accepted" and state["attempts"][-1].get("goal_run") == job["id"]
+           and archive_check._turn(row[1], state, state["attempts"][-1])
            and scope["result"] == guidance._hash([job["result"], job["mark"]])
            and state["attempts"][-1]["assignment_id"] == policy["challenge"]
            and state["attempts"][-1]["agent_id"] == policy["advisor"] and scope["plan"] == policy["plan"],

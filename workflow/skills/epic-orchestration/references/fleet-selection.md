@@ -277,7 +277,11 @@ End with the exact bundle directive. The receiving advisor runs
 If the adapter cannot perform the check, stop. Reconcile interrupted
 delivery by repeating the same supervised order. Preserve the original limits.
 
-Record the actual supervised result. For `goal plan` replace `epic`
+Have an independent native verifier check the sealed answer. Record
+the assigned advisor as executor, the separate verifier and the exact
+`revision` in the evidence. Neither the lead nor the advisor may verify
+this consultation. A reassessment holds further orders, acceptance
+and proven completion. For `goal plan` replace `epic`
 with `ticket_topic`, include one task, and add `challenge` (the order
 ID) to that task's quality object alongside `plan`, `advisor` and
 `response`. Enrollment verifies the native sealed final reply and

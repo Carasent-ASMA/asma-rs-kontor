@@ -62,6 +62,8 @@ def _read(db, project, goal, child):
         return state, request, architect.balance(db, state, request)
     delivery.check_notice(project, goal, state, request)
     terms = delivery._current(project, goal, state)
+    if "ticket_topic" in terms:
+        delivery.check_challenge(db, terms, delivery.lifecycle.extension(token["id"], expected=token["lifecycle"]))
     _require(
         token["effect"] == guidance._hash([goal, ["place", attempt["nonce"]]])
         and db.execute(
