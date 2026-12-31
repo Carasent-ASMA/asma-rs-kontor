@@ -1539,14 +1539,14 @@ try {
       if (intermediate) {
         // A parallel call finishing later does not prove that execution
         // continued after a failed lookup. Require a subsequent start.
-        // The notice that a background command failed is no failed lookup.
-        const failed=calls.filter(e=>e.item.status==="failed" &&
-          !(reviewEnd && e.item.name==="task_notification"));
+        // A notice about a background command is neither a failed lookup nor a subsequent start.
+        const started=calls.filter(e=>!(reviewEnd && e.item.name==="task_notification"));
+        const failed=started.filter(e=>e.item.status==="failed");
         const activity=reviewEnd ? segment.filter(e=>["tool_call","compaction"].includes(e.item.type)) : calls;
         if (!parent || parent.id!==input.messageId || rechecked || (!reviewEnd && !failed.length) ||
             pluginHash(activity.map(e=>e.item))!==intermediate ||
             calls.some(e=>e.sourceSeqRanges.some((r,j,ranges)=>j && r.startSeq<=ranges[j-1].endSeq)) ||
-            !failed.every(f=>f.seqEnd<calls.at(-1).seqStart)) throw Error();
+            !failed.every(f=>f.seqEnd<started.at(-1).seqStart)) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
     // Only a non-verdict may include compaction. Bind both markers to

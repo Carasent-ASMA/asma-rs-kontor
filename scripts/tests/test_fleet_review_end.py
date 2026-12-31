@@ -220,6 +220,9 @@ class ReviewEnd(unittest.TestCase):
             return dict(type="tool_call", name="TaskStop", callId="toolu_stop", status="completed", error=None,
                         detail=dict(type="unknown", input=dict(task_id=task), output=dict(output=dict(message="stopped"))))
 
+        lookup = dict(failure(), callId="toolu_lookup")
+        lookup["error"] = dict(lookup["error"], tool_use_id="toolu_lookup", content="Exit code 1\n")
+
         def end(*rows, first=False):
             rows = (success(), *rows) if first else (*rows, success())
             native.NativeReply.write(self, *rows, native.answer("Report\nREJECT"))
@@ -249,6 +252,10 @@ class ReviewEnd(unittest.TestCase):
         ):
             with self.subTest(held=rows), self.assertRaises(ValueError):
                 end(*rows)
+        self.assertTrue(end(moved(), lookup, notice())["adverse"])
+        for rows in ((lookup,), (moved(), lookup, notice()), (moved(), lookup, notice(status="failed"))):
+            with self.subTest(last=rows), self.assertRaises(ValueError):
+                end(*rows, first=True)  # Nothing ran after the failed lookup.
 
     def test_registered_watcher_retains_no_verdict(self):
         expected = self.read()
