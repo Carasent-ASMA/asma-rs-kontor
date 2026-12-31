@@ -9,7 +9,6 @@ import shlex
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import closing
 from pathlib import Path
 
 from . import continuation, direct, guidance
@@ -458,43 +457,467 @@ def confirmation_proof_derivable(
     return True
 
 
-def _ended_commands(calls: list[dict]) -> list[dict]:
-    """The calls without Paseo's own notices, once every command in the background has verifiably ended."""
-    commands, waiting = {}, set()
+def _ended_commands(calls: list[dict], provider="claude") -> tuple[list[dict], bool]:
+    """Return the original calls and whether a matched task only permits retirement."""
+    commands, waiting, stops, stopped = {}, set(), set(), set()
+    foreground, notified, ended = set(), set(), set()
+    retire_only = False
     others = []
     for row in calls:
         detail, name = row["detail"], row["name"]
         if name == "task_notification":
             # Paseo writes this entry when a command of Claude ended. It names the call that started it.
             meta = direct._mapping(row.get("metadata"))
-            if (meta.get("synthetic") is not True or meta.get("source") != "claude_task_notification"
-                    or meta.get("status") not in ("completed", "failed", "stopped") or detail["type"] != "plain_text"
-                    or meta.get("toolUseId") not in commands):
+            task, status, error = meta.get("taskId"), meta.get("status"), row.get("error")
+            tool = meta.get("toolUseId")
+            failed = status == "failed"
+            if (provider != "claude" or row.get("mcp") or not row["callId"].startswith("task_notification_")
+                    or meta.get("synthetic") is not True or meta.get("source") != "claude_task_notification"
+                    or status not in ("completed", "failed", "stopped") or detail["type"] != "plain_text"
+                    or not isinstance(task, str) or not task.strip() or task in ended
+                    or tool not in commands or tool in notified
+                    or row["status"] != ("failed" if failed else "completed")
+                    or (failed and (not isinstance(error, dict) or set(error) != {"message"}
+                                    or _INTERRUPTED.fullmatch(guidance._text(error["message"]))
+                                    or detail.get("label") != error["message"]))
+                    or (not failed and error is not None)):
                 raise ValueError("Unknown review activity.")
-            if commands[meta["toolUseId"]] == meta.get("taskId"):
-                waiting.discard(meta.get("taskId"))
+            if commands[tool] is None:
+                # A completed foreground call can explain a late notice.
+                # It cannot establish a task identity or discharge another call.
+                if tool not in foreground or task in commands.values():
+                    raise ValueError("Unknown review activity.")
+                retire_only = True
+            elif commands[tool] == task and task in waiting:
+                waiting.remove(task)
+            else:
+                raise ValueError("Unknown review activity.")
+            notified.add(tool)
+            ended.add(task)
+            if failed:
+                result = re.fullmatch(r'Background command "[^"\r\n]+" failed with exit code ([1-9][0-9]{0,2})',
+                                      error["message"])
+                if not result or not _ordinary_exit(int(result[1])):
+                    retire_only = True
+            if status == "stopped":
+                stopped.add(task)
             continue
         others.append(row)
         output = detail.get("output")
         if name == "Bash":
             commands[row["callId"]] = None
+            if detail["type"] == "shell" and row["status"] == "completed" and row.get("error") is None:
+                foreground.add(row["callId"])
             if output is not None and not isinstance(output, str):
                 raise ValueError("Unknown review activity.")
         moved = _BACKGROUND.findall(output) if isinstance(output, str) else ()
         if moved:
             task = re.search(_BACKGROUND.pattern + r".*?\bID: (\w+)", output)
-            if name != "Bash" or len(moved) != 1 or not task or task[3] in commands.values():
+            if name != "Bash" or len(moved) != 1 or not task or task[3] in commands.values() or task[3] in ended:
                 raise ValueError("Background review activity.")
             commands[row["callId"]] = task[3]
             waiting.add(task[3])
-        if name == "TaskStop" and direct._mapping(detail.get("input")).get("task_id") not in set(commands.values()) - {None}:
-            raise ValueError("Background review activity.")
-    if waiting:
+        if name == "TaskStop":
+            target = direct._mapping(detail.get("input")).get("task_id")
+            if target not in set(commands.values()) - {None}:
+                raise ValueError("Background review activity.")
+            stops.add(target)
+    if waiting or not stops.issubset(stopped):
         raise ValueError("Background review activity.")
-    return others
+    return others, retire_only or bool(stopped)
 
 
-def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
+_REVIEW_PROVIDERS = {"claude", "codex", "opencode"}
+_CODEX_SHELLS = {"Bash", "shell", "bash", "exec", "exec_command", "command"}
+_LOCAL_TOOLS = dict(shell="shell", bash="shell", exec="shell", read="read", write="write", edit="edit",
+                    grep="search", glob="search", apply_patch="edit", web_search="search")
+_BROWSER_TOOLS = {"browser_snapshot", "browser_resize", "browser_click", "browser_evaluate",
+                  "browser_screenshot", "browser_wait", "browser_navigate", "browser_close_tab"}
+_DETACH = {"nohup", "disown", "setsid", "daemonize", "tmux", "screen", "bg", "coproc"}
+_HERE = re.compile(r"""<<(-?)[ \t]*(['"]?)([\w.-]+)\2(?=[\s;|&)]|$)""")
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_FD = re.compile(r"\d+(?=[<>])")
+_REDIRECT = re.compile(r"<<<|[<>]&|&>>?|<>|>>|>\||[<>]")
+# Supported wrappers only. An unknown option may consume a command word.
+_WRAPPERS = {
+    "builtin": (set(), set()),
+    "command": ({"-p", "-v", "-V"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+    "env": ({"-i", "--ignore-environment"}, {"-u", "--unset", "-C", "--chdir"}),
+    "sudo": ({"-n", "-E", "-H", "-S"}, {"-u", "--user", "-g", "--group", "-D", "--chdir"}),
+    "time": ({"-p", "-v", "-a"}, {"-f", "-o"}),
+    "timeout": ({"--foreground", "--preserve-status", "--verbose", "-v"},
+                {"-k", "--kill-after", "-s", "--signal"}),
+}
+
+
+def _check_command(part, depth, heredoc):
+    # Only an unquoted operator can have introduced the NUL token.
+    raw = iter(shlex.split("".join(part)))
+    words = []
+    for word in raw:
+        if word.startswith("\0"):
+            if word == "\0<<<":
+                heredoc = True
+            if next(raw, "\0").startswith("\0"):
+                raise ValueError
+        else:
+            words.append(word)
+    wrapper = None
+    operand = False
+    for index, word in enumerate(words):
+        if operand:
+            operand = False
+            continue
+        if wrapper and word.startswith("-"):
+            flags, options = _WRAPPERS[wrapper]
+            if wrapper == "command" and word in ("-v", "-V"):
+                return  # lookup only, nested substitutions were checked separately
+            if wrapper == "timeout" and word.startswith(("--signal=", "--kill-after=")):
+                continue
+            if word == "--":
+                if wrapper != "timeout":
+                    wrapper = None
+            elif word in options:
+                operand = True
+            elif word not in flags:
+                raise ValueError
+            continue
+        if wrapper == "timeout":
+            if not re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)[smhd]?", word):
+                raise ValueError
+            wrapper = None
+            continue
+        if re.match(r"[A-Za-z_]\w*(?:\[[^\]]+\])?\+?=", word):
+            continue
+        if "\x01" in word:
+            raise ValueError  # dollar-quoted executable, never decode it
+        name = word.rsplit("/", 1)[-1]
+        if name in _WRAPPERS:
+            wrapper = name
+            continue
+        if name in _DETACH or name == "eval":
+            raise ValueError
+        if name == "trap":
+            args = words[index + 1:]
+            if args and args[0] == "--":
+                args = args[1:]
+            if args and args[0] not in ("-p", "-l", "-"):
+                if args[0].lstrip().startswith("$"):
+                    raise ValueError
+                _check_shell(args[0], depth + 1)
+            break
+        if name in _SHELLS:
+            if words[index + 1:] in (["--version"], ["--help"]):
+                return
+            if heredoc:
+                raise ValueError  # stdin can be executable
+            # Scan only interpreter options. A script's own arguments
+            # (e.g. --check) cannot select shell command mode.
+            pos = index + 1
+            command = False
+            while pos < len(words):
+                flag = words[pos]
+                if flag == "--":
+                    pos += 1
+                    break
+                if re.fullmatch(r"[-+][a-zA-Z]+", flag):
+                    if flag.startswith("-") and "s" in flag:
+                        raise ValueError  # script on stdin
+                    command |= flag.startswith("-") and "c" in flag
+                    pos += 1 + int(flag.endswith(("o", "O")))
+                elif flag.startswith("--"):
+                    pos += 1 + int(flag in ("--rcfile", "--init-file"))
+                else:
+                    break
+            if pos >= len(words) or words[pos] in ("-", "/dev/stdin", "/dev/fd/0"):
+                raise ValueError  # no visible script or command operand
+            if command:
+                if "\x01" in words[pos]:
+                    raise ValueError
+                _check_shell(words[pos], depth + 1)
+            break
+        if name in ("then", "else", "do", "if", "while", "until", "!", "{"):
+            continue
+        break
+
+
+def _check_shell(text, depth=0, pos=0, end=""):
+    """Check explicit detach syntax only. Never expand words, source files or run commands."""
+    if depth > 8 or "\0" in text:
+        raise ValueError
+    part = []
+    quote = False
+    here = None
+    while pos < len(text):
+        c = text[pos]
+        pos += 1
+        if c == "\\":
+            if pos == len(text):
+                raise ValueError
+            if text[pos] != "\n":
+                part.append(text[pos - 1:pos + 1])
+            pos += 1
+        elif not quote and text.startswith(("$'", '$"'), pos - 1):
+            if text[pos] == "'" and text[text.index("'", pos + 1) - 1] == "\\":
+                raise ValueError  # ambiguous ANSI-C quote boundary
+            part.append("\x01")  # retain the quote form across shlex.split
+        elif c == '"':
+            quote = not quote
+            part.append(c)
+        elif not quote and c == end:
+            _check_command(part, depth, here)
+            return pos
+        elif not quote and text.startswith(("<(", ">("), pos - 1):
+            pos = _check_shell(text, depth + 1, pos + 1, ")")
+            part.append("$operand")
+        elif c == "`" or text.startswith("$(", pos - 1) or not quote and c == "(":
+            pos = _check_shell(text, depth + 1, pos + int(c == "$"), "`" if c == "`" else ")")
+            part.append(" " if c == "(" else "$value")
+        elif quote:
+            part.append(c)
+        elif c == "'":
+            stop = text.index("'", pos) + 1
+            part.append(text[pos - 1:stop])
+            pos = stop
+        elif c == "#" and (not part or part[-1].isspace()):
+            pos = text.find("\n", pos)
+            if pos < 0:
+                pos = len(text)
+        elif c.isdigit() and (not part or part[-1].isspace()) and (
+                fd := _FD.match(text, pos - 1)):
+            pos = fd.end()
+        elif text.startswith("<<", pos - 1) and not text.startswith("<<<", pos - 1):
+            match = _HERE.match(text, pos - 1)
+            if here or not match:
+                raise ValueError
+            here = match
+            pos = match.end()
+            part.append(" ")
+        elif redirect := _REDIRECT.match(text, pos - 1):
+            part.append(" \0" + redirect[0] + " ")
+            pos = redirect.end()
+        elif c in "&|;\n":
+            if text.startswith(("&&", "||", "|&"), pos - 1):
+                pos += 1
+            elif c == "&":
+                raise ValueError
+            _check_command(part, depth, here)
+            part.clear()
+            if c == "\n" and here:
+                # The body is data. An unquoted delimiter still permits
+                # command substitutions, so hold that ambiguous form.
+                tabs = r"\t*" if here[1] else ""
+                stop = re.compile("^" + tabs + re.escape(here[3]) + "$", re.M).search(text, pos)
+                if not stop or not here[2] and re.search(r"\$\(|`", text[pos:stop.start()]):
+                    raise ValueError
+                pos = stop.end()
+                here = None
+        else:
+            part.append(c)
+    if quote or end or here:
+        raise ValueError
+    _check_command(part, depth, here)
+
+
+def _detached(command: str) -> bool:
+    try:
+        _check_shell(command)
+    except ValueError:
+        return True
+    return False
+
+
+_INTERRUPTED = re.compile(
+    r"(?i)(?:command )?(?:timed? ?out(?: after [\d.]+ ?(?:ms|s|milliseconds?|seconds?|minutes?))?"
+    r"|(?:interrupted|abort(?:ed)?|cancel(?:l?ed)?|killed)(?: by (?:the )?(?:user|signal(?: \w+)?))?"
+    r"|signal (?:\d+|SIG[A-Z]+))[.!]?"
+)
+
+
+class ReviewRefusal(ValueError):
+    """Fixed, public descriptions only. No provider or command text."""
+
+
+_REFUSALS = {
+    "connection": "Cannot reach the qualified local review session.",
+    "session": "Wrong review session, changed peer input or incomplete timeline.",
+    "queue": "Review has pending input, permissions, active work or an unavailable session.",
+    "input": "Review readiness or original work input changed.",
+    "turn": "Review seat, terminal row or timeline differs from the reserved turn.",
+    "trace": "Review tool history differs or a failed command lacks a later started call.",
+    "shell": "Background review shell has no matching confirmed exit before the answer.",
+    "sequence": "Review has a gap, overlap, compaction or unresolved tool.",
+    "failed": "Review lacks a live completion witness for a turn with failed commands.",
+    "commit": "Review has no live completion witness or matching native commitment.",
+}
+
+
+def _ordinary_exit(code):
+    # 124/125 are timeout failures. 126/127 are failed launches, 128
+    # includes Git fatal errors. Signal exits start at 128 + 1.
+    return type(code) is int and 0 <= code <= 128 and code not in (124, 125)
+
+
+def _review_shell(row, provider):
+    detail, error = row["detail"], row.get("error")
+    command = guidance._text(detail["command"])
+    meta = row.get("metadata", {})
+    if (provider == "opencode" and row["status"] == "failed"
+            and error == {"type": "permission.rejected", "message": "Permission denied: shell"}
+            and set(detail) == {"type", "command"} and not meta):
+        return  # A rejected request never ran.
+    if ("…[truncated " in command or _detached(command)
+            or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
+                   for obj in (meta, detail))
+            or meta.get("status") not in (None, "completed", "running")
+            or meta.get("status") == "running" and not (
+                provider == "opencode" and row["name"] == "shell" and row["status"] == "completed"
+                and meta.get("shellID") and type(meta.get("pid")) is int
+                and "exit" not in meta and "exitCode" not in detail)):
+        raise ReviewRefusal("Review command may still be running. Check the original session.")
+    if provider == "opencode" and meta.get("status") == "completed":
+        code = meta.get("exit")
+        if (not _ordinary_exit(code) or not _ordinary_exit(detail.get("exitCode", code))
+                or detail.get("exitCode", code) != code):
+            raise ReviewRefusal("Missing or inconsistent review command exit status.")
+    else:
+        code = detail.get("exitCode")
+    if row["status"] == "completed" and error is None:
+        if ((provider == "opencode" and meta.get("status") not in ("completed", "running"))
+                or provider == "codex" and type(code) is not int
+                or code is not None and not _ordinary_exit(code)):
+            raise ReviewRefusal("Missing or interrupted review command exit status.")
+        return
+    if row["status"] == "failed" and provider == "codex" and _ordinary_exit(code) and code != 0:
+        # The native exit field is authoritative. Depending on the adapter,
+        # error can be absent, a generic exit message or the command's stderr.
+        if error is None:
+            return
+        if isinstance(error, dict) and set(error) == {"message"}:
+            text = guidance._text(error["message"])
+            if (not _INTERRUPTED.fullmatch(text) and not _BACKGROUND.search(text)
+                    and (not re.fullmatch(r"Command exited with code -?\d+", text)
+                         or text == f"Command exited with code {code}")):
+                return
+    if row["status"] == "failed" and isinstance(error, dict):
+        if provider == "claude":
+            text = error.get("content", "")
+            if (error.get("type") == "tool_result" and error.get("is_error") is True
+                    and error.get("tool_use_id") == row["callId"] and code is None
+                    and isinstance(text, str) and (status := re.match(r"Exit code ([1-9][0-9]{0,2})(?:\r?\n|\Z)", text))
+                    and _ordinary_exit(int(status[1]))
+                    and not _BACKGROUND.search(text)):
+                return
+        elif _ordinary_exit(code) and code != 0 and error == {"message": f"Command exited with code {code}"}:
+            return
+    raise ReviewRefusal("Unconfirmed review command exit. Check the original session.")
+
+
+def _denied_local(row):
+    """OpenCode V2 preserves a rejected tool's input and structured error."""
+    name, detail = row["name"], row["detail"]
+    if (row["status"] != "failed" or row.get("metadata") or row.get("error") !=
+            {"type": "permission.rejected", "message": f"Permission denied: {name}"}):
+        return False
+    if name in ("glob", "grep"):
+        return (set(detail) == {"type", "toolName", "query"} and detail["toolName"] == name
+                and isinstance(detail["query"], str) and bool(detail["query"].strip()))
+    fields = {"read": {"offset", "limit"}, "write": {"content"},
+              "edit": {"oldString", "newString", "unifiedDiff"},}
+    return (name in fields and set(detail) <= {"type", "filePath"} | fields[name]
+            and isinstance(detail.get("filePath"), str) and bool(detail["filePath"].strip()))
+
+
+def _review_activity(rows, provider, *, witnessed=False):
+    """Bind the complete CLI tool trace. The SDK separately checks ordering, exits and shell inventory."""
+    activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
+    calls = [r for r in activity if r["type"] == "tool_call"]
+    if (not calls and not witnessed) or len({_id(r["callId"]) for r in calls}) != len(calls):
+        raise ReviewRefusal("Missing or repeated review tools.")
+    tabs = set()
+    tools, retire_only = _ended_commands(calls, provider)
+    for row in tools:
+        detail, name, meta = row["detail"], row["name"], row.get("metadata", {})
+        kind = (_TOOLS if provider == "claude" else _LOCAL_TOOLS).get(name)
+        if provider == "codex" and name in _CODEX_SHELLS:
+            kind = "shell"
+        elif witnessed and not row.get("mcp") and row["status"] == "completed":
+            # Preserve the typed synchronous adapter projections, even when
+            # their tool names differ. An arbitrary plug-in is not such a tool.
+            if detail["type"] in ("read", "write", "edit", "search", "fetch"):
+                kind = detail["type"]
+        if provider == "opencode" and detail["type"] == "unknown" and row["status"] == "completed":
+            tool = meta.get("paseoTool")
+            if name == "execute":
+                # The adapter can group tool discovery inside a single call.
+                # Only read-only discovery is identifiable from its native nested calls.
+                nested = meta.get("toolCalls")
+                if (isinstance(nested, list) and nested and all(
+                        c.get("tool") in ("search", "codebase-memory-mcp.list_projects")
+                        and c.get("status") in ("completed", "error") for c in nested)):
+                    kind = "unknown"
+            elif tool and name == "paseo_" + tool:
+                if tool in ("inspect_workspace", "get_agent_status"):
+                    kind = "unknown"
+                elif tool == "browser_new_tab":
+                    match = re.match(r"Created browser tab browserId=([\w-]+) ", detail["output"])
+                    if match and match[1] not in tabs:
+                        tabs.add(match[1])
+                        kind = "unknown"
+                elif tool in _BROWSER_TOOLS:
+                    tab = detail["input"]["browserId"]
+                    if tab in tabs:
+                        if tool == "browser_close_tab":
+                            if detail["output"].strip() != f"Closed browser tab {tab}.":
+                                raise ReviewRefusal("Review browser closure is unconfirmed.")
+                            tabs.remove(tab)
+                        kind = "unknown"
+        if not kind or kind != detail["type"] or row.get("mcp"):
+            raise ReviewRefusal("Unknown review tool. Check for outstanding work in the original session.")
+        if kind == "shell":
+            _review_shell(row, provider)
+        elif row["status"] != "completed" or row.get("error") is not None:
+            if provider == "opencode" and _denied_local(row):
+                continue
+            error = row.get("error")
+            if not (provider == "claude" and row["status"] == "failed" and isinstance(error, dict)
+                    and error.get("type") == "tool_result" and error.get("is_error") is True
+                    and error.get("tool_use_id") == row["callId"]
+                    and not continuation._tool_refused(row, provider)
+                    and isinstance(error.get("content"), str)
+                    and not _INTERRUPTED.fullmatch(error["content"].strip())):
+                raise ReviewRefusal("Review tool has no confirmed terminal state.")
+    if tabs:
+        raise ReviewRefusal("Review browser is still open.")
+    return continuation.pool_hash(activity), retire_only
+
+
+def review_note(end):
+    if end.get("review_notices_sha256"):
+        return "End notices followed the review. Preserve the report and retire without a verdict."
+    if end.get("cleanup"):
+        return "Review task ended without a verified ordinary result. Preserve the report and retire without a verdict."
+    if end.get("compacted"):
+        return "Review compacted. Preserve the report and retire without a verified verdict."
+    if end.get("hold"):
+        return "Review ended in HOLD without a witness. Record unconfirmed and inconclusive."
+    return _REFUSALS["commit"]
+
+
+def _end_marker(trace, rows):
+    last = rows[-1]["text"].strip().splitlines()[-1]
+    if last not in ("PASS", "REJECT", "HOLD"):
+        raise ReviewRefusal("A finished review requires an explicit final verdict for retirement.")
+    source = {"review_end_sha256": trace}
+    if last == "REJECT":
+        source["adverse"] = True
+    if last == "HOLD":
+        source["hold"] = True
+    return source
+
+
+def review_end(state, attempt, place, title, labels, rows, *, closed=False, notices=None) -> dict:
     """Identify a finished peer check for retirement only. Never attest its verdict."""
     watch = state.get("recovery") or {}
     delivery = state.get("delivery") or {}
@@ -507,34 +930,23 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
         or state.get("parent_delivery") is not True or state.get("watch_rechecks") is not True
         or not watch.get("watch") or watch["watch"] != state.get("watch_intent")
         or watch["attempts"] or not original.get("owner")
-        or original.get("id") != attempt.get("accepted_id") or attempt["provider"] != "claude"
+        or original.get("id") != attempt.get("accepted_id") or attempt["provider"] not in _REVIEW_PROVIDERS
         or any(k in state for k in ("review_required", "review_binding", "separation_review",
                                     "initiator", "checkpoint_proof", "reply_proof"))
         or "reuse" in attempt or (attempt.get("correction") or {}).get("explicit")
         or len(rows) < 4 or rows[0].get("messageId") != attempt["ready_id"]
         or rows[2].get("messageId") != attempt["accepted_id"]
         or rows[-1]["type"] != "assistant_message"
-        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] not in ("PASS", "REJECT")
+        or guidance._text(rows[-1]["text"]).strip().splitlines()[-1] not in ("PASS", "REJECT", "HOLD")
         or continuation.snapshot(place)[0] != watch["checkout"]
     ):
         raise ValueError("Keep the original review pending.")
-    calls = [r for r in rows[3:] if r["type"] == "tool_call"]
-    if not calls or len({_id(r["callId"]) for r in calls}) != len(calls):
-        raise ValueError("Ambiguous review activity.")
-    for row in _ended_commands(calls):
-        if row["name"] not in _TOOLS or row["detail"]["type"] != _TOOLS[row["name"]]:
-            raise ValueError("Unknown review activity.")
-        if row["status"] == "completed" and row["error"] is None:
-            continue
-        error = row["error"]
-        if (row["status"] != "failed" or error["type"] != "tool_result"
-                or error["is_error"] is not True or error["tool_use_id"] != row["callId"]
-                # Only a command can end in a way that leaves something running.
-                or row["name"] == "Bash" and not re.match(r"Exit code [12]\n", error["content"])):
-            raise ValueError("Unresolved review activity.")
-    activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
-    return proof(state, attempt, place, title, labels, rows,
-                 end_trace=continuation.pool_hash(activity), closed=closed)
+    witnessed = "review_witness" in state
+    if witnessed and not notices:
+        raise ReviewRefusal("Reconcile the retained review witness before retirement.")
+    return proof(state, attempt, place, title, labels, rows, parent_final=witnessed,
+                 end_trace=None if witnessed else _review_activity(rows, attempt["provider"]),
+                 closed=closed, notices=notices)
 
 
 def proof(
@@ -555,6 +967,7 @@ def proof(
     window=None,
     closed=False,
     end_trace=None,
+    notices=None,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -609,6 +1022,8 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if attempt.get("parent_input") and (state.get("delivery") or {}).get("review"):
+        operation["diagnoseReview"] = True
     if reuse := attempt.get("reuse"):
         if (review_probe or following or window or len(inputs) < 2
                 or inputs[1][0] != reuse["message_id"]):
@@ -646,6 +1061,27 @@ def proof(
                 if observed != recovery["checkout"]:
                     raise ValueError("Checkout changed during a recheck.")
             operation["rechecked"] = trace
+    if "review_witness" in state:
+        from . import review_witness
+
+        if (not parent_final or terminal or previous or end_trace or following or window
+                or len(inputs) != 2 or not operation.get("diagnoseReview")
+                or state["delivery"]["review"]["revision"] != place["commit"]
+                or continuation.snapshot(place) != (recovery["checkout"], recovery["initial"])):
+            raise ReviewRefusal("Changed review context or checkout. Keep the original order pending.")
+        event = review_witness.read(state)
+        trace, retire_only = _review_activity(rows, attempt["provider"], witnessed=True)
+        if (trace != event["reviewTrace"] or saved and (
+                saved.get("terminal_event_sha256") != event["event"]
+                or saved.get("review_trace_sha256") != trace)):
+            raise ReviewRefusal("Review witness or command trace changed.")
+        operation["reviewTrace"] = trace
+        if any(row["type"] == "compaction" for row in rows[3:]):
+            if saved or not any(row["type"] == "tool_call" for row in rows[3:]):
+                raise ReviewRefusal("Compaction cannot replace a sealed verdict or missing review activity.")
+            operation["compacted"] = True
+        if saved is None:
+            terminal = event
     # Peer delivery has no host commitment. Only a live event can establish a verdict.
     # An advisory plan receipt can separately attest the provider's original end_turn.
     trace = (terminal or {}).get("intermediate")
@@ -673,6 +1109,7 @@ def proof(
     if end_trace is not None:
         if terminal or previous or saved or len(inputs) != 2 or review_probe:
             raise ValueError("A review end cannot supply completion evidence.")
+        end_trace, retire_only = end_trace
         operation["reviewEnd"] = guidance._sha(end_trace)
     elif (not terminal and parent_final and state.get("plan_challenge")
           and (saved is None or "plan_end_turn_sha256" in saved)):
@@ -724,8 +1161,8 @@ def proof(
     if closed:
         if (
             previous
-            or terminal is not None
-            or ("commit" not in operation and end_trace is None)
+            or (terminal is not None and "reviewTrace" not in operation)
+            or ("commit" not in operation and end_trace is None and "reviewTrace" not in operation)
             or "checkpoint_proof" in state
             or recovery["watch"] != state.get("watch_intent")
             or len(inputs) != 2
@@ -734,9 +1171,15 @@ def proof(
         ):
             raise ValueError("Only the registered original commit can survive closure.")
         operation["closed"] = True
+    if notices is not None:
+        if saved or not (operation.get("reviewEnd") or operation.get("reviewTrace")):
+            raise ReviewRefusal("End notices cannot replace an existing verdict.")
+        operation["reviewNotices"] = guidance._sha(notices)
     if reproduction:
         operation["reproduction"] = reproduction
     data = continuation._native(attempt, operation)
+    if "reviewRefusal" in data:
+        raise ReviewRefusal(_REFUSALS.get(data["reviewRefusal"], "Review proof unavailable."))
     if reproduction and data.get("reproduction") != reproduction:
         raise ValueError("Native reproduction evidence changed.")
     message = _id(data["message"])
@@ -772,9 +1215,11 @@ def proof(
     if end_trace is not None:
         if data.get("reviewEnd") != end_trace:
             raise ValueError("Review activity changed.")
-        source = {"review_end_sha256": end_trace}
-        if rows[-1]["text"].strip().splitlines()[-1] == "REJECT":
-            source["adverse"] = True
+        source = _end_marker(end_trace, rows)
+        if retire_only:
+            source["cleanup"] = True
+        if data.get("cleanup") is True:
+            source.update(cleanup=True, review_shells_sha256=guidance._sha(data["shells"]))
     elif "planEnd" in operation:
         source = {"plan_end_turn_sha256": guidance._sha(data.get("planEnd"))}
     elif "commit" in operation:
@@ -817,6 +1262,25 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if "reviewTrace" in operation:
+        if data.get("reviewTrace") != operation["reviewTrace"]:
+            raise ReviewRefusal("Review tools differ between the CLI and SDK.")
+        if notices or operation.get("compacted") or event.get("cleanup") or retire_only:
+            # Check the original event, full trace and answer first. A
+            # cleanup-only exit remains retirement-only after runtime unload.
+            if saved or data.get("compacted") != operation.get("compacted"):
+                raise ReviewRefusal("Review terminal history changed.")
+            source = _end_marker(operation["reviewTrace"], rows)
+            if operation.get("compacted"):
+                source["compacted"] = True
+            if event.get("cleanup") or retire_only:
+                source["cleanup"] = True
+        source["review_trace_sha256"] = operation["reviewTrace"]
+        source["review_shells_sha256"] = guidance._sha(event["shells"])
+    if notices is not None:
+        if data.get("reviewNotices") != notices or "review_end_sha256" not in source:
+            raise ReviewRefusal("Review end notices differ between the CLI and SDK.")
+        source["review_notices_sha256"] = notices
     if reproduction:
         source["reproduction_sha256"] = reproduction
     if "intermediate" in operation:
@@ -1200,7 +1664,7 @@ def review_return(
 def _registration(project: str, goal: str, watch: str) -> dict:
     path = guidance._state_file(guidance._sha(project), create=False)
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        with guidance._read_ledger(path) as db:
             return _registered(db, goal, watch)
     except sqlite3.Error as exc:
         raise ValueError("Cannot confirm the original watch.") from exc

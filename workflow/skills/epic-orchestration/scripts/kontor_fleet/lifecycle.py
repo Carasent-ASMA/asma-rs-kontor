@@ -418,7 +418,12 @@ def verify_reply(state, attempt, payload):
     if "review_end" in state and not retiring:
         raise guidance.GuidanceError("Unconfirmed review has no verified verdict.")
     if retiring:
+        # A lost-event HOLD can only be recorded by the original owner as
+        # unconfirmed and inconclusive. It is never a witnessed HOLD.
+        if proof.get("hold") is True:
+            retirement["unconfirmed"] = "hold"
         if (terminals or verdict != retirement[payload["verdict"]]
+                or proof.get("hold", False) is not (verdict == "hold")
                 or proof.get("adverse", False) is not (verdict == "reject")
                 or not _ended(state, attempt, state["delivery"]["goal"])):
             raise guidance.GuidanceError("Cannot retire this review.")

@@ -151,7 +151,7 @@ class ReviewEnd(unittest.TestCase):
                 lifecycle.verify_reply(self.state, self.attempt, {**payload, **change})
 
     def test_unknown_or_ambiguous_end_is_held(self):
-        for answer in ("Reject", "HOLD", "Done", "REJECT extra"):
+        for answer in ("Reject", "HOLD extra", "Done", "REJECT extra"):
             with self.subTest(answer=answer), self.assertRaises(ValueError):
                 self.read(answer)
         for change in (
@@ -232,14 +232,16 @@ class ReviewEnd(unittest.TestCase):
         started = "Command running in background with ID: %s. Output"
         foreground = dict(moved(), detail=dict(type="shell", command="slow", output="done"))
         for rows in (
-            (moved(), notice()), (moved(), notice(status="failed")), (moved(), notice(status="stopped"), stop()),
-            (moved(), stop(), notice(status="stopped")), (moved(text=started), notice()), (foreground, notice()),
+            (foreground, notice()), (moved(), notice()), (moved(), notice(status="failed")), (moved(), notice(status="stopped"), stop()),
+            (moved(), stop(), notice(status="stopped")), (moved(text=started), notice()),
             (moved(), moved("b2", "toolu_two"), notice("b2", "toolu_two"), notice()),
         ):
             with self.subTest(rows=rows):
                 self.assertTrue(end(*rows)["adverse"])
                 self.assertTrue(end(*rows, first=True)["adverse"])
         for rows in (
+            (foreground, notice(), notice("b2")), (foreground, notice("b2"), moved("b2", "toolu_two"), notice("b2", "toolu_two", "stopped")),
+            (foreground, notice(call="toolu_two")), (foreground, notice(status="revoked")),
             (moved(),), (moved(), stop()), (notice(), moved()), (moved(), notice("b2")), (moved(), notice(call="toolu_two")),
             (moved(), dict(foreground, callId="toolu_two"), notice(call="toolu_two")),
             (moved(), moved("b2", "toolu_two"), notice()), (moved(), moved("b1", "toolu_two"), notice()),
@@ -579,8 +581,11 @@ class ReviewEnd(unittest.TestCase):
     def test_adverse_end_requires_intervention_and_blocks_same_review(self):
         self.record_end(True)
 
-    def record_end(self, adverse):
-        answer = "Report\nREJECT" if adverse else "Report\nPASS"
+    def test_lost_hold_remains_inconclusive_before_a_new_independent_check(self):
+        self.record_end(False, hold=True)
+
+    def record_end(self, adverse, *, hold=False):
+        answer = "Report\nREJECT" if adverse else "Report\nHOLD" if hold else "Report\nPASS"
         verdict = "unconfirmed_reject" if adverse else "unconfirmed"
         outcome = "intervention" if adverse else "inconclusive"
         identity = "f" * 64

@@ -37,6 +37,28 @@ class GuidanceError(ValueError):
     """An assignment or its independent result could not be verified."""
 
 
+class LedgerError(GuidanceError):
+    """A local record could not be read or committed."""
+
+
+_BUSY_ORDER = (
+    "The local record is busy. Order status is unknown. Do not resend. "
+    "Check the original order with --observe."
+)
+
+
+@contextmanager
+def _read_ledger(path: Path) -> Iterator[sqlite3.Connection]:
+    """Wait briefly on passive reads only. Keep immediate pre-send fences strict."""
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            yield db
+    except sqlite3.Error as error:
+        if (getattr(error, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise LedgerError(_BUSY_ORDER) from None
+        raise
+
+
 def _hash(value: object) -> str:
     try:
         data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -195,7 +217,7 @@ def _history(project: str, *, wait: bool = True) -> Iterator[sqlite3.Connection]
                 work_hash TEXT NOT NULL)""")
             yield db
     except (OSError, sqlite3.Error):
-        raise GuidanceError("Could not safely access the local guidance history.") from None
+        raise LedgerError("Could not safely access the local guidance history.") from None
 
 
 def _evaluate(request: dict) -> dict:

@@ -1334,14 +1334,16 @@ class ConfigRefusalRenderTests(PackCase):
                         "quality.py", "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
                         "plan_graph.py", "plan_graph_scope.py", "verified_qa.py",
                         "delivery.py", "lifecycle.py", "preflight.py", "reconciliation.py", "recovery_events.py",
-                        "standalone.py",
+                        "standalone.py", "architect.py", "archive_check.py",
+                        "lead_goal.py", "prior_writer.py", "publication.py", "worker_resume.py",
+                        "review_witness.py",
                     )
                 }
                 additions = {
                     Path(name): (REPO_ROOT / "workflow/skills" / name).read_bytes()
                     for name in ("pr-review/scripts/review_evidence.py", "kontor-product-ux/SKILL.md")
                 }
-                expected_files = 52 + len(decisions) + len(fleet_files) + len(additions)
+                expected_files = 51 + len(decisions) + len(fleet_files) + len(additions)
                 self.assertIn(
                     Path(".pack/_docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
                     decisions,

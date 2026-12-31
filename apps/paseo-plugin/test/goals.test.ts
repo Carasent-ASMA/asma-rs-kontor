@@ -199,6 +199,21 @@ describe("contributeGoals", () => {
     expect(f.sent).toHaveLength(0);
   });
 
+  it("keeps the question open for a UUID chat message, then accepts a phone composer reply", async () => {
+    const f = setup();
+    f.write(asked);
+    await f.goals.look();
+    const message = (id: string) => ({ ...reply, item: { ...reply.item, messageId: id, clientMessageId: id } });
+    f.timeline.mockResolvedValue({ agentId: LEAD, entries: [message("43f84546-682b-4850-909e-94032ca772a6")] });
+    await f.turn("before", "answer");
+    await f.turn("after", "answer");
+    expect(f.args()).toEqual([]);
+    f.timeline.mockResolvedValue({ agentId: LEAD, entries: [message("msg_1700000000000_vpwm6fxud")] });
+    await f.turn("after", "answer");
+    expect(f.args()).toEqual([["goal", "act", "--lead", LEAD, "--action", "answered", "--version", "1"]]);
+    expect(f.sent).toHaveLength(0);
+  });
+
   it("retires only a plain question on the same lead's newer chat reply, without sending a notice", async () => {
     const f = setup();
     f.write(asked);

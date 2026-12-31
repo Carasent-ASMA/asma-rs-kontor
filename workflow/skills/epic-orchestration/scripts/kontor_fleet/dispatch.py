@@ -25,7 +25,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import architect, confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, standalone, supervision, verified_qa
+from . import architect, confirmation, continuation, delivery, direct, follow, guidance, lead_goal, legacy, notice, reply, review_witness, standalone, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -132,6 +132,10 @@ _SEAT_FALLBACK = (
 
 class DispatchError(ValueError):
     """Placement or delivery needs reconciliation by the existing owner."""
+
+
+class OrderIOError(DispatchError):
+    """An operating system error interrupted a potentially issued order."""
 
 
 def require(ok: object, reason: str) -> None:
@@ -3327,11 +3331,15 @@ def _checkout(place: dict) -> None:
 
 def _deadline(place: dict, reason: str | None = None) -> None:
     if reason is None:
-        reason = (
-            confirmation.EXPIRED_FAILURE_MESSAGE
-            if "correction" in place or "failure_receipt" in place
-            else "Placement window expired."
-        )
+        if "failure_receipt" in place:
+            reason = (
+                "The confirmation review window expired. Reconcile that review first. "
+                "Check the original failure deadline separately before ordering another review."
+            )
+        elif "correction" in place:
+            reason = confirmation.EXPIRED_FAILURE_MESSAGE
+        else:
+            reason = "Placement window expired."
     expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
@@ -3341,14 +3349,18 @@ def _deadline(place: dict, reason: str | None = None) -> None:
 def _has_reservation(project: str, goal: str) -> bool:
     try:
         path = guidance._state_file(project, create=False)
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        with guidance._read_ledger(path) as db:
             if not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
             ).fetchone():
                 return False
             return db.execute("SELECT 1 FROM dispatch WHERE goal=?", (goal,)).fetchone() is not None
-    except (OSError, sqlite3.Error):
+    except FileNotFoundError:
         return False
+    except (OSError, sqlite3.Error):
+        raise guidance.LedgerError(
+            "Order status is unknown. Do not resend. Check the original order with --observe."
+        ) from None
 
 
 def _kept_hosts(project: str, host: Path) -> Path:
@@ -3361,7 +3373,7 @@ def _started_host(project: str, goal: str, host: Path) -> Path:
     """Return the host copy that watched work started with, without any write."""
     try:
         ledger = guidance._state_file(project, create=False)
-        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        with guidance._read_ledger(ledger) as db:
             row = db.execute("SELECT request FROM supervised WHERE goal=?", (goal,)).fetchone()
         started = Path(json.loads(row[0])["host"]) if row else host
         return started if started.parent == _kept_hosts(project, host) else host
@@ -3373,7 +3385,7 @@ def _started_config(project: str, goal: str) -> str | None:
     """Return the settings snapshot of watched work whose input may already be out."""
     try:
         ledger = guidance._state_file(project, create=False)
-        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        with guidance._read_ledger(ledger) as db:
             row = db.execute(
                 "SELECT json_extract(request,'$.config') FROM supervised JOIN dispatch USING(goal) "
                 "WHERE goal=? AND json_extract(body,'$.phase') "
@@ -3424,7 +3436,7 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         try:
             path = guidance._state_file(guidance._sha(project), create=False)
             # Let SQLite own every ledger descriptor and honor the live writer's locks.
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            with guidance._read_ledger(path) as db:
                 require(
                     db.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
@@ -3554,6 +3566,22 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
                 == (goal,),
                 "Another assignment holds this checkout. Reconcile its outcome.",
             )
+        if phase == "accepted" and state.get("review_observer") and "review_witness" not in state:
+            # A fast terminal event can beat CLI acceptance. Merge only that
+            # single observation of the otherwise identical sending record.
+            body, = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+            current = json.loads(body)
+            if "review_witness" in current:
+                attempt, = state["attempts"]
+                issued = dict(attempt)
+                require(issued.pop("accepted_id") == issued["parent_input"]["id"]
+                        and current == dict(state, phase="sending", attempts=[issued],
+                                            review_witness=current["review_witness"]),
+                        "Review reservation changed during acceptance.")
+                _check_reservation(db, goal, state["slot"], current)
+                reply._registered(db, goal, state["watch_intent"])
+                revision += 1
+                state.update(revision=revision + 1, review_witness=current["review_witness"])
         body = json.dumps(state, sort_keys=True)
         if revision:
             cursor = db.execute(
@@ -3978,6 +4006,23 @@ def _vacant(
     return candidate
 
 
+def _end_notice(row):
+    """Paseo's structural end projection carries no sender or delivered message."""
+    detail = row.get("detail")
+    return (
+        set(row) == {"type", "name", "callId", "status", "error", "detail"}
+        and row["type"] == "tool_call" and row["name"] in ("agent_finished", "agent_closed")
+        and row["status"] == "completed" and row["error"] is None
+        and re.fullmatch(
+            r"paseo-agent-message:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",
+            str(row["callId"]),
+        )
+        and isinstance(detail, dict) and set(detail) == {"type", "icon", "label", "text"}
+        and detail["type"] == "plain_text" and detail["icon"] == "bot"
+        and all(isinstance(detail[k], str) and detail[k].strip() for k in ("label", "text"))
+    )
+
+
 def _parent_input(row, owner):
     """Read Paseo's structured delivery, never the rendered tool text."""
     message = direct._mapping(row.get("agentMessage"))
@@ -3998,7 +4043,7 @@ def _parent_input(row, owner):
 
 def _inspect(
     place: dict, attempt: dict, labels: dict, title: str, owner: str | None,
-    *, listed: bool = True,
+    *, listed: bool = True, retiring_confirmation: bool = False, retiring_review: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Check full native identity, session labels and the timeline independently."""
     _workspace(place)
@@ -4139,6 +4184,13 @@ def _inspect(
     )
     info["full_log_page"] = not complete and len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
+    if retiring_confirmation or retiring_review:
+        # Reject collisions before settle can coalesce duplicate call IDs.
+        notices = {row["callId"] for row in rows if _end_notice(row)}
+        require(
+            sum(str(row.get("callId")) in notices for row in rows) == len(notices),
+            "Ambiguous end notice.",
+        )
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
     if correction:
@@ -4164,7 +4216,15 @@ def _inspect(
         )
     if parent := attempt.get("parent_input"):
         require(owner and owner == parent["owner"] and not reuse, "Parent changed.")
-        rows = [_parent_input(r, owner) if reply.peer(r) else r for r in rows]
+        # Keep end notices as turn boundaries. They never authorize a proof or a send.
+        for index, row in enumerate(rows):
+            if not reply.peer(row):
+                continue
+            if ((retiring_confirmation or retiring_review) and index > 2 and _end_notice(row)
+                    and (attempt.get("accepted_id") == parent["id"]
+                         or retiring_review and "accepted_id" not in attempt and info["Status"] == "idle")):
+                continue
+            rows[index] = _parent_input(row, owner)
         require(
             rows and rows[0]["type"] == "parent_input"
             and (len(rows) < 3 or (
@@ -4580,6 +4640,39 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descen
     return work, seq
 
 
+def _notice_end(project, fields, place, state, labels, check, info, rows, *, reconcile=False):
+    """Retire an original answer followed only by exact structural end notices."""
+    attempt = state["attempts"][0]
+    split = next(i for i, row in enumerate(rows) if _end_notice(row))
+    notices, answer = rows[split:], rows[:split]
+    require(
+        review_witness.eligible(state)
+        and (state["phase"] == "accepted" and "accepted_id" in attempt
+             or reconcile and state["phase"] == "sending" and "accepted_id" not in attempt and info["Status"] == "idle")
+        and info["Status"] in ("idle", "closed") and info["placement_unchanged"]
+        and split > 3 and all(map(_end_notice, notices))
+        and len({r["callId"] for r in notices}) == len(notices)
+        and answer[-1]["type"] == "assistant_message"
+        and not any(r["type"] in ("plugin", "provider_switch") for r in answer)
+        and not guidance._text(answer[-1]["text"]).startswith("[System Error] ")
+        and not continuation.checkpoint(fields, answer[-1])
+        and not continuation.quota_notice(attempt["provider"], "idle", answer[-1]),
+        "Expected only structural notices after the original finished review.",
+    )
+    title = fields["brief"].splitlines()[0]
+    shadow = dict(state, attempts=[dict(attempt)])
+    closed = info["Status"] == "closed"
+    seen = _observe(shadow, info, answer, check, place, title, lambda: None)
+    require(seen["status"] == ("accepted" if closed else "reply_candidate"), "Changed review input.")
+    request = reply._registration(project, fields["goal_id"], state["watch_intent"])
+    guidance._sha(request.get("grant"))
+    # A lost acknowledgement is reconciled on a copy first. Require the
+    # SDK to agree on this exact parent input and every notice before saving.
+    shadow["phase"] = "accepted"
+    return reply.review_end(shadow, shadow["attempts"][0], place, title, labels, answer, closed=closed,
+                            notices=continuation.pool_hash(notices))
+
+
 def _closed_reply(
     project, fields, place, state, labels, check, info, rows, *, sealed=False, read_result=None, allow_end=False
 ):
@@ -4625,7 +4718,7 @@ def _closed_reply(
     request = reply._registration(project, fields["goal_id"], watch)
     guidance._sha(request.get("grant"))
     if (allow_end and not sealed and not saved and (state.get("delivery") or {}).get("review")
-            and attempt.get("parent_input")):
+            and attempt.get("parent_input") and "review_witness" not in state):
         # Parent messages have no committed client input. A separately
         # witnessed end can only retire the reservation without a verdict.
         return reply.review_end(state, attempt, place, title, labels, rows, closed=True)
@@ -4638,6 +4731,7 @@ def _closed_reply(
         None if sealed else rows,
         review_probe=check if sealed else None,
         read_result=read_result,
+        parent_final=allow_end or bool(saved),
         closed=True,
     )
     require(state.get("reply_proof", proof) == proof, "Native reply changed.")
@@ -4771,9 +4865,31 @@ def _supervise(
     while True:
         if not observe and "initiator" in state:
             authorize()
+        if not observe and parent_watched and review_witness.pending(project, state):
+            if state["phase"] == "sending" and any(map(_end_notice, rows)):
+                return dict(state, status="uncertain", note="Waiting for the registered review witness.")
+            # The one existing listener owns this event. Record acceptance
+            # normally, but never race it with retirement or a second stream.
+            receipt = _observe(state, info, rows, check, place, title, accept)
+            if receipt["status"] == "reply_candidate":
+                receipt.update(status="accepted", note="Review finished. Waiting for its registered witness.")
+            return receipt
         if "review_end" in state:
             # This is an owner reconciliation obligation, never a usable answer.
-            return dict(state, status="review_unconfirmed")
+            return dict(state, status="review_unconfirmed", note=reply.review_note(state.get("review_end", {})))
+        if any(map(_end_notice, rows)):
+            try:
+                require(parent_watched and not observe and terminal is None, "Original review watch required.")
+                end = _notice_end(project, fields, place, state, labels, check, info, rows, reconcile=True)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                note = str(error) if isinstance(error, reply.ReviewRefusal) else "Unconfirmed review or later activity."
+                return dict(state, status="history_unconfirmed", note=note)
+            if state["phase"] == "sending":
+                require(end["input_id"] == attempt["parent_input"]["id"], "Review input changed.")
+                attempt["accepted_id"] = end["input_id"]
+                accept()
+            retain(end)
+            return dict(state, status="review_unconfirmed", note=reply.review_note(end))
         if info.get("Status") == "closed":
             # Closed is never an idle seat, a trigger or a live event source.
             try:
@@ -4785,13 +4901,17 @@ def _supervise(
                     project, fields, place, state, labels, check, info, rows,
                     allow_end=parent_watched and not observe,
                 )
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 held = dict(state, status="history_unconfirmed")
+                if isinstance(error, reply.ReviewRefusal):
+                    held["note"] = str(error)
+                elif (state.get("delivery") or {}).get("review"):
+                    held["note"] = "Closed review lacks an unchanged, registered finished turn."
                 held.pop("reply_proof", None)
                 return held
             retain(proof)
             if "review_end_sha256" in proof:
-                return dict(state, status="review_unconfirmed")
+                return dict(state, status="review_unconfirmed", note=reply.review_note(proof))
             return dict(
                 state,
                 status="reply_observed",
@@ -4907,20 +5027,32 @@ def _supervise(
                         ),
                         "Checkpoint changed.",
                     )
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                if isinstance(error, reply.ReviewRefusal):
+                    receipt["note"] = str(error)
+                elif (state.get("delivery") or {}).get("review"):
+                    receipt["note"] = "Review answer, checkout or native session changed."
                 # Never convert a missing event into a verdict. A registered
                 # observer can retain a separate end marker for the owner.
                 if (parent_watched and not observe and not terminal and not checkpoint and not requested
+                        and "review_witness" not in state
                         and (state.get("delivery") or {}).get("review")
                         and info.get("Status") == "idle" and info["placement_unchanged"]):
                     try:
                         end = reply.review_end(state, attempt, place, title, labels, rows)
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                        pass
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as problem:
+                        if isinstance(problem, reply.ReviewRefusal):
+                            receipt["note"] = str(problem)
                     else:
                         retain(end)
-                        return dict(state, status="review_unconfirmed")
+                        return dict(state, status="review_unconfirmed", note=reply.review_note(end))
                 return {**receipt, "status": "history_unconfirmed"}
+            if "review_end_sha256" in proof:
+                require(parent_watched and not observe and not requested and not checkpoint
+                        and (proof.get("compacted") is True or proof.get("cleanup") is True),
+                        "No witnessed review eligible for retirement.")
+                retain(proof)
+                return dict(state, status="review_unconfirmed", note=reply.review_note(proof))
             if requested:
                 receipt.update(status="checkpoint")
             else:
@@ -5559,6 +5691,42 @@ def _policy(path: Path, binding: str, role: str, *, live: bool = True) -> dict:
         raise DispatchError("Invalid direct delivery settings.") from None
 
 
+@contextmanager
+def _order_status(project, fields, place):
+    """Report the committed reservation only. Never retry an effect after an error."""
+    entered = False
+
+    def deliver(*args, **kwargs):
+        nonlocal entered
+        entered = True
+        return _dispatch(*args, **kwargs)
+
+    try:
+        yield deliver
+    except (guidance.LedgerError, sqlite3.Error, OSError) as error:
+        if isinstance(error, OSError) and not entered:
+            raise
+        status = "Order status is unknown."
+        try:
+            saved = _read_state(project, fields["goal_id"], observe=True)
+            attempt = saved["attempts"][-1]
+            if (
+                attempt.get("brief_hash") == guidance._hash(fields["brief"])
+                and attempt.get("work_key") == [fields["role"], place["task"]]
+                and attempt.get("placement_commit") == place["commit"]
+            ):
+                if saved["phase"] == "accepted" and guidance._text(attempt.get("accepted_id")):
+                    status = "The saved order for this goal is recorded as accepted."
+                elif saved["phase"] != "accepted":
+                    status = f"The saved order for this goal is in phase {saved['phase']}. Acceptance is unknown."
+        except (OSError, ValueError, sqlite3.Error, RecursionError):
+            pass
+        advice = f"{status} Do not resend. Check the original order with --observe."
+        if isinstance(error, OSError):
+            raise OrderIOError(f"An operating system error interrupted dispatch. {advice}") from None
+        raise guidance.LedgerError(f"The local record could not be read or written. {advice}") from None
+
+
 def dispatch(
     path,
     host,
@@ -5605,13 +5773,18 @@ def dispatch(
         "Watcher enrollment requires supervision; nothing was started.",
     )
     # Fail closed before creating a host copy, owner lease, pin or readiness probe.
-    candidate = _placement(placement, inspection=True, project=project, role=fields["role"], order=goal)
+    try:
+        candidate = _placement(placement, inspection=True, project=project, role=fields["role"], order=goal)
+    except delivery.Hold as error:
+        if error.fact["reason"] != "ledger_busy":
+            raise
+        raise guidance.LedgerError(guidance._BUSY_ORDER) from None
     if "checkpoint_path" in (_correction(candidate) or {}):
         decision = delivery.preflight(path, binding, assignment, placement)
         if decision.get("status") != "ready" and decision.get("reason") != "existing_order":
             raise DispatchError(decision["reason"] + ". " + decision["action"])
     lease = (project, goal)
-    with supervision.owner(project, goal) as acquired:
+    with supervision.owner(project, goal) as acquired, _order_status(project, fields, candidate) as deliver:
         require(acquired, "This assignment already has a supervisor.")
         parent = os.environ.get("PASEO_AGENT_ID")
         agent_new = bool(
@@ -5639,7 +5812,7 @@ def dispatch(
                     "cannot dispatch unsupervised and nothing was started."
                 )
             require(not require_watch, "Binding is not enabled for watcher enrollment.")
-            return _dispatch(*args, lease=lease, supervise=supervise, side_work=side_work)
+            return deliver(*args, lease=lease, supervise=supervise, side_work=side_work)
 
         registration = watch_grant or supervision.registration
         request = dict(
@@ -5680,7 +5853,7 @@ def dispatch(
             return grant and registration(path, binding) == grant
 
         try:
-            receipt = _dispatch(
+            receipt = deliver(
                 *args,
                 lease=lease,
                 supervise=True,
@@ -5697,7 +5870,7 @@ def dispatch(
         if require_watch:
             # Native acceptance alone does not establish ongoing supervision.
             require(eligible(), "Watch authorization changed.")
-            with guidance._history(project, wait=False) as db:
+            with guidance._read_ledger(guidance._state_file(project, create=False)) as db:
                 _check_watch(db, goal, request)
         return receipt
 
@@ -6604,8 +6777,11 @@ def _dispatch(
                     owner=owner,
                 )
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
-            info, rows = _inspect(place, attempt, labels, title, owner)
-            if info["Status"] == "closed":
+            info, rows = _inspect(place, attempt, labels, title, owner, retiring_review=True)
+            if any(map(_end_notice, rows)):
+                require(not review_witness.pending(project, state), "Wait for the original review witness.")
+                end = _notice_end(project, fields, place, state, labels, check, info, rows)
+            elif info["Status"] == "closed":
                 end = _closed_reply(project, fields, place, state, labels, check, info, rows, allow_end=True)
             else:
                 require(info["Status"] == "idle" and info["placement_unchanged"] and rows
@@ -6620,7 +6796,7 @@ def _dispatch(
             require(end.get("adverse") is True, "Preserve the reassessed writer hold.")
             retain(end)
         require(state["review_end"].get("adverse") is True, "Require the exact adverse observation.")
-        return dict(state, status="review_unconfirmed")
+        return dict(state, status="review_unconfirmed", note=reply.review_note(state.get("review_end", {})))
 
     def check_refusal(attempt):
         # A bare alias can represent a whole managed family, even when
@@ -7222,7 +7398,12 @@ def _dispatch(
                     owner=owner,
                 )
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
-            info, rows = _inspect(place, attempt, labels, title, owner)
+            if (sealed_review is None and watched_by_parent() and state["phase"] in ("sending", "accepted")
+                    and (not observe and review_witness.eligible(state)
+                         or state.get("review_end", {}).get("review_notices_sha256"))):
+                info, rows = _inspect(place, attempt, labels, title, owner, retiring_review=True)
+            else:
+                info, rows = _inspect(place, attempt, labels, title, owner)
             if sealed_review is not None:
                 require(
                     state["phase"] == "accepted"
@@ -7447,6 +7628,15 @@ def _dispatch(
                         else:
                             _settled(project, state, seat, pin, owner, goal)
                     except DispatchError as error:
+                        if (
+                            role in ("QA", "AUD") and seat.get("status") == "idle"
+                            and not correction_retry and str(error) == _WORKER_FRESH
+                        ):
+                            raise DispatchError(
+                                "Wait for Paseo to unload the prior reviewer. Cleanup normally starts "
+                                "after 60 eligible idle minutes. Activity or provider checks can delay it. "
+                                "Recheck in 5 minutes with the same order and limits."
+                            ) from None
                         if (
                             role != "SWE" and seat.get("status") == "closed"
                             and not correction_retry
@@ -7751,6 +7941,8 @@ def _dispatch(
         # delivery if enrollment fails or a retry lacks the original grant.
         needs_watch = require_watch or "watch_intent" in state
         if not needs_watch or enrolled:
+            if enrolled and watched_by_parent() and review_witness.eligible(state) and review_witness.configured(path):
+                state["review_observer"] = True
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
         sent = False
@@ -7912,6 +8104,8 @@ def _dispatch(
                         require(enrolled, _ENROLLMENT_FAILED)
                         require(owner and watch and bind_review is None,
                                 "Parent work requires the original watch.")
+                    if state.get("review_observer"):
+                        review_witness.start(project, goal, state, labels)
                     result = reply.send(
                         state,
                         attempt,
@@ -7960,6 +8154,7 @@ def _dispatch(
             if issued:
                 raise
             # No transport call has been made. Keep this exact ready seat.
+            state.pop("review_observer", None)
             state.pop("recovery", None)
             attempt.pop("send_expiry")
             attempt.pop("ready_id")

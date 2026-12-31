@@ -530,6 +530,14 @@ A closed Goal permits discussion but grants no new publication rights.
 Identify the ticket first in every managed title. Verify installed dependencies
 against the lockfile separately from the plugin source check.
 
+For releases to a shared Mac, record installed checkout heads and artifact
+hashes at preparation. Use the source pack's
+`operations/scripts/kontor-ops.py workstation-release` around the entire
+authorized installation, readback and recovery procedure. Follow the
+workstation release guard in `operations/DEPLOY-READBACK-ROLLBACK.md`.
+If another session is releasing or the baseline changed, reconcile its
+result, preserve newer work and qualify the remaining changes before retrying.
+
 Changing the wanted result of an enrolled standalone ticket invalidates
 its original challenge. For a different result start a separately authorized
 ticket and obtain its own plan challenge before assigning work.
@@ -917,29 +925,69 @@ confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
 
-Listen while the reviewer works, so that its end becomes a sealed answer.
-As the original lead, repeat `kontor fleet dispatch` with the same binding,
-assignment, placement and exclusions. One call listens for about a minute
-and sends nothing again while the reviewer works. After a broken connection
-it can continue the reviewer once. Repeat it until the status is
-`reply_observed` or the reviewer has stopped.
+On a registered machine, Fleet starts one read-only listener before the
+parent sends the original QA or AUD order. It follows that turn on Claude,
+Codex or OpenCode, even after the calling command exits. It checks the
+original enrollment and deadline, captures the input, start and completion
+events and retains their evidence on the same assignment. It cannot send,
+retry, settle a review or extend a deadline. The original watch or lead
+compares both native histories and the checkout before sealing the answer.
+To inspect progress, use the same binding, assignment, placement and
+exclusions with `kontor fleet dispatch`. Check the returned note if the
+review is held. Never replay an uncertain send.
 
-A parent can receive a report while the observer misses the completion
-event. For an unchanged, watched QA or AUD assignment delivered by the
-parent to Claude, Fleet can report `review_unconfirmed` if both histories
-agree on the finished turn. The reviewer can be idle or closed with
-a finished status. Both histories must agree on the shell activity.
-A failed shell command with exit code 1 or 2 needs a later successful
-command. A command that moved to the background is over only when the
-runtime's own notice names the same command and says completed, failed
-or stopped. A stop call alone is no proof. A context compaction must start and complete in the same turn. This preserves an observation without certifying
-the result. A passive read cannot create that observation. Use the
+If an event was lost, the original watch can still report
+`review_unconfirmed` for an unchanged peer review on these providers.
+Both histories must agree on the original finished turn, including every
+tool call. An idle or closed session with a finished status may qualify.
+A failed command needs a confirmed exit or an explicit pre-execution
+denial. Without a witness, a later call must have started after the
+failure. With a live witness, all failed tools, including parallel checks,
+must have confirmed terminal results before the explicit final verdict.
+Exits 126, 127 and 128 can indicate ordinary failures. Missing status,
+timeout, cancellation and signal exits cannot certify the review.
+Command output can mention a timeout or signal. OpenCode can also prove
+an explicit pre-execution denial on a local shell, read, write, edit,
+grep or glob request. A generic error message does not establish this.
+
+If only Paseo's structural `agent_finished` or `agent_closed` notices
+follow a completed review, the original watch can retain the report for
+retirement only. Both histories must agree on every notice after the
+answer. Keep any live witness and all rejection findings. A message,
+an ambiguous notice or later activity still prevents this recovery.
+If the original send acknowledgement was lost, the owner can reconcile
+an idle review only after both histories confirm the reserved parent
+message and the exact answer and notices. A passive read cannot do this.
+
+Fleet checks explicit background operators and common launch commands.
+It checks visible command operands for `sh`, `bash`, `dash`, `zsh` and `ksh`,
+including nested commands and literal `trap` actions. It recognizes
+`builtin`, `command`, `exec`, `env`, `sudo`, `time` and `timeout` with
+supported options. Unknown options on these
+wrappers or an executable shell reading from stdin can hold the review.
+This check does not inspect scripts, resolve aliases or infer what
+other wrappers or subprocesses do. A promoted shell
+needs an exact terminal record from the runtime. Claude's task notice
+must identify the original command and task. A failed task needs a
+confirmed ordinary exit in the native failure summary to certify a verdict.
+A stopped task, an unconfirmed exit or a unique notice tied only to a
+completed foreground call permits retirement only. Such a foreground
+notice cannot clear another task.
+OpenCode must confirm the same shell,
+session, command and process exited before the answer. A stop request
+alone proves nothing. A promoted process deliberately terminated by a
+matching cleanup command can support retirement only. This requires
+the original background call, a recorded SIGTERM or exit 143 and the
+later successful cleanup targeting that command. A retained witness
+preserves the restriction even after the runtime record disappears. A context compaction must start and complete in
+the same turn. Keep the witness when this happens. A compacted review
+can only be retired without certifying the result. A passive read cannot create that observation. Use the
 existing authorized watch or reattach as the original lead. This also
 works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
 
 Only the original lead can record this case. Preserve the complete report
-ending in `PASS` and the exact assignment, role and revision. Use verdict
+ending in `PASS` or `HOLD` and the exact assignment, role and revision. Use verdict
 `unconfirmed` with outcome `inconclusive`. Keep every finding and hold.
 Recheck the same revision with a new independent cycle that reconciles
 the predecessor. Never resubmit the old order or use the observation

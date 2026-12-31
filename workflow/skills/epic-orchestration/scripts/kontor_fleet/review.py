@@ -13,7 +13,6 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -574,7 +573,7 @@ class Checkpoint:
         field = "$.review_notice.event" if by_event else "$.review_binding.assignment_sha256"
         try:
             path = guidance._state_file(guidance._sha(project), create=False)
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            with guidance._read_ledger(path) as db:
                 matches = db.execute(
                     "SELECT goal FROM supervised JOIN dispatch USING(goal) "
                     "WHERE json_extract(body, ?) = ?",

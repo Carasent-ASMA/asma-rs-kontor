@@ -1277,7 +1277,7 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
         if any(seat.get("archivedAt") for seat in seats):
             raise ConfirmationError(_ARCHIVED_REVIEW)
         info, rows = dispatch._inspect(
-            place, qa_attempt, labels, title, binding["owner"]
+            place, qa_attempt, labels, title, binding["owner"], retiring_confirmation=True
         )
     except ConfirmationError:
         raise
@@ -1332,6 +1332,8 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
             )
     finished = status in ("idle", "closed", "error")
     expired = _deadline(qa_state, qa_attempt) <= datetime.now(timezone.utc)
+    if not finished and any(dispatch._end_notice(row) for row in rows):
+        raise ConfirmationError("The native confirmation review session is not settled.")
     if not (finished or expired):
         raise ConfirmationError(
             "The confirmation review is still active or its order deadline has not passed."
