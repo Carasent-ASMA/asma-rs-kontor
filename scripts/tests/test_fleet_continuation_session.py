@@ -487,7 +487,13 @@ class SessionRead(unittest.TestCase):
     def test_other_closed_sessions_are_refused(self):
         closed = dict(self.agent, status="closed", attentionReason="finished")
         tool = dict(type="tool_call", name="Read", callId="read", status="completed")
+        cut_off = self.entries()[:4]
+        del cut_off[3]["turnMetrics"]
         cases = dict(
+            cut_off=dict(agent=closed, entries=cut_off),
+            running=dict(agent=dict(closed, status="running")),
+            timeline_archived=dict(
+                agent=closed, page=dict(agent=dict(closed, archivedAt="2026-01-01T00:01:00.000Z"))),
             stopped=dict(agent=dict(closed, attentionReason=None)),
             failed=dict(agent=dict(closed, attentionReason="error")),
             error=dict(agent=dict(closed, lastError="boom")),
