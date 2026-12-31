@@ -7,7 +7,7 @@ import time
 from . import delivery, dispatch, guidance, lead_goal, reply, supervision
 
 
-def _turn(order, state, attempt):
+def _turn(order, state, attempt, *, plan=False):
     """Only a sealed native terminal reply can identify a completed turn."""
     proof = dict(state.get("reply_proof") or {})
     seal = proof.pop("return_readback_sha256", None)
@@ -17,6 +17,12 @@ def _turn(order, state, attempt):
     active = (recovery["attempts"] or [attempt])[-1]
     worker = dispatch._effective(state)
     terminal = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
+    if "plan_end_turn_sha256" in proof:
+        from . import architect
+
+        if not plan or not architect.original(state, attempt):
+            return None
+        terminal.add("plan_end_turn_sha256")
     if (len(terminal) != 1 or proof.get("goal_id") != order or proof.get("scope") != state["scope"]
             or proof.get("assignment_id") != attempt["assignment_id"]
             or proof.get("input_id") != active["accepted_id"] or proof.get("input_sha256") != active["prompt_hash"]

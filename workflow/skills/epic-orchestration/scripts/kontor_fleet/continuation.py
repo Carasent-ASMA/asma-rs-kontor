@@ -1603,6 +1603,71 @@ try {
       evidence.committed=committed;
       if (closed) evidence.attentionReason=agent.attentionReason;
     }
+    if (operation.planEnd!==undefined) {
+      // A read-only plan receipt, never a live event or a Paseo commitment.
+      // Require both complete foreground inputs and Claude's own final stop on this session.
+      const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
+      if (!parent || reuse || closed || boundary || intermediate || rechecked || commit ||
+          operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
+          input.clientMessageId!=null || page.sourceHasOlder!==false || page.source.length!==rows.length ||
+          agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
+          agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
+          calls.some(c=>c.error!=null) || pluginHash(calls)!==operation.planEnd ||
+          tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
+      // Resolve only the SDK installed with the qualified local server, never the checkout.
+      const {createRequire}=await import("node:module");
+      const host=createRequire(process.cwd()+"/../server/package.json");
+      const {getSessionInfo,getSessionMessages}=await import(host.resolve("@anthropic-ai/claude-agent-sdk"));
+      const info=await getSessionInfo(sid,{dir:agent.cwd});
+      if (info?.sessionId!==sid || info.cwd!==agent.cwd || info.archived) throw Error();
+      const history=await getSessionMessages(sid,{dir:agent.cwd,limit:1001,includeSystemMessages:true});
+      if (!Array.isArray(history) || history.length>1000 ||
+          new Set(history.map(x=>x.uuid)).size!==history.length ||
+          history.some(x=>x.session_id!==sid || x.parent_tool_use_id!=null || x.parent_agent_id!=null ||
+            !named(x.uuid) || (x.type==="system" ? x.message!=null :
+              !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
+              !Array.isArray(x.message.content) || !x.message.content.length ||
+              x.type==="assistant" && x.message.model!==agent.model))) throw Error();
+      const main=history.filter(x=>x.type!=="system");
+      function envelope(e) {
+        const source=page.source.find(row=>row.seqStart===e.seqStart).item.agentMessage;
+        const escape=s=>s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")
+          .replaceAll('"',"&quot;").replaceAll("'","&apos;");
+        const title=source.sender.title?' source-agent-title="'+escape(source.sender.title)+'"':'';
+        return e.item.text+'\n\n<paseo-message kind="agent-message" message-id="'+e.item.messageId+
+          '" source-agent-id="'+parent.owner+'"'+title+' length="'+e.item.text.length+'"/>';
+      }
+      function exact(row,e,kind,text) {
+        const m=row?.message;
+        return row?.type===kind && m.content.length===1 && m.content[0].type==="text" &&
+          m.content[0].text===text && (kind==="user" ||
+            named(m.id) && m.id===e.item.messageId && m.stop_reason==="end_turn");
+      }
+      if (main.length<4 || main[0]!==history[0] || main.at(-1)!==history.at(-1) ||
+          !exact(main[0],inputs[0],"user",envelope(inputs[0])) ||
+          !exact(main[1],ready,"assistant",ready.item.text) ||
+          !exact(main[2],accepted,"user",envelope(accepted)) ||
+          !exact(main.at(-1),tail,"assistant",last.text)) throw Error();
+      const toolIds=calls.filter(x=>x.name!=="task_notification").map(x=>x.callId);
+      const pending=new Set(), issued=new Set();
+      for (const {type,message:m} of main.slice(3,-1)) {
+        if (type==="assistant" && (m.stop_reason!=null && m.stop_reason!=="tool_use" ||
+            m.id===last.messageId || m.id===ready.item.messageId)) throw Error();
+        for (const block of m.content) {
+          if (type==="user") {
+            if (block.type!=="tool_result" || block.is_error || !pending.delete(block.tool_use_id)) throw Error();
+          } else if (block.type==="tool_use") {
+            if (!named(block.id) || issued.has(block.id)) throw Error();
+            pending.add(block.id);
+            issued.add(block.id);
+          } else if (!["thinking","text"].includes(block.type)) throw Error();
+        }
+      }
+      if (pending.size || issued.size!==toolIds.length || new Set(toolIds).size!==issued.size ||
+          toolIds.some(key=>!issued.has(key))) throw Error();
+      evidence.planEnd=pluginHash(["kontor.plan-end-turn.v1",evidence.session,parent.owner,
+        accepted.turnId,accepted.seqStart,tail.seqEnd,operation.planEnd,history]);
+    }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)
         throw Error();

@@ -646,8 +646,8 @@ def proof(
                 if observed != recovery["checkout"]:
                     raise ValueError("Checkout changed during a recheck.")
             operation["rechecked"] = trace
-    # A peer delivery has no host commitment. Only its live completion
-    # can seal a new observation. Passive reads must reproduce that seal.
+    # Peer delivery has no host commitment. Only a live event can establish a verdict.
+    # An advisory plan receipt can separately attest the provider's original end_turn.
     trace = (terminal or {}).get("intermediate")
     if saved is not None and "intermediate_tools_sha256" in saved:
         if terminal or "terminal_event_sha256" not in saved or "terminal_commit_sha256" in saved:
@@ -674,6 +674,13 @@ def proof(
         if terminal or previous or saved or len(inputs) != 2 or review_probe:
             raise ValueError("A review end cannot supply completion evidence.")
         operation["reviewEnd"] = guidance._sha(end_trace)
+    elif (not terminal and parent_final and state.get("plan_challenge")
+          and (saved is None or "plan_end_turn_sha256" in saved)):
+        from . import architect
+
+        if closed or following is not None or window is not None or review_probe or read_result is not None:
+            raise ValueError("Require the current idle advisory turn.")
+        operation["planEnd"] = architect.history(state, attempt, place, labels, rows)
     elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")
@@ -768,6 +775,8 @@ def proof(
         source = {"review_end_sha256": end_trace}
         if rows[-1]["text"].strip().splitlines()[-1] == "REJECT":
             source["adverse"] = True
+    elif "planEnd" in operation:
+        source = {"plan_end_turn_sha256": guidance._sha(data.get("planEnd"))}
     elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
         if saved is not None and (

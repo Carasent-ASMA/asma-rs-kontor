@@ -277,6 +277,16 @@ End with the exact bundle directive. The receiving advisor runs
 If the adapter cannot perform the check, stop. Reconcile interrupted
 delivery by repeating the same supervised order. Preserve the original limits.
 
+If the advisor finished before the listener saw the completion, keep
+the original session idle and repeat the **same** supervised order.
+For a single watched, read-only Claude consultation, Fleet can match
+both parent inputs and the full Paseo turn to the provider's original
+`end_turn`, final message and exact report. This creates a distinct
+`plan_end_turn_sha256` for receipt only. It cannot settle delivery,
+QA or audit. A changed session, missing native history or unresolved
+activity keeps the order on hold. Preserve the evidence and reconcile
+the existing order without sending another prompt or replacing the advisor.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private

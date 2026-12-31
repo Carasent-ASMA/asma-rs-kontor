@@ -158,7 +158,7 @@ def evidence(terms, key, request, digest):
                and task["cwd"] != scope["cwd"] and task["workspace_id"] != scope["workspace_id"]
                and attempt["agent_id"] == advisor != owner and attempt["mode"] == "plan"
                and attempt["parent_input"]["owner"] == owner and attempt["parent_input"]["id"] == attempt["accepted_id"]
-               and archive_check._turn(order, state, attempt)
+               and archive_check._turn(order, state, attempt, plan=True)
                and db.execute("""SELECT 1 FROM pins p JOIN results r USING(assignment_id)
                     LEFT JOIN reassessments a USING(assignment_id)
                     WHERE p.goal_id=? AND p.assignment_id=? AND p.prompt_hash=?
@@ -168,8 +168,44 @@ def evidence(terms, key, request, digest):
     return _report(state), attempt["assignment_id"]
 
 
+def original(state, attempt):
+    """Only this one accepted advisory turn can use the provider's historical end marker."""
+    scope = state.get("plan_challenge") or {}
+    watch = state.get("recovery") or {}
+    return bool(scope and state.get("phase") == "accepted" and state["attempts"] == [attempt]
+                and state.get("parent_delivery") is True and state.get("watch_rechecks") is True
+                and watch.get("watch") and watch["watch"] == state.get("watch_intent") and not watch["attempts"]
+                and not {"delivery", "review_required", "review_binding", "review_end", "separation_review",
+                         "confirmation_review", "initiator", "checkpoint_proof"} & state.keys()
+                and not {"reuse", "correction"} & attempt.keys()
+                and attempt.get("goal_run") == scope["goal"] and attempt["work_key"] == ["LSA", scope["task"]]
+                and attempt["agent_id"] != scope["owner"] and attempt["provider"] == "claude"
+                and attempt["mode"] == "plan" and attempt["effort"] == "xhigh"
+                and attempt.get("parent_input") == dict(owner=scope["owner"], id=attempt["accepted_id"]))
+
+
+def history(state, attempt, place, labels, rows):
+    """Validate the consultation and the complete CLI activity before the independent SDK reads."""
+    from . import continuation, reply
+
+    scope = state["plan_challenge"]
+    _check(original(state, attempt) and labels["role"] == "LSA" and labels["task"] == scope["task"]
+           and place["lead_goal"] == scope["goal"] and place["plan_digest"] == scope["plan"]
+           and place["lsa_digest"] == scope["digest"] and place["lsa_bundle"] == scope["bundle"]
+           and all(place[k] == scope[k] for k in ("task", "project_id", "workspace_id", "cwd", "commit"))
+           and len(rows) >= 4 and rows[0].get("messageId") == attempt["ready_id"]
+           and rows[2].get("messageId") == attempt["accepted_id"]
+           and rows[-1]["type"] == "assistant_message"
+           and continuation.snapshot(place)[0] == state["recovery"]["checkout"],
+           "Require the unchanged, supervised read-only consultation.")
+    _answer(scope, rows[-1]["text"])
+    calls = [r for r in rows[3:] if r["type"] == "tool_call"]
+    reply._ended_commands(calls)
+    return continuation.pool_hash(calls)
+
+
 def _report(state):
-    from . import dispatch
+    from . import dispatch, reply
 
     scope, attempt, proof = state["plan_challenge"], state["attempts"][-1], state["reply_proof"]
     advisor, owner = attempt["agent_id"], scope["owner"]
@@ -186,7 +222,20 @@ def _report(state):
            and hashlib.sha256(items[-1]["text"].encode()).hexdigest() == proof["result_sha256"]
            and items[-1].get("messageId") == proof["message_id"],
            "The native architect reply has changed. Reconcile the exact original turn.")
-    answer = quality._line(items[-1]["text"], "Plan challenge: ")
+    if "plan_end_turn_sha256" in proof:
+        # Repeat both native reads before acknowledging or enrolling a recovered plan.
+        place = dict(scope, lead_goal=scope["goal"], plan_digest=scope["plan"],
+                     lsa_bundle=scope["bundle"], lsa_digest=scope["digest"])
+        labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
+        rows = [dispatch._parent_input(r, owner) if reply.peer(r) else r
+                for r in items if r.get("type") != "reasoning"]
+        _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True) == proof,
+               "The original provider evidence has changed.")
+    return _answer(scope, items[-1]["text"])
+
+
+def _answer(scope, text):
+    answer = quality._line(text, "Plan challenge: ")
     _check(answer.get("scope") == ["ticket", scope["task"], scope["commit"], scope["plan"]],
            "Require the exact standalone plan, task and revision in the report.")
     quality._require_notes(answer, ("expected", "compatibility", "edgeCases", "integration"))
@@ -207,7 +256,7 @@ def current(db, owner, policy):
     scope = state.get("plan_challenge") or {}
     _check(job and scope and job["id"] == scope["goal"] and scope["owner"] == owner
            and state["phase"] == "accepted" and state["attempts"][-1].get("goal_run") == job["id"]
-           and archive_check._turn(row[1], state, state["attempts"][-1])
+           and archive_check._turn(row[1], state, state["attempts"][-1], plan=True)
            and scope["result"] == guidance._hash([job["result"], job["mark"]])
            and state["attempts"][-1]["assignment_id"] == policy["challenge"]
            and state["attempts"][-1]["agent_id"] == policy["advisor"] and scope["plan"] == policy["plan"],
@@ -233,7 +282,7 @@ def witness(pin, project, fields, payload):
                and scope["owner"] == owner and attempt.get("agent_id") == fields["executor"]
                and attempt["assignment_id"] == identity and attempt.get("parent_input") == {
                    "owner": owner, "id": attempt["accepted_id"]}
-               and archive_check._turn(order, state, attempt)
+               and archive_check._turn(order, state, attempt, plan=True)
                and payload == dict(kind="receive-plan-v1", revision=scope["commit"], plan_digest=scope["plan"],
                                    result_sha256=proof["result_sha256"],
                                    return_readback_sha256=proof["return_readback_sha256"]),
