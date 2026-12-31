@@ -344,7 +344,6 @@ def capture(db, identity, state, payload):
         )
     ):
         return
-    task = token["task"]
     # Leave pre-upgrade tickets outside the cohort. Never reopen their goal to save a result.
     if not token.get("quality_tracking"):
         return
@@ -357,7 +356,7 @@ def capture(db, identity, state, payload):
         (
             identity,
             token["quality_tracking"],
-            task,
+            token["task"],
             review["role"],
             review["revision"],
             payload["verdict"],

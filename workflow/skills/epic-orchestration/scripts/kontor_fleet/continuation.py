@@ -1416,6 +1416,12 @@ try {
     const peer=item=>item.agentMessage!==undefined || item.name==="agent_message" ||
       item.callId?.startsWith("paseo-agent-message:");
     const priorTurns=new Set(interval.slice(0,turnEnd+1).map(e=>e.turnId));
+    // Claude's own notice names the accepted turn's command that ended. It is no new work.
+    const notice=({type,name,metadata:m,detail})=>type==="tool_call" && name==="task_notification" &&
+      detail?.type==="plain_text" && m?.synthetic===true && m.source==="claude_task_notification" &&
+      ["completed","failed","stopped"].includes(m.status) && named(m.toolUseId) &&
+      interval.slice(acceptedAt,turnEnd+1).some(({item:i})=>
+        i.type==="tool_call" && i.name==="Bash" && i.callId===m.toolUseId);
     if (acceptedAt>=0 && acceptedAt<=turnEnd && ended &&
         !interval.slice(0,acceptedAt).some(e=>e.turnId===acceptedTurn) &&
         interval.slice(acceptedAt,turnEnd+1).every(e=>e.turnId===acceptedTurn) &&
@@ -1429,7 +1435,7 @@ try {
           Number.isSafeInteger(e.seqEnd) && e.seqStart===cursor+1 && e.seqStart<=e.seqEnd;
         cursor=e.seqEnd;
         return contiguous &&
-          (item.type==="reasoning" || item.type==="assistant_message") &&
+          (item.type==="reasoning" || item.type==="assistant_message" || notice(item)) &&
           !["plugin","provider_switch"].includes(item.type) && named(e.turnId) &&
           e.turnId!==acceptedTurn && !priorTurns.has(e.turnId) &&
           e.provider===agent.provider && !e.rejected && !item.images?.length && !peer(item);
@@ -1533,12 +1539,14 @@ try {
       if (intermediate) {
         // A parallel call finishing later does not prove that execution
         // continued after a failed lookup. Require a subsequent start.
-        const failed=calls.filter(e=>e.item.status==="failed");
+        // A notice about a background command is neither a failed lookup nor a subsequent start.
+        const started=calls.filter(e=>!(reviewEnd && e.item.name==="task_notification"));
+        const failed=started.filter(e=>e.item.status==="failed");
         const activity=reviewEnd ? segment.filter(e=>["tool_call","compaction"].includes(e.item.type)) : calls;
         if (!parent || parent.id!==input.messageId || rechecked || (!reviewEnd && !failed.length) ||
             pluginHash(activity.map(e=>e.item))!==intermediate ||
             calls.some(e=>e.sourceSeqRanges.some((r,j,ranges)=>j && r.startSeq<=ranges[j-1].endSeq)) ||
-            !failed.every(f=>f.seqEnd<calls.at(-1).seqStart)) throw Error();
+            !failed.every(f=>f.seqEnd<started.at(-1).seqStart)) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
     // Only a non-verdict may include compaction. Bind both markers to
