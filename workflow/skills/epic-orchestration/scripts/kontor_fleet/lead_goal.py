@@ -701,6 +701,19 @@ def _answered(db, state):
     return db.execute("SELECT sequence FROM results WHERE assignment_id=?", (state["attempts"][-1]["assignment_id"],)).fetchone()[0]
 
 
+def _live_plan(supervisor, goal, record, task):
+    """Revalidate the native parent and current registrations, even after a sealed PASS."""
+    from . import supervision, team
+
+    lifecycle, terms = record["lifecycle"], record["terms"]
+    d._require(_belongs(record, goal) and terms["owner"] == goal["owner"]
+               and task in {**terms["tasks"], **lifecycle.get("planned", {})}, "outside_goal")
+    d._require(supervision.parent_identity(goal["owner"]) == lifecycle["parent_proof"], "parent_changed")
+    team._registered(supervisor._selected(), terms, supervisor,
+                     {role: spec["binding"] for role, spec in lifecycle["reviewers"].items()})
+    d._time(terms["deadline"] or d._NO_DEADLINE)
+
+
 def release_check(supervisor, task, revision, receipts, destination=None):
     """Read the approved goal and verified reviews again at each publication boundary."""
     owner, project = _lead(), _project(supervisor)
@@ -709,7 +722,7 @@ def release_check(supervisor, task, revision, receipts, destination=None):
         goal = _working(root, owner)
         d._require(goal["status"] in ("working", "checking") and not goal.get("waiting")
                    and not goal["halted"] and not goal["suggested"] and not goal["button"], "goal_waiting")
-        d._require(goal["epic"] and db, "missing_history")
+        d._require((goal["epic"] or goal.get("ticket") == task) and db, "missing_history")
         if destination is None:
             d._require(goal["merge"] is True, "merge_not_approved")
         else:
@@ -719,9 +732,10 @@ def release_check(supervisor, task, revision, receipts, destination=None):
         identity, expected = d._enrolled(db, project, goal["epic"], task)
         d._require(identity, "outside_goal")
         record = d._read(identity, expected=expected, envelope=True)
-        d._require(_belongs(record, goal) and record["terms"]["owner"] == owner
-                   and task in {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}, "outside_goal")
+        d._require(_belongs(record, goal) and record["terms"]["owner"] == owner, "outside_goal")
         _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
+        _live_plan(supervisor, goal, record, task)
+        d._require(d._read(identity, expected=expected, envelope=True) == record, "goal_changed")
         if doubt:
             raise _hold("check_unproven", f"Reconcile {doubt} before publication.")
         return dict(status="verified", task=task, revision=revision, destination=destination, version=goal["version"])

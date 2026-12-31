@@ -168,6 +168,10 @@ class LeadGoal(unittest.TestCase):
         qa = self.checked("QA")
         self.assertEqual(check(qa)["status"], "verified")
         self.assertEqual(check(qa, where="this Mac")["status"], "verified")
+        with patch.object(self.watch, "registration", return_value=None), self.assertRaises(ValueError):
+            check(qa)
+        with patch.object(supervision, "parent_identity", return_value="d" * 64), self.assertRaises(ValueError):
+            check(qa, where="this Mac")
         with self.assertRaises(ValueError):
             check(qa, where="production")
         with self.assertRaises(ValueError):

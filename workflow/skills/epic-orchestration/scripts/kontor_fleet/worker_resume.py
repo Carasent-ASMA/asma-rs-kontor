@@ -29,6 +29,7 @@ def _snapshot(goal, task, worker, supervisor):
     raw = d._read(identity, expected=expected, envelope=True)
     d._require(g._belongs(raw, goal) and raw["status"] == "active"
                and raw["terms"]["owner"] == owner and task in raw["terms"]["tasks"], "outside_goal")
+    g._live_plan(supervisor, goal, raw, task)
     seats = [a for a in dispatch._background("ls", "-a", "-g", "--background") if a.get("id") == worker]
     d._require(len(seats) == 1, "goal_invalid")
     labels = seats[0].get("labels") or {}
