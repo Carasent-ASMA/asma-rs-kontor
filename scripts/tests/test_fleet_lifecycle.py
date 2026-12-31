@@ -95,10 +95,11 @@ class LifecycleTests(unittest.TestCase):
         finally:
             sdk.write_bytes(original)
 
-    def verify(self, role, verdict, *, during=lambda: None):
+    def verify(self, role, verdict, *, during=lambda: None, issued=None):
         h = self.h
-        proposal = self.propose(role)
-        self.assertEqual(self.propose(role), proposal)
+        proposal = issued or self.propose(role)
+        if issued is None:
+            self.assertEqual(self.propose(role), proposal)
         job, placement = self.files(proposal)
         goal = proposal["assignment"]["goal_id"]
         binding = proposal["binding"]
@@ -109,6 +110,8 @@ class LifecycleTests(unittest.TestCase):
         reviewer = h.state(goal)["attempts"][-1]["agent_id"]
         self.assertNotEqual(reviewer, self.case.worker)
         h.world.process_requests()
+        if issued is not None:
+            self.assertEqual(self.propose(role), issued)
         during()
         self.terminal(job, placement, binding, verdict)
         result, digest = h.record(goal, outcome="verified", executor=reviewer,
@@ -204,6 +207,34 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(h.state(goal)["attempts"][-1]["agent_id"], self.case.worker)
         h.world.process_requests()
         self.settle(goal, n)
+
+    def test_task_review_scope_and_pinned_replay(self):
+        """Exercise both review roles and regenerate a pre-upgrade child."""
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        for role in ("QA", "AUD"):
+            with self.subTest(role=role):
+                proposal = self.propose(role)
+                job = proposal["assignment"]
+                brief = job["brief"]
+                self.assertIn("Check the implementation.", brief)
+                self.assertIn(f"Reviewed revision: {self.commit}", brief)
+                self.assertNotIn("Review data:", brief)
+                for instruction in (
+                    "agreed criteria", "affected callers and contracts",
+                    "unresolved findings", "target integration",
+                    "unchanged inputs", "mandatory checks",
+                    "concrete impact", "low severity", "preferences",
+                ):
+                    self.assertIn(instruction, brief)
+                if role == "QA":
+                    # Admit the exact old format, as if issued before upgrade.
+                    start = brief.index("\nIndependently check the agreed criteria")
+                    end = brief.index("\nEnd the final reply", start)
+                    job["brief"] = brief[:start] + brief[end:]
+                self.verify(role, "pass", issued=proposal)
+        self.assertEqual(self.case.charges(), 3)
 
     def test_repeat_independent_verification(self):
         self.adopt()
