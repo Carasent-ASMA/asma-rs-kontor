@@ -72,7 +72,7 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: b
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
   // The version the person read here. A goal that changed meanwhile needs a second look before a tap approves it.
   const read = useRef<number | undefined>(undefined);
-  read.current ??= goal?.version;
+  read.current ??= goal?.version ?? 0;
   /** True when Kontor saved the tap. */
   async function send(action: GoalAction, draft?: GoalDraft): Promise<boolean> {
     if (busy) return false;
@@ -80,6 +80,8 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: b
       read.current = goal.version;
       onHold?.(true);
       setMessage("The goal changed while you had it open. Read it again before you tap.");
+      setBusy(true); // The second half of a double tap is no second look.
+      setTimeout(() => setBusy(false), 1000);
       return false;
     }
     setBusy(true);
