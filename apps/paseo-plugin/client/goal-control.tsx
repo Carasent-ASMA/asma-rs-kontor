@@ -73,15 +73,17 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: b
   // The version the person read here. A goal that changed meanwhile needs a second look before a tap approves it.
   const read = useRef<number | undefined>(undefined);
   read.current ??= goal?.version ?? 0;
+  const heldAt = useRef(0);
   /** True when Kontor saved the tap. */
   async function send(action: GoalAction, draft?: GoalDraft): Promise<boolean> {
     if (busy) return false;
-    if (goal && read.current !== goal.version && !["save", "pause", "stop"].includes(action)) {
+    const decides = !["save", "pause", "stop"].includes(action);
+    if (decides && Date.now() - heldAt.current < 1000) return false; // The second half of a double tap is no second look.
+    if (goal && read.current !== goal.version && decides) {
       read.current = goal.version;
+      heldAt.current = Date.now();
       onHold?.(true);
       setMessage("The goal changed while you had it open. Read it again before you tap.");
-      setBusy(true); // The second half of a double tap is no second look.
-      setTimeout(() => setBusy(false), 1000);
       return false;
     }
     setBusy(true);
@@ -90,7 +92,8 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold }: { sheet?: b
     try {
       const reply = await tap({ agentId, action, ...(goal ? { version: goal.version } : {}), ...(draft ? { draft } : {}) });
       setMessage(reply.message);
-      if (reply.goal) read.current = reply.goal.version;
+      // An answer that says nothing about a change does not count as read.
+      if (reply.goal && (!reply.message || reply.message.startsWith("The goal changed"))) read.current = reply.goal.version;
       if (!reply.message) { onHold?.(false); if (action !== "save") close?.(); }
       return reply.saved;
     } catch { setMessage("Kontor did not answer. Look at the goal again before you repeat the tap."); }

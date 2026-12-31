@@ -180,6 +180,22 @@ it("sends no approval for a goal that changed after the person read it", async (
   await show({ ...CHANGED, version: 8 });
   await press("Keep current"); // Every other tap waits, not only the approval.
   expect(sent).toHaveLength(3);
+  await press("Pause"); // Not even the second after a held tap delays this.
+  expect(sent.at(-1)).toEqual(["pause", 8]);
+});
+
+it("holds the next tap when an answer did not say that the goal changed", async () => {
+  const sent: unknown[] = [];
+  await press("Cancel"); await show(CHANGED);
+  await mount(runtime.React.createElement(GoalPanel, { key: "failed", agentId: "lead", colors: {} as never }));
+  runtime.tap = async (input) => {
+    sent.push([input.action, input.version]);
+    await show({ ...CHANGED, version: 5 });
+    return { goal: runtime.goal, saved: false, message: "Kontor could not save this." };
+  };
+  await press("Use new goal"); await press("Use new goal");
+  expect(sent).toEqual([["accept", 4]]);
+  expect(page()).toContain("Read it again before you tap");
 });
 
 it("holds the first tap on a goal that appears where the person saw none", async () => {
