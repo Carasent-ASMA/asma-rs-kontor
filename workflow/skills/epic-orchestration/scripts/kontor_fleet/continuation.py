@@ -591,12 +591,14 @@ try {
           !cursor || cursor.epoch!==page.epoch || !Number.isSafeInteger(cursor.seq) ||
           cursor.seq!==part.entries[0]?.seqStart || cursor.seq<=page.window?.minSeq) throw Error();
       part=await client.fetchAgentTimeline(id,{...args[1],direction:"before",cursor});
+      // Parallel calls can overlap a page border.
       if (part.agentId!==id || part.direction!=="before" || part.projection!=="projected" ||
           part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
           [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
           part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
           pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
-          part.entries.at(-1)?.seqEnd!==cursor.seq-1 || part.entries[0]?.seqStart>=cursor.seq ||
+          !part.entries.some(e=>e.sourceSeqRanges?.some(r=>r.endSeq===cursor.seq-1)) ||
+          part.entries.some(e=>e.seqStart>=cursor.seq) ||
           part.hasOlder!==(part.entries[0].seqStart>page.window.minSeq) ||
           part.entries.some(e=>e.item.type==="parent_input")) throw Error();
       raw=part.entries.concat(raw);

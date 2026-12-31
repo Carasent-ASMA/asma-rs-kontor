@@ -294,7 +294,7 @@ class NativeReply(unittest.TestCase):
         self.assertEqual(d.continuation.read_timeout(60), 60)
         self.assert_unresolved()
 
-    def test_parent_turn_pages_back_to_probe_on_one_snapshot(self):
+    def paged_parent_turn(self, change=None):
         parent = "00000000-0000-4000-8000-000000000041"
         probe = "00000000-0000-4000-8000-000000000042"
         work = "00000000-0000-4000-8000-000000000043"
@@ -327,19 +327,102 @@ class NativeReply(unittest.TestCase):
               }
             """
         ))
+        path = self.cli / "page.json"
+        if change is not None:
+            doc = json.loads(path.read_text())
+            change(doc)
+            path.write_text(json.dumps(doc))
+        return state, attempt, labels, rows, path
+
+    @staticmethod
+    def parallel_border(document):
+        for name in ("page", "before"):
+            page = document[name]
+            entries = page["entries"]
+            entries[103].update(
+                seqStart=104,
+                seqEnd=106,
+                sourceSeqRanges=[
+                    dict(startSeq=104, endSeq=104),
+                    dict(startSeq=106, endSeq=106),
+                ],
+            )
+            entries[104].update(
+                seqStart=105,
+                seqEnd=107,
+                sourceSeqRanges=[
+                    dict(startSeq=105, endSeq=105),
+                    dict(startSeq=107, endSeq=107),
+                ],
+            )
+            for index in range(105, len(entries)):
+                seq = index + 3
+                entries[index].update(
+                    seqStart=seq,
+                    seqEnd=seq,
+                    sourceSeqRanges=[dict(startSeq=seq, endSeq=seq)],
+                )
+            page["window"].update(
+                maxSeq=entries[-1]["seqEnd"], nextSeq=entries[-1]["seqEnd"] + 1
+            )
+
+    @classmethod
+    def missing_border_row(cls, document):
+        cls.parallel_border(document)
+        for name in ("page", "before"):
+            document[name]["entries"][103]["sourceSeqRanges"] = [
+                dict(startSeq=106, endSeq=106)
+            ]
+
+    @classmethod
+    def earlier_page_entry_at_border(cls, document):
+        cls.parallel_border(document)
+        for name in ("page", "before"):
+            document[name]["entries"][103]["seqStart"] = 105
+
+    def test_parent_turn_pages_back_to_probe_on_one_snapshot(self):
+        state, attempt, labels, rows, path = self.paged_parent_turn()
         event = reply.wait(state, attempt, labels, rows, 8)
         self.assertTrue(event)
         def prove():
             return reply.proof(state, attempt, self.owner.placement, fixture.TITLE,
                                labels, rows, terminal=event)
         self.assertEqual(prove()["through"], len(rows))
-        path = self.cli / "page.json"
         doc = json.loads(path.read_text())
         for change in (dict(epoch="changed"), dict(reset=True), dict(gap=True),
                        dict(agentId="different"), dict(hasNewer=False)):
             path.write_text(json.dumps(dict(doc, older=change)))
             with self.subTest(change=change), self.assertRaises(ValueError):
                 prove()
+
+    def test_parent_turn_pages_over_parallel_calls_at_border_and_seals_reply(self):
+        state, attempt, labels, rows, _ = self.paged_parent_turn(self.parallel_border)
+        event = reply.wait(state, attempt, labels, rows, 8)
+        self.assertTrue(event)
+        proof = reply.proof(
+            state, attempt, self.owner.placement, fixture.TITLE, labels, rows, terminal=event
+        )
+        self.assertEqual(proof["through"], len(rows) + 2)
+
+    def test_session_read_pages_over_parallel_calls_at_border(self):
+        _, attempt, _, _, _ = self.paged_parent_turn(self.parallel_border)
+        proof = d.continuation._native(attempt, {"step": "session", "requireIdle": True})
+        self.assertIs(proof["started"], True)
+        self.assertEqual(proof["seq"], 1106)
+
+    def test_parent_turn_requires_row_immediately_before_page_border(self):
+        _, attempt, _, _, _ = self.paged_parent_turn(self.missing_border_row)
+        with self.assertRaisesRegex(
+            ValueError, "Native queue or provider session unavailable"
+        ):
+            d.continuation._native(attempt, {"step": "session", "requireIdle": True})
+
+    def test_parent_turn_refuses_earlier_page_entry_starting_at_border(self):
+        _, attempt, _, _, _ = self.paged_parent_turn(self.earlier_page_entry_at_border)
+        with self.assertRaisesRegex(
+            ValueError, "Native queue or provider session unavailable"
+        ):
+            d.continuation._native(attempt, {"step": "session", "requireIdle": True})
 
     def test_watched_parent_work_requires_both_native_inputs_and_real_completion(self):
         # A native peer delivery uses the queue UUID as its call ID suffix.
