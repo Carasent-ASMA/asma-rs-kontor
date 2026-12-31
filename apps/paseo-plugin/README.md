@@ -1541,12 +1541,16 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   does not trigger a request to set one. Add a Goal later when useful or
   when a delivery workflow requires it. Existing ownership, permissions,
   pauses, stops, limits and review requirements still apply.
-- **Questions.** For an ordinary question from the lead, **Reply in chat**
-  returns to the owning chat's composer and preserves the draft. The host
-  can open that chat even when another chat has focus. If the question
-  remains after a reply, **I replied** clears only that version of the
-  question. Neither action grants permission. Proposals, limits, completion
-  decisions and dependencies keep their own controls. When a reply is
+- **Questions.** Type an answer on the question card and tap **Send reply**.
+  The lead can include a short recommended answer and reason with
+  `goal say --needs "Which device first?" --recommend "Test the phone first because the problem only occurs there."`
+  **Use suggestion** fills an editable draft. Only **Send reply** sends it
+  to the original lead, queuing it if the lead is busy. Delivery clears
+  only that version of the question. If delivery is uncertain, **Open chat**
+  to check the message and queue first. **Already replied** in Goal details
+  clears that question without sending a message. Replies grant no permissions.
+  Proposals, limits, completion decisions and dependencies keep their own controls.
+  When a reply is
   unrelated or unclear, the lead asks again with `goal say --needs`.
   When a question and a pending check appear together, answering the
   question leaves the check active. A verified check never answers the question.

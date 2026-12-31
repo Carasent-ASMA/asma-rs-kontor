@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginButtonContentProps, type PluginButtonIconProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
-import { goalCard, goalCardKind, goalTap, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
+import { goalCard, goalCardKind, goalTap, goalReply, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { hasGoal, goalActionLabel, goalLinks, goalNeedsInput, relatedChat, confirmedLead, waitingOn, type WaitingGoal } from "./goal-status";
 export { hasGoal } from "./goal-status";
 import { followGoals, goalOf, subscribeGoals, useGoal, useGoalMap } from "./goal-store";
@@ -69,7 +69,7 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
 
 /** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. `onHold`: stay open although the goal changed, because the person writes here or still has to read an answer. */
 export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: { fromList?: boolean; sheet?: boolean; onHold?(held: boolean): void; agentId: string; colors: Colors; close?(): void }) {
-  const goal = useGoal(agentId), tap = useRpc(goalTap);
+  const goal = useGoal(agentId), tap = useRpc(goalTap), answer = useRpc(goalReply);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
   // The version the person read here. A goal that changed meanwhile needs a second look before a tap approves it.
   const read = useRef<number | undefined>(undefined);
@@ -101,6 +101,25 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: {
     finally { setBusy(false); }
     return false;
   }
+  const sending = useRef(false);
+  async function replyHere(text: string) {
+    if (!goal || goal.owner !== agentId || sending.current || busy) return { sent: false, message: "Wait for the current action." };
+    sending.current = true;
+    setBusy(true);
+    setMessage(null);
+    onHold?.(true);
+    try {
+      const result = await answer({ agentId, goalId: goal.id, version: goal.version, question: goal.now, text });
+      if (result.sent && !result.message) { onHold?.(false); close?.(); }
+      if (result.message && result.sent) setMessage(result.message);
+      return result;
+    } catch {
+      return { sent: false, message: "Delivery unconfirmed. Check this chat before trying again." };
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  }
   // The selector names this lead even when another tab has focus. Never write or send a draft.
   async function reply() {
     if (busy || goal?.owner !== agentId) return;
@@ -119,7 +138,8 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: {
   }
   const warning = message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message"
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
-  return goal ? <GoalView goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
+  return goal ? <GoalView key={agentId} goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
+    onAnswer={goal.owner === agentId ? replyHere : undefined}
     onReply={goal.owner === agentId ? reply : undefined}
     connections={<GoalLinks goal={goal} colors={colors} close={close} />}
     onAction={(action) => send(action)} onSave={(draft) => send("save", draft)} onHold={onHold} />

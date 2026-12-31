@@ -213,6 +213,7 @@ def _save(root, goal, text=None):
     if not _question(goal) and not goal.get("paused_question"):
         goal.pop("askedAt", None)
         goal.pop("handoffKey", None)
+        goal.pop("recommendation", None)
     if text:
         _log(goal, text)
     _write(root / (goal["owner"] + ".json"), goal)
@@ -611,13 +612,16 @@ def _say(root, owner, body, supervisor):
         raise _hold("goal_paused", "Wait until the operator taps Resume.", human=True)
     if body.get("kind") == "waiting":
         return _wait(root, goal, body, supervisor)
-    d._require(body.keys() == {"kind", "text"} or body.keys() == {"kind", "text", "handoff"} and body["kind"] == "needs",
-               "goal_invalid")
+    d._require(body.keys() == {"kind", "text"} or body.get("kind") == "needs" and
+               body.keys() in ({"kind", "text", "handoff"}, {"kind", "text", "recommendation"}), "goal_invalid")
     d._require(body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     if body["kind"] == "needs":
         if goal["button"] == "limit":
             raise _hold("goal_waiting", "Resolve the limit before asking another question.")
         goal.pop("handoffKey", None)
+        goal.pop("recommendation", None)
+        if "recommendation" in body:
+            goal["recommendation"] = _line(body["recommendation"], 300)
         if "handoff" in body:
             key = guidance._text(body["handoff"])
             d._require(re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key) and not goal.get("waiting"), "goal_invalid")
@@ -790,7 +794,19 @@ def _prove(db, goal, identity, receipts, *, release=None):
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
         except (KeyError, TypeError, ValueError, OSError):
             need(False, f"--check takes the receipt file that settled the review, not {str(path)[:200]}.")
-    for task in ([release[0]] if release else {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}):
+    # A prior intervention never becomes evidence. Prove its replacement even at a
+    # single-ticket release boundary, where one-time audit obligations still apply.
+    prior = record["lifecycle"].get("prior_writers", {})
+    repaired = set()
+    for key in goal["audits"]:
+        task = records.get(key, {}).get("terms", {}).get("task")
+        if task in prior:
+            from . import prior_writer
+            prior_writer.interrupted_audit(db, key, record["terms"], task, prior[task], goal,
+                                           record["lifecycle"]["authorization"])
+            repaired.add(task)
+    tasks = {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}
+    for task in (sorted({target} | repaired) if release else tasks):
         try:
             writer = lifecycle._writer(db, identity, task)[0]
         except d.Hold:
@@ -806,11 +822,18 @@ def _prove(db, goal, identity, receipts, *, release=None):
             need(required <= reviews.keys(), f"Missing {', '.join(sorted(required - reviews.keys()))} for {task}.")
             for role, (_, state) in reviews.items():
                 review = state["delivery"]["review"]
-                need(review["revision"] == release[1], f"{role} reviewed a different revision of {task}.")
+                need(task != target or review["revision"] == release[1], f"{role} reviewed a different revision of {task}.")
                 need(state["attempts"][-1]["agent_id"] not in (goal["owner"], review["builder"]),
                      f"{role} must be independent of the lead and builder.")
         if task in record["lifecycle"].get("prior_writers", {}):
             need({"QA", "AUD"} <= reviews.keys(), f"The earlier builder of {task} needs both QA and an independent audit.")
+        if task in repaired:
+            qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
+            builder = qa["delivery"]["review"]["builder"]
+            need(writer == prior[task]["assignment"] and audit["delivery"]["review"]["builder"] == builder
+                 and qa["delivery"]["review"]["revision"] == audit["delivery"]["review"]["revision"] == prior[task]["revision"]
+                 and len({goal["owner"], builder, qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 4,
+                 f"Use independent QA and audit of the repaired revision of {task}.")
         if "ticket_topic" in record["terms"]:
             need({"QA", "AUD"} <= reviews.keys(), f"Require both independent QA and audit for {task}.")
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
@@ -885,6 +908,8 @@ def _prove(db, goal, identity, receipts, *, release=None):
             need(covered, f"Repeat the exact separation check of {task} after the latest adverse decision.")
         proven.add(key)
     for task, (key, name) in latest.items():
+        if task in repaired:
+            continue  # Both fresh checks passed. Retain the intervention outside the proven set.
         proven.add(key)
         if name in done:
             continue
@@ -896,6 +921,8 @@ def _prove(db, goal, identity, receipts, *, release=None):
     for task, orders in audits.items():
         passed, what = None, f"an earlier audit of {task}"
         for _, state in reversed(orders):  # A PASS settles the rejections of older versions, never one of its own version.
+            if task in repaired and state["delivery"]["id"] in goal["audits"]:
+                continue
             commit = state["attempts"][-1].get("placement_commit")
             if passed and commit != passed[0]:
                 continue
@@ -955,6 +982,7 @@ def _plan(root, owner, body, supervisor):
     identity = d.goal_id(terms["project"], terms["epic"])
     raw, earlier = _other_owner(root, identity, goal)
     chosen = {key: body[key] for key in options & body.keys()}
+    chosen["approved_goal"] = goal
     from . import quality
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
     if body.get("initial_qa"):
@@ -1134,9 +1162,9 @@ def act(owner, action, supervisor, *, version=None, draft=None):
                        and not re.search(r"^Waiting for (?:goal |the )?[A-Z][A-Z0-9_]*-[1-9][0-9]*\b|"
                                          r"\b[Ii]n the [A-Z][A-Z0-9_]*-[1-9][0-9]* chat\b", goal["now"]), "goal_moved")
             progress = (goal["waiting"]["text"] if goal.get("waiting")
-                        else "Reply in chat. The lead checks whether anything is still needed.")
+                        else "Question answered. The lead is checking.")
             goal.update(status="checking", now=progress, reminded=0, version=goal["version"] + 1)
-            return dict(status="saved", goal=_save(root, goal, "Reply in chat. Goal permissions unchanged."), notice=None)
+            return dict(status="saved", goal=_save(root, goal, "Question cleared. Goal permissions unchanged."), notice=None)
         if action == "done":
             d._require(status == "needs" and goal["button"] == "done", "goal_moved")
         if action == "resume":

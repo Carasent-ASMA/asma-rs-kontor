@@ -353,6 +353,30 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(lead_goal.submit("start", {})["reason"], "goal_invalid")
         self.assertEqual(self.goal()["status"], "start")
 
+    def test_question_recommendation(self):
+        from kontor_fleet import __main__ as program
+
+        self.begin()
+        with patch.object(program, "_target", return_value=(Mock(), True, self.h.root)), \
+                patch.object(program, "enrolled", return_value=self.h.root):
+            def ask(*args):
+                return program.run(program._commands().parse_args(["goal", "say", *args]))
+            for invalid in (["--needs", "Open it?", "--handoff", "SYN-2"], ["--now", "Working"]):
+                with self.assertRaises(ValueError):
+                    ask(*invalid, "--recommend", "Choose B.")
+            self.assertIn("reason", ask("--needs", "Choose?", "--recommend", "a"*301))
+            self.assertEqual(ask("--needs", "Choose?", "--recommend", "Choose B.")["status"], "needs")
+            previous = self.goal()
+            self.assertEqual(previous["recommendation"], "Choose B.")
+            ask("--needs", "Different?")
+            self.assertNotIn("recommendation", self.goal())
+            self.assertGreater(self.goal()["version"], previous["version"])
+            ask("--needs", "Choose?", "--recommend", "Choose A.")
+            self.tap("answered")
+            self.assertNotIn("recommendation", self.goal())
+            self.assertFalse(self.goal()["merge"])
+            self.assertFalse(self.goal()["release"])
+
     def test_every_command_reaches_its_step(self):
         from kontor_fleet import __main__ as program
 
@@ -1184,7 +1208,7 @@ class LeadGoal(unittest.TestCase):
     def test_a_pass_after_a_rejection_and_a_new_goal_needs_the_operator(self):
         self.rejected_then_passed(lambda: (self.tap("stop"), self.begin(name="Next goal"), self.plan()))
 
-    def real_audit(self, number, verdict, claimed=None, *, outcome="verified", fixed=False, separation=False, **evidence):
+    def real_audit(self, number, verdict, claimed=None, *, outcome="verified", fixed=False, separation=False, task="SYN-7", **evidence):
         """One planned audit in its own checkout. The auditor answers `verdict`, the lead records the rest."""
         h, goal, other = self.h, f"audit-{number}", self.h.root / "audit-room"
         raw = json.loads(self.case.place.read_text())
@@ -1196,7 +1220,8 @@ class LeadGoal(unittest.TestCase):
                 reply = original(args)
                 if args[:2] == ["workspace", "ls"]:
                     rows = json.loads(reply.stdout)
-                    reply.stdout = json.dumps([*rows, dict(rows[0], workspaceId="wks_audit", name="TSW • SYN-7", cwd=str(other))])
+                    audit = dict(rows[0], workspaceId="wks_audit", name=f"TSW • {task}", cwd=str(other))
+                    reply.stdout = json.dumps([r for r in rows if r["name"] != audit["name"]] + [audit])
                 return reply
 
             self.enterContext(patch.object(h.world, "paseo", side_effect=rooms))
@@ -1213,9 +1238,9 @@ class LeadGoal(unittest.TestCase):
         job, place = h.root / "audit-job.json", h.root / "audit-place.json"
         purpose = "Review legacy separation" if separation else f"Round {number}"
         job.write_text(json.dumps(dict(goal_id=goal, role="AUD", operation="evidence-audit", risk="consequential",
-                                       brief=f"AUD • SYN-7 • {purpose}\nReview.\n" + verified_qa.directive(bundle, digest, role="AUD"))))
+                                       brief=f"AUD • {task} • {purpose}\nReview.\n" + verified_qa.directive(bundle, digest, role="AUD"))))
         order = dict(project_id=raw["project_id"], workspace_id="wks_audit", cwd=str(other), commit=commit, epic="SYN-1",
-                     task="SYN-7", expires_at=self.case.hard, aud_bundle=str(bundle), aud_digest=digest)
+                     task=task, expires_at=self.case.hard, aud_bundle=str(bundle), aud_digest=digest)
         place.write_text(json.dumps(order))
         saved = lead_goal.submit("plan", dict(audit=dict(binding=fixture.AUD, assignment=str(job), placement=str(place))))
         self.assertEqual(saved["status"], "active", saved)

@@ -277,6 +277,16 @@ End with the exact bundle directive. The receiving advisor runs
 If the adapter cannot perform the check, stop. Reconcile interrupted
 delivery by repeating the same supervised order. Preserve the original limits.
 
+If the advisor finished before the listener saw the completion, keep
+the original session idle and repeat the **same** supervised order.
+For a single watched, read-only Claude consultation, Fleet can match
+both parent inputs and the full Paseo turn to the provider's original
+`end_turn`, final message and exact report. This creates a distinct
+`plan_end_turn_sha256` for receipt only. It cannot settle delivery,
+QA or audit. A changed session, missing native history or unresolved
+activity keeps the order on hold. Preserve the evidence and reconcile
+the existing order without sending another prompt or replacing the advisor.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private
@@ -434,6 +444,18 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it. Use `--now` for progress only when no watch needs to stay active. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Add the receipt that Kontor asks for. If that answer was no PASS, the operator decides whether to close the goal anyway. Without `--check` the operator can close the goal manually. That stops outstanding orders without proving any check or satisfying a release gate. |
 
+**A question with a recommendation**
+
+For an ordinary question, include a recommended reply when you can
+explain a useful choice. Write it in the operator’s voice with a short
+reason, up to 300 characters. For example, use
+`kontor-fleet goal say --needs "Which preview should we test first?" --recommend "Test the phone first because the issue was reported on iOS."`
+The operator can edit the suggestion before sending or write a different
+answer. The reply is a chat message. Never offer permission changes,
+a worker restart or a release approval through this field. Keep those
+decisions on their own controls. Omit the suggestion for a handoff or
+when only the operator knows the answer.
+
 **When a setting prevents completion**
 
 For managed publication, keep the goal open until installation finishes.
@@ -538,6 +560,14 @@ that task. Use a separate registered worktree at the builder’s exact clean
 commit for `initial_qa`. This also works when adding tasks to an existing
 plan. Only the original lead can order the check. The builder keeps its
 reservation and earlier deadline. The plan allows no new build on that task.
+
+A one-time audit may have recorded an intervention before this repair.
+Use the same Goal and lead. Fleet checks that the old audit is retired,
+has no outstanding watch, reservation or independent decision, and that
+the repair was pinned after its result on the same baseline. The repair
+must be a different revision. Keep the intervention in history. Provide
+both the new QA receipt and a separate auditor’s receipt for each such
+repair, also when releasing one ticket. A chat answer cannot settle it.
 
 For a standalone ticket, use this check only for a direct builder under
 the same started Goal. The independent architect’s sealed challenge must
@@ -1387,6 +1417,13 @@ original order and its current binding without restoring the watch.
 Missing evidence, a different parent or an expired order cannot be
 repaired by a tap. The decision does not enroll the ticket or
 authorize a new assignment, merge or release.
+
+For a migrated single-ticket delivery with a separate approval, Fleet
+requires the retained watch and an accepted order already recorded under
+both the original grant and this Goal for the same parent, epic, ticket
+and worker. A new Goal cannot supply that link after the fact. The tap
+only clears the interruption. It preserves the separate approval, failed
+results, deadlines and independent checks.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`

@@ -19,6 +19,9 @@ def permitted(project, owner, task, worker, inputs, stops):
         if isinstance(saved, dict):
             d._time(saved["until"])
             d._require(goal["epic"] == saved["epic"] and goal.get("ticket") in (None, task))
+            if link := saved.get("linked"):
+                record = d._read(link["id"], envelope=True)
+                d._require(link["record"] == guidance._hash(record))
             saved = saved["intervention"]
         return bool(goal and goal["status"] in ("working", "checking", "needs") and not goal.get("halted")
                     and inputs and saved == fingerprint(project, goal, task, worker, inputs, stops))
@@ -45,14 +48,36 @@ def _settled_binding(supervisor, attempt, labels):
     return guidance._sha(grant)
 
 
-def _legacy(db, project, goal, task, seat, supervisor):
+def _linked(db, project, goal, task, seat, supervisor, order, state, record):
+    """An old single-ticket grant and this Goal both pinned this turn. Neither adopts the other."""
+    from . import dispatch, team
+
+    terms, ext = record["terms"], record["lifecycle"]
+    token, attempt = state["delivery"], state["attempts"][-1]
+    source = terms["tasks"].get(task)
+    identity = d.goal_id(project, goal["epic"], task)
+    d._require(source and goal["epic"] and terms["epic"] == goal["epic"] and terms["project"] == project
+               and "parent_proof" not in ext and token["id"] == identity and token["goal"] == order
+               and token["task"] == task and "review" not in token
+               and token["terms_hash"] == guidance._hash(terms) and token["lifecycle"] == guidance._hash(ext)
+               and attempt.get("goal_run") == goal["id"] and attempt["work_key"] == [source["role"], task]
+               and attempt["writer_workspace"] == source["workspace_id"] == seat.get("workspaceId")
+               and state["slot"] == guidance._hash([terms["project_id"], source["workspace_id"]]), "outside_goal")
+    team._registered(supervisor._selected(), terms, supervisor,
+                     {role: spec["binding"] for role, spec in ext["reviewers"].items()})
+    d.check_route(terms, dispatch._effective(state))
+    d._budget(db, identity, terms)
+    return dict(id=identity, record=guidance._hash(record))
+
+
+def _legacy(db, project, goal, task, seat, supervisor, *, linked=None):
     """Witness a direct order without enrolling, settling or replacing it."""
     from . import lead_goal as g, prior_writer, reply, supervision
 
     owner, epic = goal["owner"], goal["epic"]
     d._require(goal.get("ticket") in (None, task) and (epic or not goal["audits"])
                and {"dispatch", "pins", "supervised", "slots", "results", "reassessments"} <= g._tables(db), "outside_goal")
-    if epic:
+    if epic and not linked:
         identity = d.goal_id(project, epic)
         if (d._folder() / (identity + ".json")).exists():
             record = d._read(identity, envelope=True)
@@ -61,11 +86,13 @@ def _legacy(db, project, goal, task, seat, supervisor):
     row = prior_writer._latest(db, task)
     d._require(row, "outside_goal")
     index, order, body = row
+    if linked:
+        d._require(index > goal["mark"].get("asked", goal["mark"]["order"]), "outside_goal")
     state = json.loads(body)
     attempt, labels = state["attempts"][-1], seat["labels"]
     role = labels.get("role")
     run = attempt.get("goal_run")
-    d._require(state["phase"] == "accepted" and "delivery" not in state and state.get("parent_delivery")
+    d._require(state["phase"] == "accepted" and ("delivery" in state) == bool(linked) and state.get("parent_delivery")
                and attempt.get("consequential_writer") and attempt["writer_epic"] == epic == labels.get("epic")
                and attempt["work_key"] == [role, task] and attempt["agent_id"] == seat["id"]
                and attempt.get("accepted_id") and attempt.get("parent_input") == dict(owner=owner, id=attempt["accepted_id"])
@@ -79,13 +106,15 @@ def _legacy(db, project, goal, task, seat, supervisor):
     d._require(pin and pin[:4] == (order, attempt["prompt_hash"], attempt["brief_hash"], attempt["guidance_scope"])
                and pin[4] in (None, "failed", "verified"), "outside_goal")
     proof = supervision.parent_identity(owner)
-    if pin[4] and not db.execute("SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone():
+    if not linked and pin[4] and not db.execute("SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone():
         grant = _settled_binding(supervisor, attempt, labels)
     else:
         if not pin[4]:
             from . import dispatch
             dispatch._check_reservation(db, order, state["slot"], state)
         request = reply._registered(db, order, state["watch_intent"])
+        if linked:
+            d.check_notice(project, order, state, request)
         grant = guidance._sha(request["grant"])
         d._require(request["parent"] == owner and request["parent_proof"] == proof
                    and grant == supervisor.registration(Path(request["config"]), request["binding"],
@@ -96,9 +125,13 @@ def _legacy(db, project, goal, task, seat, supervisor):
     limits = [attempt["placement_expiry"], attempt["send_expiry"]]
     if "correction_proof" in state:
         limits.append(state["correction_proof"]["original_expires_at"])
-    until = min(limits, key=d._utc)
-    d._time(until)
-    return dict(epic=epic, until=until, order=guidance._hash([order, state, pin, proof, grant]))
+    result = dict(epic=epic, order=guidance._hash([order, state, pin, proof, grant]))
+    if linked:
+        result["linked"] = _linked(db, project, goal, task, seat, supervisor, order, state, linked)
+        limits.extend([state["delivery"]["ceiling"], linked["terms"]["deadline"] or d._NO_DEADLINE])
+    result["until"] = min(limits, key=d._utc)
+    d._time(result["until"])
+    return result
 
 
 def _snapshot(goal, task, worker, supervisor):
@@ -113,20 +146,25 @@ def _snapshot(goal, task, worker, supervisor):
     d._require(labels.get("task") == task and labels.get("paseo.parent-agent-id") == owner
                and info.get("Id") == worker and info.get("ParentAgentId") == owner
                and labels.get("orchestration") == "paseo-direct", "outside_goal")
+    legacy = None
     with d._reader(project, False) as db:
         identity, expected = d._enrolled(db, project, goal["epic"], task)
         if not identity:
             legacy = _legacy(db, project, goal, task, seats[0], supervisor)
         else:
             raw = d._read(identity, expected=expected, envelope=True)
-            d._require(g._belongs(raw, goal) and raw["status"] == "active"
-                       and raw["terms"]["owner"] == owner, "outside_goal")
-            g._live_plan(supervisor, goal, raw, task)
+            d._require(raw["status"] == "active" and raw["terms"]["owner"] == owner, "outside_goal")
+            if g._belongs(raw, goal):
+                g._live_plan(supervisor, goal, raw, task)
+            else:
+                d._require(goal["epic"] and "lifecycle" in raw
+                           and identity == d.goal_id(project, goal["epic"], task), "outside_goal")
+                legacy = _legacy(db, project, goal, task, seats[0], supervisor, linked=raw)
     inputs = [typed for row in dispatch._worker_timeline(worker)["items"]
               if (typed := dispatch._operator_text(row)) is not None]
     d._require(inputs and len(set(i[0] for i in inputs)) == len(inputs), "goal_invalid")
     digest = fingerprint(project, goal, task, worker, inputs, dispatch._operator_stops(owner))
-    return digest if identity else dict(legacy, intervention=digest)
+    return dict(legacy, intervention=digest) if legacy else digest
 
 
 def request(root, owner, body, supervisor):

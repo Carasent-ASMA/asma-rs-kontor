@@ -1,11 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, statSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { canReplyToGoal, reportedDependency, goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
+import { canReplyToGoal, reportedDependency, goalCardKind, goalSchema, goalReply, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
 import { createStateRoot } from "./session-create";
 import { isPersonMessage } from "./chat-title";
@@ -27,6 +28,30 @@ export type GoalDeps = { root?: string; creationRoot?: string; runEdit?: RunEdit
 export const goalFolder = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "kontor/delivery/goals");
 const busy = (agent: Agent) => agent.status === "running" || agent.status === "initializing" || !!agent.activeTurn
   || (agent.pendingPermissions?.length ?? 0) > 0 || (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) > 0;
+
+// Owner-only is the RPC default. Older SDKs lack session attribution and must use the chat instead.
+const personalSession = z.object({
+  account: z.object({ service: z.literal(false) }),
+  origin: z.object({ sessionId: z.string().trim().min(1), transport: z.enum(["local_ipc", "direct", "relay", "hub"]),
+    agentId: z.undefined().optional(), scheduleId: z.undefined().optional() }),
+});
+const replyHash = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const UNCERTAIN = "Delivery is unconfirmed. Check the lead chat and its queue before replying there.";
+
+/** A timed-out send may already be in flight. Positive readback only, never infer failure from absence. */
+async function received(api: PaseoApi, owner: string, messageId: string, text: string) {
+  const chat = api.agents.ref(owner);
+  try {
+    const queued = await chat.queue.list();
+    if (queued.items.some(item => item.id === messageId && item.sender.kind === "user" && item.text === text)) return true;
+  } catch { /* The turn may have started. */ }
+  try {
+    const page = await chat.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
+    return !page.error && page.agentId === owner && (!page.agent || page.agent.id === owner)
+      && page.entries.some(entry => !!entry.turnId?.trim() && !("rejected" in entry && entry.rejected)
+        && entry.item.type === "user_message" && entry.item.clientMessageId === messageId && entry.item.text === text);
+  } catch { return false; }
+}
 
 /**
  * The part of the goal that runs outside every agent session. It passes on the operator's taps, carries out the
@@ -52,8 +77,8 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     try { return JSON.parse(stdout.trim()) as Answer; } catch { return { status: "held", action: MISSING }; }
   }
   /** Only a person's own lead chat has a goal: never a worker, a background job or an archived chat. */
-  async function lead(id: string): Promise<Agent | null> {
-    const agent = (await paseo?.agents.ref(id).refresh())?.agent;
+  async function lead(id: string, api = paseo): Promise<Agent | null> {
+    const agent = (await api?.agents.ref(id).refresh())?.agent;
     const binding = agent && parentBinding(agent);
     return agent?.id === id && agent.labels?.role === "LSA" && binding && binding.status === "ok" && !binding.parent ? agent : null;
   }
@@ -202,6 +227,60 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     listeners.add(send);
     signal.addEventListener("abort", () => listeners.delete(send));
     send(goals);
+  });
+  server.handle(goalReply, async (input, context) => {
+    const parsed = goalReply.input.safeParse(input);
+    if (!parsed.success || !personalSession.safeParse(context).success)
+      return { sent: false, message: "Use your own Paseo session to reply in the lead chat." };
+    const { agentId, goalId, version, question, text } = parsed.data;
+    const api = context.paseo;
+    function current() {
+      try {
+        const raw = JSON.parse(readFileSync(join(root, agentId + ".json"), "utf8"));
+        const goal = goalSchema.parse(raw);
+        return !stopped && !raw.halted && goal.owner === agentId && goal.id === goalId && goal.version === version
+          && goal.now === question && canReplyToGoal(goal);
+      } catch { return false; }
+    }
+    return inTurn(agentId, async () => {
+      const agent = await lead(agentId, api).catch(() => null);
+      if (!agent || agent.archivedAt || agent.background || !current())
+        return { sent: false, message: "Check the latest question in the original lead chat." };
+      // Claim the question before sending, including across plugin restarts. Store no chat content.
+      const dir = join(root, "replies"), key = replyHash([agentId, goalId, version, question]);
+      const path = join(dir, key), messageId = "kontor-reply-" + replyHash([key, text]);
+      let accepted = false, first = false;
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(path, messageId, { flag: "wx", mode: 0o600 });
+        first = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST")
+          return { sent: false, message: "Could not prepare the reply. Open the lead chat." };
+        let previous: string;
+        try { previous = readFileSync(path, "utf8"); } catch { return { sent: false, message: UNCERTAIN }; }
+        accepted = previous === "accepted " + messageId;
+        if (!accepted && previous !== messageId)
+          return { sent: false, message: "A reply was already attempted. Check the lead chat and queue." };
+      }
+      if (first) {
+        try {
+          await api.agents.ref(agentId).send(text, { activeTurnBehavior: "queue", messageId });
+          accepted = true;
+        } catch { /* Never repeat a send with unknown delivery. */ }
+      }
+      if (!accepted && !await received(api, agentId, messageId, text)) return { sent: false, message: UNCERTAIN };
+      try { writeFileSync(path, "accepted " + messageId, { mode: 0o600 }); } catch { /* The original claim still blocks resend. */ }
+      quietSince.set(agentId, now());
+      try {
+        if (current()) {
+          const answer = await program(["act", "--lead", agentId, "--action", "answered", "--version", String(version)]);
+          readGoals(names());
+          if (answer.status === "saved") return { sent: true, message: null };
+        }
+      } catch { /* Delivery and attention are separate. */ }
+      return { sent: true, message: "Reply sent. Check the current question in the lead chat." };
+    });
   });
   server.handle(goalTap, async ({ agentId, action, version, draft }, { paseo: api }) => {
     paseo = api;

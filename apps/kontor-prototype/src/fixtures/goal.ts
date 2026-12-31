@@ -18,7 +18,7 @@ const base: Goal = { ...draft, owner: "agt_lead", id: "goal-demo", version: 3, s
 export function goalIn(state: GoalState): Goal | null {
   if (state === "none") return null;
   if (state === "start") return { ...base, status: "start", now: "The lead suggests this goal. Your tap on Start approves all of its work.", runs: 0, started: null, epic: null, history: [] };
-  if (state === "needs") return { ...base, status: "needs", now: "The same sign-in error came back three times. May the lead use the test account? Answer in the chat.", button: null };
+  if (state === "needs") return { ...base, status: "needs", now: "Which preview should we test first?", recommendation: "Test the phone first because the issue was reported on iOS.", button: null };
   if (state === "completion") return { ...base, name: "Test five teams", status: "needs", button: "done", runs: 0, merge: false, release: false,
     now: "The lead reports completion. All 19 specialists replied ready and are idle. Close without independent proof?",
     result: "Set up five teams for a readiness test. Each specialist replies once. No delivery assignments or code changes." };

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import test_fleet_lead_goal as fixture
-from kontor_fleet import delivery, dispatch, guidance, lead_goal, worker_resume
+from kontor_fleet import delivery, dispatch, guidance, lead_goal, prior_writer, supervision, worker_resume
 
 
 class LegacyWorker(unittest.TestCase):
@@ -98,3 +98,86 @@ class LegacyWorker(unittest.TestCase):
         self.assertIsNone(self.f.goal()["epic"])
         self.assertNotIn("ticket", self.f.goal())
         self.assertEqual(f.h.state(f.case.root), self.state)
+
+    def linked(self):
+        """An older, separately granted single-ticket correction, ordered while this Goal ran."""
+        import test_fleet_goal as goals
+        from kontor_fleet import lifecycle
+
+        case = goals.checkpoint.CheckpointRecovery()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        h = case.host
+        self.f = f = fixture.LeadGoal()
+        self.addCleanup(f.doCleanups)
+        f.prepare(h)
+        f.begin(epic="SYN-1", merge=True)
+        goal = goals.delegate(case.grant(), case.place)
+        data = json.loads(goal.read_text())
+        terms = data["terms"]
+        task = "SYN-2"
+        terms["tasks"][task]["brief_hash"] = guidance._hash(json.loads(case.job.read_text())["brief"])
+        key = delivery.goal_id(h.project, terms["epic"], task)
+        narrow = goal.rename(goal.with_name(key+".json"))
+        narrow.write_text(json.dumps(data))
+        raw = json.loads(case.place.read_text())
+        raw.pop("delivery_id")
+        case.place.write_text(json.dumps(raw))
+        f.outside(lifecycle.adopt, key, dict(schema="kontor/lifecycle@1", terms_hash=guidance._hash(terms),
+                  authorization="b"*64, reviewers={"QA": dict(binding="team/example/check", routes=[])}))
+        result = h.deliver(case.job, case.place)
+        self.assertEqual(result["status"], "accepted", result)
+        self.worker = worker = case.case["worker"]
+        h.world.process_requests()
+        h.finish(worker, "Interrupted.")
+        h.record("fresh", executor=worker, outcome="failed", evidence=dict(revision=h.commit_file("incomplete", "retry")))
+        h.world.worker_message(worker, "stop", "msg_1798688039648_abc", turn="operator-turn")
+        h.world.write()
+        self.request = dict(task=task, worker=worker)
+        self.inputs = [dispatch._operator_text(row) for row in dispatch._worker_timeline(worker)["items"]
+                       if dispatch._operator_text(row)]
+        return narrow
+
+    def test_linked_worker_requires_retained_evidence_and_never_adopts_a_delivery(self):
+        narrow = self.linked()
+        f = self.f
+        before = narrow.read_bytes()
+        h = f.h
+        original = h.state("fresh")
+        with delivery._reader(h.project, False) as db:
+            results = db.execute("SELECT * FROM results").fetchall()
+            index, order, body = prior_writer._latest(db, "SYN-2")
+        self.assertFalse(lead_goal._belongs(json.loads(before), f.goal()))
+        result = self.ask()
+        self.assertEqual(result["status"], "needs", result)
+        self.assertFalse(self.allowed())
+        with patch.object(supervision, "parent_identity", return_value="d"*64), self.assertRaises(ValueError):
+            f.tap("resume-worker")
+        f.watch.registration.return_value = None
+        with self.assertRaises(ValueError):
+            f.tap("resume-worker")
+        f.watch.registration.return_value = fixture.GRANT
+        with patch.object(dispatch.reply, "_registered", side_effect=ValueError("Missing watch")), self.assertRaises(ValueError):
+            f.tap("resume-worker")
+        with patch.object(prior_writer, "_latest", return_value=(f.goal()["mark"]["order"], order, body)), self.assertRaises(ValueError):
+            f.tap("resume-worker")
+        for field, value in (("goal_run", None), ("goal_run", "other"), ("writer_workspace", "another"),
+                             ("agent_id", f.lead), ("writer_epic", "SYN-3")):
+            changed = json.loads(body)
+            changed["attempts"][-1][field] = value
+            with self.subTest(field=field, value=value), patch.object(
+                    prior_writer, "_latest", return_value=(index, order, json.dumps(changed))), self.assertRaises(ValueError):
+                f.tap("resume-worker")
+        self.assertFalse(self.allowed())
+        f.tap("resume-worker")
+        self.assertTrue(self.allowed())
+        self.assertEqual(narrow.read_bytes(), before)
+        self.assertFalse(lead_goal._belongs(json.loads(before), f.goal()))
+        with self.assertRaisesRegex(ValueError, "outside_goal"):
+            lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
+        self.assertEqual(h.state("fresh"), original)
+        with delivery._reader(h.project, False) as db:
+            self.assertEqual(db.execute("SELECT * FROM results").fetchall(), results)
+        self.assertFalse(worker_resume.permitted(h.project, f.lead, "SYN-2", self.worker, self.inputs, [("new", 1, "stop")]))
+        narrow.write_text(json.dumps(dict(json.loads(before), status="revoked")))
+        self.assertFalse(self.allowed())

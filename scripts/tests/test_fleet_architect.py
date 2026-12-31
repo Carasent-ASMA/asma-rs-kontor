@@ -2,8 +2,10 @@
 import hashlib
 import json
 import os
+import shutil
 import unittest
 import uuid
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 import test_fleet_lead_goal as fixture
@@ -157,7 +159,166 @@ class Architect(unittest.TestCase):
             self.send()
         self.assertEqual(len(self.h.world.agents), 1)
 
-    def consult(self):
+    def provider_history(self, worker):
+        """Complete before any listener attaches. The server's separate SDK exposes durable history."""
+        h = self.h
+        seat = h.world.agents[worker]
+        seat["entries"][1]["item"]["messageId"] = str(uuid.uuid4())
+        h.finish(worker, self.answer)
+        page = h.world.page(seat)
+        session = page["agent"]["runtimeInfo"]["sessionId"]
+        history = []
+        for row in page["entries"]:
+            item = row["item"]
+            if "agentMessage" in item:
+                peer = item["agentMessage"]
+                text = peer["text"]
+                envelope = (f'{text}\n\n<paseo-message kind="agent-message" '
+                            f'message-id="{item["callId"].split(":")[1]}" '
+                            f'source-agent-id="{peer["sender"]["id"]}" '
+                            f'length="{len(text.encode("utf-16-le"))//2}"/>')
+                message = dict(role="user", content=[dict(type="text", text=envelope)])
+            else:
+                message = dict(role="assistant", content=[dict(type="text", text=item["text"])],
+                               model=seat["model"], id=item["messageId"], stop_reason="end_turn")
+            history.append(dict(uuid=str(uuid.uuid4()), type=message["role"], session_id=session, message=message))
+        sdk = h.cli.parent / "server/node_modules/@anthropic-ai/claude-agent-sdk"
+        sdk.mkdir(parents=True)
+        (sdk / "package.json").write_text(json.dumps(dict(type="module", main="fixture.js")))
+        (sdk / "fixture.js").write_text("""
+            import fs from "node:fs";
+            export const getSessionInfo = (sessionId,{dir}) => ({sessionId,cwd:dir});
+            export const getSessionMessages = () => JSON.parse(fs.readFileSync("provider.json","utf8"));
+        """)
+        return h.cli / "provider.json", history
+
+    def test_receipt_across_pack_revision_only(self):
+        from pathlib import Path
+        from kontor_fleet import architect
+        from kontor_fleet.project import Project
+
+        h, watch = self.h, self.f.watch
+        source = h.root / "published"
+        shutil.copytree(h.config, source / "orchestration")
+        pack = source / "orchestration/workflow-pack.yml"
+        old = "# revision: example\nrepository: example/pack\nrevision: " + "a"*40 + "\n\n"
+        new = old.replace("a"*40, "b"*40)
+        pack.write_text(old)
+        project = Project(source)
+        previous = project.bind()
+        watch._selected.side_effect = project.selected
+        with patch.object(h, "root", previous):
+            self.assertEqual(self.send()["status"], "accepted")
+            attempt = h.state("consult")["attempts"][-1]
+            worker = attempt["agent_id"]
+            h.world.process_requests()
+            path, history = self.provider_history(worker)
+            path.write_text(json.dumps(history))
+            self.assertEqual(self.send()["status"], "reply_observed")
+        saved = h.state("consult")
+        proof = saved["reply_proof"]
+        fields = dict(assignment_id=attempt["assignment_id"], executor=worker, verifier=self.f.lead, outcome="received")
+        payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=DIGEST,
+                       result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
+        receipt, request = h.root / "receipt.json", h.root / "request.json"
+        receipt.write_text(json.dumps(dict(fields, evidence=payload)))
+        request.write_text(json.dumps(dict(fields, evidence_path=str(receipt))))
+        self.enterContext(patch.object(team, "_supervisor", return_value=watch))
+        for bad in (new + "extra: true\n", new + "revision: " + "d"*40 + "\n", new.replace("b"*40, "bad"),
+                    new.replace("pack\nrevision", "pack\n\nrevision")[:-1]):
+            pack.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "workflow pack"):
+                guidance.record(project.current(), request)
+        pack.write_text(new)
+        other = source / "orchestration/other.yml"
+        other.write_text("extra: true\n")
+        with self.assertRaisesRegex(ValueError, "workflow pack"):
+            guidance.record(project.current(), request)
+        other.unlink()
+        current = project.current()
+        with self.assertRaisesRegex(ValueError, "selected project"):
+            guidance.record(previous, request)
+        for denied in (previous, current):
+            watch.registration.side_effect = lambda pin, *_args, **_kw: None if pin == denied else fixture.GRANT
+            with self.assertRaisesRegex(ValueError, "no longer registered"):
+                guidance.record(current, request)
+        watch.registration.side_effect = None
+        witness = architect.witness
+
+        def moved(*args):
+            observation = witness(*args)
+            pack.write_text(old)
+            project.current()
+            return observation
+
+        with patch.object(architect, "witness", side_effect=moved), self.assertRaisesRegex(ValueError, "selected project"):
+            guidance.record(current, request)
+        self.assertEqual(h.state("consult"), saved)
+        pack.write_text(new)
+        self.assertEqual(project.current(), current)
+        watch.registration.reset_mock()
+        host = Path(dispatch.reply._registration(h.project, "consult", saved["watch_intent"])["host"])
+        self.assertTrue(guidance.record(current, request)["recorded"])
+        watch.registration.assert_any_call(previous, ADVISOR, host, retained=True)
+        watch.registration.assert_any_call(current, ADVISOR, host)
+        self.assertFalse(guidance.record(current, request)["recorded"])
+
+    def test_idle_plan_requires_an_exact_native_end(self):
+        h = self.h
+        self.assertEqual(self.send()["status"], "accepted")
+        h.world.process_requests()
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+        path, history = self.provider_history(worker)
+        self.assertEqual(self.send()["status"], "history_unconfirmed")
+        for change in ("wrong-session", "wrong-input", "wrong-end", "wrong-actor", "late-input", "late-system",
+                       "changed-answer", "changed-id", "missing-tool", "other-model"):
+            altered = deepcopy(history)
+            last = altered[-1]["message"]
+            if change == "wrong-session":
+                altered[-1]["session_id"] = "other"
+            elif change == "wrong-input":
+                altered[2]["message"]["content"][0]["text"] += "extra"
+            elif change == "wrong-end":
+                last["stop_reason"] = "max_tokens"
+            elif change == "wrong-actor":
+                altered[2]["parent_agent_id"] = worker
+            elif change == "late-input":
+                altered.append(dict(altered[2], uuid=str(uuid.uuid4())))
+            elif change == "late-system":
+                altered.append(dict(type="system", uuid=str(uuid.uuid4()), session_id=history[0]["session_id"]))
+            elif change == "changed-answer":
+                last["content"][0]["text"] += "extra"
+            elif change == "changed-id":
+                last["id"] = str(uuid.uuid4())
+            elif change == "missing-tool":
+                altered.insert(3, dict(altered[2], uuid=str(uuid.uuid4()),
+                                       message=dict(role="user", content=[dict(type="tool_result", tool_use_id="x")])))
+            elif change == "other-model":
+                last["model"] = "different"
+            path.write_text(json.dumps(altered))
+            with self.subTest(change=change):
+                self.assertEqual(self.send()["status"], "history_unconfirmed")
+                self.assertNotIn("reply_proof", h.state("consult"))
+        self.assertEqual(len(h.state("consult")["attempts"]), 1)
+        self.assertEqual(len(h.world.agents), 1)
+
+    def test_idle_advice_is_a_receipt_only(self):
+        from kontor_fleet import archive_check, architect
+
+        order = self.consult(idle=True)
+        state = self.h.state("consult")
+        attempt = state["attempts"][0]
+        self.assertIsNone(archive_check._turn("consult", state, attempt))
+        self.assertTrue(archive_check._turn("consult", state, attempt, plan=True))
+        with self.assertRaisesRegex(ValueError, "matching independent verdict"):
+            lifecycle.verify_reply(dict(state, delivery={"goal": "consult"}), attempt,
+                                   dict(answer=self.answer, verdict="unreadable"))
+        self.assertFalse(architect.original(dict(state, delivery={}), attempt))
+        self.assertFalse(architect.original(dict(state, review_required=True), attempt))
+        self.assertFalse(architect.original(dict(state, attempts=[attempt, attempt]), attempt))
+        self.assertEqual(self.f.plan(order).get("status"), "active")
+
+    def consult(self, *, idle=False):
         h, f = self.h, self.f
         self.assertEqual(self.send()["status"], "accepted")
         worker = h.state("consult")["attempts"][-1]["agent_id"]
@@ -172,11 +333,26 @@ class Architect(unittest.TestCase):
             h.terminal_event(worker, self.answer)
             return f.suite.wait(state, attempt, labels, rows, 8)
 
-        try:
-            with patch.object(dispatch.reply, "wait", new=complete):
+        if idle:
+            path, history = self.provider_history(worker)
+            path.write_text(json.dumps(history))
+            with patch.object(dispatch.reply, "wait", side_effect=AssertionError("No listener")):
                 self.assertEqual(self.send()["status"], "reply_observed")
-        finally:
-            sdk.write_bytes(original)
+            self.assertEqual(len(h.world.agents), 1)
+            state = h.state("consult")
+            self.assertEqual(len(state["attempts"]), 1)
+            self.assertEqual(state["recovery"]["attempts"], [])
+            self.assertIn("plan_end_turn_sha256", state["reply_proof"])
+            self.assertNotIn("terminal_event_sha256", state["reply_proof"])
+            self.assertNotIn("terminal_commit_sha256", state["reply_proof"])
+            self.assertEqual(self.send()["reply_proof"], state["reply_proof"])
+            self.assertEqual(h.state("consult"), state)
+        else:
+            try:
+                with patch.object(dispatch.reply, "wait", new=complete):
+                    self.assertEqual(self.send()["status"], "reply_observed")
+            finally:
+                sdk.write_bytes(original)
         proof = h.state("consult")["reply_proof"]
         payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=DIGEST,
                        result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
@@ -198,6 +374,13 @@ class Architect(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "registered"):
                 acknowledge()
             f.watch.registration.return_value = fixture.GRANT
+            if idle:
+                changed = deepcopy(history)
+                changed[-1]["uuid"] = str(uuid.uuid4())
+                path.write_text(json.dumps(changed))
+                with self.assertRaises(ValueError):
+                    acknowledge()
+                path.write_text(json.dumps(history))
             settled = acknowledge()
             self.assertEqual(settled["outcome"], "received")
             self.assertTrue(settled["recorded"])

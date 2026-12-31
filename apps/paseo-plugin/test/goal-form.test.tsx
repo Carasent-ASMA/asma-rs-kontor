@@ -14,6 +14,7 @@ const runtime = await vi.hoisted(async () => {
   const createRoot = renderer("react-dom/client").createRoot;
   vi.unstubAllGlobals();
   return { React: renderer("react"), createRoot, JSDOM,
+    answer: async (_input: unknown): Promise<{sent: boolean; message: string | null}> => ({sent: true, message: null}),
     goal: null as Goal | null, listeners: new Set<() => void>(), tap: async (_input: { version?: number; action?: string }): Promise<{ goal?: Goal | null; saved: boolean; message: string | null }> => ({ saved: true, message: null }) };
 });
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
@@ -21,7 +22,7 @@ vi.mock("react/jsx-runtime", () => {
   const jsx = (type: never, { key, ...props }: Record<string, unknown>, id?: string) => runtime.React.createElement(type, { ...props, key: id ?? key });
   return { jsx, jsxs: (type: never, { children, ...props }: { children: ReactNode[] }, id?: string) => runtime.React.createElement(type, { ...props, key: id }, ...children), Fragment: runtime.React.Fragment };
 });
-vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (input: { version?: number }) => runtime.tap(input) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (input: { version?: number; text?: string }) => input.text === undefined ? runtime.tap(input) : runtime.answer(input) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => {
   const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, children);
   const TextInput = ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
@@ -245,7 +246,7 @@ it("focuses the exact lead composer from Questions and leaves the draft and the 
     await show(QUESTION);
     await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead chat", colors: {} as never }));
     await press(questionLabel);
-    await press("Reply in chat");
+    await press("Open chat");
     expect(composers).toHaveBeenCalledExactlyOnceWith({ agentId: "lead" });
     expect(focus).toHaveBeenCalledOnce();
     expect(setPrompt).not.toHaveBeenCalled();
@@ -272,11 +273,11 @@ it.each(["lead", "other"])("keeps the question in its own chat alongside a check
     expect(page()).toContain(watch.text);
     expect(find("Open TEST-1")).toBeNull();
     if (owner === "lead") expect(page()).not.toContain("Check owner");
-    await press("Reply in chat");
+    await press("Open chat");
     expect(composers).toHaveBeenCalledExactlyOnceWith({ agentId: "lead" });
     expect(tap).not.toHaveBeenCalled();
     await press(questionLabel);
-    await press("I replied");
+    await press("Already replied");
     expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "answered", version: 3 });
     await show({ ...GOAL, status: "checking", version: 4, waiting, now: waiting.text });
     expect(find(questionLabel)).toBeNull();
@@ -290,12 +291,12 @@ it("returns to the current chat or opens only the owning chat when focus is unav
     await show(QUESTION);
     await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never }));
     await press(questionLabel);
-    await press("Reply in chat");
+    await press("Open chat");
     expect(find("Close sheet")).toBeNull();
     expect(navigate).not.toHaveBeenCalled();
     await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead chat", colors: {} as never }));
     await press(questionLabel);
-    await press("Reply in chat");
+    await press("Open chat");
     expect(navigate).toHaveBeenCalledExactlyOnceWith("lead");
     expect(page()).toContain("The chat is unavailable.");
     expect(find("Close sheet")).not.toBeNull();
@@ -308,10 +309,10 @@ it("acknowledges only the versioned question, never a decision, limit, completio
   await show(QUESTION);
   await mount(runtime.React.createElement(GoalPanel, { key: "answer", agentId: "lead", colors: {} as never }));
   expect(page()).toContain("It grants no permissions.");
-  await press("I replied");
+  await press("Already replied");
   expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "answered", version: 3 });
   await show({ ...QUESTION, version: 4, now: "A different question" });
-  await press("I replied");
+  await press("Already replied");
   expect(tap).toHaveBeenCalledOnce();
   expect(page()).toContain("Read it again before you tap");
   for (const change of [
@@ -322,8 +323,9 @@ it("acknowledges only the versioned question, never a decision, limit, completio
     { now: "Waiting for goal KEY-1 to finish" }, { now: "Waiting for KEY-1 to finish" }, { status: "paused" }, { owner: "other" },
   ] as const) {
     await show({ ...QUESTION, ...change });
-    expect(find("I replied")).toBeNull();
-    expect(find("Reply in chat")).toBeNull();
+    expect(find("Already replied")).toBeNull();
+    expect(find("Open chat")).toBeNull();
+    expect(find("Send reply")).toBeNull();
   }
 });
 
@@ -336,7 +338,7 @@ it("requires a specific versioned worker decision", async () => {
     await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead", colors: {} as never }));
     const open = () => press("Review worker hold · Dashboard");
     await open();
-    expect(find("I replied")).toBeNull();
+    expect(find("Already replied")).toBeNull();
     expect(find("Edit goal")).toBeNull();
     expect(find("Keep on hold").closest("#goal-actions")).not.toBeNull();
     await press("Resume worker");
@@ -356,7 +358,7 @@ it("keeps completion beside the explanation and separates messaging from closure
     expect(page()).toContain("Closed by you");
     expect(page()).toContain("A message leaves this decision open.");
     expect(find("Close goal").closest("#goal-actions")).not.toBeNull();
-    expect(find("I replied")).toBeNull();
+    expect(find("Already replied")).toBeNull();
     await press("Message lead");
     expect(focus).toHaveBeenCalledOnce();
     expect(tap).not.toHaveBeenCalled();
@@ -375,4 +377,90 @@ it("never offers closure alongside a change proposal", async () => {
   await mount(runtime.React.createElement(GoalPanel, { agentId: "lead", colors: {} as never, sheet: true }));
   expect(find("Use new goal")).not.toBeNull();
   expect(find("Close goal")).toBeNull();
+});
+
+async function replySheet() {
+  await show(QUESTION);
+  await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Original lead", colors: {} as never }));
+  await press(questionLabel);
+}
+
+it("sends once from Questions to the owner without changing chat, composer or authority", async () => {
+  const navigate = vi.fn(() => null), composers = vi.fn(() => []);
+  const stop = contributeGoalControl({ composers } as never, navigate);
+  const answer = vi.fn(async () => ({ sent: true, message: null }));
+  const tap = vi.fn(async () => ({ saved: true, message: null }));
+  runtime.answer = answer;
+  runtime.tap = tap;
+  try {
+    await replySheet();
+    expect(find("Reply to lead").closest("#goal-actions")).not.toBeNull();
+    await type("Reply to lead", "   ");
+    await press("Send reply");
+    expect(answer).not.toHaveBeenCalled();
+    await type("Reply to lead", "  Use option B. ");
+    expect(find("Already replied")).toBeNull();
+    await act(() => { find("Send reply").click(); find("Send reply").click(); });
+    expect(answer).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", goalId: QUESTION.id, version: 3, question: QUESTION.now, text: "Use option B." });
+    expect(tap).not.toHaveBeenCalled();
+    expect(composers).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(find("Close sheet")).toBeNull();
+  } finally { stop(); }
+});
+
+it("protects a draft on delivery failure and on a different question", async () => {
+  const answer = vi.fn(async () => ({ sent: false, message: "Try again later." }));
+  runtime.answer = answer;
+  await replySheet();
+  await type("Reply to lead", "Choose the second option.");
+  await press("Send reply");
+  expect(page()).toContain("Try again later.");
+  expect(find("Reply to lead").value).toBe("Choose the second option.");
+  await show({ ...QUESTION, now: "Replace the current file?", version: 4 });
+  expect(find("Send reply")).toBeNull();
+  expect(find("Reply to lead").value).toBe("Choose the second option.");
+  expect(page()).toContain("question changed");
+  await press("Discard draft");
+  expect(answer).toHaveBeenCalledOnce();
+});
+
+it("keeps an uncertain delivery visible and never sends an oversized message", async () => {
+  const answer = vi.fn(async () => { throw new Error("Lost connection"); });
+  runtime.answer = answer;
+  await replySheet();
+  await type("Reply to lead", "a".repeat(4001));
+  await press("Send reply");
+  expect(answer).not.toHaveBeenCalled();
+  await type("Reply to lead", "A short reply");
+  await press("Send reply");
+  expect(page()).toContain("Delivery unconfirmed");
+  expect(find("Open chat")).not.toBeNull();
+  expect(find("Reply to lead").value).toBe("A short reply");
+  expect(answer).toHaveBeenCalledOnce();
+});
+
+it("offers the recommendation only as an editable draft and never overwrites a reply", async () => {
+  const answer = vi.fn(async () => ({ sent: true, message: null }));
+  runtime.answer = answer;
+  await show({ ...QUESTION, recommendation: "Test the phone first." });
+  await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", colors: {} as never }));
+  await press(questionLabel);
+  await press("Use suggestion");
+  expect(find("Reply to lead").value).toBe("Test the phone first.");
+  expect(answer).not.toHaveBeenCalled();
+  await type("Reply to lead", "Test on both.");
+  expect(find("Use suggestion")).toBeNull();
+  await press("Send reply");
+  expect(answer).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", goalId: QUESTION.id, version: 3, question: QUESTION.now, text: "Test on both." });
+});
+
+it("shows a single warning and the original chat when sending succeeded but acknowledgement did not", async () => {
+  runtime.answer = vi.fn(async () => ({ sent: true, message: "Reply sent. Check the chat." }));
+  await replySheet();
+  await type("Reply to lead", "Check both.");
+  await press("Send reply");
+  expect(page().split("Reply sent.")).toHaveLength(2);
+  expect(find("Open chat")).not.toBeNull();
+  expect(find("Send reply")).toBeNull();
 });

@@ -87,6 +87,7 @@ def publish(
     takeover=False,
     quality=None,
     prior_writers=None,
+    approved_goal=None,
 ):
     """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
@@ -141,8 +142,10 @@ def publish(
             # A private narrow migration can precede first dispatch. Do not
             # shadow one merely because it covers a different task in this epic.
             audited = set()
-            for other, tasks in _others(project, identity):
+            for key, other, tasks in _others(project, identity):
                 if takeover and other.get("role") == "AUD" and other["epic"] == epic:
+                    _overlap(db, key, other, tasks & terms["tasks"].keys(), terms, prior_writers or {},
+                              approved_goal, authorization)
                     audited |= tasks  # A one-time audit reads older work. It is no plan for this epic.
                     continue
                 d._require(
@@ -161,8 +164,7 @@ def publish(
                 challenge = policy["challenge"]
             before = _ordered(db, epic, terms["tasks"], challenge=challenge) | audited
             prior = prior_writers or {}
-            d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys()
-                       and audited.isdisjoint(prior), "existing_order")
+            d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys(), "existing_order")
             if prior:
                 from . import prior_writer
                 extension["prior_writers"] = prior
@@ -185,8 +187,17 @@ def _others(project, identity):
             prior = guidance._json(file, private=True)[0]
             terms = prior["terms"]
             if terms["project"] == project:
-                yield terms, {*(terms["tasks"] if "tasks" in terms else [terms["task"]]),
+                yield file.stem, terms, {*(terms["tasks"] if "tasks" in terms else [terms["task"]]),
                               *prior.get("lifecycle", {}).get("planned", {})}
+
+
+def _overlap(db, key, other, shared, terms, prior, goal, authorization):
+    from . import prior_writer
+
+    for task in shared:
+        d._require(other.get("role") == "AUD", "overlapping_goals")
+        d._require(task in prior, "existing_order")
+        prior_writer.interrupted_audit(db, key, terms, task, prior[task], goal, authorization)
 
 
 def _ordered(db, epic, tasks, *, challenge=None):
@@ -202,7 +213,7 @@ def _ordered(db, epic, tasks, *, challenge=None):
 
 
 def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
-           quality=None, prior_writers=None):
+           quality=None, prior_writers=None, approved_goal=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
     An existing task never changes. Runs, results and stops stay with this record, and every
@@ -256,8 +267,8 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         with guidance._history(grown["project"], wait=False) as db:
             added = tasks.keys() - old["tasks"].keys()
             d._require(_ordered(db, None, dict.fromkeys(added)) == new_prior.keys(), "existing_order")
-            for other, names in _others(grown["project"], identity) if added else ():
-                d._require(added.isdisjoint(names), "existing_order" if other.get("role") == "AUD" else "overlapping_goals")
+            for key, other, names in _others(grown["project"], identity) if added else ():
+                _overlap(db, key, other, added & names, grown, new_prior, approved_goal, authorization)
             for name in added:
                 if name in new_prior:
                     from . import prior_writer
