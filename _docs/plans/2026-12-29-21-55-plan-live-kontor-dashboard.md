@@ -1,8 +1,9 @@
 ---
-goal: 'The installed Kontor plugin on the approved Mac opens Mission Control and lets the operator trace live delivery, capacity, takeovers and team effort to evidence in Portfolio on desktop and mobile layouts.'
-version: '3'
+goal: 'Release each independently useful feature on the approved Mac as soon as it passes integration, independent review, testing and rollback checks. Verify every release on the running plugin. Finish when Mission Control opens by default and Portfolio traces live delivery, capacity, takeovers and team effort to evidence on desktop and mobile.'
+version: '6'
+delivery_strategy: milestone
 date_created: '2026-12-29'
-last_updated: '2026-12-30'
+last_updated: '2026-12-31'
 status: 'In progress'
 epic: ASMA-9898
 workstream: kontor
@@ -13,7 +14,7 @@ tags: [dashboard, reporting]
 
 # Deliver live Mission Control and Portfolio in Kontor
 
-> **Status:** 🔵 In progress
+> **Status:** In progress
 > **Category:** plan
 > **Scope:** Kontor plugin for Paseo
 > **Summary:** Make parallel work and its cost inspectable from decisions through verified delivery.
@@ -44,8 +45,11 @@ Each view reports the scope, age and coverage of the evidence it displays. Use t
 | TASK-005 | ASMA-9903 | Compare Kontor role and desk effort with outcomes | Effort and effectiveness reconciles role, desk, Keeper, goal and account totals with measured outcomes and attributable usage. | | |
 | TASK-006 | ASMA-9904 | Explain workflow gaps from recorded events | The dashboard identifies repeated work, human rescues and missing delivery evidence with deterministic, inspectable explanations. | | |
 | TASK-007 | ASMA-9905 | Qualify and activate the Kontor dashboard locally | An independently reviewed build runs on the authorized Mac and installed checks demonstrate the four live views, preserved tools and a viable rollback. | | |
+| TASK-008 | ASMA-9947 | Repair review-only pull request links and qualify the live evidence reader | The corrected reader links review-only pull requests to the right goals, shuts down cleanly and passes the full original evidence contract on a newly reviewed revision. | | |
 
 ### TASK-001
+
+ASMA-9899 defines the reader contract. Use TASK-008 for its implementation and qualification. Keep this original task outside the release set.
 
 Reuse the native plugin readers for issues, Git and review history, chat ownership, role activity, usage, desk and Keeper. Build typed read-only projections. Use stable keys and source timestamps, deduplicate events and distinguish absent, stale and partial inputs. Keep shared authority and existing SDK boundaries intact.
 
@@ -81,7 +85,7 @@ Reconcile every grouping to the same denominator. Test missing data, a handoff m
 
 ### TASK-006
 
-Integrate the independently accepted TASK-001 evidence model into the completed views. Verify the live cross-source joins, coverage, recovery indicators and every drill-down together. No release can proceed without this integration. Presentation work does not authorize a second implementation of the reader or a change to its existing review requirements.
+Integrate the same TASK-001 evidence model only after the independently accepted correction in TASK-008 meets every original criterion. Verify the live cross-source joins, coverage, recovery indicators and every drill-down together. This integration is mandatory before the full dashboard release. Earlier releases use only independently verified sources available at release time. Presentation work does not authorize a second implementation of the reader or a change to its existing review requirements.
 
 Use completed checks, revisions, role actions and milestones. Flag suspected loops and handoff churn separately from confirmed recovery. Compare outcomes and effort across periods. Summarize changes on demand from dated facts without scheduling new jobs.
 
@@ -92,6 +96,15 @@ Test retries without repeated failures, release holds after merge and genuine re
 Qualify the integrated candidate, release through the supported plugin flow after required checks, verify source and target digests, preserve previous state and confirm the active host serves live data. Record evidence and rollback locally. No unrelated runtime updates.
 
 Verify supported install, previous version, rollback and permissions before activation. Reconcile uncertain outcomes before retry and check effective behaviour afterwards. Check desktop and compact host layout parity with the running baseline.
+
+### TASK-008
+
+ASMA-9947 corrects the existing reader. Preserve the original contract and use a single implementation. Independently review the exact task plan before coding. Verify the complete reader from the original baseline through the corrected revision.
+
+- Test the shutdown sequence and review-only link before changing code. Reproduce and explain any failures. Require independent verification of the fix.
+- With no delivery pull request and no direct issue label, a chat referencing one review pull request must reach the same goal as the review. Test decision, desk and Keeper links. Never match a different repository or project by number alone. Include duplicates, conflicting revisions, missing keys and multiple goals.
+- Keep the host shutdown sequence intact and invoke each required cleanup function once. Test shutdown during a read and after completion. Preserve bounded read-only access, source isolation, timestamps, unknowns, redaction and one-time registration. Require the full plugin tests and independent QA, audit and review on the exact corrected revision.
+- Keep TASK-006 blocked until the published plan and tracker agree on the correction, all original reader checks pass and integration uses that exact revision. TASK-007 still requires installed checks on the approved Mac and rollback evidence.
 
 ### 2.5 Dependency Graph and Waves
 
@@ -155,7 +168,7 @@ Verify supported install, previous version, rollback and permissions before acti
       "jira": "ASMA-9904",
       "kontor_id": null,
       "depends_on": [
-        "TASK-001",
+        "TASK-008",
         "TASK-005"
       ]
     },
@@ -168,6 +181,14 @@ Verify supported install, previous version, rollback and permissions before acti
       "depends_on": [
         "TASK-006"
       ]
+    },
+    {
+      "id": "TASK-008",
+      "title": "Repair review-only pull request links and qualify the live evidence reader",
+      "phase": "Reader correction",
+      "jira": "ASMA-9947",
+      "kontor_id": null,
+      "depends_on": []
     }
   ],
   "external_fences": [
@@ -176,6 +197,36 @@ Verify supported install, previous version, rollback and permissions before acti
       "prerequisite": "Integrated review, supported release and target permission",
       "owner": "Release lead",
       "lift_condition": "Independent review, merge evidence, digest, authorized installed target and rollback are verified."
+    },
+    {
+      "task": "TASK-001",
+      "prerequisite": "Original contract retained for reference",
+      "owner": "Dashboard lead",
+      "lift_condition": "Keep this row out of implementation and release. Use TASK-008 for qualification."
+    },
+    {
+      "task": "TASK-008",
+      "prerequisite": "Full reader qualification under the replacement ticket",
+      "owner": "Dashboard lead",
+      "lift_condition": "Verify the review scope, tracker binding, isolated checkout and independent plan review before starting."
+    },
+    {
+      "task": "TASK-006",
+      "prerequisite": "Independent acceptance of the full original reader contract",
+      "owner": "Integration lead",
+      "lift_condition": "Match the corrected revision to passing full QA and audit evidence and the approved dependency change."
+    },
+    {
+      "task": "TASK-004",
+      "prerequisite": "Accepted staged plan and valid integration path for the contributor revision",
+      "owner": "Dashboard lead",
+      "lift_condition": "Resolve source conflicts and verify the separately reviewed milestone, rollback and approved target before activation."
+    },
+    {
+      "task": "TASK-002",
+      "prerequisite": "Accepted staged plan and valid integration path for the contributor revision",
+      "owner": "Dashboard lead",
+      "lift_condition": "Resolve source conflicts and verify the separately reviewed milestone, rollback and approved target before activation."
     }
   ]
 }
@@ -184,19 +235,19 @@ Verify supported install, previous version, rollback and permissions before acti
 <!-- plan-graph:derived:start -->
 
 ```text
-wave 0   TASK-001  TASK-002  TASK-004   (3 nodes)
+wave 0   TASK-001  TASK-002  TASK-004  TASK-008   (4 nodes)
 wave 1   TASK-003   (1 nodes)
 wave 2   TASK-005   (1 nodes)
 wave 3   TASK-006   (1 nodes)
 wave 4   TASK-007   (1 nodes)
 
 Dependencies (prerequisite -> dependent):
-  TASK-001 -> TASK-006
   TASK-002 -> TASK-003
   TASK-003 -> TASK-005
   TASK-004 -> TASK-005
   TASK-005 -> TASK-006
   TASK-006 -> TASK-007
+  TASK-008 -> TASK-006
 
 ASMA-9898
   TASK-001 · ASMA-9899 · Phase 1 · wave 0 · Unify live dashboard evidence in Kontor
@@ -206,11 +257,38 @@ ASMA-9898
   TASK-005 · ASMA-9903 · Phase 5 · wave 2 · Compare Kontor role and desk effort with outcomes
   TASK-006 · ASMA-9904 · Phase 6 · wave 3 · Explain workflow gaps from recorded events
   TASK-007 · ASMA-9905 · Phase 7 · wave 4 · Qualify and activate the Kontor dashboard locally
+  TASK-008 · ASMA-9947 · Reader correction · wave 0 · Repair review-only pull request links and qualify the live evidence reader
 ```
 
 Structural waves only; external fences, gates and capacity still govern admission.
 
 <!-- plan-graph:derived:end -->
+
+### 2.6 Delivery maps
+
+Release each independently useful piece as soon as it meets the release checks below. Milestone numbers identify scope only. Capacity can ship before Mission Control or after it. If one feature is blocked, continue with every other eligible feature. Respect actual task dependencies and unresolved defects in the selected scope. Never package unfinished work just to reach a release date.
+
+The dashboard lead owns integration in Carasent-ASMA/asma-rs-kontor. Retain existing checkout ownership. Validate each release against the current default branch.
+
+| Milestone | Exact task scope | Integration branch | Independently useful result |
+| --- | --- | --- | --- |
+| M1 | TASK-004 | feat/ASMA-9898-m1-capacity | Show account limits, observed duration and confirmed takeovers in the current Capacity view. Keep access through Overview until Mission Control ships, then through Portfolio. Preserve session access throughout. |
+| M2 | TASK-002 | feat/ASMA-9898-m2-mission-control | Mission Control opens first. It shows waiting decisions, active chats and role activity from existing sources. Portfolio keeps access to the current reports. |
+| M3 | TASK-003 | feat/ASMA-9898-m3-delivery | Delivery shows real workstreams, dated outcomes and evidence links using the accepted navigation. |
+| M4 | TASK-005 | feat/ASMA-9898-m4-effort | Effort shows measured role and desk shares, time and attributable outcomes. |
+| M5 | TASK-001, TASK-006, TASK-007, TASK-008 | feat/ASMA-9898-m5-evidence | The integrated reader connects the full dashboard to live evidence. TASK-001 is historical only. Use only the reviewed correction in TASK-008. |
+
+Use one integration writer and one reviewed pull request per milestone. Build each release from the latest reviewed default branch. Reconcile upstream changes before merge and again before activation. Return conflicts to the responsible builder. Retest the integrated revision independently. A partial release never closes the epic.
+
+**M1 checks.** Preserve the current text colour and accessibility changes alongside the new history view. Trace available, limited and unobserved periods to real readings. Test provider filters, partial coverage, multi-account totals, period comparisons, routing receipts, and same-model moves. Verify that a missing private import leaves fees, attributed consumption, outages and measured delays unknown. Never infer downtime from a route change. Verify existing plugin data remains readable by the prior version. No change to navigation or data collection privileges.
+
+**M2 checks.** Preserve responsive measured tabs, the operator question and dependency indicators, existing review history, capacity, session switching, Back and deep links. No additional sidebar, duplicate navigation or empty destinations. Show unavailable cross-source details as unknown. Do not claim verified delivery, broad progress or recovery without proof. Show only qualified Portfolio content. Keep unqualified sections out of navigation. Test active scopes, dark and light themes, keyboard, touch, enlarged text and first-screen decision access.
+
+**M3 and M4 checks.** Require usable live data and complete navigation for each selected view. Verify that workstream filters leave the portfolio trend correctly labelled and that narrow screens show a reachable first item with no clipping. Verify role, Keeper and PR Desk totals against the same usage window, with unknown attribution separate. Do not infer that missing account records represent zero effort. A view that needs the new reader to be usable must wait for that dependency.
+
+**M5 checks.** Validate the full outcome across the installed views, including cross-source links, missing coverage and shutdown. Require all dashboard checks under TASK-006 and TASK-007. A reader without a usable consumer is not an independent release.
+
+**Release checks for every milestone.** Require the exact accepted plan and matching tracker scope, stable source identities, component checks on the reconciled code, full plugin tests and typecheck, affected mutation checks, prototype and host checks at 320, 390, 768 and 1440 pixels, independent QA, audit, review and repository gates on the actual integrated candidate. Recheck affected evidence after any change. Confirm the approved Mac, effective permission, package digest, previous version and a tested rollback before activation. Use only the supported plugin operation, preserve settings and local history, verify the running artifact and exercise the delivered views on real sources. On failure, reconcile the operation, restore the pinned prior artifact through the supported procedure and verify the earlier behaviour. Hold the affected feature until resolved. Verify a stable baseline before the next activation.
 
 ## 3. Alternatives
 
@@ -228,7 +306,7 @@ Structural waves only; external fences, gates and capacity still govern admissio
 
 ### Release scope
 
-The dashboard targets the existing Paseo plugin. Use feat/ASMA-9898-kontor-dashboard against master. Keep the current installation available for rollback. Validate the complete build before local activation.
+The dashboard targets the existing Paseo plugin. Keep feat/ASMA-9898-kontor-dashboard as the plan branch. Each accepted release increment targets master through its own reviewed branch as listed in §2.6. Keep the current installation available for rollback. Validate the complete build before local activation.
 
 ## 5. Files
 
@@ -257,6 +335,9 @@ The dashboard targets the existing Paseo plugin. Use feat/ASMA-9898-kontor-dashb
 | --- | --- | --- |
 | RISK-001 | Missing historic timestamps or prices | Show gaps and coverage. No retroactive reconstruction. |
 | RISK-002 | Release drift or competing plugin update | Recheck actual running release and previous digest. Stop activation on mismatch. |
+| RISK-003 | A component check misses a regression across views | Verify both the released feature and existing workflows on the same build. |
+
+**Reader dependency decision.** ASMA-9947 carries the ASMA-9899 acceptance criteria forward. Require independent verification of the full reader for the integrated dashboard. Earlier features may ship only when useful with their existing evidence sources.
 
 ## 8. Compatibility
 
