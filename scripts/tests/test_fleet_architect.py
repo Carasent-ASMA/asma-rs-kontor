@@ -944,6 +944,10 @@ class Architect(unittest.TestCase):
         f.tap("pause")
         self.assertIn("reason", f.plan(first))
         f.tap("resume")
+        for check in (dict(cwd=str(self.asw), workspace_id="qa"),
+                      dict(cwd=str(h.root / "another"), workspace_id="aconsult")):
+            self.assertIn("reason", f.plan(dict(first, initial_qa={TASK: check})))
+            self.assertFalse(f.records())
         enrolled = f.plan(first)
         self.assertEqual(enrolled.get("status"), "active", enrolled)
         self.assertEqual(enrolled["started_before"], [])

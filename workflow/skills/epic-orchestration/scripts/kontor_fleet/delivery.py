@@ -637,7 +637,10 @@ def check_challenge(db, terms, extension, task=None, *, unchanged=()):
     """Check the affected task for admission, or every challenge for whole-Goal closure."""
     from . import architect
 
-    spaces, roots = set(), set()
+    # Check every QA reservation, including siblings, before locking in an epic plan.
+    checks = (extension or {}).get("initial_qa", {}) if task is None and "ticket_topic" not in terms else {}
+    spaces = {check["workspace_id"] for check in checks.values()}
+    roots = {check["cwd"] for check in checks.values()}
     for name, policy in (extension or {}).get("quality", {}).items():
         if "challenge" in policy and (task is None or name == task):
             if name in unchanged:
