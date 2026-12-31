@@ -48,8 +48,6 @@ for supervised direct writers and independent verification cycles.
 Reconcile uncertain effects before retry. Recheck each correction on its
 exact revision. A completed audit can still reject the change.
 Keep independent checks and explicit stops in force.
-Use [review cycles](.agents/skills/epic-orchestration/references/fleet-selection.md#review-cycles)
-to challenge complex plans, prove corrections and reassess repeated failures.
 
 Agreed work goes to the Kontor AI team by default: a builder makes the change and
 an independent tester checks it; the lead architect (LSA) does it personally

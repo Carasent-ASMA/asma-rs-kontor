@@ -2,10 +2,19 @@
 
 import json
 import sqlite3
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from kontor_fleet import delivery, dispatch, quality as q
+sys.path.insert(
+    0,
+    str(
+        Path(__file__).resolve().parents[2]
+        / "workflow/skills/epic-orchestration/scripts"
+    ),
+)
+from kontor_fleet import delivery, dispatch, quality as q  # noqa: E402
 
 
 class Preparation(unittest.TestCase):
