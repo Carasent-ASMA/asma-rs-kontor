@@ -74,6 +74,44 @@ class PriorWriter(unittest.TestCase):
         h.world.process_requests()
         self.freeze(order)
 
+    def epic_builder(self):
+        advisor = architect.Architect()
+        self.addCleanup(advisor.doCleanups)
+        advisor.setUp()
+        self.h, self.f = h, f = advisor.h, advisor.f
+        order = advisor.epic_order()
+        place = json.loads(f.case.place.read_text())
+        f.case.place.write_text(json.dumps(dict(place, workspace_id="e")))
+        job = json.loads(f.case.job.read_text())
+        job["brief"] = job["brief"].replace(
+            "\n", "\nChallenged plan: " + json.dumps(dict(plan=architect.PLAN)) + "\n", 1)
+        f.case.job.write_text(json.dumps(job))
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        self.state = h.state(f.case.root)
+        f.case.worker = self.state["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        self.freeze(order)
+        return advisor
+
+    def test_earlier_epic_builder_cannot_hide_a_newer_review(self):
+        advisor = self.epic_builder()
+        advisor.epic_order(order="revised", plan="Reconsider the compatibility assumptions.")
+        self.assertEqual(self.f.plan(self.order)["reason"], "existing_order")
+        self.assertFalse(self.f.records())
+
+    def test_earlier_epic_builder_needs_the_original_challenge_before_dispatch(self):
+        self.epic_builder()
+        f, h = self.f, self.h
+        downgraded = dict(self.order, quality={architect.TASK: "standard"})
+        self.assertEqual(f.plan(downgraded)["reason"], "existing_order")
+        self.assertFalse(f.records())
+        result = f.plan(self.order)
+        self.assertEqual(result.get("status"), "active", result)
+        with guidance._history(h.project) as db:
+            db.execute("UPDATE pins SET cutoff=0 WHERE assignment_id=?", (self.assignment,))
+            with self.assertRaisesRegex(ValueError, "before this builder"):
+                team.pending(db, result["delivery_id"], architect.TASK, self.assignment, self.commit)
+
     def test_standalone_direct_after_challenge(self):
         self.standalone()
         cycle = lifecycle.cycle

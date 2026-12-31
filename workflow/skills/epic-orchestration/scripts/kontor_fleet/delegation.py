@@ -62,8 +62,9 @@ def _read(db, project, goal, child):
         return state, request, architect.balance(db, state, request)
     delivery.check_notice(project, goal, state, request)
     terms = delivery._current(project, goal, state)
-    if "ticket_topic" in terms:
-        delivery.check_challenge(db, terms, delivery.lifecycle.extension(token["id"], expected=token["lifecycle"]))
+    if "lifecycle" in token:
+        extension = delivery.lifecycle.extension(token["id"], expected=token["lifecycle"])
+        delivery.check_challenge(db, terms, extension, token["task"])
     _require(
         token["effect"] == guidance._hash([goal, ["place", attempt["nonce"]]])
         and db.execute(
@@ -170,7 +171,9 @@ def accept(pin: Path, goal: str, watcher) -> dict:
             )
     if consultation:
         return dict(status="accepted", goal_id=goal, lead_goal=place["lead_goal"], role=role,
-                    task=place["task"], ticket_topic=place["ticket_topic"], revision=place["commit"],
+                    task=place["task"], revision=place["commit"],
+                    **({"ticket_topic": place["ticket_topic"]} if "ticket_topic" in place else
+                       {"epic": place["epic"], "topic": place["topic"]}),
                     assignment_id=attempt["assignment_id"], parent=request["parent"], executor=child,
                     deadline=place["expires_at"], remaining=remaining, prompt_hash=attempt["prompt_hash"],
                     operation="plan-challenge", mode="plan", plan_digest=place["plan_digest"], read_only=True)

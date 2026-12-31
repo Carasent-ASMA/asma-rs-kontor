@@ -285,10 +285,14 @@ class LeadGoal(unittest.TestCase):
             request["plan"] += " Changed"
             self.assertEqual(self.plan(order)["reason"], "review_preparation")
             request["plan"] = plan
-            self.assertEqual(self.plan(order)["status"], "active")
-            self.assertEqual(self.plan(order)["status"], "active")
-            with self.assertRaisesRegex(ValueError, "challenged plan"):
-                self.case.start()
+            # Native text alone no longer enrolls a new complex task. Existing records still load.
+            self.assertEqual(self.plan(order)["reason"], "review_preparation")
+            policy = dict(advisor=advisor, plan=binding[-1], response="f"*64)
+            q.validate(self.order, {task: policy})
+            previous = dict(terms=self.order, lifecycle=dict(quality={task: policy}))
+            self.assertEqual(q.plan(self.order, {}, previous), {task: policy})
+            with self.assertRaises(ValueError):
+                q.plan(self.order, {task: "standard"}, previous)
 
     def test_quality_real_result_and_readback(self):
         self.built()

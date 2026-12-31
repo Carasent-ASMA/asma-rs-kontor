@@ -294,6 +294,32 @@ final reply request a single line in this format, substituting real values.
 Plan challenge: {"scope":["KEY-100","KEY-101","baseline commit","plan digest"],"expected":"example","compatibility":"existing behaviour","edgeCases":"failure and recovery","integration":"caller checks"}
 ```
 
+**Direct epic tasks.** For each new complex task include `challenge`
+(the supervised order ID) alongside `plan`, `advisor` and `response`.
+Use the supervised LSA procedure below with these epic fields.
+
+- Use the existing `ESW • KEY-100` project. Keep the delivery worktree
+  `TSW • KEY-101` separate from the linked, clean consultation worktree
+  `ASW • KEY-101 • Topic` at the task baseline. Each task needs its own
+  consultation workspace, branch, external LSA bundle and order.
+- Replace `ticket_topic` on the consultation placement with
+  `"epic":"KEY-100","topic":"Topic"`. Keep the task key in the title.
+  Check the epic, task and topic at intake. Use the real epic key in
+  the reply scope. Leave the delivery placement and Goal plan epic-scoped.
+- An active Goal can request a consultation before first enrollment,
+  then add a second reviewed task under the same Goal. Use the original
+  lead for receipt. Retain the watch inputs and idle advisor until
+  enrollment. A retry uses the identical order. If the plan changes
+  before enrollment, use a fresh consultation with a distinct topic,
+  checkout and order. Enroll only the latest settled plan for that task.
+  Enrolled plans stay fixed. An earlier builder must have received the
+  exact plan after acknowledgment of its challenge.
+- Keep separate lead, advisor, builder, QA and audit identities. Require
+  both checks on the same revision. Reassessment holds that task and
+  whole-Goal completion. Routine epic work still uses `"standard"`.
+  Older unsealed policies remain readable. Update all readers before
+  dispatch. After first use, keep compatible readers through settlement.
+
 **One standalone ticket.** Use an operator-started Goal without an epic.
 The owner opens a separate linked worktree on the Tickets desk at the
 exact module commit. Use `ASW • KEY-101 • Topic` for the consultation and

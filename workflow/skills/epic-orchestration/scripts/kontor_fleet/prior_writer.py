@@ -15,11 +15,12 @@ def _latest(db, task):
         ORDER BY rowid DESC LIMIT 1""", (task,)).fetchone()
 
 
-def _ticket(db, terms, task, policy, request, state, job, place):
+def _challenged(db, terms, task, policy, request, state, job, place):
     """A challenge received after the builder pin cannot be retrofitted to the order."""
     from . import architect, direct, dispatch, quality
 
     attempt = state["attempts"][-1]
+    ticket = "ticket_topic" in terms
     plan = quality._line(job["brief"], "Challenged plan: ")
     receipt = db.execute("""
         SELECT json_extract(body,'$.plan_challenge.goal') FROM pins writer
@@ -28,21 +29,24 @@ def _ticket(db, terms, task, policy, request, state, job, place):
         JOIN dispatch ON goal=advisor.goal_id
         WHERE writer.assignment_id=? AND writer.brief_hash=? AND report.outcome='received'
           AND json_extract(body,'$.plan_challenge.task')=?
-          AND json_extract(body,'$.plan_challenge.topic')=?
+          AND json_extract(body,'$.plan_challenge.epic') IS ?
+          AND (? IS NULL OR json_extract(body,'$.plan_challenge.topic')=?)
           AND json_extract(body,'$.plan_challenge.commit')=?
     """, (policy["challenge"], attempt["assignment_id"], attempt["brief_hash"],
-          task, terms["ticket_topic"], attempt["placement_commit"])).fetchone()
+          task, None if ticket else terms["epic"], terms.get("ticket_topic"), terms.get("ticket_topic"),
+          attempt["placement_commit"])).fetchone()
     if not (receipt and receipt[0] and receipt[0] == attempt.get("goal_run")
             and attempt["agent_id"] != policy["advisor"] and attempt.get("consequential_writer")
             and plan.keys() == {"plan"} and quality._text(plan["plan"])
             and hashlib.sha256(plan["plan"].encode()).hexdigest() == policy["plan"]
-            and place.get("ticket_topic") == terms["ticket_topic"]
-            and not {"epic", "delivery_id", "correction", "correction_intent"} & place.keys()):
+            and place.get("ticket_topic") == terms.get("ticket_topic")
+            and ("epic" in place) != ticket
+            and not {"delivery_id", "correction", "correction_intent"} & place.keys()):
         raise d.Hold("existing_order", "Use the same Goal and the independent plan challenge received before this "
                      "builder was pinned. If that proof is missing, keep the original order and its limits. "
                      "Use a new authorized ticket for new work and challenge its plan before dispatch.")
-    architect.current(db, terms["owner"], policy)
-    # The watch names files. Only the original dispatch digest authenticates the ticket topic.
+    architect.current(db, terms["owner"], policy, terms=terms, task=task)
+    # The watch names files. Only the original dispatch digest authenticates placement.
     path, binding = Path(request["config"]), request["binding"]
     settings = dispatch._policy(path, binding, job["role"], live=False)
     _, entry, rules, host = direct._sources(path, Path(request["host"]))
@@ -55,7 +59,7 @@ def _ticket(db, terms, task, policy, request, state, job, place):
     scope.extend(["kontor/watch-rechecks@1", "kontor/parent-delivery@1", "kontor/assignment-owner@1"])
     scope[1] = {k: v for k, v in scope[1].items() if k != "expires_at"}
     if guidance._hash(scope) != state["scope"]:
-        raise d.Hold("checkpoint_mismatch", "Recover the unchanged original Tickets desk placement and policy. "
+        raise d.Hold("checkpoint_mismatch", "Recover the unchanged original builder placement and policy. "
                      "Without that proof keep the original order and use a new authorized ticket for new work.")
 
 
@@ -84,8 +88,8 @@ def _original(db, terms, task, parent_proof, policy=None):
                and request["grant"] == terms["grant"] and request["binding"] == source["binding"], "missing_authority")
     job = guidance._fields(Path(request["assignment"]), guidance._ASSIGNMENT)
     place, _ = guidance._json(Path(request["placement"]))
-    if ticket:
-        _ticket(db, terms, task, policy, request, state, job, place)
+    if ticket or (policy or {}).get("challenge"):
+        _challenged(db, terms, task, policy, request, state, job, place)
     d._require(job["goal_id"] == goal and job["role"] == source["role"] and job["operation"] == source["operation"]
                and job["risk"] == "consequential" and guidance._hash(job["brief"]) == attempt["brief_hash"]
                and db.execute("SELECT goal_id,prompt_hash FROM pins WHERE assignment_id=?",

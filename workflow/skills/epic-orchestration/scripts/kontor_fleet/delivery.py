@@ -633,12 +633,39 @@ def check_notice(project, goal, state, request):
              and state["watch_intent"] == guidance._hash(request))
 
 
-def check_challenge(db, terms, extension):
-    """Reassessment blocks new effects and proven closure, never passive settlement."""
-    if "ticket_topic" in terms:
-        from . import architect
-        task, = terms["tasks"]
-        architect.current(db, terms["owner"], extension["quality"][task])
+def _checkout_key(cwd):
+    """Compare directories, including linked aliases and case-insensitive filesystems."""
+    try:
+        info = os.stat(cwd)
+    except FileNotFoundError:
+        # A future initial QA checkout may not have been created yet.
+        return os.path.realpath(cwd)
+    return info.st_dev, info.st_ino
+
+
+def check_challenge(db, terms, extension, task=None, *, unchanged=()):
+    """Check the affected task for admission, or every challenge for whole-Goal closure."""
+    from . import architect
+
+    # Check every QA reservation, including siblings, before locking in an epic plan.
+    policies = (extension or {}).get("quality", {})
+    enrolling = task is None and "ticket_topic" not in terms and any("challenge" in p for p in policies.values())
+    checks = extension.get("initial_qa", {}) if enrolling else {}
+    spaces = {check["workspace_id"] for check in checks.values()}
+    roots = {_checkout_key(check["cwd"]) for check in checks.values()}
+    if enrolling:
+        roots.update(_checkout_key(t["cwd"]) for t in terms["tasks"].values())
+    for name, policy in policies.items():
+        if "challenge" in policy and (task is None or name == task):
+            if name in unchanged:
+                scope = architect.reserved_scope(db, terms, name, policy, extension)
+            else:
+                scope = architect.current(db, terms["owner"], policy, terms=terms, task=name)
+            if enrolling:
+                root = _checkout_key(scope["cwd"])
+                _require(scope["workspace_id"] not in spaces and root not in roots, "checkout_owner_changed")
+                spaces.add(scope["workspace_id"])
+                roots.add(root)
 
 
 def check(state, *, release=False):
@@ -647,9 +674,10 @@ def check(state, *, release=False):
         terms = _read(token["id"], expected=token.get("terms_hash"))
         extension = lifecycle.extension(token["id"], expected=token["lifecycle"]) if "lifecycle" in token else None
         _time(token["ceiling"])
-        if release and ("review" in token or "ticket_topic" in terms):
+        policy = (extension or {}).get("quality", {}).get(token.get("task"), {})
+        if release and ("review" in token or "challenge" in policy):
             with _reader(terms["project"], False) as db:
-                check_challenge(db, terms, extension)
+                check_challenge(db, terms, extension, token.get("task"))
                 if "review" in token:
                     lifecycle.fence(db, token["id"], token["task"], token["goal"], token["review"])
         if release and now() >= token["lease_until"]:
@@ -704,7 +732,7 @@ def reserve(db, project, goal, state, phase):
     if "tasks" in terms:
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
-        check_challenge(db, terms, extension)
+        check_challenge(db, terms, extension, token["task"])
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
             lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))
