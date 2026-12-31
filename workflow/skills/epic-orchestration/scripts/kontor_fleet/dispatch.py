@@ -3050,6 +3050,21 @@ def _started_host(project: str, goal: str, host: Path) -> Path:
         return host
 
 
+def _started_config(project: str, goal: str) -> str | None:
+    """Return the settings snapshot of watched work whose input may already be out."""
+    try:
+        ledger = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            row = db.execute(
+                "SELECT json_extract(request,'$.config') FROM supervised JOIN dispatch USING(goal) "
+                "WHERE goal=? AND json_extract(body,'$.phase') "
+                "IN ('sending','accepted','checking','resuming')", (goal,)
+            ).fetchone()
+        return row and row[0]
+    except (OSError, sqlite3.Error):
+        return None
+
+
 def _keep_host(project: str, goal: str, host: Path) -> Path:
     """Bind new work to a private copy of its host file.
 

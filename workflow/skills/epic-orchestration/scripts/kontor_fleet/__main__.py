@@ -656,7 +656,7 @@ def run(args: argparse.Namespace):
         return dict(result, snapshot=pin.name)
 
     if args.action == "dispatch":
-        selection = None
+        selection, resumed = None, False
         if args.observe:
             if args.pin:
                 if target is None:
@@ -672,6 +672,11 @@ def run(args: argparse.Namespace):
             if target is not None:
                 pin = target.current(force=True)
                 selection = _selection(target, pin, require_sync=True)
+                # Running work keeps the settings it started with, as in the watcher's sweep.
+                goal = direct._mapping(guidance._json(args.assignment)[0]).get("goal_id")
+                started = dispatch._started_config(target.identity, goal)
+                if started not in (None, str(pin)):
+                    pin, resumed = target.retained(Path(started).name), True
             else:
                 pin = folder
             setting = watcher_setting(config) if machine is not None else None
@@ -692,7 +697,7 @@ def run(args: argparse.Namespace):
         if owner is not None:
             def registration(selected, binding):
                 nonlocal grant_seen, watch_reason
-                token = owner.registration(selected, binding, host)
+                token = owner.registration(selected, binding, host, retained=resumed)
                 if token:
                     grant_seen = True
                 else:
@@ -705,7 +710,10 @@ def run(args: argparse.Namespace):
             registration = None
 
         def check(selected, host_file, route):
-            _check_handoff(target, own, selected, host_file, route)
+            # A new route or message still needs the fleet that is selected now.
+            if resumed and _regular(_fleet(target.selected())) != _regular(_fleet(selected)):
+                raise ValueError("selected policy changed during guidance")
+            _check_handoff(target, own and not resumed, selected, host_file, route)
 
         require_watch = explicit_label and supervise and not args.observe
         try:

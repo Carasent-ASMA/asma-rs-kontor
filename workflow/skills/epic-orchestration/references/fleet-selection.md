@@ -686,7 +686,8 @@ command. A command that moved to the background is over only when the
 runtime's own notice names the same command and says completed, failed
 or stopped. A stop call alone is no proof. A context compaction must start and complete in the same turn. This preserves an observation without certifying
 the result. A passive read cannot create that observation. Use the
-existing authorized watch or reattach as the original lead. Keep the
+existing authorized watch or reattach as the original lead. This also
+works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
 
 Only the original lead can record this case. Preserve the complete report
