@@ -155,7 +155,18 @@ class Project:
             return None
         projects = root / "kontor/projects"
         if not folder.is_relative_to(projects):
-            return None
+            # A pin can keep the configured macOS state root spelling while
+            # registration uses the volume's spelling. Match only that prefix.
+            if not folder.is_absolute() or folder.parts[-5:-3] != ("kontor", "projects"):
+                return None
+            supplied = folder.parents[2]
+            try:
+                if not supplied.samefile(projects):
+                    return None
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            _folder(folder)  # Never turn a link or traversal into a trusted pin.
+            folder = projects / folder.relative_to(supplied)
         relative = folder.relative_to(projects)
         if len(relative.parts) != 3 or relative.parts[1] not in ("history", "releases"):
             raise SelectionError("Keep project state outside the configuration.")

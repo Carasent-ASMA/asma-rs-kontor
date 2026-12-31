@@ -1693,6 +1693,19 @@ try {
       else evidence.reviewTrace=reviewTrace;
       if (closed) evidence.attentionReason=agent.attentionReason;
       if (reviewEnd) Object.assign(evidence,await reviewShells(agent,sid,segment,accepted,tail));
+      if (operation.comparisons) {
+        const millis=e=>{
+          const stamp=e.timestamp;
+          if (typeof stamp!=="string" || new Date(stamp).toISOString()!==stamp) throw Error();
+          return Date.parse(stamp);
+        };
+        const start=millis(accepted), end=millis(tail);
+        if (!closed || agent.provider!=="claude" || !(start<end && end<=Date.now()) ||
+            !operation.comparisons.every(id=>segment.some(({item:i})=>i.type==="tool_call" &&
+              i.name==="Bash" && i.callId===id && i.status==="completed" && i.error==null)) ||
+            segment.map(millis).some(t=>t<start || t>end)) throw Error();
+        evidence.reviewWindow=[start,end];
+      }
       reviewStage='trace';
       if (operation.compacted) {
         if (!operation.reviewTrace || !segment.some(e=>e.item.type==="compaction")) throw Error();

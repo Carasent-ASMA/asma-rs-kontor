@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_fleet_lifecycle as scenario
-from kontor_fleet import dispatch, guidance, lifecycle, review_witness
+from kontor_fleet import dispatch, guidance, lifecycle, review_processes, review_witness
 from kontor_fleet.__main__ import _watch_owner
 from kontor_fleet.project import Project
 
@@ -711,6 +711,82 @@ class NativeEvent(unittest.TestCase):
                             dispatch.reply._review_activity([None]*3+[row], provider, witnessed=witnessed)
         for command in ("FOO+=1 cargo test", "rg $'tmux' src", 'printf $"nohup"'):
             self.assertFalse(dispatch.reply._detached(command))
+
+    def comparison(self, verdict="PASS"):
+        command = "for x in a b; do diff -q <(sed 's/one/two/' a-$x) <(sed 's/one/two/' b-$x) >/dev/null; done"
+        self.observed = self.event("claude", "ordinary", command=command, verdict=verdict)
+        path = self.case.cli / "page.json"
+        doc = json.loads(path.read_text())
+        for index, entry in enumerate(doc["page"]["entries"]):
+            entry["timestamp"] = f"2021-01-01T00:00:{index:02}.000Z"
+        path.write_text(json.dumps(doc))
+        return path
+
+    @patch.object(review_processes, "_starts", return_value={1: 100})
+    @patch.object(review_processes.sys, "platform", "darwin")
+    def test_closed_comparison_requires_local_evidence_and_cannot_grant_a_verdict(self, starts):
+        for verdict in ("PASS", "REJECT"):
+            self.comparison(verdict)
+            for witnessed in (False, True):
+                with self.subTest(verdict=verdict, witnessed=witnessed):
+                    result, state = self.scan(closed=True, witnessed=witnessed)
+                    self.assertEqual(result["status"], "review_unconfirmed", result.get("note"))
+                    self.assertNotIn("reply_proof", state)
+                    end = state["review_end"]
+                    self.assertTrue(end["cleanup"])
+                    self.assertIn("review_processes_sha256", end)
+                    self.assertNotIn("terminal_event_sha256", end)
+                    self.assertEqual(self.scan(closed=True, witnessed=witnessed)[1]["review_end"], end)
+                    payload = dict(answer="Review\n"+verdict,
+                                   verdict="unconfirmed_reject" if verdict == "REJECT" else "unconfirmed")
+                    lifecycle.verify_reply(state, self.case.attempt, payload)
+                    with self.assertRaises(ValueError):
+                        lifecycle.verify_reply(state, self.case.attempt, dict(payload, verdict=verdict.lower()))
+        self.assertTrue(starts.called)
+
+    @patch.object(review_processes, "_starts", return_value={1: 100})
+    @patch.object(review_processes.sys, "platform", "darwin")
+    def test_comparison_holds_on_idle_survivor_bad_clock_later_input_or_incomplete_scan(self, starts):
+        path = self.comparison()
+        self.assertEqual(self.scan(closed=False, witnessed=False)[0]["status"], "history_unconfirmed")
+        starts.assert_not_called()
+        for birth in (1609459200, 1609459203, 1609459207):
+            starts.return_value = {1: 100, 42: birth}
+            self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
+        starts.side_effect = OSError
+        self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
+        starts.side_effect = None
+        starts.return_value = {1: 100}
+        starts.reset_mock()
+        original = json.loads(path.read_text())
+        for changed in (None, "2021-01-01", "2021-01-01T00:00:08.000Z", "later"):
+            doc = deepcopy(original)
+            entries = doc["page"]["entries"]
+            if changed == "later":
+                entries[-2]["item"] = dict(type="user_message", text="more work", messageId="later")
+            else:
+                entries[3]["timestamp"] = changed
+            path.write_text(json.dumps(doc))
+            self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
+        starts.assert_not_called()
+
+    def test_comparison_scope_is_limited_to_two_plain_sed_inputs(self):
+        pair = "<(sed 's/old/new/' a) <(sed 's/old/new/' b)"
+        self.assertTrue(dispatch.reply._detached("diff " + pair))
+        for command in ("cat " + pair, "diff " + pair + " &", "diff " + pair.replace("<(", ">("),
+                        "diff " + pair.replace(" a)", " $(echo a))"), "diff " + pair.replace("sed", "sh"),
+                        "diff " + pair.replace(" a)", " a; sleep 10)"), "diff " + pair.replace("/' a", "/w' a")):
+            with self.subTest(command=command):
+                self.assertTrue(dispatch.reply._detached(command, scope={"closed_comparison": True}))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin process inventory")
+    def test_comparison_process_inventory_includes_live_caller_and_rejects_partial_listing(self):
+        births = review_processes._starts()
+        self.assertIn(os.getpid(), births)
+        self.assertIn(1, births)
+        with patch.object(review_processes, "_pids", return_value={1, os.getpid(), 2**31}):
+            with self.assertRaises(ValueError):
+                review_processes._starts()
 
     def test_stopped_claude_command_can_only_retire(self):
         moved = dict(type="tool_call", name="Bash", callId="call", status="completed", error=None,
