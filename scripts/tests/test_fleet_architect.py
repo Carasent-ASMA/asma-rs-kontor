@@ -196,6 +196,43 @@ class Architect(unittest.TestCase):
         place = json.loads(self.place.read_text())
         return state, watch, fields, place
 
+    def test_same_commit_branch_change_blocks_architect_intake(self):
+        self.assertEqual(self.send()["status"], "accepted")
+        h = self.h
+        state, _, _, _ = self.receive_inputs()
+        worker = state["attempts"][-1]["agent_id"]
+        h.git_at(self.asw, "switch", "-q", "-c", "other-review")
+        with patch.dict(os.environ, PASEO_AGENT_ID=worker):
+            with self.assertRaisesRegex(ValueError, "architect checkout"):
+                delegation.accept(h.root, "consult", self.f.watch)
+            self.assertEqual(h.state("consult"), state)
+            h.git_at(self.asw, "switch", "-q", "-")
+            self.assertTrue(delegation.accept(h.root, "consult", self.f.watch)["read_only"])
+
+    def test_same_commit_branch_change_blocks_receipt_and_enrollment(self):
+        from kontor_fleet import architect
+
+        h, f = self.h, self.f
+
+        def changed_branch(worker, payload):
+            state = h.state("consult")
+            self.assertIn("terminal_event_sha256", state["reply_proof"])
+            fields = dict(assignment_id=state["attempts"][-1]["assignment_id"],
+                          executor=worker, verifier=f.lead, outcome="received")
+            h.git_at(self.asw, "switch", "-q", "-c", "other-review")
+            with patch.object(team, "_supervisor", return_value=f.watch):
+                with self.assertRaisesRegex(ValueError, "architect checkout"):
+                    architect.witness(h.root, h.project, fields, payload)
+            self.assertEqual(h.state("consult"), state)
+            h.git_at(self.asw, "switch", "-q", "-")
+
+        order = self.consult(before_ack=changed_branch)
+        h.git_at(self.asw, "switch", "-q", "other-review")
+        self.assertIn("reason", f.plan(order))
+        self.assertIsNone(f.goal().get("ticket"))
+        h.git_at(self.asw, "switch", "-q", "-")
+        self.assertEqual(f.plan(order).get("ticket"), TASK)
+
     def test_intake_rechecks_native_authority(self):
         from kontor_fleet import architect
 

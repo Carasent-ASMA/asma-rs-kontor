@@ -110,6 +110,15 @@ def balance(db, state, request, *, acknowledging=False):
     return {"runs": limit["runs"] - runs} if "runs" in limit else {"until": limit.get("until")}
 
 
+def _checkout(place, state):
+    """Require the original linked worktree and branch as well as its LSA pin."""
+    from . import continuation
+
+    expected = (state.get("recovery") or {}).get("checkout")
+    _check(expected and continuation.snapshot(place)[0] == expected,
+           "Restore the original read-only architect checkout before continuing.")
+
+
 def receive(pin, fields, place, state, request):
     """Confirm the registered route and the effective child permissions independently."""
     from . import dispatch
@@ -118,6 +127,7 @@ def receive(pin, fields, place, state, request):
     owner, binding, host = request["parent"], request["binding"], Path(request["host"])
     _check(claim(place, fields, binding, owner, request) == state["plan_challenge"]
            and attempt["placement_expiry"] == place["expires_at"], "The plan assignment changed.")
+    _checkout(place, state)
     dispatch._workspace(place)
     _, _, policy, host_data = direct._sources(pin, host)
     definition = direct._mapping(direct.load_settings(policy))
@@ -209,7 +219,9 @@ def _report(state):
 
     scope, attempt, proof = state["plan_challenge"], state["attempts"][-1], state["reply_proof"]
     advisor, owner = attempt["agent_id"], scope["owner"]
-    instructions(dict(cwd=scope["cwd"], commit=scope["commit"], lsa_bundle=scope["bundle"], lsa_digest=scope["digest"]))
+    place = dict(scope, lead_goal=scope["goal"], plan_digest=scope["plan"],
+                 lsa_bundle=scope["bundle"], lsa_digest=scope["digest"])
+    _checkout(place, state)
     dispatch._workspace(dict(scope, ticket_topic=scope["topic"], lsa_bundle=scope["bundle"]))
     info = dispatch._paseo("inspect", advisor)
     check_mode(info)
@@ -224,8 +236,6 @@ def _report(state):
            "The native architect reply has changed. Reconcile the exact original turn.")
     if "plan_end_turn_sha256" in proof:
         # Repeat both native reads before acknowledging or enrolling a recovered plan.
-        place = dict(scope, lead_goal=scope["goal"], plan_digest=scope["plan"],
-                     lsa_bundle=scope["bundle"], lsa_digest=scope["digest"])
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
         rows = [dispatch._parent_input(r, owner) if reply.peer(r) else r
                 for r in items if r.get("type") != "reasoning"]
