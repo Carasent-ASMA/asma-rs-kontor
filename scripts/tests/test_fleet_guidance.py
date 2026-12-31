@@ -355,6 +355,19 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
         self.assertEqual(len(self.requests), 1)
 
+    def test_review_command_guidance_is_sent_once_and_legacy_pins_replay_exactly(self):
+        for role in ("QA", "AUD"):
+            self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: " + role + "}\n")
+            with patch.object(guidance, "_REVIEW_COMMANDS", ""):
+                old = self.prepare("old-" + role, role=role)
+            self.assertNotIn("diff -q", old["prompt"])
+            self.assertEqual(old, self.prepare("old-" + role, role=role))
+            new = self.prepare("new-" + role, role=role)
+            self.assertEqual(new["prompt"].count("diff -q left.txt right.txt"), 1)
+            self.assertEqual(new, self.prepare("new-" + role, role=role))
+            with patch.object(guidance, "_REVIEW_COMMANDS", "changed"), self.assertRaises(guidance.GuidanceError):
+                self.prepare("new-" + role, role=role)
+
     def test_reader_scope_is_independent_of_display_title(self):
         from kontor_fleet import dispatch
         for i, (role, brief) in enumerate((

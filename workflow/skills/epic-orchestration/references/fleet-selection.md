@@ -1046,10 +1046,35 @@ definitions (both `name()` and `function name`) because it cannot verify
 all their command boundaries. Empty array assignments such as `a=()`
 remain supported.
 A shell exit cannot confirm that children started by process substitution
-(`<(...)` or `>(...)`) ended. Either form holds the review, including
-retirement. For verifiable checks, run the commands in the foreground
-first and compare their output files. Ordinary redirection and command
-substitution (`$(...)`) remain supported.
+(`<(...)` or `>(...)`) ended. Run both commands in the foreground first,
+write separate temporary files and use `diff -q left.txt right.txt`.
+New QA and audit orders include these instructions. Ordinary redirection
+and command substitution (`$(...)`) remain supported.
+
+Process substitution blocks a verdict. The original lead can supervise
+one narrow case for inconclusive retirement on the same Mac. A closed
+Claude review used a completed foreground `diff` with two simple `sed`
+input filters. Fleet rechecks the original assignment, unchanged checkout,
+complete command history and terminal response. It compares a local process
+snapshot with kernel process lists on both sides of the snapshot. Any
+survivor born from acceptance through the reply, including an unrelated
+process or one within two seconds of either edge, keeps the order pending.
+A census cannot rule out a queued job. Fleet holds this recovery when a
+shell command in the turn mentions a job launcher such as `launchctl`,
+`crontab` or `at`, including in a wrapper. Use trusted foreground tools.
+Fleet checks explicit commands and native completion records. It cannot
+inspect hidden behavior inside arbitrary programs. If there is evidence of
+indirect scheduling or unknown background work, keep the review pending.
+For later processes Fleet traces each parent chain back to a process
+that predates the review or a separate job. A later process with parent
+PID 1 must be a service listed by launchd before and after the scan or a
+group leader whose real and effective IDs both belong to other accounts.
+The review runs without elevated privileges. An unexplained orphan holds
+the review. Fleet rechecks the checkout after the scan.
+Missing timestamps, an incomplete scan, a different boot or unsupported
+command syntax also keep it pending. Fleet retains only a digest of the
+check. Record an inconclusive result and obtain a fresh independent review
+under the existing delivery rules. Preserve any adverse finding.
 Use literal executable paths, wrapper options and shell or trap operands.
 A quoted environment value such as `env HOME="$tmp" cargo test` is
 supported. Parameter and filename expansions, including `~` and Zsh

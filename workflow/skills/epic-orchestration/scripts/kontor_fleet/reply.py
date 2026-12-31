@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import sqlite3
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -715,6 +716,28 @@ def _check_command(part, depth, heredoc=False, scope=None):
         break
 
 
+# A plain foreground diff of two single-file substitution filters. Never
+# accept nested shell syntax, scripts, secondary commands or output helpers.
+_FILTER = (r"<\(sed[ \t]+'s/(?:[A-Za-z0-9._*^$+\[\] -]|\\/)+/[A-Za-z0-9._-]*/g?'"
+           r"[ \t]+[A-Za-z0-9_./](?:[A-Za-z0-9_./-]|\$[A-Za-z_])*\)")
+_COMPARISON = re.compile(_FILTER + r"[ \t]+" + _FILTER
+                         + r"(?=[ \t]*(?:>[ \t]*/dev/null[ \t]*)?(?:&&|[;\n]|\Z))")
+
+
+# The process scan cannot disprove a queued job. For this exceptional
+# retirement only, hold even ambiguous mentions of service/scheduler tools
+# anywhere in a shell command, including wrappers and embedded scripts.
+_JOB_LAUNCH = re.compile(
+    r"(?<![a-z0-9_.-])(?:launchctl|launchd|crontab|cron|at|batch|systemctl|systemd-run|"
+    r"osascript|automator|shortcuts|xpcproxy|open(?!\())(?![a-z0-9_-])"
+)
+
+
+def _scheduled(command):
+    text = command.lower().replace("\\\n", "")
+    return _JOB_LAUNCH.search(text.translate(str.maketrans("", "", "'\"\\")))
+
+
 def _check_shell(text, depth=0, pos=0, end="", *, scope=None):
     """Check explicit detach syntax only. Never expand words, source files or run commands."""
     if depth > 8 or "\0" in text or not depth and ("\x01" in text or "\x02" in text):
@@ -748,9 +771,15 @@ def _check_shell(text, depth=0, pos=0, end="", *, scope=None):
             _check_command(part, depth)
             return pos
         elif not quote and text.startswith(("<(", ">("), pos - 1):
-            # The provider attests the parent shell, not an asynchronous
-            # process-substitution child that can outlive it.
-            raise ValueError
+            # Only a closed, independently checked turn can request the
+            # additional local process census. Never grant a foreground exit.
+            pair = _COMPARISON.match(text, pos - 1)
+            if (depth or not scope or not scope.get("closed_comparison") or not pair
+                    or not re.fullmatch(r"\s*(?:do\s+)?diff(?:[ \t]+-q)?[ \t]+", "".join(part))):
+                raise ValueError
+            scope["comparison"] = True
+            part.append("input1 input2")
+            pos = pair.end()
         elif c == "`":
             raise ValueError  # legacy substitution has its own escaping rules
         elif text.startswith("$(", pos - 1):
@@ -861,7 +890,7 @@ def _ordinary_exit(code):
     return type(code) is int and 0 <= code <= 128 and code not in (124, 125)
 
 
-def _review_shell(row, provider):
+def _review_shell(row, provider, *, comparisons=None):
     detail, error = row["detail"], row.get("error")
     command = guidance._text(detail["command"])
     meta = row.get("metadata", {})
@@ -869,7 +898,9 @@ def _review_shell(row, provider):
             and error == {"type": "permission.rejected", "message": "Permission denied: shell"}
             and set(detail) == {"type", "command"} and not meta):
         return  # A rejected request never ran.
-    scope = {}
+    scope = dict(closed_comparison=(comparisons is not None and provider == "claude"
+                                    and row["name"] == "Bash" and row["status"] == "completed"
+                                    and error is None and not _BACKGROUND.search(detail.get("output") or "")))
     if ("…[truncated " in command or _detached(command, scope=scope)
             or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
                    for obj in (meta, detail))
@@ -894,6 +925,9 @@ def _review_shell(row, provider):
                 or provider == "codex" and type(code) is not int
                 or code is not None and not _ordinary_exit(code)):
             raise ReviewRefusal("Missing or interrupted review command exit status.")
+        if scope.get("comparison"):
+            comparisons.append(row["callId"])
+            return True
         return scope.get("retire", False)
     if row["status"] == "failed" and provider == "codex" and _ordinary_exit(code) and code != 0:
         # The native exit field is authoritative. Depending on the adapter,
@@ -935,7 +969,7 @@ def _denied_local(row):
             and isinstance(detail.get("filePath"), str) and bool(detail["filePath"].strip()))
 
 
-def _review_activity(rows, provider, *, witnessed=False):
+def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
     """Bind the complete CLI tool trace. The SDK separately checks ordering, exits and shell inventory."""
     activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
     calls = [r for r in activity if r["type"] == "tool_call"]
@@ -982,7 +1016,7 @@ def _review_activity(rows, provider, *, witnessed=False):
         if not kind or kind != detail["type"] or row.get("mcp"):
             raise ReviewRefusal("Unknown review tool. Check for outstanding work in the original session.")
         if kind == "shell":
-            if _review_shell(row, provider):
+            if _review_shell(row, provider, comparisons=comparisons):
                 retire_only = True
         elif row["status"] != "completed" or row.get("error") is not None:
             if provider == "opencode" and _denied_local(row):
@@ -997,6 +1031,9 @@ def _review_activity(rows, provider, *, witnessed=False):
                 raise ReviewRefusal("Review tool has no confirmed terminal state.")
     if tabs:
         raise ReviewRefusal("Review browser is still open.")
+    if comparisons and any(_scheduled(row["detail"]["command"]) for row in calls
+                           if row.get("detail", {}).get("type") == "shell"):
+        raise ReviewRefusal("Scheduled work cannot be excluded. Keep the original review pending.")
     return continuation.pool_hash(activity), retire_only
 
 
@@ -1051,8 +1088,10 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False, noti
     witnessed = "review_witness" in state
     if witnessed and not notices:
         raise ReviewRefusal("Reconcile the retained review witness before retirement.")
+    comparisons = [] if closed else None
+    trace = None if witnessed else _review_activity(rows, attempt["provider"], comparisons=comparisons)
     return proof(state, attempt, place, title, labels, rows, parent_final=witnessed,
-                 end_trace=None if witnessed else _review_activity(rows, attempt["provider"]),
+                 end_trace=trace, comparisons=comparisons,
                  closed=closed, notices=notices)
 
 
@@ -1074,6 +1113,7 @@ def proof(
     window=None,
     closed=False,
     end_trace=None,
+    comparisons=None,
     notices=None,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
@@ -1177,7 +1217,8 @@ def proof(
                 or continuation.snapshot(place) != (recovery["checkout"], recovery["initial"])):
             raise ReviewRefusal("Changed review context or checkout. Keep the original order pending.")
         event = review_witness.read(state)
-        trace, retire_only = _review_activity(rows, attempt["provider"], witnessed=True)
+        comparisons = [] if closed and not saved else None
+        trace, retire_only = _review_activity(rows, attempt["provider"], witnessed=True, comparisons=comparisons)
         if (trace != event["reviewTrace"] or saved and (
                 saved.get("terminal_event_sha256") != event["event"]
                 or saved.get("review_trace_sha256") != trace)):
@@ -1278,6 +1319,11 @@ def proof(
         ):
             raise ValueError("Only the registered original commit can survive closure.")
         operation["closed"] = True
+    if comparisons:
+        if (not closed or saved or not retire_only or not operation.get("diagnoseReview")
+                or continuation.snapshot(place) != (recovery["checkout"], recovery["initial"])):
+            raise ReviewRefusal("Only a closed original review can retire a comparison.")
+        operation["comparisons"] = comparisons
     if notices is not None:
         if saved or not (operation.get("reviewEnd") or operation.get("reviewTrace")):
             raise ReviewRefusal("End notices cannot replace an existing verdict.")
@@ -1384,6 +1430,16 @@ def proof(
                 source["cleanup"] = True
         source["review_trace_sha256"] = operation["reviewTrace"]
         source["review_shells_sha256"] = guidance._sha(event["shells"])
+    if comparisons:
+        from . import review_processes
+
+        try:
+            source["review_processes_sha256"] = review_processes.retired(
+                data.get("reviewWindow"), source["review_end_sha256"])
+        except (OSError, ValueError, KeyError, AttributeError, subprocess.SubprocessError, OverflowError):
+            raise ReviewRefusal("Cannot exclude surviving review processes. Keep the original review pending.") from None
+        if continuation.snapshot(place) != (recovery["checkout"], recovery["initial"]):
+            raise ReviewRefusal("Review checkout changed during process verification.")
     if notices is not None:
         if data.get("reviewNotices") != notices or "review_end_sha256" not in source:
             raise ReviewRefusal("Review end notices differ between the CLI and SDK.")

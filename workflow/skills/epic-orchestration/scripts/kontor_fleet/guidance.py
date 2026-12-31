@@ -384,6 +384,14 @@ def retained_work(config_dir, assignment, routes):
     return found
 
 
+_REVIEW_COMMANDS = (
+    "\n\nRun checks in the foreground and wait for each command to finish. "
+    "Avoid background jobs, detached processes and process substitution. "
+    "For a comparison, write each result to a separate file in your temporary "
+    "directory first, then run diff -q left.txt right.txt there."
+)
+
+
 def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
@@ -507,17 +515,19 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
                       "using the trusted project interpreter and assigned config. Start only on "
                       "accepted for this child, parent, role, task and revision. Hold otherwise. "
                       "An accepted assignment requires no additional operator message.")
-        body = _evaluate(
-            {
-                **scope,
-                "goal_id": goal,
-                "brief": order,
-                "history": history,
-                "trial_pending": trial_pending,
-            }
-        )
-        values = (body["profile"], body["level"], body["prompt_hash"])
-        if pin and pin[2:] != values:
+        request = dict(scope, goal_id=goal, history=history, trial_pending=trial_pending)
+        # Reproduce an existing order byte for byte. Only new reviews must
+        # receive the foreground instructions before their first command.
+        review = fields["role"] in ("QA", "AUD")
+        orders = [order] if not review or pin else []
+        if review:
+            orders.append(order + _REVIEW_COMMANDS)
+        for candidate in orders:
+            body = _evaluate(dict(request, brief=candidate))
+            values = (body["profile"], body["level"], body["prompt_hash"])
+            if not pin or pin[2:] == values:
+                break
+        else:
             raise GuidanceError("Guidance changed for an existing assignment.")
         version = _scope_version(db, scope_id)
 
