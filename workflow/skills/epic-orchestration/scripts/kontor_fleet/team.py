@@ -392,7 +392,8 @@ def idle(state, terms):
             proof.get("started") is True
             or proof.get("inert") is True
         )
-        and proof.get("status") == "idle"
+        # The bridge admits a closed session only when Paseo marked it as finished.
+        and proof.get("status") in ("idle", "closed")
         and proof.get("session") == guidance._sha(recovery["session"])
         and proof.get("input") == guidance._text(last["accepted_id"])
         and proof.get("workspace_id")

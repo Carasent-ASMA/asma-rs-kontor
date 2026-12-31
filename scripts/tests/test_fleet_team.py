@@ -341,6 +341,10 @@ class Team(unittest.TestCase):
         h.git_at(h.cwd, "reset", "--hard", commit)
         proposal = prepare()
         self.assertEqual(proposal["placement"]["commit"], commit)
+        # Paseo unloads the finished writer before its check and settlement.
+        h.world.agents[self.case.worker].update(status="closed", attentionReason="finished")
+        h.world.write()
+        self.assertEqual(prepare()["placement"], proposal["placement"])
         job, place = self.suite.files(proposal)
         goal = proposal["assignment"]["goal_id"]
         listed = dispatch._listed

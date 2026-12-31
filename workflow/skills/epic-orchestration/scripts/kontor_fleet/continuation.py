@@ -1396,7 +1396,11 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
-  if (operation?.requireIdle && (agent.status!=="idle" || agent.lastError || agent.providerUnavailable ||
+  // Paseo unloads a finished session after a while. Both views must agree on that end.
+  const unloaded=a=>a?.status==="closed" && a.attentionReason==="finished" && !a.archivedAt && !a.internal &&
+    a.runtimeInfo?.sessionId===sid;
+  if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent)) ||
+      agent.lastError || agent.providerUnavailable ||
       (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0)) throw Error();
   let inert=false;
   if (operation?.step==="session" && operation?.requireIdle) {

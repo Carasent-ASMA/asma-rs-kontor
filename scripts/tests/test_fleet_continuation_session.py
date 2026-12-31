@@ -438,6 +438,47 @@ class SessionRead(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.idle(agent=agent)
 
+    def test_unloaded_finished_session_counts_as_idle(self):
+        closed = dict(self.agent, status="closed", attentionReason="finished")
+        for name, entries in dict(inert=self.entries(), started=self.entries()[:4]).items():
+            with self.subTest(name):
+                proof = self.read(agent=closed, entries=entries)
+                self.assertEqual(proof["status"], "closed")
+                self.assertIs(proof[name], True)
+                self.idle(agent=closed, entries=entries)
+
+    def test_other_closed_sessions_are_refused(self):
+        closed = dict(self.agent, status="closed", attentionReason="finished")
+        tool = dict(type="tool_call", name="Read", callId="read", status="completed")
+        cases = dict(
+            stopped=dict(agent=dict(closed, attentionReason=None)),
+            failed=dict(agent=dict(closed, attentionReason="error")),
+            error=dict(agent=dict(closed, lastError="boom")),
+            unavailable=dict(agent=dict(closed, providerUnavailable=True)),
+            background=dict(agent=dict(closed, backgroundWork={"runningCount": 1})),
+            turn=dict(agent=dict(closed, activeTurn={"id": "next"})),
+            pending=dict(agent=dict(closed, nextTurnPending=True)),
+            waiting=dict(agent=dict(closed, waitingOn=1)),
+            question=dict(agent=dict(closed, pendingPermissions=[{"id": "ask"}])),
+            archived=dict(agent=dict(closed, archivedAt="2026-01-01T00:01:00.000Z")),
+            internal=dict(agent=dict(closed, internal=True)),
+            session=dict(agent=dict(closed, persistence=dict(sessionId="session-2"))),
+            timeline_idle=dict(agent=closed, page=dict(agent=self.agent)),
+            timeline_unfinished=dict(agent=closed, page=dict(agent=dict(closed, attentionReason=None))),
+            agent_unfinished=dict(agent=dict(closed, attentionReason=None), page=dict(agent=closed)),
+            timeline_session=dict(
+                agent=closed, page=dict(agent=dict(closed, runtimeInfo=dict(sessionId="session-2")))),
+            queued=dict(agent=closed, queue=[dict(id="next")]),
+            held=dict(agent=closed, held=True),
+            later_input=dict(agent=closed, entries=self.renumber(
+                [*self.entries(), self.entry(7, "next-turn", self.peer(str(uuid.uuid4()), "More work"))])),
+            later_tool=dict(agent=closed, entries=self.renumber(
+                [*self.entries()[:5], self.entry(6, "inert-turn", tool), self.entries()[5]])),
+        )
+        for name, options in cases.items():
+            with self.subTest(name):
+                self.assert_refused(**options)
+
     def test_changed_seat_identity_is_refused(self):
         changes = {}
         agent = deepcopy(self.agent)
