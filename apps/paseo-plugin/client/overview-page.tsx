@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
+import { Effectiveness } from "./effectiveness";
 import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
@@ -14,6 +15,7 @@ import { kontordSentence } from "./kontord-copy";
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
 type Props = {
   capacity?: ReactNode;
+  qualityHost?: { id: string; online: boolean };
   desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery") => void;
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
   reads: Readonly<Record<string, SourceRead>>; query: string; setQuery: (query: string) => void;
@@ -104,6 +106,7 @@ export function OverviewPage(props: Props) {
   const rows = portfolioRows(props.entries, reads, !props.scoped);
   const filter = FILTERS.find((key) => key === props.query) ?? "all";
   const shown = rows.filter((row) => portfolioFilter(row, filter));
+  const epics = shown.flatMap(row => row.epicKey ? [row.epicKey] : []);
   const matching = (key: PortfolioFilter) => rows.filter((row) => portfolioFilter(row, key)).length;
   const undecided = rows.filter((row) => row.decisions === null).length;
   const readingDecisions = reads.some((read) => read.source.kind === "decisions" && sourceReadPending(read));
@@ -198,6 +201,7 @@ export function OverviewPage(props: Props) {
         {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{qualifier}</Text> : null}
       </Pressable>)}
     </View>
+    {props.qualityHost && epics.length ? <Effectiveness host={props.qualityHost} epics={epics} wide={wide} colors={colors} /> : null}
     {sessionAttributionUnknown && (filter === "active" || filter === "review") ? <Copy colors={colors} muted small>Session attribution is unknown: shared catalog rows carry no labels, so this filter cannot say none match.</Copy> : null}
     {filter === "decisions" && undecided ? <Copy colors={colors} muted small>Decision records were not captured for {undecided} of these epics; they are shown as Unknown. This does not mean none are waiting.</Copy> : null}
     {filter === "delivered" ? <Copy colors={colors} muted small>Delivery confirmations were not captured, so every epic is shown as Unknown. Recorded pull requests and checks do not establish delivery.</Copy> : null}

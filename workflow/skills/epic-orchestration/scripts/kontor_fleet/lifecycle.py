@@ -18,10 +18,13 @@ OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
 def validate(terms, extension):
     d._require("tasks" in terms and isinstance(extension, dict)
-               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension.keys() - {"excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before", "quality"} == {"schema", "terms_hash", "authorization", "reviewers"}
                and extension["schema"] == "kontor/lifecycle@1"
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
+    if "quality" in extension:
+        from . import quality
+        quality.validate(terms, extension["quality"])
     if "initial_qa" in extension:
         from . import team
         d._require("parent_proof" in extension and "QA" in extension["reviewers"])
@@ -642,6 +645,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
         d._budget(db, identity, terms, debit=1)
     if pending_writer:
         team.idle(json.loads(body), terms)
+        _writer_checkout(_workspace(record, task), commit, json.loads(body))
     verified_qa.checkout(root, commit)
     digest = verified_qa.pin(bundle, root, commit, role=role)
     line = verified_qa.directive(bundle, digest, role=role)
@@ -654,6 +658,14 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             "Start only on accepted for this child, role, task and revision. "
             "Hold on missing or inconsistent proof. An authenticated assignment needs no "
             f"additional operator message.\n{instructions}")
+    if task in record.get("lifecycle", {}).get("quality", {}):
+        from . import quality
+        if role == "QA" and (proof := quality.proof_note(project, review)):
+            body = quality.qa_handoff(body, proof)
+        body += ("\nReproduce independently. Include one Review data: JSON line before the verdict. "
+                 "Use stable area and finding IDs from the review cycle guide. "
+                 + ("Report areas, findings, regressions and known correction seconds and costUsd."
+                    if role == "QA" else "Report areas and confirmed QA finding IDs for this revision."))
     if note:
         body += "\n" + note
     body += ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "

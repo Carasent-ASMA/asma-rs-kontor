@@ -50,6 +50,8 @@ def _commands() -> argparse.ArgumentParser:
     parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply, goal and plan.")
     parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
+    measures = commands.add_parser("quality", allow_abbrev=False, help="Read review effectiveness for this project.")
+    measures.add_argument("view", choices=("report",))
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
     checkpoint.add_argument("--epic", required=True, action=_Once)
     checkpoint.add_argument("options", nargs=argparse.REMAINDER, metavar="operation")
@@ -122,7 +124,7 @@ def _commands() -> argparse.ArgumentParser:
                              "Without it the operator confirms.")
     tap = steps.add_parser("act", help="Kontor plugin only: save a tap of the operator.")
     tap.add_argument("--action", dest="tap", required=True, choices=(
-        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done"))
+        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"))
     tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
     tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
     ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")
@@ -417,6 +419,9 @@ def run(args: argparse.Namespace):
     guessed = args.config_dir is None
     if guessed:
         args.config_dir = enrolled()
+    if args.action == "quality":
+        from . import quality
+        return quality.report(guidance._config(args.config_dir)[0])
     if args.action == "edit":
         if args.yes is not None and args.draft is None:
             raise ValueError("A draft is required with --yes.")
@@ -651,7 +656,7 @@ def run(args: argparse.Namespace):
         return dict(result, snapshot=pin.name)
 
     if args.action == "dispatch":
-        selection = None
+        selection, resumed = None, False
         if args.observe:
             if args.pin:
                 if target is None:
@@ -667,6 +672,11 @@ def run(args: argparse.Namespace):
             if target is not None:
                 pin = target.current(force=True)
                 selection = _selection(target, pin, require_sync=True)
+                # Running work keeps the settings it started with, as in the watcher's sweep.
+                goal = direct._mapping(guidance._json(args.assignment)[0]).get("goal_id")
+                started = dispatch._started_config(target.identity, goal)
+                if started not in (None, str(pin)):
+                    pin, resumed = target.retained(Path(started).name), True
             else:
                 pin = folder
             setting = watcher_setting(config) if machine is not None else None
@@ -687,7 +697,7 @@ def run(args: argparse.Namespace):
         if owner is not None:
             def registration(selected, binding):
                 nonlocal grant_seen, watch_reason
-                token = owner.registration(selected, binding, host)
+                token = owner.registration(selected, binding, host, **({"retained": True} if resumed else {}))
                 if token:
                     grant_seen = True
                 else:
@@ -700,7 +710,10 @@ def run(args: argparse.Namespace):
             registration = None
 
         def check(selected, host_file, route):
-            _check_handoff(target, own, selected, host_file, route)
+            # A new route or message still needs the fleet that is selected now.
+            if resumed and _regular(_fleet(target.selected())) != _regular(_fleet(selected)):
+                raise ValueError("selected policy changed during guidance")
+            _check_handoff(target, own and not resumed, selected, host_file, route)
 
         require_watch = explicit_label and supervise and not args.observe
         try:
@@ -769,7 +782,7 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal"):
+    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal", "quality"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
         try:

@@ -85,6 +85,7 @@ def publish(
     excluded_vendors=(),
     initial_qa=None,
     takeover=False,
+    quality=None,
 ):
     """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
@@ -115,6 +116,8 @@ def publish(
             for role, key in bindings.items()
         },
     )
+    if quality:
+        extension["quality"] = quality
     if initial_qa is not None:
         extension["initial_qa"] = initial_qa
     if excluded_vendors:
@@ -182,7 +185,7 @@ def _ordered(db, epic, tasks):
         (epic, json.dumps(tasks))) if name}
 
 
-def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None):
+def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None, quality=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
     An existing task never changes. Runs, results and stops stay with this record, and every
@@ -208,6 +211,8 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     extension = dict(pinned, terms_hash=guidance._hash(grown), authorization=guidance._sha(authorization),
                      parent_proof=supervision.parent_identity(grown["owner"]),
                      reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
+    if quality:
+        extension["quality"] = quality
     checks = {**(initial_qa or {}), **pinned.get("initial_qa", {})}
     if checks:
         extension["initial_qa"] = checks
@@ -379,6 +384,38 @@ def pending(db, identity, task, assignment, revision):
     return lifecycle._next(db, identity, review)
 
 
+def _hinted(attempt, owner, accepted, latest):
+    """Whether the lead's own hints are the only inputs after the accepted one."""
+    from . import dispatch
+
+    title, later = None, None
+    for row in dispatch._worker_timeline(attempt["agent_id"])["items"]:
+        if row.get("type") == "user_message":
+            message = (None, row.get("text"), row.get("messageId"))
+        elif str(row.get("callId", "")).startswith("paseo-agent-message:"):
+            # Notices and messages of earlier work are no part of this order.
+            if later is None and row["callId"].split(":")[1] not in (attempt["accepted_id"], accepted):
+                continue
+            message = dispatch._structured_parent_text(row)
+            d._require(message, "writer_unsettled")
+        else:
+            continue
+        if message[2] == attempt["accepted_id"]:
+            title = message[1].splitlines()[0]
+        if later is None:
+            later = [] if message[2] == accepted else None
+        elif message[0] != attempt["agent_id"]:  # Its own outgoing message is no input.
+            later.append(message)
+    return (
+        bool(later)
+        and later[-1][2] == latest
+        and all(
+            sender == owner and dispatch._hint_text(text, title)
+            for sender, text, _ in later
+        )
+    )
+
+
 def idle(state, terms):
     """Require the last accepted input to be complete under the pinned session."""
     from . import continuation, dispatch
@@ -388,10 +425,17 @@ def idle(state, terms):
     last = (recovery.get("attempts") or [attempt])[-1]
     proof = continuation._native(attempt, {"step": "session", "requireIdle": True})
     d._require(
-        proof.get("started") is True
-        and proof.get("status") == "idle"
+        (
+            proof.get("started") is True
+            or proof.get("inert") is True
+        )
+        # The bridge admits a closed session only when Paseo marked it as finished.
+        and proof.get("status") in ("idle", "closed")
         and proof.get("session") == guidance._sha(recovery["session"])
-        and proof.get("input") == guidance._text(last["accepted_id"])
+        and (
+            proof.get("input") == guidance._text(last["accepted_id"])
+            or _hinted(attempt, terms["owner"], last["accepted_id"], proof.get("input"))
+        )
         and proof.get("workspace_id")
         == terms["tasks"][state["delivery"]["task"]]["workspace_id"]
         and all(
@@ -453,6 +497,13 @@ def witness(config, project, assignment):
         {"QA": ext["reviewers"]["QA"]["binding"]},
     )
     idle(state, terms)
+    from . import reconciliation, verified_qa
+
+    task = token["task"]
+    frozen = Path(ext["initial_qa"][task]["cwd"])
+    revision = reconciliation._git(frozen, "rev-parse", "HEAD").decode().strip()
+    verified_qa.checkout(frozen, revision)
+    lifecycle._writer_checkout(lifecycle._workspace(record, task), revision, state)
     return guidance._hash([record, state])
 
 

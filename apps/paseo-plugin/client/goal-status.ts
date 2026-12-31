@@ -11,7 +11,7 @@ export function relatedChat(goal: Goal) {
   if (goal.waiting)
     return goal.waiting.owner === goal.owner ? null : { owner: goal.waiting.owner, key: goal.waiting.epic };
   if (goal.suggested) return null;
-  const key = goal.now.match(/^Waiting for (?:goal |the )([A-Z][A-Z0-9_]*-[1-9][0-9]*)\b/)?.[1]
+  const key = goal.now.match(/^Waiting for (?:goal |the )?([A-Z][A-Z0-9_]*-[1-9][0-9]*)\b/)?.[1]
     ?? goal.now.match(/\b[Ii]n the ([A-Z][A-Z0-9_]*-[1-9][0-9]*) chat\b/)?.[1];
   return key ? { owner: null, key } : null;
 }

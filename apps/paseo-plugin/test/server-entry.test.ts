@@ -120,7 +120,7 @@ describe("server entry floor mode", () => {
 
   it("registers the fleet page reads and its one apply handler once", () => {
     const started = start();
-    expect(started.handlers.filter(name => name.startsWith("fleet.")).sort()).toEqual(["fleet.apply", "fleet.check", "fleet.read", "fleet.room"]);
+    expect(started.handlers.filter(name => name.startsWith("fleet.")).sort()).toEqual(["fleet.apply", "fleet.check", "fleet.quality", "fleet.read", "fleet.room"]);
     started.cleanup();
   });
 

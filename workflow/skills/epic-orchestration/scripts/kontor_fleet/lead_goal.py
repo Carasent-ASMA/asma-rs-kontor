@@ -43,8 +43,9 @@ UNLIMITED = [1_000_000, 0, 1]
 LEASE = 300
 NOTICE = "Automatic Kontor notice, not from a person. "
 COMMAND = "kontor-fleet goal "
-RESTORE = ("Kontor may have just restarted. Repeat the same command in two minutes. If it still fails, open Paseo on any device "
-           "or run on this Mac: paseo plugin reload kontor.")
+RESTORE = ("Kontor may have just restarted. It answers again after the next message in any chat or when somebody opens Paseo on "
+           "any device. Repeat the same command in two minutes. If it still fails after that, run on this Mac: paseo plugin reload kontor. "
+           "Then write one message in any chat.")
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Characters that a screen does not show. The operator must see everything that a tap approves.
@@ -569,10 +570,13 @@ def _say(root, owner, body, supervisor):
         return _wait(root, goal, body, supervisor)
     d._require(body.keys() == {"kind", "text"} and body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     goal.pop("waiting", None)
+    if body["kind"] == "needs" or goal["status"] == "needs":
+        # A reply to the previous question cannot retire its replacement.
+        goal["version"] += 1
     goal.update(status=body["kind"], now=_line(body["text"], 300), button=None)
     _save(root, goal, "The lead: " + goal["now"] if body["kind"] != "working" else None)
     if body["kind"] == "needs":
-        return dict(status="needs", action="A question grants nothing. Check the existing task owner first. "
+        return dict(status="needs", action="A chat reply grants nothing. Read it and update with --now or ask the remaining question with --needs. "
                     "If rights must change, propose the smallest change on the goal with --why.")
     return dict(status=goal["status"])
 
@@ -632,11 +636,12 @@ def _outcome(db, state):
     return row and row[0]
 
 
-def _passed(db, state, given, need, what):
+def _passed(db, state, given, unshown, what):
     """Was this earlier answer a PASS? The lead first shows its receipt. Only a proven answer reaches the operator."""
-    if _outcome(db, state) == "verified":
-        name = state["attempts"][-1]["assignment_id"]
-        need(name in given, f"There is {what}. Add --check with the receipt of assignment {name}.")
+    name = state["attempts"][-1]["assignment_id"]
+    if name not in given and _outcome(db, state) == "verified":
+        unshown.append(f"{what} (assignment {name})")
+        return True
     try:
         return not _unproven(db, state, given)
     except ValueError:
@@ -668,7 +673,7 @@ def _prove(db, goal, identity, receipts):
           AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=json_extract(body,'$.attempts[#-1].assignment_id'))""",
                        (json.dumps(record["lifecycle"].get("before", [])),)).fetchone()
     need(not early, f"A builder order from before this goal has no result yet: {early and early[0]}.")
-    given, fresh, mark, earlier = {}, False, goal["mark"], []
+    given, fresh, mark, earlier, unshown = {}, False, goal["mark"], [], []
     for path in receipts:
         try:
             given[guidance._json(Path(guidance._text(path)), guidance._MAX_EVIDENCE_BYTES)[0]["assignment_id"]] = path
@@ -697,25 +702,58 @@ def _prove(db, goal, identity, receipts):
         for order, state in orders:
             what = f"an earlier {state['delivery']['review']['role']} check of the same version of {task}"
             if (order not in newest and state["delivery"]["review"]["revision"] in newest.values()
-                    and _outcome(db, state) in ("verified", "reassessed") and not _passed(db, state, given, need, what)):
+                    and _outcome(db, state) in ("verified", "reassessed") and not _passed(db, state, given, unshown, what)):
                 earlier.append(what)
     need(fresh, "No check is newer than the wanted result.")
     # One-time audits read older work. Each one of this epic counts, also from an earlier goal.
     done = {row[0] for row in db.execute("SELECT audit_goal FROM verification_delegations WHERE accepted_receipt IS NOT NULL")
             } if "verification_delegations" in _tables(db) else set()  # These answered by confirming another check.
     proven, audits, latest = {identity}, {}, {}
+    separations = {}
     for order, name, body in db.execute("""SELECT rowid, goal, body FROM dispatch
             WHERE json_extract(body,'$.attempts[#-1].work_key[0]')='AUD' AND json_extract(body,'$.attempts[#-1].writer_epic')=?
-              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL
-              AND json_type(body,'$.separation_review') IS NULL ORDER BY rowid""",
+              AND json_type(body,'$.delivery.id') IS NOT NULL AND json_type(body,'$.delivery.review') IS NULL ORDER BY rowid""",
                                         (goal["epic"],)):
-        if name not in done:
-            state = json.loads(body)
+        state = json.loads(body)
+        if state.get("separation_review"):  # It has a fixed answer. Only that answer is recorded as verified.
+            separations[state["delivery"]["id"]] = (name, state)
+        elif name not in done:
             audits.setdefault(state["attempts"][-1]["work_key"][1], []).append((order, state))
-    for key in goal["audits"]:  # The newest audit of a ticket replaces its earlier ones.
+    # A later attempt can resolve a settled separation only for the same native
+    # challenge (purpose, assignment, evidence, owner and scope) and baseline.
+    decisions = {}
+    # An ownership decision cannot replace an audit of the work, or vice versa.
+    for key in goal["audits"]:
         raw = records.get(key)
         need(raw, "The approval of an ordered audit is missing.")
-        latest[raw["terms"]["task"]] = key, raw["terms"]["root_goal"]
+        task, name = raw["terms"]["task"], raw["terms"]["root_goal"]
+        if key in separations or key in goal.get("separation_audits", []):
+            order, state = separations.get(key, (None, None))
+            outcome = state and _outcome(db, state)
+            need(order == name and outcome,
+                 f"The audit of {task} that you planned has no confirmed result. Record the separation decision.")
+            assignment = state["attempts"][-1]["assignment_id"]
+            group = task, state["separation_review"], raw["terms"]["baseline"]
+            decisions.setdefault(group, []).append((_answered(db, state), key, outcome, assignment))
+        else:
+            latest[task] = key, name
+    for (task, _, _), attempts in decisions.items():
+        # Parallel orders may settle in either order. A retry must have been
+        # pinned after every adverse settlement and reassessment it replaces.
+        _, key, outcome, assignment = max(attempts)
+        need(outcome == "verified",
+             f"The audit of {task} that you planned has no confirmed result. Repeat the exact separation check.")
+        for seq, _, prior, previous in attempts:
+            if prior == "verified":
+                continue
+            covered = db.execute("""SELECT 1 FROM pins p
+                LEFT JOIN pin_reassessments c USING(assignment_id)
+                LEFT JOIN reassessments a ON a.assignment_id=?
+                WHERE p.assignment_id=? AND p.cutoff>=?
+                  AND (a.sequence IS NULL OR c.cutoff>=a.sequence)""",
+                                 (previous, assignment, seq)).fetchone()
+            need(covered, f"Repeat the exact separation check of {task} after the latest adverse decision.")
+        proven.add(key)
     for task, (key, name) in latest.items():
         proven.add(key)
         if name in done:
@@ -729,12 +767,16 @@ def _prove(db, goal, identity, receipts):
         passed, what = None, f"an earlier audit of {task}"
         for _, state in reversed(orders):  # A PASS settles the rejections of older versions, never one of its own version.
             commit = state["attempts"][-1].get("placement_commit")
-            if not _outcome(db, state) or (passed and commit != passed[0]):
+            if passed and commit != passed[0]:
                 continue
-            if _passed(db, state, given, need, what):
+            if not _outcome(db, state):
+                need("reply_proof" not in state, f"The auditor answered {what}, but nobody recorded it. "
+                     f"Record the result of assignment {state['attempts'][-1]['assignment_id']} first.")
+            elif _passed(db, state, given, unshown, what):
                 passed = passed or (commit,)
             else:
                 earlier.append(what)
+    need(not unshown, "Add --check with the receipt of " + ", ".join(unshown) + ".")
     apart = db.execute(f"""SELECT json_extract(a.value,'$.work_key[1]') FROM dispatch, json_each(body,'$.attempts') a
         WHERE {_RAN} AND json_extract(a.value,'$.work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.delivery.id') IS NOT ?""", (goal["id"], identity)).fetchone()
@@ -753,7 +795,7 @@ def _plan(root, owner, body, supervisor):
     base = dict(project=guidance._config(pin)[0], owner=owner, grant=supervisor.read_grant()[1], lease_seconds=LEASE)
     if "audit" in body:
         return _audit(root, goal, body, base, pin, supervisor)
-    options = {"routes", "excluded_vendors", "initial_qa"}
+    options = {"routes", "excluded_vendors", "initial_qa", "quality"}
     d._require({"epic", "project_id", "tasks"} <= body.keys() <= {"epic", "project_id", "tasks"} | options, "goal_invalid")
     d._require(_KEY.fullmatch(guidance._text(body["epic"])), "goal_invalid")
     if goal["epic"] not in (None, body["epic"]):
@@ -766,6 +808,8 @@ def _plan(root, owner, body, supervisor):
     identity = d.goal_id(terms["project"], terms["epic"])
     raw, earlier = _other_owner(root, identity, goal)
     chosen = {key: body[key] for key in options & body.keys()}
+    from . import quality
+    chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw)
     if raw is None:
         team.publish(supervisor, terms, authorization=_authorization(goal), takeover=True, **chosen)
     else:
@@ -810,6 +854,9 @@ def _audit(root, goal, body, base, pin, supervisor):
     identity = guidance._hash(terms)
     if identity not in goal["audits"]:
         goal["audits"].append(identity)
+        # Pin the same purpose as dispatch before the first send, including unsent orders.
+        if job["brief"].splitlines()[0] == f"AUD • {terms['task']} • Review legacy separation":
+            goal.setdefault("separation_audits", []).append(identity)
         goal["epic"] = place["epic"]
         _save(root, goal, f"The lead ordered an independent check of {terms['task']}.")
     if not (d._folder() / (identity + ".json")).exists():
@@ -909,8 +956,17 @@ def act(owner, action, supervisor, *, version=None, draft=None):
         status = goal["status"]
         allowed = dict(save=("start", "stopped", "done", *OPEN), start=("start", "stopped"), decline=("start",),
                        accept=OPEN, keep=OPEN, pause=("working", "needs", "checking"), resume=("paused", "needs", "checking"),
-                       stop=OPEN, done=OPEN)
+                       stop=OPEN, done=OPEN, answered=("needs",))
         d._require(status in allowed.get(action, ()) and (action not in ("accept", "keep") or goal["suggested"]), "goal_moved")
+        if action == "answered":
+            # A chat reply updates attention only. It never grants or changes authority.
+            d._require(goal["button"] is None and not goal.get("suggested") and not goal.get("waiting")
+                       and not goal.get("halted") and draft is None
+                       and not re.search(r"^Waiting for (?:goal |the )?[A-Z][A-Z0-9_]*-[1-9][0-9]*\b|"
+                                         r"\b[Ii]n the [A-Z][A-Z0-9_]*-[1-9][0-9]* chat\b", goal["now"]), "goal_moved")
+            goal.update(status="checking", now="Reply in chat. The lead checks whether anything is still needed.",
+                        reminded=0, version=goal["version"] + 1)
+            return dict(status="saved", goal=_save(root, goal, "Reply in chat. Goal permissions unchanged."), notice=None)
         if action == "done":
             d._require(status == "needs" and goal["button"] == "done", "goal_moved")
         if action == "resume":
@@ -1116,7 +1172,9 @@ def status(supervisor, epic=None, task=None):
     holds = state in OPEN and (goal.get("waiting") or goal["button"] == "resume"
                                or state == "needs" and goal["button"] != "limit")  # What the card says still applies.
     answer["next"] = (
-        f"Suggest a goal once the operator agrees on the result: {COMMAND}propose --help" if state in (None, "done", "stopped")
+        "Free conversation. Explore and handle requested work within existing authority. A Goal is optional."
+        if state in (None, "done") or state == "stopped" and not goal["halted"]
+        else "Wait for Start before new orders." if state == "stopped"
         else "Wait for the operator's tap. Do not start the goal's work." if state == "start"
         else "Paused. Start nothing new." if state == "paused"
         else used + " " + _limit_advice(goal) if used

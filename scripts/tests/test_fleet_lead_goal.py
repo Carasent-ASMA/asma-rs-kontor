@@ -1,6 +1,7 @@
 """One tap per goal: suggest, start, plan, grow, remind, pause, stop, finish. No lead can start its own goal."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,8 @@ from unittest.mock import Mock, patch
 import test_fleet_delegation as historical
 import test_fleet_lifecycle as fixture
 from kontor_fleet import delegation, delivery, dispatch, guidance, lead_goal, lifecycle, supervision, team, verified_qa
+
+from kontor_fleet import quality as q
 
 GRANT = "c" * 64
 DRAFT = dict(name="Synthetic change", result="The synthetic change works.", merge=False, release=False, limit=None)
@@ -99,7 +102,10 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
 
     def plan(self, order=None):
-        return lead_goal.submit("plan", order or self.order)
+        order = order or self.order
+        if "quality" not in order and isinstance(order.get("tasks"), dict):
+            order = dict(order, quality=dict.fromkeys(order["tasks"], "standard"))
+        return lead_goal.submit("plan", order)
 
     def remind(self, quiet=0, **options):
         return self.outside(lead_goal.remind, self.lead, self.watch, quiet=quiet, **options)
@@ -112,6 +118,46 @@ class LeadGoal(unittest.TestCase):
         other = self.h.root / name
         self.h.git_at(repo, "worktree", "add", "-qb", name.lower(), str(other))
         return {name: dict(self.terms["tasks"]["SYN-2"], cwd=str(other), workspace_id="wks_" + name)}
+
+    def test_quality_challenge(self):
+        self.begin()
+        missing = lead_goal.submit("plan", self.order)
+        self.assertEqual(missing["reason"], "review_preparation")
+        advisor = "aabbccdd-aaaa-4aaa-8aaa-000000000000"
+        task = next(iter(self.order["tasks"]))
+        plan = "Compare old exports with new ones, including an empty folder."
+        request = dict(advisor=advisor, response="Include the missing case.", plan=plan)
+        order = dict(self.order, quality={task: request})
+        binding = [self.order["epic"], task, self.order["tasks"][task]["baseline"], hashlib.sha256(plan.encode()).hexdigest()]
+        reply = dict(scope=binding, expected="exports", compatibility="old", edgeCases="empty", integration="import")
+        old = dispatch._paseo
+
+        def native(*args):
+            if args[1] != advisor:
+                return old(*args)
+            if args[0] == "inspect":
+                return dict(Id=advisor, ParentAgentId=self.lead, Status="idle")
+            return dict(agentId=advisor, items=[dict(type="assistant_message", text="Plan challenge: " + json.dumps(reply))])
+
+        with patch.object(dispatch, "_paseo", native):
+            request["plan"] += " Changed"
+            self.assertEqual(self.plan(order)["reason"], "review_preparation")
+            request["plan"] = plan
+            self.assertEqual(self.plan(order)["status"], "active")
+            self.assertEqual(self.plan(order)["status"], "active")
+            with self.assertRaisesRegex(ValueError, "challenged plan"):
+                self.case.start()
+
+    def test_quality_real_result_and_readback(self):
+        self.built()
+        self.checked("QA", "reject")
+        result = q.report(self.h.project)
+        self.assertEqual(result["status"], "ok")
+        row, = result["tasks"]
+        self.assertEqual((row["epic"], row["task"], row["firstPass"], row["rounds"]), ("SYN-1", "SYN-2", False, 1))
+        self.assertIsNone(row["costUsd"])
+        self.assertIsNone(row["confirmed"])
+        self.assertEqual(result, q.report(self.h.project))
 
     def test_one_tap_from_builder_to_done(self):
         self.assertTrue(self.propose(why="We agreed on it.")["card"])
@@ -440,9 +486,46 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
         self.case.start()
 
+    def test_free_conversation_without_a_goal_does_not_grant_or_block(self):
+        self.assertIn("optional", lead_goal.status(self.watch)["next"])
+        self.assertEqual(self.plan()["reason"], "goal_missing")
+        self.case.start()  # The fixture has its own supervised authorization.
+        self.assertIsNone(lead_goal.status(self.watch)["goal"])
+
+    def test_chat_reply_only_retires_the_question_it_saw(self):
+        self.begin(limit=dict(runs=2))
+        self.plan()
+        for question in ("Try five roles?", "Which five roles?"):
+            previous = self.goal()["version"]
+            lead_goal.submit("say", dict(kind="needs", text=question))
+            with self.assertRaisesRegex(ValueError, "goal_moved"):
+                self.tap("answered", version=previous)
+        before = self.goal()
+        result = self.tap("answered")
+        self.assertEqual((result["status"], result["notice"]), ("saved", None))
+        after = self.goal()
+        self.assertEqual(after["status"], "checking")
+        for field in ("id", "name", "result", "limit", "runs", "release", "merge", "mark", "epic"):
+            self.assertEqual(before[field], after[field])
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+        lead_goal.submit("say", dict(kind="needs", text="Which target?"))
+        self.change(release=True, why="The build is ready.")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+        self.assertFalse(self.goal()["release"])
+        self.tap("keep")
+        self.finish()
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+
     def test_a_declined_suggestion_holds_no_ordinary_work(self):
         self.propose()
         self.tap("decline")
+        self.assertIn("optional", lead_goal.status(self.watch)["next"])
         self.case.start()
 
     def test_stop_reaches_running_work_and_only_a_tap_starts_it_again(self):
@@ -829,7 +912,7 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
         self.assertEqual(self.suite.propose("QA"), second)  # The chain of orders stays the same.
         self.assertIn("Add --check", self.finish(qa)["action"])
-        self.assertIn("There is an earlier QA check of the same version of SYN-2. Add --check", self.finish(new)["action"])
+        self.assertIn("receipt of an earlier QA check of the same version of SYN-2 (assignment ", self.finish(new)["action"])
         self.assertEqual(self.goal()["status"], "working")  # The operator is asked only after the lead showed that answer.
         self.assertEqual(self.finish(qa, new)["status"], "done")
 
@@ -925,7 +1008,7 @@ class LeadGoal(unittest.TestCase):
     def test_a_pass_after_a_rejection_and_a_new_goal_needs_the_operator(self):
         self.rejected_then_passed(lambda: (self.tap("stop"), self.begin(name="Next goal"), self.plan()))
 
-    def real_audit(self, number, verdict, claimed=None, *, outcome="verified", fixed=False, **evidence):
+    def real_audit(self, number, verdict, claimed=None, *, outcome="verified", fixed=False, separation=False, **evidence):
         """One planned audit in its own checkout. The auditor answers `verdict`, the lead records the rest."""
         h, goal, other = self.h, f"audit-{number}", self.h.root / "audit-room"
         raw = json.loads(self.case.place.read_text())
@@ -952,8 +1035,9 @@ class LeadGoal(unittest.TestCase):
         doc.chmod(0o600)
         digest = verified_qa.pin(bundle, other, commit, role="AUD")
         job, place = h.root / "audit-job.json", h.root / "audit-place.json"
+        purpose = "Review legacy separation" if separation else f"Round {number}"
         job.write_text(json.dumps(dict(goal_id=goal, role="AUD", operation="evidence-audit", risk="consequential",
-                                       brief=f"AUD • SYN-7 • Round {number}\nReview.\n" + verified_qa.directive(bundle, digest, role="AUD"))))
+                                       brief=f"AUD • SYN-7 • {purpose}\nReview.\n" + verified_qa.directive(bundle, digest, role="AUD"))))
         order = dict(project_id=raw["project_id"], workspace_id="wks_audit", cwd=str(other), commit=commit, epic="SYN-1",
                      task="SYN-7", expires_at=self.case.hard, aud_bundle=str(bundle), aud_digest=digest)
         place.write_text(json.dumps(order))
@@ -968,6 +1052,8 @@ class LeadGoal(unittest.TestCase):
             return None
         h.world.process_requests()
         self.suite.terminal(job, place, fixture.AUD, verdict)
+        if outcome is None:
+            return None
         h.record(goal, outcome=outcome, executor=auditor,
                  evidence=dict(dict(verdict=claimed or verdict, answer=(claimed or verdict).upper(), order=goal), **evidence))
         h.world.close_worker(auditor)
@@ -987,7 +1073,7 @@ class LeadGoal(unittest.TestCase):
         self.assertIn("exact terminal answer", json.dumps(self.finish(qa, lie)))
         self.assertEqual(self.goal()["status"], "working")
         good = self.real_audit(3, "pass")
-        self.assertIn("There is an earlier audit of SYN-7. Add --check", self.finish(qa, good)["action"])
+        self.assertIn("receipt of an earlier audit of SYN-7 (assignment ", self.finish(qa, good)["action"])
         self.assertEqual(self.finish(qa, lie, good)["status"], "needs")
         self.assertIn("The newest checks passed, but an earlier audit of SYN-7 did not. Close it anyway?", self.goal()["now"])
         self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
@@ -1007,6 +1093,20 @@ class LeadGoal(unittest.TestCase):
         self.case.start()
         self.suite.settle(self.case.root, 0)
         return self.checked("QA"), self.real_audit(1, verdict, **record)
+
+    def test_an_unrecorded_audit_of_an_older_version_holds_nothing(self):
+        qa, old = self.audited("reject")
+        new = self.real_audit(2, "pass", fixed=True)
+        self.ledger("DELETE FROM results WHERE assignment_id=?", old)  # As if it ran in another room and nobody recorded it.
+        self.assertEqual(self.finish(qa, new)["status"], "done")
+
+    def test_an_earlier_check_that_failed_without_an_answer_is_no_rejection(self):
+        self.built()
+        old = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        new = self.checked("QA")
+        self.ledger("UPDATE results SET outcome='failed' WHERE assignment_id=?", old)
+        self.assertEqual(self.finish(new)["status"], "done")
 
     def test_a_rejected_audit_counts_when_it_was_recorded_as_failed(self):
         qa, _ = self.audited("reject", outcome="failed")
@@ -1033,8 +1133,114 @@ class LeadGoal(unittest.TestCase):
         self.begin(name="Next goal", epic="SYN-1")
         self.plan()
         qa = qa, self.checked("QA")
-        self.assertIn("There is an earlier audit of SYN-7", self.finish(*qa)["action"])  # The second audit never answered.
+        self.assertIn("receipt of an earlier audit of SYN-7", self.finish(*qa)["action"])  # The second audit never answered.
         self.assertEqual(self.finish(*qa, bad)["status"], "needs")
+
+    def test_an_answered_audit_must_be_recorded(self):
+        qa, _ = self.audited("reject", outcome=None)
+        self.tap("stop")
+        self.begin(name="Next goal", epic="SYN-1")
+        self.plan()
+        self.assertIn("nobody recorded it. Record the result of assignment", self.finish(qa, self.checked("QA"))["action"])
+
+    def test_one_refusal_names_every_missing_receipt(self):
+        qa, _ = self.audited("reject")
+        self.tap("stop")
+        self.begin(name="Next goal", epic="SYN-1")
+        self.plan()
+        action = self.finish(self.checked("QA"))["action"]
+        self.assertIn("an earlier QA check of the same version of SYN-2 (assignment ", action)
+        self.assertIn("an earlier audit of SYN-7 (assignment ", action)
+
+    def ledger(self, change, receipt):
+        with contextlib.closing(sqlite3.connect(guidance._state_file(self.h.project))) as db, db:
+            self.assertEqual(db.execute(change, (json.loads(receipt.read_text())["assignment_id"],)).rowcount, 1)
+
+    def refute(self, goal):
+        with guidance._history(self.h.project) as db:
+            db.execute("""INSERT INTO reassessments(assignment_id,original_evidence_hash,evidence_hash,payload_hash,request_hash)
+                SELECT assignment_id, evidence_hash, 'new', 'new', 'new' FROM pins JOIN results USING(assignment_id) WHERE goal_id=?""", (goal,))
+
+    def test_an_earlier_pass_that_was_refuted_later_reaches_the_operator(self):
+        self.built()
+        old = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        new = self.checked("QA")
+        self.refute(old.name.removesuffix(".evidence.json"))
+        self.assertEqual(self.finish(new)["status"], "needs")
+        self.assertIn("an earlier QA check of the same version of SYN-2 did not", self.goal()["now"])
+
+    def test_an_audit_that_was_refuted_later_is_no_pass(self):
+        qa, audit = self.audited("pass")
+        self.refute("audit-1")
+        self.assertIn("The audit of SYN-7 that you planned has no confirmed result", self.finish(qa, audit)["action"])
+        self.assertEqual(self.finish(qa, self.real_audit(2, "pass"))["status"], "needs")
+
+    def test_a_separation_audit_answers_only_with_its_recorded_decision(self):
+        self.begin(epic="SYN-1")
+        audit = self.real_audit(1, "pass", outcome="inconclusive")
+        self.plan()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.case.worker = self.h.state(self.case.root)["attempts"][-1]["agent_id"]
+        self.h.world.process_requests()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','decision') WHERE goal='audit-1'")
+        self.assertIn("The audit of SYN-7 that you planned has no confirmed result", self.finish(qa, audit)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE results SET outcome='verified' WHERE assignment_id=(SELECT assignment_id FROM pins WHERE goal_id='audit-1')")
+        self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_only_the_same_separation_can_replace_a_settled_failure(self):
+        self.begin(epic="SYN-1")
+        self.real_audit(1, "pass", outcome="inconclusive")
+        self.plan()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.case.worker = self.h.state(self.case.root)["attempts"][-1]["agent_id"]
+        self.h.world.process_requests()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        self.real_audit(2, "pass")
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review',goal) WHERE goal IN ('audit-1','audit-2')")
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','audit-1') WHERE goal='audit-2'")
+            first, second = [row[0] for row in db.execute("""SELECT json_extract(body,'$.attempts[#-1].assignment_id')
+                FROM dispatch WHERE goal IN ('audit-1','audit-2') ORDER BY goal""")]
+            seq = db.execute("SELECT sequence FROM results WHERE assignment_id=?", (first,)).fetchone()[0]
+            db.execute("UPDATE results SET sequence=9999 WHERE assignment_id=?", (first,))
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE results SET sequence=? WHERE assignment_id=?", (seq, first))
+            db.execute("UPDATE pins SET cutoff=0 WHERE assignment_id=?", (second,))
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE pins SET cutoff=? WHERE assignment_id=?", (seq, second))
+            db.execute("INSERT INTO reassessments VALUES (1, ?, 'old', 'new', 'payload', 'request')", (first,))
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO pin_reassessments VALUES (?, 1)", (second,))
+        self.assertEqual(self.finish(qa)["status"], "done")
+
+    def test_substantive_audit_cannot_answer_a_planned_separation(self):
+        self.begin(epic="SYN-1")
+        self.real_audit(1, None, separation=True)
+        self.plan()
+        self.case.start()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        ordinary = self.real_audit(2, "pass")
+        self.assertIn("Record the separation decision", self.finish(qa, ordinary)["action"])
+
+    def test_separation_cannot_answer_a_planned_substantive_audit(self):
+        qa, decision = self.audited("pass")  # audit-0 was planned but never dispatched.
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','decision') WHERE goal='audit-1'")
+        self.assertIn("has no confirmed result", self.finish(qa, decision)["action"])
+        substantive = self.real_audit(2, "pass")
+        self.assertEqual(self.finish(qa, substantive)["status"], "done")
 
     def test_a_passed_audit_of_the_corrected_version_settles_a_rejection(self):
         qa, _ = self.audited("reject")
@@ -1047,7 +1253,7 @@ class LeadGoal(unittest.TestCase):
         self.plan()
         qa = self.checked("QA")
         first = next(self.h.root.glob("review-*.evidence.json"))
-        self.assertIn("There is an earlier", self.finish(first, qa)["action"])
+        self.assertIn("receipt of an earlier", self.finish(first, qa)["action"])
         with guidance._history(self.h.project) as db:
             db.execute("UPDATE dispatch SET body=json_set(body,'$.attempts[0].writer_epic','SYN-9') WHERE goal='audit-1'")
         self.assertEqual(self.finish(*self.h.root.glob("review-*.evidence.json"))["status"], "done")
@@ -1442,7 +1648,8 @@ class LeadGoal(unittest.TestCase):
         found = lead_goal.status(self.watch, "SYN-1", "SYN-2")
         self.assertEqual((found["goal"], found["mandate"], found["status"]), (None, None, "unavailable"))
         self.assertIn("operator", found["approves"])
-        self.assertIn("propose", found["next"])
+        self.assertIn("optional", found["next"])
+        self.assertNotIn("propose", found["next"])
         self.begin(merge=True)
         key = self.plan()["delivery_id"]
         found = lead_goal.status(self.watch, "SYN-1", "SYN-2")
@@ -1467,7 +1674,7 @@ class LeadGoal(unittest.TestCase):
         guide = Path(lead_goal.__file__).parents[2] / "references/fleet-selection.md"
         section = guide.read_text().split("#### Work under the goal of the lead chat", 1)[1].split("\n#### ", 1)[0]
         plan, audit = map(json.loads, re.findall(r"```json\n(.*?)```", section, re.S))
-        self.assertEqual(plan.keys(), {"epic", "project_id", "tasks"})
+        self.assertEqual(plan.keys(), {"epic", "project_id", "tasks", "quality"})
         self.assertEqual(next(iter(plan["tasks"].values())).keys(), delivery._TASK)
         self.assertEqual(audit["audit"].keys(), {"binding", "assignment", "placement"})
 

@@ -408,3 +408,31 @@ describe("fleet room", () => {
     expect(invokePluginRpc).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("pilot quality report", () => {
+  const task = { epic: "E-1", task: "E-2", firstPass: false, rounds: 1, recurring: null, regressions: 0,
+    repeats: 2, seconds: 12.5, costUsd: null, confirmed: 1, findings: 2 };
+  const scope = { hostId: "host-1", epics: ["E-1"] };
+
+  it("reads only on this host, filters before returning and strips extra evidence", async () => {
+    const runEdit = vi.fn(async () => editOutcome({ status: "ok", raw: "private",
+      tasks: [{ ...task, log: "private" }, { ...task, epic: "E-3", task: "E-4" }] }));
+    const { call } = setup({ runEdit });
+    expect(await call("fleet.quality", { ...scope, hostId: "other" })).toEqual({ status: "unavailable" });
+    expect(runEdit).not.toHaveBeenCalled();
+    expect(await call("fleet.quality", scope)).toEqual({ status: "ok", tasks: [task] });
+    expect(runEdit).toHaveBeenCalledWith("/opt/kontor-fleet", ["quality", "report"], "");
+    expect(await call("fleet.quality", { ...scope, epics: ["E-7"] })).toEqual({ status: "ok", tasks: [] });
+  });
+
+  it("keeps invalid, failed and empty reads distinct without exposing command diagnostics", async () => {
+    for (const outcome of [editOutcome({ status: "held", reason: "private" }),
+      editOutcome({ status: "ok", tasks: [task, task] }), editOutcome({ status: "ok", tasks: [{ ...task, confirmed: 3 }] }),
+      editOutcome({ status: "ok", tasks: [] }, 1), { ...editOutcome({}), stdout: "private" }]) {
+      const { call } = setup({ runEdit: async () => outcome });
+      expect(await call("fleet.quality", scope)).toEqual({ status: "unavailable" });
+    }
+    const { call } = setup({ runEdit: async () => editOutcome({ status: "ok", tasks: [] }) });
+    expect(await call("fleet.quality", scope)).toEqual({ status: "ok", tasks: [] });
+  });
+});

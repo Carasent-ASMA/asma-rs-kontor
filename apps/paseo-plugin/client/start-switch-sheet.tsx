@@ -634,7 +634,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
         <Text testID="kontor-switch-create-status" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{unavailable}</Text>
         {connected ? <Action small label="Refresh project" colors={colors} onPress={() => create.refresh()} /> : null}
       </View> : null}
-      {proposals.length === 1 ? <GoalQuestion shortcut agentId={proposals[0]!.id} chat={proposals[0]!.title} colors={colors} />
+      {proposals.length === 1 ? <GoalQuestion key={proposals[0]!.id} shortcut agentId={proposals[0]!.id} chat={proposals[0]!.title} colors={colors} />
         : proposals.length > 1 ? <Action small colors={colors} icon="Target" label={`Review ${proposals.length} goal proposals`} onPress={() => choose("needs_input")} /> : null}
       {tools}
     </View>;

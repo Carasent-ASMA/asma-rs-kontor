@@ -1916,7 +1916,7 @@ def _native_predecessor(
                     prior = _prior_native_order(project, text, place["task"])
                     if prior:
                         identity, goal, evidence, outcome, separate = prior
-                        prior_active = True
+                        prior_active = text.splitlines()[0]
                         related = not separate and _same_work(text, fields["role"], place["task"], outcome)
                         if not related:
                             before_prompt.append(_sha(text))
@@ -1931,7 +1931,7 @@ def _native_predecessor(
                             prior_failures.clear()
                             prior_prompts.clear()
                     # Older direct placements used this exact untitled prompt.
-                    require(prior is not None or (prior_active and _hint_text(text))
+                    require(prior is not None or (prior_active and _hint_text(text, prior_active))
                             or context.get(message_id) == "readiness"
                             or _readiness_text(text, legacy=not prior_active),
                             "Original engineer has an earlier ambiguous parent input.")
@@ -2050,10 +2050,15 @@ def _writer_roles(role):
 
 
 def _hint_text(text, title=None):
-    if not re.match(r"[^\n]+ • ", text):
-        return True
+    """Plain text, a marked hint and a lead's own signature are hints. A title of the worker's kind may be an order."""
     header, _, body = text.partition("\n")
-    return header == title and re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
+    if not re.match(r"[^\n]+ • ", header):
+        return True
+    if header == title:
+        return re.fullmatch(r"Hint only: [^\r\n]+", body) is not None
+    signed, worker = header.split(" • ")[0], (title or "").split(" • ")[0]
+    return bool(signed in ("LSA", "TPM") and worker in ("SWE", "DEV", "QA", "AUD")
+                and body.strip() and " • " not in body)
 
 
 def _writer_watch(watch, owner):
@@ -3110,6 +3115,21 @@ def _started_host(project: str, goal: str, host: Path) -> Path:
         return started if started.parent == _kept_hosts(project, host) else host
     except (OSError, sqlite3.Error):
         return host
+
+
+def _started_config(project: str, goal: str) -> str | None:
+    """Return the settings snapshot of watched work whose input may already be out."""
+    try:
+        ledger = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            row = db.execute(
+                "SELECT json_extract(request,'$.config') FROM supervised JOIN dispatch USING(goal) "
+                "WHERE goal=? AND json_extract(body,'$.phase') "
+                "IN ('sending','accepted','checking','resuming')", (goal,)
+            ).fetchone()
+        return row and row[0]
+    except (OSError, sqlite3.Error):
+        return None
 
 
 def _keep_host(project: str, goal: str, host: Path) -> Path:

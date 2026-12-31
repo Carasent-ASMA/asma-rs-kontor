@@ -19,6 +19,7 @@ import { kontordSentence } from "./kontord-copy";
 
 type PageProps = {
   capacity?: ReactNode;
+  qualityHost?: { id: string; online: boolean };
   desk?: ReactNode;
   teamsSources?: readonly ReadSourceSummary[]; teamsJsonReads?: Readonly<Record<string, SourceRead>>;
   teamsSnapshots?: Readonly<Record<string, TeamsSourceSnapshot>>; teamsErrors?: Readonly<Record<string, string>>;

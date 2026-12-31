@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
-from . import continuation, guidance
+from . import continuation, direct, guidance
 
 INPUT_TYPES = ("user_message", "parent_input")
 
@@ -276,7 +276,7 @@ def watched_resume(state):
 # Tools of a reviewer that are over when their result arrives. A subagent, for example, is not in this list.
 # The checkout is compared separately, so a file written there still holds the review.
 _TOOLS = dict(Bash="shell", Read="read", Write="write", Edit="edit", Grep="search", Glob="search",
-              WebFetch="fetch", WebSearch="search", ToolSearch="unknown")
+              WebFetch="fetch", WebSearch="search", ToolSearch="unknown", TaskStop="unknown")
 _BACKGROUND = re.compile(r"(?m)^Command (running in |did not complete within |was (manually backgrounded|moved to the background))")
 _CONFIRMATION_SUFFIX = " 2>&1; printf '\\nexit=%s\\n' \"$?\"; }"
 
@@ -474,6 +474,42 @@ def confirmation_proof_derivable(
     return True
 
 
+def _ended_commands(calls: list[dict]) -> list[dict]:
+    """The calls without Paseo's own notices, once every command in the background has verifiably ended."""
+    commands, waiting = {}, set()
+    others = []
+    for row in calls:
+        detail, name = row["detail"], row["name"]
+        if name == "task_notification":
+            # Paseo writes this entry when a command of Claude ended. It names the call that started it.
+            meta = direct._mapping(row.get("metadata"))
+            if (meta.get("synthetic") is not True or meta.get("source") != "claude_task_notification"
+                    or meta.get("status") not in ("completed", "failed", "stopped") or detail["type"] != "plain_text"
+                    or meta.get("toolUseId") not in commands):
+                raise ValueError("Unknown review activity.")
+            if commands[meta["toolUseId"]] == meta.get("taskId"):
+                waiting.discard(meta.get("taskId"))
+            continue
+        others.append(row)
+        output = detail.get("output")
+        if name == "Bash":
+            commands[row["callId"]] = None
+            if output is not None and not isinstance(output, str):
+                raise ValueError("Unknown review activity.")
+        moved = _BACKGROUND.findall(output) if isinstance(output, str) else ()
+        if moved:
+            task = re.search(_BACKGROUND.pattern + r".*?\bID: (\w+)", output)
+            if name != "Bash" or len(moved) != 1 or not task or task[3] in commands.values():
+                raise ValueError("Background review activity.")
+            commands[row["callId"]] = task[3]
+            waiting.add(task[3])
+        if name == "TaskStop" and direct._mapping(detail.get("input")).get("task_id") not in set(commands.values()) - {None}:
+            raise ValueError("Background review activity.")
+    if waiting:
+        raise ValueError("Background review activity.")
+    return others
+
+
 def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> dict:
     """Identify a finished peer check for retirement only. Never attest its verdict."""
     watch = state.get("recovery") or {}
@@ -501,11 +537,9 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False) -> d
     calls = [r for r in rows[3:] if r["type"] == "tool_call"]
     if not calls or len({_id(r["callId"]) for r in calls}) != len(calls):
         raise ValueError("Ambiguous review activity.")
-    for row in calls:
+    for row in _ended_commands(calls):
         if row["name"] not in _TOOLS or row["detail"]["type"] != _TOOLS[row["name"]]:
             raise ValueError("Unknown review activity.")
-        if _BACKGROUND.search(row["detail"].get("output") or ""):
-            raise ValueError("Background review activity.")
         if row["status"] == "completed" and row["error"] is None:
             continue
         error = row["error"]

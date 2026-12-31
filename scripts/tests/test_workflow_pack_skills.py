@@ -1973,9 +1973,9 @@ LSA_DELIVERY_PHRASES = (
     "dispatch` and a new goal ID; a chat message is only for a hint while the "
     "job is open. On a Kontor-governed epic, a correction goes through the TPM "
     "and the gates.",
-    "The operator approves Direct delivery once on the Kontor goal card.",
-    "A validated assignment within the goal needs no repeated approval.",
-    "A chat message never grants authority.",
+    "For Goal-managed delivery, the operator approves once on the card.",
+    "A validated assignment needs no repeated approval.",
+    "Chat cannot approve a Goal or authorize another session.",
     "Merging, release and installation that the request covers need no "
     "delivery-seat handoff and no PR review desk.",
     "Every change is made in an isolated worktree.",

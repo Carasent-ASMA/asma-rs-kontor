@@ -137,7 +137,7 @@ lease, reconstruct a receipt or approve the same correction twice.
 
 #### Delegate from one approved goal
 
-New work uses [the goal of the lead chat](#work-under-the-goal-of-the-lead-chat).
+Goal-managed delivery uses [the goal of the lead chat](#work-under-the-goal-of-the-lead-chat).
 The operator decides on the card. The plugin records the decision and
 Fleet validates each assignment. Use the card for pause, resume and stop.
 Preserve cancellations and revocations. Reconcile already running work
@@ -183,9 +183,147 @@ original delivery ID. The same live parent, watch grant, verified
 instructions, current policy, independent checks and P12 rules apply.
 A static preflight does not send work or prove available provider funds.
 
+#### Review cycles
+
+Apply this at planning, before each correction and before its QA handoff.
+It changes no authorization, release gate, hold or existing order. An AI
+lead owns these steps. Ask the operator only for a reserved decision.
+
+**Before coding.** Classify each new task. High-stakes work, cross-module
+contracts and unresolved risk need a separate, read-only plan challenge.
+A routine single-module change may use standard. Use the selected workflow's
+existing advisor or planning pair. Give the reviewer the baseline and the
+actual plan. Require examples of expected behaviour, compatibility with existing
+data, edge cases including recovery, and integration. Record how each finding
+changes the plan or why it does not apply. Recheck a changed plan. Advice
+never authorizes a launch or replaces independent QA or audit.
+
+**After rejection.** Keep the original ticket, rejected revision, evidence
+and correction chain. Use stable area IDs for module and acceptance criterion,
+and a stable finding ID per distinct defect. Never count a reminder, HOLD,
+network retry or test batch as another product rejection.
+
+| Rejections in the same area | Required before another attempt |
+| --- | --- |
+| One | Reproduce the failure, diagnose the cause and identify related paths and a regression test. |
+| Two | Interrupt coding. Lead and independent advisor challenge the design against the failed evidence. Record the lead's response. |
+| Three | Reassess architecture, approach and implementer suitability. Give reasons. Keep the original builder unless existing transfer rules allow a change. |
+
+**From the fourth rejection overall**, even across different areas, explain
+the new strategy or justify continuing with new evidence. This applies in
+addition to the same-area checks and never relaxes a stricter stop.
+
+The existing overall rejection count, parked state, advisor and follow-up
+budgets still apply. Use the existing episode consultation when applicable.
+Never spend a second consultation outside its limit. If evidence is incomplete
+use the stricter full correction chain. Continue unrelated work.
+
+**Before QA.** The implementer owns a failing example on the parent, root
+cause, adjacent cases, a regression test and observations before and after.
+For an intermittent failure include the trace and a deterministic substitute.
+The reviewer checks that evidence independently and adds their own cases.
+A passing test alone cannot close a rejected task.
+
+**Kontor-governed.** The TPM checks the plan challenge in the plan before
+admission and the proof in the normal handoff before requesting independent
+QA. Record the area, diagnosis, reassessment and next action in the existing
+rework episode and evidence. Keep the daemon's versioned gates, parking
+and recovery limits. Advisory output remains outside gate verdicts.
+Do not issue Direct orders for governed work.
+
+**Paseo-direct goal orders.** Before enabling new plans, update all readers
+of the project ledger together, including worker intake and the plugin CLI.
+Older readers refuse the new policy field. After a new plan, retain compatible
+readers on recovery. Never remove policy fields from an existing order.
+
+Keep each text field in the plan, advice and proof within 2,000 characters.
+Supply a `quality` entry for every new ticket
+in `goal plan`. Existing tickets keep their original policy. The value is
+`"standard"` for routine work. For complex work use an object with `plan`
+(the exact task plan text, up to 2,000 characters), `advisor` (the full
+native ID of the lead's separate advisor) and `response` (disposition of
+the findings). Hash the exact UTF-8 plan text with SHA-256. In the advisor's
+final reply request a single line in this format, substituting real values.
+
+```text
+Plan challenge: {"scope":["KEY-100","KEY-101","baseline commit","plan digest"],"expected":"example","compatibility":"existing behaviour","edgeCases":"failure and recovery","integration":"caller checks"}
+```
+
+In the builder brief include one line `Challenged plan: {"plan":"exact task plan text"}`.
+The plan and advisor must match the approved delivery. In a correction brief
+also include the following line, adding fields at the indicated level.
+
+```text
+Correction plan: {"reproduce":"case","cause":"diagnosis","related":"other callers","test":"regression test"}
+```
+
+From two include `design` and at two include `advisor`. The advisor's own
+final reply must include a line in this form.
+
+```text
+Design challenge: {"scope":["KEY-100","KEY-101","failed evidence digest"],"risk":"remaining risk","recommendation":"alternative"}
+```
+
+From three include `architecture`, `approach` and `implementer`. From four
+add `strategyDecision` equal to `change` with `newStrategy` or `continue`
+with `justification`. Keep the existing recovery authorization separately.
+Tell the builder that Fleet checks the native proof locally. QA receives
+only its digest and fixed instructions for independent reproduction. Use only synthetic or redacted examples.
+Keep secrets, personal data, source identifiers and raw logs in private
+evidence. If the proof is unsafe to share, stop the handoff and regenerate
+a safe example. Mark `examples` as `synthetic` or `redacted` only after checking
+every field. Ask for one line in the final reply, using the assignment ID
+of the correction. Fleet reads the latest native reply directly. If an
+extra turn displaced the proof, request the exact scoped line again.
+Regenerate the QA order with `fleet cycle` on change. A digest grants no
+authority and proves no outcome.
+
+```text
+Correction proof: {"scope":["writer assignment","failed evidence digest","corrected commit"],"examples":"synthetic","reproduction":"case","cause":"root cause","related":"adjacent results","test":"test name","before":"observed failure","after":"observed success"}
+```
+
+**Measurement.** In the final QA or audit answer include one line before
+the separate verdict. Use stable lowercase IDs, omit unknown measurements
+and use empty lists only for checked absence. An audit confirms only findings
+it reproduced on the same revision. Supply correction effort once per corrected
+revision from recorded work time and estimated usage cost in USD.
+
+```text
+Review data: {"areas":["settings/recovery"],"findings":["missing-folder"],"regressions":["missing-folder"],"seconds":75,"costUsd":0.24}
+Review data: {"areas":["settings/recovery"],"confirmed":["missing-folder"]}
+```
+
+The first example is QA and the second is audit. Read `kontor-fleet quality report`
+for the selected project. Portfolio uses recorded Direct reviews
+on newly planned tasks. Use stable epic and task IDs of 1 to 64 characters
+starting with an ASCII letter or digit. Other characters may be periods,
+underscores or hyphens. Free-text labels are excluded from reports.
+No history is backfilled. Count first decisive QA,
+distinct rejected revisions, findings on multiple revisions, reported regressions,
+repeated checks per role and revision including sealed holds, and confirmed distinct QA findings.
+Missing coverage stays unknown. After the first five complex tasks compare
+rework with earlier delivery evidence before expanding the policy. Never
+rank implementers or choose a route using these numbers.
+
 #### Work under the goal of the lead chat
 
-Each lead chat of the operator has one visible goal in Kontor. The chip
+A lead chat starts as a free conversation. A Goal is optional. Answer
+questions, investigate, compare ideas and follow explicit requests within
+existing authority. No Goal, Jira key or fixed outcome is needed to explore.
+An authorized one-off task may stay in the same chat, small or large. Keep
+applicable role, ownership, ticket, team, review and release rules. A job's
+technical goal ID is distinct from a Goal on the card.
+
+Check the applicable scope and stops before taking action. Offer a Goal
+when requested or when unattended work needs a delivery mandate. Explain
+which step needs that authority and continue everything already allowed.
+Never turn a discussion into a proposal by default. A missing or declined
+card grants nothing and does not prevent ordinary help. A pause, stop or
+revocation cannot be avoided by calling work informal. Configuration
+preflight alone does not start a team or demonstrate a worker reply.
+Never invent tickets or launch real assignments to simulate a test.
+
+Each lead chat can have one current Goal in Kontor. The chip
 above the message box shows it and the operator can start, change, pause
 or stop it there. The tap on Start approves all work of that goal.
 This is the only approval a full delivery needs. A chat message,
@@ -204,9 +342,9 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 
 | Step | Rule |
 | --- | --- |
-| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
+| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue discussing and doing independently authorized work. Wait for Start before acting under the proposal. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes, and a ticket belongs to one plan. |
-| `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
+| `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it and report progress with `--now`. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Add the receipt that Kontor asks for. If that answer was no PASS, the operator decides whether to close the goal anyway. Without `--check` the operator can close the goal manually. That stops outstanding orders without proving any check or satisfying a release gate. |
 
 **When a setting prevents completion**
@@ -242,6 +380,7 @@ requested outcome conflicts with a mandatory gate, explain the conflict
 and suggest an achievable result within the gate. Never treat a suggestion
 or a chat reply as approval.
 
+Use [review cycles](#review-cycles) for each new task.
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.
 
@@ -249,6 +388,7 @@ selected team and each `baseline` from the exact clean commit.
 {
   "epic": "KEY-100",
   "project_id": "project-from-paseo",
+  "quality": {"KEY-101": "standard"},
   "tasks": {
     "KEY-101": {
       "workspace_id": "workspace-from-paseo",
@@ -444,6 +584,18 @@ result with that QA executor as verifier, the same `evidence.revision`
 and the absolute QA evidence path in `evidence.initial_qa_receipt`.
 A failed, inconclusive, unsealed or reassessed review cannot support
 success. Preserve all further QA, audit, security and release gates.
+After the accepted turn is complete, the runtime can open one extra turn
+by itself when a background job ends. Kontor also accepts the session when
+every entry after that complete turn is only reasoning or assistant text
+in a distinct new turn, with no input, tool call, image, agent message,
+plugin or provider switch, rejection or sequence gap, and the last entry
+is an assistant message with the native completion marker. Claude's own
+notice that a command of the accepted turn ended is no tool call. Paseo can
+unload a finished session. It counts as idle only when the agent and its
+timeline both say closed and finished, the last entry has the completion
+marker and there is no error, queue, running work or open question.
+Nothing reopens it. The original started check still works, and
+preparation and settlement still require the exact clean revision.
 
 Regular lifecycle reviews require a settled writer. For goals without
 a delegated initial check, retain the independent project procedure.
@@ -517,15 +669,25 @@ confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
 
+Listen while the reviewer works, so that its end becomes a sealed answer.
+As the original lead, repeat `kontor fleet dispatch` with the same binding,
+assignment, placement and exclusions. One call listens for about a minute
+and sends nothing again while the reviewer works. After a broken connection
+it can continue the reviewer once. Repeat it until the status is
+`reply_observed` or the reviewer has stopped.
+
 A parent can receive a report while the observer misses the completion
 event. For an unchanged, watched QA or AUD assignment delivered by the
 parent to Claude, Fleet can report `review_unconfirmed` if both histories
 agree on the finished turn. The reviewer can be idle or closed with
 a finished status. Both histories must agree on the shell activity.
 A failed shell command with exit code 1 or 2 needs a later successful
-command. A context compaction must start and complete in the same turn. This preserves an observation without certifying
+command. A command that moved to the background is over only when the
+runtime's own notice names the same command and says completed, failed
+or stopped. A stop call alone is no proof. A context compaction must start and complete in the same turn. This preserves an observation without certifying
 the result. A passive read cannot create that observation. Use the
-existing authorized watch or reattach as the original lead. Keep the
+existing authorized watch or reattach as the original lead. This also
+works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
 
 Only the original lead can record this case. Preserve the complete report
@@ -562,7 +724,7 @@ Keep these records and their original allocations for work already
 admitted under this format. Never move a running placement to a new
 record to restore capacity.
 
-For new work use the goal card and `goal plan`. For existing single orders,
+For new Goal-managed orders use the goal card and `goal plan`. For existing single orders,
 Kontor reads the approved private JSON record
 under `$XDG_STATE_HOME/kontor/delivery/<delivery_id>.json` (default state
 root `~/.local/state`). Use a private directory (0700) and a regular
@@ -754,7 +916,11 @@ existing reservation without starting, sending, resuming or changing it.
 Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
-job is open. A new goal does not reset a rejection counter. Both DEV and SWE
+job is open. Write it as plain text or start it with your own title, never
+with the title of an order. After the builder answered it, the first check
+can start. A message from another chat or a person holds that check. After
+you ordered it, a hint must not lead to a new commit.
+A new goal does not reset a rejection counter. Both DEV and SWE
 require an explicit correction object after failure. Ordinary follow-up
 requires independently verified completion and the same owner.
 A failed, inconclusive or unresolved writer cannot be replaced by archiving
@@ -977,7 +1143,10 @@ a particular assignment can be transferred or that a result can be ignored.
    An exact replay reports false. After an uncertain write reconcile the
    same request. Preserve the inventory and the original order. A changed
    outcome or adverse reassessment requires a fresh review. Fleet retains
-   all prior decisions. Only current, independently verified decisions
+   all prior decisions. At goal close, the latest settled attempt for the
+same separation challenge and baseline must be verified. An unanswered
+order, a different challenge or a normal audit cannot satisfy it.
+Only current, independently verified decisions
    constrain a new one. A separation can coexist with proof of a different
    origin. Conflicting current decisions stop the change. Prior receipts
    lacking parent, vendor and evidence checks cannot establish scope.
