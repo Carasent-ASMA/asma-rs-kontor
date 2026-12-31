@@ -716,7 +716,7 @@ def _prove(db, goal, identity, receipts):
                                         (goal["epic"],)):
         state = json.loads(body)
         if state.get("separation_review"):  # It has a fixed answer. Only that answer is recorded as verified.
-            separations[state["delivery"]["id"]] = (name, _outcome(db, state), state["separation_review"])
+            separations[state["delivery"]["id"]] = (name, state)
         elif name not in done:
             audits.setdefault(state["attempts"][-1]["work_key"][1], []).append((order, state))
     # A later attempt can resolve a settled separation only for the same native
@@ -728,15 +728,31 @@ def _prove(db, goal, identity, receipts):
         need(raw, "The approval of an ordered audit is missing.")
         task, name = raw["terms"]["task"], raw["terms"]["root_goal"]
         if key in separations or key in goal.get("separation_audits", []):
-            order, outcome, challenge = separations.get(key, (None, None, None))
+            order, state = separations.get(key, (None, None))
+            outcome = state and _outcome(db, state)
             need(order == name and outcome,
                  f"The audit of {task} that you planned has no confirmed result. Record the separation decision.")
-            decisions[task, challenge, raw["terms"]["baseline"]] = key, outcome
+            assignment = state["attempts"][-1]["assignment_id"]
+            group = task, state["separation_review"], raw["terms"]["baseline"]
+            decisions.setdefault(group, []).append((_answered(db, state), key, outcome, assignment))
         else:
             latest[task] = key, name
-    for (task, _, _), (key, outcome) in decisions.items():
+    for (task, _, _), attempts in decisions.items():
+        # Parallel orders may settle in either order. A retry must have been
+        # pinned after every adverse settlement and reassessment it replaces.
+        _, key, outcome, assignment = max(attempts)
         need(outcome == "verified",
              f"The audit of {task} that you planned has no confirmed result. Repeat the exact separation check.")
+        for seq, _, prior, previous in attempts:
+            if prior == "verified":
+                continue
+            covered = db.execute("""SELECT 1 FROM pins p
+                LEFT JOIN pin_reassessments c USING(assignment_id)
+                LEFT JOIN reassessments a ON a.assignment_id=?
+                WHERE p.assignment_id=? AND p.cutoff>=?
+                  AND (a.sequence IS NULL OR c.cutoff>=a.sequence)""",
+                                 (previous, assignment, seq)).fetchone()
+            need(covered, f"Repeat the exact separation check of {task} after the latest adverse decision.")
         proven.add(key)
     for task, (key, name) in latest.items():
         proven.add(key)

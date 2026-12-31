@@ -1207,6 +1207,21 @@ class LeadGoal(unittest.TestCase):
         self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
         with guidance._history(self.h.project) as db:
             db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','audit-1') WHERE goal='audit-2'")
+            first, second = [row[0] for row in db.execute("""SELECT json_extract(body,'$.attempts[#-1].assignment_id')
+                FROM dispatch WHERE goal IN ('audit-1','audit-2') ORDER BY goal""")]
+            seq = db.execute("SELECT sequence FROM results WHERE assignment_id=?", (first,)).fetchone()[0]
+            db.execute("UPDATE results SET sequence=9999 WHERE assignment_id=?", (first,))
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE results SET sequence=? WHERE assignment_id=?", (seq, first))
+            db.execute("UPDATE pins SET cutoff=0 WHERE assignment_id=?", (second,))
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE pins SET cutoff=? WHERE assignment_id=?", (seq, second))
+            db.execute("INSERT INTO reassessments VALUES (1, ?, 'old', 'new', 'payload', 'request')", (first,))
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("INSERT INTO pin_reassessments VALUES (?, 1)", (second,))
         self.assertEqual(self.finish(qa)["status"], "done")
 
     def test_substantive_audit_cannot_answer_a_planned_separation(self):

@@ -270,6 +270,9 @@ describe("chat topic naming", () => {
       expect(prompt, name).toContain("do explicitly requested lead work, small or large, within existing authority");
       expect(prompt, name).toContain("A Goal can be added later");
       expect(prompt, name).toContain("The operator starts the Goal on the card.");
+      expect(prompt, name).toContain("before proposing a Goal or starting anyone");
+      expect(prompt, name).toContain("Count teams by distinct team runs with their full configured rosters and confirmed placement.");
+      expect(prompt, name).toContain("Do not substitute individual chats, assume one reply per specialist, invent live tickets or turn a simulation into Jira work.");
       expect(prompt, name).toContain("Never recast pending, paused, stopped or restricted work as free-form work.");
       expect(prompt, name).toContain("A chat message alone never authorizes delegated intake.");
       expect(prompt, name).toContain("Keep all scope, ownership, team, independent QA, audit, security and release requirements.");

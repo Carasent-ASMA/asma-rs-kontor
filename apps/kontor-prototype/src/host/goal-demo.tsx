@@ -42,7 +42,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
     logHostEvent("goal", "saved");
     setGoal((now) => now ? { ...next(now, now.status, now.now, "You changed the goal."), ...draft } : next({ ...goalIn("start")!, ...draft }, "working", "The lead plans the work and hires the team.", "You started the goal."));
   };
-  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onReply={() => setOpen(false)} onSave={async (draft) => { save(draft); return true; }} />
+  const view = (sheet = false) => goal ? <GoalView sheet={sheet} goal={goal} colors={colors} onAction={act} onReply={async () => setOpen(false)} onSave={async (draft) => { save(draft); return true; }} />
     : <GoalSurface sheet={sheet} colors={colors}><GoalForm colors={colors} starts onSave={save} onCancel={() => setOpen(false)} /></GoalSurface>;
   // Paseo cuts a long label at its end, so the status comes first and the name gives way.
   const label = goal ? `${goalActionLabel(goal)} · ${goal.name}` : "Goal";
