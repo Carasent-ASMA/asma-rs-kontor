@@ -224,6 +224,10 @@ class Preparation(unittest.TestCase):
             logs["items"].append(
                 dict(type="assistant_message", text="Background finished")
             )
+            changed = q.proof_note("project", review)
+            self.assertNotEqual(changed, note)
+            bind(q.qa_handoff("QA • T • Verify", changed))
+            logs["items"].append(dict(type="user_message", text="One more thing."))
             with self.assertRaises(delivery.Hold):
                 q.proof_note("project", review)
 

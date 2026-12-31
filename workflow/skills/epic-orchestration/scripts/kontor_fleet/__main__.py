@@ -697,7 +697,7 @@ def run(args: argparse.Namespace):
         if owner is not None:
             def registration(selected, binding):
                 nonlocal grant_seen, watch_reason
-                token = owner.registration(selected, binding, host, retained=resumed)
+                token = owner.registration(selected, binding, host, **({"retained": True} if resumed else {}))
                 if token:
                     grant_seen = True
                 else:
