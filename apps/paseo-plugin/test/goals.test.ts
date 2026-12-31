@@ -60,6 +60,45 @@ describe("contributeGoals", () => {
     expect(f.args()).toHaveLength(1);
   });
 
+  const waiting = { owner: LEAD, source: GOAL.id, epic: "TEST-1", task: "TEST-2", role: "AUD" as const, text: "Waiting for AUD on TEST-2." };
+  it("acknowledges the question while retaining a pending audit in the feed", async () => {
+    const f = setup();
+    const stored = { ...waiting, delivery: "private" };
+    f.write({ ...asked, waiting: stored, askedAt: asked.history[0]!.at,
+      history: [{ at: "2026-12-31T00:00:05Z", text: waiting.text }, ...asked.history] });
+    await f.goals.look();
+    f.follow();
+    expect(f.events.at(-1)?.[0]?.waiting).toEqual(waiting);
+    f.timeline.mockResolvedValue({ agentId: LEAD, entries: [reply] });
+    f.answer(() => {
+      f.write({ version: 2, status: "checking", now: waiting.text, waiting });
+      return { status: "saved" };
+    });
+    await f.turn("after", "answer");
+    expect(f.args()).toEqual([["goal", "act", "--lead", LEAD, "--action", "answered", "--version", "1"]]);
+    expect(f.events.at(-1)?.[0]).toMatchObject({ status: "checking", waiting, now: waiting.text });
+    expect(f.sent).toHaveLength(0);
+  });
+
+  it("does not clear a newer question, a wait alone or a pending decision when chat replies arrive", async () => {
+    const f = setup();
+    f.timeline.mockResolvedValue({ agentId: LEAD, entries: [reply] });
+    f.write({ ...asked, waiting });
+    await f.goals.look();
+    f.write({ ...asked, waiting, version: 2, now: "Which time zone?" });
+    await f.turn("after", "answer");
+    for (const change of [
+      { now: waiting.text }, { status: "checking" }, { status: "paused" }, { button: "limit" }, { button: "done" },
+      { suggested: { draft: GOAL, why: "Proposal" } }, { now: "Waiting for goal TEST-1 to finish." },
+      { waiting: undefined, now: "In the TEST-1 chat, review the proposal." },
+    ] as const) {
+      f.write({ ...asked, waiting, ...change });
+      await f.goals.look();
+      await f.turn("after", "answer");
+    }
+    expect(f.args()).toHaveLength(0);
+  });
+
   it("ignores unrelated, stale and automatic input, approvals, holds and replaced questions", async () => {
     const f = setup();
     f.write(asked);

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
+import { canReplyToGoal, goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
 import { isPersonMessage } from "./chat-title";
 import { fleetCommand, runEditCommand, type RunEdit } from "./fleet";
@@ -185,10 +185,10 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
   async function acknowledgeReply(api: PaseoApi, owner: string, turnId: string | null) {
     if (!turnId || stopped) return;
     const question = goals.find(g => g.owner === owner);
-    if (!question || question.status !== "needs" || question.button || question.suggested || question.waiting) return;
+    if (!question || !canReplyToGoal(question)) return;
     // Fleet stores whole seconds. A message earlier in the same second might
     // have caused the question. Keep the explicit acknowledgment in that case.
-    const since = Date.parse(question.history[0]?.at ?? "") + 1000;
+    const since = Date.parse(question.askedAt ?? question.history[0]?.at ?? "") + 1000;
     if (!Number.isFinite(since)) return;
     const agent = await lead(owner);
     if (!agent || agent.archivedAt) return;
@@ -199,7 +199,7 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
       readGoals(names());
       const latest = goals.find(g => g.owner === owner);
       if (stopped || latest?.id !== question.id || latest.version !== question.version || latest.now !== question.now
-        || latest.status !== "needs" || latest.button || latest.waiting || latest.suggested) return;
+        || !canReplyToGoal(latest)) return;
       await program(["act", "--lead", owner, "--action", "answered", "--version", String(question.version)]);
       readGoals(names());
     });

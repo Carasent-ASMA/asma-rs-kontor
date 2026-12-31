@@ -325,6 +325,40 @@ class LeadGoal(unittest.TestCase):
             self.assertEqual(delivery._enrolled(db, self.h.project, "SYN-1", "SYN-2"), (None, None))
             self.assertEqual(delivery._enrolled(db, self.h.project, "SYN-1", "SYN-3")[0], result["delivery_id"])
 
+    def start_without_expiry(self, **draft):
+        self.begin(**draft)
+        self.assertIn("Omit expires_at", self.plan()["action"])
+        place = json.loads(self.case.place.read_text())
+        del place["expires_at"]
+        self.case.place.write_text(json.dumps(place))
+        return self.case.start()["delivery"]["ceiling"]
+
+    def test_builder_deadline_defaults_to_open_through_review(self):
+        self.assertEqual(self.start_without_expiry(), delivery._NO_DEADLINE)
+        self.suite.settle(self.case.root, 0)
+        self.assertEqual(self.suite.propose("QA")["placement"]["expires_at"], delivery._NO_DEADLINE)
+
+    def test_builder_deadline_inherits_goal_date_without_manual_copy(self):
+        self.assertEqual(self.start_without_expiry(limit=dict(until=self.case.hard)), self.case.hard)
+
+    def test_builder_deadline_replay_keeps_the_reservation_after_goal_edit(self):
+        self.assertEqual(self.start_without_expiry(limit=dict(until=self.case.hard)), self.case.hard)
+        before = self.h.state(self.case.root)
+        self.tap("save", draft=DRAFT)
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        after = self.h.state(self.case.root)
+        self.assertEqual(after["delivery"]["ceiling"], self.case.hard)
+        self.assertEqual(after["attempts"], before["attempts"])
+        place = json.loads(self.case.place.read_text())
+        self.case.place.write_text(json.dumps(dict(place, expires_at=delivery._NO_DEADLINE)))
+        with self.assertRaises(ValueError):
+            self.case.deliver()
+        self.assertEqual(self.h.state(self.case.root)["delivery"]["ceiling"], self.case.hard)
+
+    def test_builder_deadline_never_invents_a_date_from_run_count(self):
+        self.assertEqual(self.start_without_expiry(limit=dict(runs=1)), delivery._NO_DEADLINE)
+        self.assertEqual(self.remind(quiet=120)["goal"]["button"], "limit")
+
     def test_pause_limit_and_end_hold_new_orders(self):
         self.begin()
         self.plan()
@@ -1595,13 +1629,65 @@ class LeadGoal(unittest.TestCase):
         self.plan()
         wait = dict(kind="waiting", text="Check this work.", epic="SYN-1", task="SYN-2", role="QA")
         lead_goal.submit("say", dict(kind="needs", text="Which target?"))
-        self.assertIn("reason", lead_goal.submit("say", wait))
-        self.assertEqual(self.goal()["now"], "Which target?")
-        lead_goal.submit("say", dict(kind="working", text="On it."))
         self.assertEqual(lead_goal.submit("say", wait)["status"], "waiting")
+        self.assertEqual((self.goal()["status"], self.goal()["now"]), ("needs", "Which target?"))
+        original = self.goal()["waiting"]
+        self.change(release=True, why="Ship the result.")
+        self.tap("keep")
+        self.assertEqual(self.goal()["now"], "Which target?")
+        self.tap("answered")
+        self.assertEqual(self.goal()["waiting"], original)
+        self.assertEqual((self.goal()["status"], self.goal()["now"]), ("checking", original["text"]))
+        self.assertFalse(self.goal()["release"])
+        self.assertIsNone(self.remind(9999)["notice"])
         self.tap("stop")
         self.assertNotIn("waiting", self.goal())
         self.assertIsNone(self.remind(9999)["notice"])
+
+    def test_question_during_watch_keeps_both_answers_independent(self):
+        self.built()
+        wait = dict(kind="waiting", text="Check mobile.", epic="SYN-1", task="SYN-2", role="QA")
+        self.assertEqual(lead_goal.submit("say", wait)["status"], "waiting")
+        original = self.goal()["waiting"]
+        advice = lead_goal.submit("say", dict(kind="needs", text="Which target?"))
+        self.assertIn("Keep the check", advice["action"])
+        asked = self.goal()["askedAt"]
+        self.tap("pause")
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.tap("resume")
+        self.assertEqual(self.goal()["askedAt"], asked)
+        self.change(merge=True, why="Merge the result.")
+        self.tap("accept")
+        question = self.goal()
+        self.assertEqual(question["waiting"], original)
+        self.assertEqual((question["status"], question["now"]), ("needs", "Which target?"))
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.checked("QA", "reject")
+        reply = self.remind()
+        self.assertIn("verified reply", reply["notice"])
+        self.assertIn("question is still open", reply["notice"])
+        self.assertEqual(self.remind()["notice_id"], reply["notice_id"])
+        self.remind(received=reply["notice_id"])
+        self.assertNotIn("waiting", self.goal())
+        self.assertEqual((self.goal()["status"], self.goal()["now"]), ("needs", "Which target?"))
+        self.assertIsNone(self.remind(9999)["notice"])
+        self.tap("answered", version=question["version"])
+        self.assertEqual(self.goal()["status"], "checking")
+        self.assertFalse(self.goal()["release"])
+
+    def test_question_between_notice_and_ack_keeps_the_same_wake(self):
+        self.built()
+        wait = dict(kind="waiting", text="Read it.", epic="SYN-1", task="SYN-2", role="QA")
+        lead_goal.submit("say", wait)
+        self.checked("QA")
+        notice = self.remind()["notice_id"]
+        lead_goal.submit("say", dict(kind="needs", text="What name?"))
+        self.assertEqual(self.remind()["notice_id"], notice)
+        self.tap("answered")
+        self.assertEqual(self.remind()["notice_id"], notice)
+        self.remind(received=notice)
+        self.assertEqual(self.goal()["status"], "working")
+        self.assertNotIn("waiting", self.goal())
 
     def test_reminders_follow_fixed_rules(self):
         self.assertIsNone(self.remind(9999)["notice"])

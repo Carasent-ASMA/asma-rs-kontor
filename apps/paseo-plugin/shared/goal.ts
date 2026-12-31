@@ -27,14 +27,27 @@ export const goalSchema = goalDraft.extend({
   status: z.enum(["start", "working", "needs", "checking", "paused", "done", "stopped"]),
   /** One sentence: what happens now, or the question for the person. */
   proven: z.boolean().optional(), verified: z.number().int().nonnegative().optional(),
-  waiting: z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string(), source: z.string().optional() }).optional(),
-  now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
+  waiting: z.object({ epic: z.string(), task: z.string(), role: z.enum(["QA", "AUD"]), owner: z.string(), source: z.string().optional(), text: z.string().optional() }).optional(),
+  askedAt: z.string().optional(), now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
   /** A change the lead suggests. Work continues under the current goal until the person answers. */
   suggested: z.object({ draft: goalDraft, why: z.string() }).nullable(),
   button: z.enum(["resume", "done", "limit"]).nullable(),
   history: z.array(z.object({ at: z.string(), text: z.string() })),
 }).strip();
 export type Goal = z.infer<typeof goalSchema>;
+
+/** Older leads reported dependencies as progress text. This hint never identifies an owner. */
+export function reportedDependency(now: string) {
+  return now.match(/^Waiting for (?:goal |the )?([A-Z][A-Z0-9_]*-[1-9][0-9]*)\b/)?.[1]
+    ?? now.match(/\b[Ii]n the ([A-Z][A-Z0-9_]*-[1-9][0-9]*) chat\b/)?.[1];
+}
+
+/** Fleet owns the decision. Offer a reply only for a question distinct from any pending check. */
+export function canReplyToGoal(goal: Goal) {
+  return goal.status === "needs" && !goal.button && !goal.suggested && !!goal.now.trim()
+    && !reportedDependency(goal.now)
+    && (!goal.waiting || (!!goal.waiting.text?.trim() && goal.waiting.text !== goal.now));
+}
 
 export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"]);
 export type GoalAction = z.infer<typeof goalAction>;

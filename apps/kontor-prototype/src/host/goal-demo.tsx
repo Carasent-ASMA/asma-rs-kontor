@@ -30,7 +30,7 @@ export function GoalDemo({ compact }: { compact: boolean }) {
       if (action === "keep") return next(now, "working", "The lead continues with the current goal.", "You kept the current goal.");
       if (action === "start") return next(now, "working", "The lead plans the work and hires the team.", "You started the goal.");
       if (action === "done") return { ...next(now, "done", "You closed this goal without independent proof.", "You closed the goal."), proven: false };
-      if (action === "answered") return next(now, "checking", "Reply in chat. The lead checks whether anything is still needed.", "Reply in chat. Goal permissions unchanged.");
+      if (action === "answered") return next(now, "checking", now.waiting?.text ?? "Reply in chat. The lead checks whether anything is still needed.", "Reply in chat. Goal permissions unchanged.");
       if (action === "pause") return next(now, "paused", "Nothing new starts until you resume.", "You paused the goal.");
       if (action === "resume" && now.waiting) return next(now, "checking", goalIn("waiting")!.now, "You resumed the goal.");
       if (action === "resume") return next(now, "working", "The lead continues.", "You resumed the goal.");

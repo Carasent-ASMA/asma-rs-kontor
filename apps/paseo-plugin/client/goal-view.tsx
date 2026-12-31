@@ -2,8 +2,8 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, Text, useWindowDimensions, View } from "react-native";
 // Paseo registers input focus with the iOS sheet so it can move above the keyboard.
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
-import { placesFit, placesOf, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
-import { goalWord, relatedChat, shownStatus, type Display } from "./goal-status";
+import { canReplyToGoal, placesFit, placesOf, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
+import { goalWord, shownStatus, type Display } from "./goal-status";
 export { goalActionLabel, goalWord, shownStatus } from "./goal-status";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, IconButton, type Colors } from "./page-controls";
 
@@ -175,7 +175,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
     <Action key={action} small colors={colors} label={label} icon={icon} disabled={busy} {...(main ? { selected: true } : {})} onPress={() => { setStopping(false); return onAction(action); }} />;
   const status = shownStatus(goal), waiting = goal.status === "start" || goal.status === "stopped", open = !waiting && goal.status !== "done";
-  const ordinary = goal.status === "needs" && !goal.suggested && !goal.button && !goal.waiting && !relatedChat(goal);
+  const ordinary = canReplyToGoal(goal);
   const completion = goal.status === "needs" && goal.button === "done" && !goal.suggested;
   const decision = goal.suggested ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}
@@ -208,6 +208,8 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
           : "Reply in this chat. Changes to a goal require a separate proposal."}</Copy> : null}
       </View> : null}
       {status === "waiting" && !question ? <Copy colors={colors}>{goal.now}</Copy> : null}
+      {status === "needs" && goal.waiting?.text && goal.waiting.text !== goal.now
+        ? <Copy colors={colors} small muted>{goal.waiting.text}</Copy> : null}
       {connections}
       {!goal.suggested ? <Copy colors={colors}>{goal.result}</Copy> : null}
     </View>

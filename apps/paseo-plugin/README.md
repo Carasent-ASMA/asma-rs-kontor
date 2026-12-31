@@ -1548,6 +1548,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   question. Neither action grants permission. Proposals, limits, completion
   decisions and dependencies keep their own controls. When a reply is
   unrelated or unclear, the lead asks again with `goal say --needs`.
+  When a question and a pending check appear together, answering the
+  question leaves the check active. A verified check never answers the question.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
   start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. Once a useful topic
   emerges, the session's own model names the conversation in three to six

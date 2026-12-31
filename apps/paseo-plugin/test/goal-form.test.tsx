@@ -256,6 +256,33 @@ it("focuses the exact lead composer from Questions and leaves the draft and the 
   } finally { stop(); }
 });
 
+const watch = { owner: "lead", source: GOAL.id, epic: "TEST-1", task: "TEST-2", role: "AUD" as const, text: "Waiting for AUD on TEST-2." };
+
+it.each(["lead", "other"])("keeps the question in its own chat alongside a check owned by %s", async (owner) => {
+  const waiting = { ...watch, owner };
+  const composers = vi.fn(() => [{ context: "agent", focus: vi.fn(async () => {}) }]);
+  const stop = contributeGoalControl({ composers } as never, vi.fn(() => null));
+  const tap = vi.fn(async () => ({ saved: true, message: null }));
+  runtime.tap = tap;
+  try {
+    await show({ ...QUESTION, waiting });
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead chat", colors: {} as never }));
+    await press(questionLabel);
+    expect(page()).toContain(QUESTION.now);
+    expect(page()).toContain(watch.text);
+    expect(find("Open TEST-1")).toBeNull();
+    if (owner === "lead") expect(page()).not.toContain("Check owner");
+    await press("Reply in chat");
+    expect(composers).toHaveBeenCalledExactlyOnceWith({ agentId: "lead" });
+    expect(tap).not.toHaveBeenCalled();
+    await press(questionLabel);
+    await press("I replied");
+    expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "answered", version: 3 });
+    await show({ ...GOAL, status: "checking", version: 4, waiting, now: waiting.text });
+    expect(find(questionLabel)).toBeNull();
+  } finally { stop(); }
+});
+
 it("returns to the current chat or opens only the owning chat when focus is unavailable", async () => {
   const navigate = vi.fn(() => "The chat is unavailable.");
   const stop = contributeGoalControl({} as never, navigate);
@@ -290,6 +317,8 @@ it("acknowledges only the versioned question, never a decision, limit, completio
   for (const change of [
     { suggested: CHANGED.suggested }, { button: "limit" }, { button: "done" }, { button: "resume" },
     { waiting: { owner: "other", epic: "KEY-1", task: "KEY-2", role: "QA" } },
+    { waiting: watch, now: watch.text }, { waiting: watch, now: "In the KEY-1 chat, check status." },
+    { waiting: watch, button: "limit" }, { waiting: watch, suggested: CHANGED.suggested }, { waiting: watch, status: "checking" },
     { now: "Waiting for goal KEY-1 to finish" }, { now: "Waiting for KEY-1 to finish" }, { status: "paused" }, { owner: "other" },
   ] as const) {
     await show({ ...QUESTION, ...change });
