@@ -165,10 +165,47 @@ it("sends no approval for a goal that changed after the person read it", async (
   await press("Use new goal");
   expect(sent).toEqual([]);
   expect(page()).toContain("Read it again before you tap");
+  await press("Use new goal"); // A double tap is no second look.
+  expect(sent).toEqual([]);
+  await act(() => new Promise((done) => setTimeout(done, 1050)));
   await press("Use new goal");
   expect(sent).toEqual([["accept", 5]]);
   await mount(runtime.React.createElement(GoalPanel, { agentId: "lead", colors: {} as never }));
   await show({ ...CHANGED, version: 6 });
   await press("Stop"); await press("Stop goal"); // Stopping never waits for a second look.
   expect(sent.at(-1)).toEqual(["stop", 6]);
+  await show({ ...CHANGED, version: 7 });
+  await press("Pause");
+  expect(sent.at(-1)).toEqual(["pause", 7]);
+  await show({ ...CHANGED, version: 8 });
+  await press("Keep current"); // Every other tap waits, not only the approval.
+  expect(sent).toHaveLength(3);
+  await press("Pause"); // Not even the second after a held tap delays this.
+  expect(sent.at(-1)).toEqual(["pause", 8]);
+});
+
+it("holds the next tap when an answer did not say that the goal changed", async () => {
+  const sent: unknown[] = [];
+  await press("Cancel"); await show(CHANGED);
+  await mount(runtime.React.createElement(GoalPanel, { key: "failed", agentId: "lead", colors: {} as never }));
+  runtime.tap = async (input) => {
+    sent.push([input.action, input.version]);
+    await show({ ...CHANGED, version: 5 });
+    return { goal: runtime.goal, saved: false, message: "Kontor could not save this." };
+  };
+  await press("Use new goal"); await press("Use new goal");
+  expect(sent).toEqual([["accept", 4]]);
+  expect(page()).toContain("Read it again before you tap");
+});
+
+it("holds the first tap on a goal that appears where the person saw none", async () => {
+  const sent: unknown[] = [];
+  runtime.goal = null;
+  await mount(runtime.React.createElement(GoalPanel, { key: "empty", agentId: "lead", colors: {} as never }));
+  expect(page()).toContain("This chat has no goal yet");
+  runtime.tap = async (input) => { sent.push([input.action, input.version]); return { goal: runtime.goal, saved: true, message: null }; };
+  await show({ ...GOAL, version: 1, status: "start" });
+  await press("Start");
+  expect(sent).toEqual([]);
+  expect(page()).toContain("Read it again before you tap");
 });
