@@ -713,7 +713,7 @@ class NativeEvent(unittest.TestCase):
             self.assertFalse(dispatch.reply._detached(command))
 
     def comparison(self, verdict="PASS"):
-        command = "for x in a b; do diff -q <(sed 's/one/two/' a-$x) <(sed 's/one/two/' b-$x) >/dev/null; done"
+        command = "for x in a b; do diff -q <(sed 's/one/two/' a-$x) <(sed 's/one/two/' b-$x) >/dev/null && echo same; done"
         self.observed = self.event("claude", "ordinary", command=command, verdict=verdict)
         path = self.case.cli / "page.json"
         doc = json.loads(path.read_text())
@@ -774,6 +774,8 @@ class NativeEvent(unittest.TestCase):
         pair = "<(sed 's/old/new/' a) <(sed 's/old/new/' b)"
         self.assertTrue(dispatch.reply._detached("diff " + pair))
         for command in ("cat " + pair, "diff " + pair + " &", "diff " + pair.replace("<(", ">("),
+                        "diff " + pair + " c", "diff " + pair + " --help", "diff " + pair + " $(printf c)",
+                        "diff " + pair + " >/dev/null extra", "diff " + pair + " >other",
                         "diff " + pair.replace(" a)", " $(echo a))"), "diff " + pair.replace("sed", "sh"),
                         "diff " + pair.replace(" a)", " a; sleep 10)"), "diff " + pair.replace("/' a", "/w' a")):
             with self.subTest(command=command):

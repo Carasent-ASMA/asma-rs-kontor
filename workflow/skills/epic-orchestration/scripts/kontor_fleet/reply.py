@@ -719,8 +719,9 @@ def _check_command(part, depth, heredoc=False, scope=None):
 # A plain foreground diff of two single-file substitution filters. Never
 # accept nested shell syntax, scripts, secondary commands or output helpers.
 _FILTER = (r"<\(sed[ \t]+'s/(?:[A-Za-z0-9._*^$+\[\] -]|\\/)+/[A-Za-z0-9._-]*/g?'"
-           r"[ \t]+[A-Za-z0-9_./][A-Za-z0-9_./$-]*\)")
-_COMPARISON = re.compile(_FILTER + r"[ \t]+" + _FILTER + r"(?=[ \t;\n]|$)")
+           r"[ \t]+[A-Za-z0-9_./](?:[A-Za-z0-9_./-]|\$[A-Za-z_])*\)")
+_COMPARISON = re.compile(_FILTER + r"[ \t]+" + _FILTER
+                         + r"(?=[ \t]*(?:>[ \t]*/dev/null[ \t]*)?(?:&&|[;\n]|\Z))")
 
 
 def _check_shell(text, depth=0, pos=0, end="", *, scope=None):
