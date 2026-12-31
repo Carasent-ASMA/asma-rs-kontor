@@ -125,9 +125,12 @@ def _commands() -> argparse.ArgumentParser:
     finish.add_argument("--check", type=Path, action="append", metavar="RECEIPT",
                         help="Receipt of an independent QA or audit PASS. Repeat it for each ticket and role. "
                              "Without it the operator confirms.")
+    restart = steps.add_parser("resume-worker", help="Request the operator’s decision about a worker interruption.")
+    restart.add_argument("--worker", required=True, action=_Once)
+    restart.add_argument("--task", required=True, action=_Once)
     tap = steps.add_parser("act", help="Kontor plugin only: save a tap of the operator.")
     tap.add_argument("--action", dest="tap", required=True, choices=(
-        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"))
+        "save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered", "resume-worker", "hold-worker"))
     tap.add_argument("--version", type=int, help="The version of the goal the operator saw.")
     tap.add_argument("--draft", choices=("-",), help="Read the edited goal from standard input.")
     ping = steps.add_parser("remind", help="Kontor plugin only: count runs and remind a quiet lead.")
@@ -537,6 +540,8 @@ def run(args: argparse.Namespace):
                 raise ValueError("Use --epic, --task and --role only with --waiting.")
             kind = "working" if args.now else "checking" if args.checking else "needs"
             return lead_goal.submit("say", dict(kind=kind, text=args.now or args.checking or args.needs))
+        if args.step == "resume-worker":
+            return lead_goal.submit("resume-worker", dict(task=args.task, worker=args.worker))
         if args.step == "finish":
             return lead_goal.submit("finish", dict(text=args.result, check=[str(path.resolve()) for path in args.check or []]))
         if args.step == "plan":

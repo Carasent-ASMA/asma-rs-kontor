@@ -134,6 +134,7 @@ export function GoalSurface({ sheet, colors, children, actions }: {
 export function reviewPrompt(goal: Goal) {
   if (goal.suggested) return { kind: "Proposed change", title: "Review goal change" };
   if (goal.status === "start") return { kind: "Proposed goal", title: "Review goal" };
+  if (goal.button === "worker") return { kind: "Worker on hold", title: "Review worker hold" };
   if (goal.button === "limit") return { kind: "Goal limit reached", title: "Review limit" };
   if (goal.button === "done") return { kind: "Close this goal?", title: "Review completion" };
   return { kind: "Message from the lead", title: "View question" };
@@ -181,6 +182,8 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
     {button("Use new goal", "accept", "Check", true)}{button("Keep current", "keep")}
   </View> : goal.status === "start" ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Start", "start", "Play", true)}{button("Not now", "decline")}
+  </View> : goal.button === "worker" && !stopping ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+    {button("Resume worker", "resume-worker", "Play", true)}{button("Keep on hold", "hold-worker")}
   </View> : completion && !stopping ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {button("Close goal", "done", "Archive", true)}
     {onReply ? <Action small colors={colors} label="Message lead" disabled={busy} onPress={onReply} /> : null}

@@ -119,6 +119,42 @@ class LeadGoal(unittest.TestCase):
         self.h.git_at(repo, "worktree", "add", "-qb", name.lower(), str(other))
         return {name: dict(self.terms["tasks"]["SYN-2"], cwd=str(other), workspace_id="wks_" + name)}
 
+    def test_worker_resume(self):
+        from kontor_fleet import dispatch, worker_resume
+        self.begin()
+        self.plan()
+        worker = "ff7ee93e-b465-4310-bbb2-a85b00a47b8b"
+        request = dict(task="SYN-2", worker=worker)
+        labels = {"task": "SYN-2", "orchestration": "paseo-direct", "paseo.parent-agent-id": self.lead}
+        self.enterContext(patch.object(dispatch, "_background", return_value=[dict(id=worker, labels=labels)]))
+        self.enterContext(patch.object(dispatch, "_paseo", return_value=dict(Id=worker, ParentAgentId=self.lead)))
+        def typed(text, number):
+            key = f"msg_179868803964{number}_abc"
+            return dict(type="user_message", text=text, messageId=key, clientMessageId=key)
+        rows = {worker: [typed("stop", 1)], self.lead: [typed("continue", 2)]}
+        self.enterContext(patch.object(dispatch, "_worker_timeline", side_effect=lambda key: dict(items=rows[key])))
+        def allowed():
+            return worker_resume.permitted(lead_goal._project(self.watch), self.lead, "SYN-2", worker,
+                                          list(map(dispatch._operator_text, rows[worker])), dispatch._operator_stops(self.lead))
+        self.assertFalse(allowed())
+        result = lead_goal.submit("resume-worker", request)
+        self.assertEqual(result["status"], "needs", result)
+        self.assertFalse(allowed())
+        with self.assertRaises(ValueError):
+            lead_goal.act(self.lead, "resume-worker", self.watch, version=self.goal()["version"])
+        rows[worker].append(typed("wait", 3))
+        with self.assertRaises(ValueError):
+            self.tap("resume-worker")
+        self.assertFalse(allowed())
+        lead_goal.submit("resume-worker", request)
+        self.tap("resume-worker")
+        self.assertTrue(allowed())
+        rows[self.lead].append(typed("Do not continue", 4))
+        self.assertFalse(allowed())
+        lead_goal.submit("resume-worker", request)
+        self.tap("hold-worker")
+        self.assertFalse(allowed())
+
     def test_quality_challenge(self):
         self.begin()
         missing = lead_goal.submit("plan", self.order)

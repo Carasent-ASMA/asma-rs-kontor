@@ -31,7 +31,7 @@ export const goalSchema = goalDraft.extend({
   askedAt: z.string().optional(), now: z.string(), epic: z.string().nullable(), runs: z.number().int(), started: z.string().nullable(),
   /** A change the lead suggests. Work continues under the current goal until the person answers. */
   suggested: z.object({ draft: goalDraft, why: z.string() }).nullable(),
-  button: z.enum(["resume", "done", "limit"]).nullable(),
+  button: z.enum(["resume", "done", "limit", "worker"]).nullable(),
   history: z.array(z.object({ at: z.string(), text: z.string() })),
 }).strip();
 export type Goal = z.infer<typeof goalSchema>;
@@ -49,7 +49,7 @@ export function canReplyToGoal(goal: Goal) {
     && (!goal.waiting || (!!goal.waiting.text?.trim() && goal.waiting.text !== goal.now));
 }
 
-export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered"]);
+export const goalAction = z.enum(["save", "start", "decline", "accept", "keep", "pause", "resume", "stop", "done", "answered", "resume-worker", "hold-worker"]);
 export type GoalAction = z.infer<typeof goalAction>;
 
 export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.object({}).strict(), event: z.object({ goals: z.array(goalSchema) }) });

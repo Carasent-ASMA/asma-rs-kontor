@@ -29,7 +29,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import delivery as d, guidance, lifecycle
+from . import delivery as d, guidance, lifecycle, worker_resume
 
 SCHEMA = "kontor/lead-goal@1"
 DRAFT = ("name", "result", "merge", "release", "limit")
@@ -886,7 +886,7 @@ def _audit(root, goal, body, base, pin, supervisor):
 
 
 _AUDIT = ("binding", "assignment", "placement")
-_STEPS = dict(propose=_propose, say=_say, finish=_finish, plan=_plan)
+_STEPS = dict(propose=_propose, say=_say, finish=_finish, plan=_plan, **{"resume-worker": worker_resume.request})
 
 
 def submit(step, body):
@@ -932,6 +932,8 @@ def run(owner, supervisor):
             try:
                 d._require(order.keys() == {"owner", "step", "body"} and order["step"] in _STEPS
                            and isinstance(order["body"], dict), "goal_invalid")
+                if order["step"] != "resume-worker" and (read(owner, root) or {}).get("button") == "worker":
+                    raise _hold("goal_waiting", "The operator has a pending worker decision.", human=True)
                 result = _STEPS[order["step"]](root, owner, order["body"], supervisor)
             except d.Hold as error:
                 result = dict(error.fact)
@@ -973,6 +975,13 @@ def act(owner, action, supervisor, *, version=None, draft=None):
         if action not in ("pause", "stop") and version != goal["version"]:
             raise _hold("goal_moved", "The goal changed meanwhile. Look at it again.", human=True)
         status = goal["status"]
+        if action in ("resume-worker", "hold-worker"):
+            d._require(status == "needs" and goal["button"] == "worker" and goal.get("worker_request")
+                       and not goal["suggested"] and not goal["halted"] and draft is None, "goal_moved")
+            return worker_resume.decide(root, goal, supervisor, action == "resume-worker")
+        if goal["button"] == "worker":
+            d._require(action in ("pause", "stop"), "goal_waiting")
+            goal.pop("worker_request", None)
         allowed = dict(save=("start", "stopped", "done", *OPEN), start=("start", "stopped"), decline=("start",),
                        accept=OPEN, keep=OPEN, pause=("working", "needs", "checking"), resume=("paused", "needs", "checking"),
                        stop=OPEN, done=OPEN, answered=("needs",))
@@ -1072,6 +1081,8 @@ def act(owner, action, supervisor, *, version=None, draft=None):
 
 def _stop(goal, now):
     goal.pop("paused_question", None)
+    goal.pop("worker_request", None)
+    goal.pop("worker_resumes", None)
     goal.pop("waiting", None)
     _set_records(goal, "stopped")
     goal.update(status="stopped", suggested=None, button=None, halted=True, version=goal["version"] + 1, now=now)
@@ -1120,7 +1131,7 @@ def remind(owner, supervisor, *, quiet=0, archived=False, received=None):
             # Another lead can continue the epic with its own approved goal.
             _stop(goal, "The chat was archived. Start the goal again to continue here.")
             return dict(status="stopped", goal=_save(root, goal, "Stopped, because the chat was archived."), notice=None)
-        if not goal or goal["status"] not in OPEN or goal["status"] == "paused":
+        if not goal or goal["status"] not in OPEN or goal["status"] == "paused" or goal["button"] == "worker":
             return dict(status="quiet", goal=goal, notice=None)
         with d._reader(_project(supervisor), False) as db:
             runs = _count(db, goal)

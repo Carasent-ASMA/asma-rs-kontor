@@ -327,6 +327,22 @@ it("acknowledges only the versioned question, never a decision, limit, completio
   }
 });
 
+it("requires a specific versioned worker decision", async () => {
+  const focus = vi.fn(async () => {}), tap = vi.fn(async () => ({ saved: true, message: null }));
+  const stop = contributeGoalControl({ composers: () => [{ context: "agent", focus }] } as never);
+  runtime.tap = tap;
+  try {
+    await show({ ...QUESTION, button: "worker", now: "Resume this worker?" });
+    await mount(runtime.React.createElement(GoalQuestion, { agentId: "lead", chat: "Lead", colors: {} as never }));
+    const open = () => press("Review worker hold · Dashboard");
+    await open();
+    expect(find("I replied")).toBeNull();
+    expect(find("Keep on hold").closest("#goal-actions")).not.toBeNull();
+    await press("Resume worker");
+    expect(tap).toHaveBeenCalledExactlyOnceWith({ agentId: "lead", action: "resume-worker", version: 3 });
+  } finally { stop(); }
+});
+
 it("keeps completion beside the explanation and separates messaging from closure", async () => {
   const focus = vi.fn(async () => {}), tap = vi.fn(async () => ({ saved: true, message: null }));
   const stop = contributeGoalControl({ composers: () => [{ context: "agent", focus }] } as never);

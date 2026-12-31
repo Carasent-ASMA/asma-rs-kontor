@@ -14,7 +14,6 @@ import re
 import shlex
 import sqlite3
 import stat
-import string
 import subprocess
 import sys
 import tempfile
@@ -1614,7 +1613,7 @@ def _structured_parent_text(row: dict) -> tuple[str, str, str] | None:
 
 _OPERATOR_MESSAGE_ID = re.compile(r"msg_[0-9]{13}_[a-z0-9]+")
 _OPERATOR_STOPS = frozenset({"stop", "stopp", "halt"})
-_OPERATOR_PUNCTUATION = string.whitespace + string.punctuation + "“”‘’"
+
 
 
 def _operator_text(row: dict) -> tuple[str, int, str] | None:
@@ -1634,37 +1633,27 @@ def _operator_text(row: dict) -> tuple[str, int, str] | None:
 
 
 def _operator_stop(text: str) -> bool:
-    """A text whose first word is a stop word holds the stop."""
-    word = re.match(r"[^\W\d_]+", text.strip(_OPERATOR_PUNCTUATION).casefold())
-    return bool(word and word.group(0) in _OPERATOR_STOPS)
+    """A later stop invalidates an earlier worker decision. No chat text approves a restart."""
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    return bool(_OPERATOR_STOPS.intersection(words) or re.search(
+        r"\b(?:do not|don['’]t|never)\s+(?:continue|resume|restart)\b", text.casefold()))
 
 
-def _operator_refusal(typed: tuple[str, int, str]) -> str:
+def _operator_refusal(typed, task, worker):
     when = datetime.fromtimestamp(typed[1] / 1000).strftime("%Y-%m-%d %H:%M")
-    return (
-        f'The operator wrote "{typed[2][:40]}" in this worker\'s chat at {when} '
-        "(local time). Ask in this lead chat whether the work may continue. "
-        "After the answer, repeat the same command."
-    )
+    return (f"The operator intervened in worker {worker} at {when} (local time). "
+            f"To request a decision use kontor-fleet goal resume-worker --task {task} --worker {worker}. "
+            "Only Resume worker on the Goal card clears this hold.")
 
 
-def _operator_lift(owner: str) -> tuple[str, int, str] | None:
-    """Read the owner chat once and return its newest operator-typed message."""
+def _operator_stops(owner: str):
     rows = _worker_timeline(owner)["items"]
-    typed = [
-        item
-        for row in rows
-        if (item := _operator_text(direct._mapping(row))) is not None
-    ]
-    if not typed:
-        return None
-    return max(enumerate(typed), key=lambda pair: (pair[1][1], pair[0]))[1]
+    return [item for row in rows if (item := _operator_text(direct._mapping(row))) and _operator_stop(item[2])]
 
 
-def _operator_lifted(
-    lift: tuple[str, int, str] | None, typed: tuple[str, int, str]
-) -> bool:
-    return bool(lift is not None and not _operator_stop(lift[2]) and lift[1] > typed[1])
+def _worker_allowed(project, owner, task, worker, inputs, stops):
+    from .worker_resume import permitted
+    return permitted(project, owner, task, worker, inputs, stops)
 
 
 def _order_recorded(db, identity: str | None) -> bool:
@@ -2090,7 +2079,8 @@ def _native_predecessor(
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     operator = [item for row in rows if (item := _operator_text(row)) is not None]
-    lift = _operator_lift(owner) if operator else None
+    allowed = operator and _worker_allowed(project, owner, place["task"], validated["agent_id"],
+                                           operator, _operator_stops(owner))
     from .reconciliation import reviewed_inputs
 
     context = reviewed_inputs(rows, owner, validated.get("fresh_checkpoint"))
@@ -2169,7 +2159,7 @@ def _native_predecessor(
             if typed is not None:
                 require(last_order and _order_settled(project, last_order),
                         "Original engineer has a later unverified input.")
-                require(_operator_lifted(lift, typed), _operator_refusal(typed))
+                require(allowed, _operator_refusal(typed, place["task"], validated["agent_id"]))
                 require(_prior_native_order(project, row["text"], place["task"]) is None,
                         "Original engineer has a later unverified input.")
                 (hints if matches else before_prompt).append(
@@ -2748,7 +2738,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             item for row in timelines[agent]
             if (item := _operator_text(row)) is not None
         )
-    lift = _operator_lift(owner) if operator else None
+    stops = _operator_stops(owner) if operator else []
+    cleared = {agent: _worker_allowed(project, owner, task, agent, inputs, stops)
+               for agent, rows in timelines.items()
+               if (inputs := [typed for row in rows if (typed := _operator_text(row)) is not None])}
 
     def read(db):
         if not db.in_transaction:
@@ -2838,8 +2831,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                             if typed is not None:
                                 require(active and _order_recorded(db, active),
                                         "Unconfirmed worker history proof.")
-                                require(_operator_lifted(lift, typed),
-                                        _operator_refusal(typed))
+                                require(active_owner == owner and cleared.get(agent),
+                                        _operator_refusal(typed, task, agent))
                             else:
                                 require(active and _continuation_input(rows, index, provider),
                                         "Unconfirmed worker history proof.")

@@ -4333,7 +4333,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
             intent=intent2,
         )
 
-    def test_operator_stop_after_ledger_order_is_lifted_by_later_lead_message(self):
+    def test_operator_stop_after_ledger_order_is_lifted_by_operator_tap(self):
+        self.worker_tap()
         case = self.ledger_order_stop_case(
             lead_messages=((LEAD, "stop", LEAD_STOP_ID),)
         )
@@ -4346,7 +4347,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
             ["ready", "order"],
         )
 
-    def test_operator_stop_after_native_order_is_lifted_by_later_lead_message(self):
+    def test_operator_stop_after_native_order_is_lifted_by_operator_tap(self):
+        self.worker_tap()
         self.world.operator_message(LEAD, "stop", LEAD_STOP_ID)
         self.world.operator_message(LEAD, "continue", LEAD_CONTINUE_ID)
         case = self.make_native_case(
@@ -4369,14 +4371,19 @@ class SupervisedCorrectionTests(unittest.TestCase):
 
     @staticmethod
     def stop_refusal_text(text: str, message_id: str) -> str:
-        when = datetime.fromtimestamp(int(message_id[4:17]) / 1000).strftime(
-            "%Y-%m-%d %H:%M"
-        )
-        return (
-            f'The operator wrote "{text[:40]}" in this worker\'s chat at {when} '
-            "(local time). Ask in this lead chat whether the work may continue. "
-            "After the answer, repeat the same command."
-        )
+        return "Only Resume worker on the Goal card clears this hold."
+
+    def worker_tap(self):
+        # Simulate a decision on exactly the initially observed input and stop history.
+        pinned = {}
+        def allowed(project, owner, task, worker, inputs, stops):
+            current = d.guidance._hash([project, owner, task, worker, inputs, stops])
+            return pinned.setdefault(worker, current) == current
+        self.enterContext(patch.object(d, "_worker_allowed", side_effect=allowed))
+
+    def test_operator_stop_never_lifted_by_chat(self):
+        assignment, placement, goal = self.native_stop_case(lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),))
+        self.assert_refusal(assignment, placement, goal, "Only Resume worker")
 
     def native_stop_case(
         self,
@@ -4526,7 +4533,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             re.escape(self.stop_refusal_text("stop", WORKER_STOP_ID)),
         )
 
-    def test_operator_stop_refusal_shortens_the_quoted_text_to_40_characters(self):
+    def test_operator_stop_refusal_directs_operator_to_card_for_long_input(self):
         long_text = "This is a much longer operator message that keeps going past forty characters."
         assignment, placement, goal = self.native_stop_case(
             lead_messages=((LEAD, "stop", LEAD_STOP_ID),),
@@ -4635,10 +4642,10 @@ class SupervisedCorrectionTests(unittest.TestCase):
             "Stop everything!",
             "stop, do not continue",
             "Stop everything, please",
-            "stop now",
+            "stop now", "please stop", "— stop", "Do not continue",
         ):
             self.assertTrue(d._operator_stop(text), text)
-        for text in ("please stop", "please continue", "continue", "stopped", ""):
+        for text in ("please continue", "continue", "stopped", ""):
             self.assertFalse(d._operator_stop(text), text)
 
     def test_operator_stop_refused_when_later_input_is_another_row_type(self):
@@ -4679,6 +4686,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         )
 
     def test_new_stop_between_first_read_and_last_check_refused(self):
+        self.worker_tap()
         world = self.world
 
         def stop_later():
@@ -4698,6 +4706,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         )
 
     def test_new_stop_between_first_read_and_last_check_refused_ledger_walk(self):
+        self.worker_tap()
         assignment, placement, goal = self.ledger_stop_case(
             lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),)
         )
@@ -4719,6 +4728,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         )
 
     def test_changed_worker_text_between_reads_is_refused(self):
+        self.worker_tap()
         world = self.world
         reads = [0]
 
@@ -4775,7 +4785,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
         finally:
             db.close()
 
-    def test_two_typed_texts_and_one_later_message_are_accepted(self):
+    def test_two_typed_texts_and_one_tap_are_accepted(self):
+        self.worker_tap()
         assignment, placement, goal = self.native_stop_case(
             lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
             worker_texts=(
@@ -4786,7 +4797,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
         receipt = self.deliver(assignment, placement)
         self.assertEqual(receipt["status"], "accepted", receipt)
 
-    def test_two_typed_texts_and_one_later_message_are_accepted_ledger_walk(self):
+    def test_two_typed_texts_and_one_tap_are_accepted_ledger_walk(self):
+        self.worker_tap()
         assignment, placement, goal = self.ledger_stop_case(
             lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),),
             worker_texts=(
@@ -4798,6 +4810,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "accepted", receipt)
 
     def test_ordinary_lead_message_between_reads_does_not_refuse(self):
+        self.worker_tap()
         world = self.world
 
         def ordinary_later():
@@ -4814,6 +4827,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "accepted", receipt)
 
     def test_ordinary_lead_message_between_reads_does_not_refuse_ledger_walk(self):
+        self.worker_tap()
         assignment, placement, goal = self.ledger_stop_case(
             lead_messages=((LEAD, "continue", LEAD_CONTINUE_ID),)
         )
@@ -4863,6 +4877,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         return case, original
 
     def test_operator_stop_lift_reaches_reused_worker(self):
+        self.worker_tap()
         case, original = self.stop_recovery_case("idle")
         receipt = self.deliver(case["assignment"], case["placement"])
         self.assertEqual(receipt["status"], "accepted", receipt)
@@ -4871,6 +4886,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertIn("order", [m["kind"] for m in self.world.agents[target]["messages"]])
 
     def test_operator_stop_lift_reaches_replaced_worker(self):
+        self.worker_tap()
         case, original = self.stop_recovery_case("fresh")
         receipt = self.deliver(case["assignment"], case["placement"])
         self.assertEqual(receipt["status"], "accepted", receipt)
