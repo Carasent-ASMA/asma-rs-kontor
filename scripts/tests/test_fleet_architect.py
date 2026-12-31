@@ -843,7 +843,7 @@ class Architect(unittest.TestCase):
         request.write_text(json.dumps(dict(fields, original_evidence_path=str(path), evidence_path=str(counter))))
         self.assertTrue(guidance.record(h.root, request)["recorded"])
 
-    def epic_order(self, task=TASK, *, idle=False, order="consult", plan=PLAN):
+    def epic_order(self, task=TASK, *, idle=False, order="consult", plan=PLAN, receive=True):
         h, f = self.h, self.f
         epic = f.order["epic"]
         key = order
@@ -906,6 +906,8 @@ class Architect(unittest.TestCase):
         request = dict(plan=plan, advisor=worker, challenge=order, response="Check timeout.")
         body = dict(f.order, tasks={task: target}, quality={task: request})
         self.assertIn("reason", f.plan(body))
+        if not receive:
+            return body
         payload = dict(kind="receive-plan-v1", revision=h.original_commit, plan_digest=digest,
                        result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
         with patch.object(team, "_supervisor", return_value=f.watch):
@@ -1055,6 +1057,65 @@ class Architect(unittest.TestCase):
         result = f.plan(fresh)
         self.assertEqual(result.get("status"), "active", result)
         self.assertEqual(result["started_before"], [])
+
+    def test_earlier_epic_refusal_is_fenced_by_fresh_receipt(self):
+        from contextlib import closing
+        import sqlite3
+        from kontor_fleet import architect
+
+        scope = dict(project_id="project", epic="SYN-1", task=TASK, goal="job")
+        prior = dict(work_key=["LSA", TASK], mode="plan", assignment_id="old", goal_run="job",
+                     prompt_hash="hash", agent_id="first", stopped_id="probe")
+        state = dict(phase="capacity", revision=1, plan_challenge=scope, attempts=[prior])
+        chosen = dict(plan_challenge=scope, attempts=[dict(work_key=["LSA", TASK], assignment_id="new")])
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("CREATE TABLE dispatch(goal,body); CREATE TABLE results(assignment_id,outcome);"
+                             "CREATE TABLE pins(assignment_id,goal_id,prompt_hash);"
+                             "INSERT INTO pins VALUES('old','first','hash'),('new','second','other');")
+            db.execute("INSERT INTO dispatch VALUES('first',?)", (json.dumps(state),))
+            db.execute("INSERT INTO dispatch VALUES('second',?)", (json.dumps(chosen),))
+            self.assertFalse(architect.newer_review(db, "first", scope))
+            db.execute("INSERT INTO results VALUES('new','received')")
+            self.assertTrue(architect.newer_review(db, "first", scope))
+            db.commit()
+            with patch.object(guidance, "_history", return_value=db), self.assertRaisesRegex(ValueError, "supersedes"):
+                dispatch._save("project", "first", deepcopy(state), "placing")
+            for epic in (None, "SYN-1"):
+                args = (db, epic, {TASK: {}}, {TASK: dict(challenge="new")})
+                self.assertEqual(team._ordered(*args), set())
+                for changed in (dict(state, phase="sending"), dict(state, attempts=[dict(prior, accepted_id="sent")]),
+                                dict(state, attempts=[dict(prior, parent_input={})]),
+                                dict(state, attempts=[dict(prior, prompt_hash="different")]),
+                                dict(state, plan_challenge=dict(scope, epic="SYN-9"))):
+                    db.execute("UPDATE dispatch SET body=? WHERE goal='first'", (json.dumps(changed),))
+                    with self.assertRaisesRegex(ValueError, "existing_order"):
+                        team._ordered(*args)
+                db.execute("UPDATE dispatch SET body=? WHERE goal='first'", (json.dumps(state),))
+
+    def test_unreceived_advice_needs_retired_approval_or_unused_readiness(self):
+        f = self.f
+        self.epic_order(receive=False)
+        self.assertNotIn("reason", f.tap("stop"))
+        f.begin(name="New approval", limit={"runs": 5})
+        self.assertEqual(f.plan(dict(f.order, tasks=f.second_task())).get("status"), "active")
+        self.raw["lead_goal"] = f.goal()["id"]
+        before = self.h.state("consult")
+        fresh = self.epic_order(order="revised")
+        self.assertIn("reason", f.plan(dict(fresh, quality={TASK: "standard"})))
+        result = f.plan(fresh)
+        self.assertEqual(result.get("status"), "active", result)
+        self.assertEqual(self.h.state("consult"), before)
+
+    def test_unreceived_advice_cannot_block_a_new_approved_result(self):
+        f = self.f
+        self.epic_order(receive=False)
+        newer = self.epic_order(order="revised")
+        self.assertIn("reason", f.plan(newer))
+        f.tap("save", draft=dict(fixture.DRAFT, result="Check both endpoints after approval.", limit=dict(runs=5)))
+        revised = self.epic_order(order="renewed")
+        self.assertIn("reason", f.plan(newer))
+        result = f.plan(revised)
+        self.assertEqual(result.get("status"), "active", result)
 
     def test_superseded_epic_advice_only_allows_newer_challenge(self):
         f = self.f

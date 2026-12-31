@@ -298,6 +298,58 @@ def _answer(scope, text):
     return answer
 
 
+def newer_review(db, order, scope, challenge=None):
+    """A later receipt on this task fences an older pre-send retry inside the placement transaction."""
+    if not scope or "epic" not in scope:
+        return False
+    return bool(db.execute("""
+        SELECT 1 FROM dispatch prior JOIN dispatch fresh ON fresh.rowid > prior.rowid
+        JOIN pins p ON p.goal_id=fresh.goal JOIN results r USING(assignment_id)
+        WHERE prior.goal=? AND r.outcome='received' AND (? IS NULL OR p.assignment_id=?)
+          AND json_extract(fresh.body,'$.attempts[#-1].assignment_id')=p.assignment_id
+          AND json_extract(fresh.body,'$.plan_challenge.project_id')=?
+          AND json_extract(fresh.body,'$.plan_challenge.epic')=?
+          AND json_extract(fresh.body,'$.plan_challenge.task')=?
+    """, (order, challenge, challenge, scope["project_id"], scope["epic"], scope["task"])).fetchone())
+
+
+def inactive_advice(db, order, state, task, challenge):
+    """An unused probe or retired terminal turn can never contribute evidence to the new plan."""
+    from . import archive_check, dispatch, lead_goal
+
+    scope = state.get("plan_challenge") or {}
+    if not (challenge and scope.get("task") == task and "delivery" not in state
+            and newer_review(db, order, scope, challenge)):
+        return False
+    attempts = state["attempts"]
+    for index, attempt in enumerate(attempts):
+        pin = db.execute("""SELECT p.prompt_hash FROM pins p LEFT JOIN results r USING(assignment_id)
+                            WHERE p.goal_id=? AND p.assignment_id=? AND r.assignment_id IS NULL""",
+                         (order, attempt["assignment_id"])).fetchone()
+        if not (pin and pin[0] and pin[0] == attempt.get("prompt_hash")
+                and attempt.get("work_key") == ["LSA", task] and attempt.get("mode") == "plan"):
+            return False
+        if index < len(attempts) - 1 or state.get("phase") == "capacity":
+            if "parent_input" in attempt or not dispatch._unused_readiness(attempt, pin[0]):
+                return False
+    if state.get("phase") == "capacity":
+        return not state.get("reply_proof")
+    last = attempts[-1]
+    if not (state.get("phase") == "accepted" and state.get("parent_delivery")
+            and last.get("goal_run") == scope["goal"] and last.get("accepted_id")
+            and last.get("parent_input") == dict(owner=scope["owner"], id=last["accepted_id"])
+            and archive_check._turn(order, state, last, plan=True)):
+        return False
+    owner, identity = lead_goal._lead(scope["owner"]), lead_goal._lead(scope["goal"])
+    job = lead_goal.read(owner)
+    if job and job["id"] == identity:
+        return (job["status"] in ("stopped", "done")
+                or guidance._hash([job["result"], job["mark"]]) != scope["result"])
+    prior = lead_goal._load(lead_goal.folder() / f"{owner}-{identity}.json")
+    return bool(prior and prior["schema"] == lead_goal.SCHEMA and prior["owner"] == owner
+                and prior["id"] == identity and prior["status"] in ("stopped", "done"))
+
+
 def renewal(db, terms, task, old, new, job, authorization):
     """Reapprove the same plan after a Goal or result change. Never rewrite earlier orders."""
     from . import lead_goal
