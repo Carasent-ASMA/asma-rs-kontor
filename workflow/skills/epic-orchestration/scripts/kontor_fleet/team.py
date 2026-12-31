@@ -423,6 +423,15 @@ def idle(state, terms):
     attempt = dispatch._effective(state)
     recovery = state["recovery"]
     last = (recovery.get("attempts") or [attempt])[-1]
+    project = terms.get("project")
+    owner = terms.get("owner")
+    if isinstance(project, str) and isinstance(owner, str):
+        dispatch._restore_parent_link(
+            project,
+            state=state,
+            worker=attempt.get("agent_id"),
+            owner=owner,
+        )
     proof = continuation._native(attempt, {"step": "session", "requireIdle": True})
     d._require(
         (

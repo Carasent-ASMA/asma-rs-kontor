@@ -550,23 +550,24 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 shared = dispatch._listing.set(listing)
                 try:
-                    receipt = dispatch._dispatch(
-                        pin,
-                        Path(request["host"]),
-                        request["binding"],
-                        Path(request["assignment"]),
-                        Path(request["placement"]),
-                        tuple(request["unavailable"]),
-                        tuple(request["excluded"]),
-                        guard,
-                        lease=(project, goal),
-                        supervise=not receipt_only,
-                        watch=request,
-                        orphan=goal,
-                        scan_until=scan_until if len(jobs) == 1 else None,
-                        authorize=verify,
-                        side_work=bool(request.get("side_work")),
-                    )
+                    with dispatch._watcher_order(goal, request):
+                        receipt = dispatch._dispatch(
+                            pin,
+                            Path(request["host"]),
+                            request["binding"],
+                            Path(request["assignment"]),
+                            Path(request["placement"]),
+                            tuple(request["unavailable"]),
+                            tuple(request["excluded"]),
+                            guard,
+                            lease=(project, goal),
+                            supervise=not receipt_only,
+                            watch=request,
+                            orphan=goal,
+                            scan_until=scan_until if len(jobs) == 1 else None,
+                            authorize=verify,
+                            side_work=bool(request.get("side_work")),
+                        )
                 except delivery.Hold as error:
                     if not durable:
                         raise

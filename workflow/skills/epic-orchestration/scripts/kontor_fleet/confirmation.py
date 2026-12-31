@@ -806,11 +806,18 @@ def check_reviews(db, identity, current=None):
     )
 
 
-def _check_checkout(binding):
+def _check_checkout(binding, *, project=None):
     # A settled writer's watcher and its file may be gone. The native seat
     # remains independent of the proposed placement and the caller's path.
     from . import dispatch
 
+    if project:
+        dispatch._restore_parent_link(
+            project,
+            goal=binding.get("goal_id"),
+            worker=binding.get("executor"),
+            owner=binding.get("owner"),
+        )
     seat = direct._mapping(dispatch._paseo("inspect", binding["executor"]))
     if (
         seat.get("Id") != binding["executor"]
@@ -1255,6 +1262,12 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
         guidance=qa_attempt["level"],
     )
     title = f"QA • {binding['task']} • Independently confirm the rejected failure"
+    dispatch._restore_parent_link(
+        project,
+        goal=qa_goal,
+        worker=qa_attempt.get("agent_id"),
+        owner=binding["owner"],
+    )
     try:
         seats = [
             seat
@@ -1521,7 +1534,7 @@ def propose(config_dir: Path, request: dict) -> dict:
         _check_deadline(state, attempt)
         check_reviews(db, identity)
         earlier = _earlier_review(db, identity)
-    _check_checkout(binding)
+    _check_checkout(binding, project=project)
     marker = _challenge(binding)
     return dict(
         qa_brief=_brief(binding, original_receipt, earlier),

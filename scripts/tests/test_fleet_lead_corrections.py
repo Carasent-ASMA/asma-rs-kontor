@@ -266,6 +266,11 @@ class World:
         self.lose_order_ack = False
         self.overflow_after_ready = 0
         self.ready_answer = "READY"
+        self.update_calls: list[dict] = []
+        self.refuse_update = False
+        self.refuse_update_ids: set[str] = set()
+        self.update_noop = False
+        self.ls_calls = 0
         self.ready_status = "idle"
         self.ready_last_error = None
         self.mutate_ready_read = None
@@ -575,6 +580,7 @@ class World:
                     return done([dict(id="model-c", thinkingOptionIds=["high"])])
                 return done([])
         if args[0] == "ls":
+            self.ls_calls += 1
             self.process_requests()
             if self.hide_workers_in_ls:
                 return done([])
@@ -633,6 +639,30 @@ class World:
             text = Path(prompt_file).read_text()
             self.react(dict(id=args[1], text=text, options={}))
             return done({"status": 200})
+        if args[0] == "agent" and len(args) >= 3 and args[1] == "update":
+            identity = args[2]
+            agent = self.agents.get(identity)
+            if agent is None:
+                return done({"error": "missing"}, 1)
+            labels = {}
+            index = 3
+            while index < len(args):
+                if args[index] == "--label" and index + 1 < len(args):
+                    key, value = args[index + 1].split("=", 1)
+                    labels[key] = value
+                    index += 2
+                else:
+                    index += 1
+            self.update_calls.append(dict(id=identity, labels=labels))
+            if self.refuse_update or identity in self.refuse_update_ids:
+                return done({"error": "refused"}, 1)
+            if not self.update_noop:
+                agent["labels"].update(labels)
+                agent["parentAgentId"] = agent["labels"].get(
+                    "paseo.parent-agent-id"
+                ) or None
+                self.write()
+            return done({"id": identity, "labels": deepcopy(agent["labels"])})
         return done({"status": 404}, 1)
 
     def start_worker(self, args) -> dict:
@@ -1140,6 +1170,13 @@ class World:
 
     def delete_worker(self, identity: str) -> None:
         self.agents.pop(identity, None)
+        self.write()
+
+    def drop_parent_labels(self, identity: str) -> None:
+        agent = self.agents[identity]
+        agent["labels"].pop("paseo.parent-agent-id", None)
+        agent["labels"].pop("paseo.parent-server-id", None)
+        agent["parentAgentId"] = None
         self.write()
 
     def arm_checkout_change(self) -> None:

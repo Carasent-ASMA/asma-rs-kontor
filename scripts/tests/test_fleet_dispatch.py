@@ -144,6 +144,8 @@ class Dispatch(unittest.TestCase):
         if args[0] == "run":
             identity = "12345678-0000-0000-0000-" + str(len(self.agents)).zfill(12)
             labels = dict(args[i + 1].split("=", 1) for i, x in enumerate(args) if x == "--label")
+            if os.environ.get("PASEO_AGENT_ID") and "paseo.parent-agent-id" not in labels:
+                labels["paseo.parent-agent-id"] = os.environ["PASEO_AGENT_ID"]
             failed = self.reject and not self.agents
             session = dict(
                 Id=identity,
@@ -167,6 +169,22 @@ class Dispatch(unittest.TestCase):
             if self.lose == "place":
                 raise d.direct.DirectRouteError("timeout")
             return {"agentId": identity}
+        if args[0] == "agent" and len(args) >= 3 and args[1] == "update":
+            identity = args[2]
+            matches = [item for item in self.agents if item["info"]["Id"] == identity]
+            if len(matches) != 1:
+                raise d.direct.DirectRouteError("missing")
+            updated = matches[0]
+            labels = {}
+            for index, token in enumerate(args):
+                if token == "--label" and index + 1 < len(args):
+                    key, value = args[index + 1].split("=", 1)
+                    labels[key] = value
+            updated["seat"]["labels"].update(labels)
+            updated["info"]["ParentAgentId"] = updated["seat"]["labels"].get(
+                "paseo.parent-agent-id"
+            )
+            return dict(Id=identity, Labels=updated["seat"]["labels"])
         a = self.agents[-1]
         self.assertEqual(args[1], a["info"]["Id"])
         if args[0] == "wait":

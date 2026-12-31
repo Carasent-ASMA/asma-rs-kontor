@@ -24,6 +24,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fleet restores a worker's missing Paseo parent link from its own ledger when a lead chat is archived and reopened, without sending anything or relaxing refusal, stop or pause checks, and reads worker chats whose parallel calls overlap a page border (ASMA-9945).
+
 - Fleet can confirm a lead-recorded failure reviewed by Claude or OpenCode through the exact single-quoted shell wrapper when the reviewer account's provider family stores command and output, refuses unknown families before starting a session with this host's capable routes, judges every review turn and treats each later message as a new one, counts a session error or usage limit as no answer, requires the exact closure, counts no failed or errored tool call, requires the owner to record before archiving, reports the plain expiry sentence on correction and confirmation, and allows one owner-recorded inconclusive review without proof plus exactly one successor review (ASMA-9932).
 
 - A completed builder turn can receive its first independent check and settlement when the runtime opens a later inert turn after a background job ends, and also when Paseo has unloaded its finished session. Its correction proof stays readable after such a turn. Later input, tools, queued or running work, a permission question or a changed seat still hold.

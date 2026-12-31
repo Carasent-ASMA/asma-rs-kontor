@@ -1198,6 +1198,10 @@ the preceding order and checks them again before sending. The exact
 ZeroSub continuation requires a quota event in the same order. Unknown
 user input, missing recovery evidence and ambiguous assignments stop
 the correction.
+Fleet restores the exact parent link its ledger proves when both Paseo
+parent labels are missing after a lead chat is archived and reopened.
+It sends nothing and changes no order, cost or deadline; another parent,
+a changed lead session or a refused update stays refused.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`

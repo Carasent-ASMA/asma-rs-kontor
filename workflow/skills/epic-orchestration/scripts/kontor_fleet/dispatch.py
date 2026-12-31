@@ -1109,6 +1109,129 @@ def _ledger_supervised_parent(project: str, goal: str) -> str | None:
     return _ledger_read(project, read)
 
 
+_PARENT_LINK_LABELS = ("paseo.parent-agent-id", "paseo.parent-server-id")
+_watch_order = ContextVar("watch_order", default=None)
+
+
+@contextmanager
+def _watcher_order(goal: str, request: dict):
+    token = _watch_order.set((goal, guidance._hash(request)))
+    try:
+        yield
+    finally:
+        _watch_order.reset(token)
+
+
+class ParentLinkError(DispatchError):
+    """The owned parent link could not be restored or confirmed."""
+
+
+def _order_records(project, goal=None, state=None, worker=None):
+    def read(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
+            return []
+        target = goal
+        if target is None and state:
+            try:
+                assignment = state["attempts"][-1]["assignment_id"]
+                found = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (assignment,)).fetchone()
+                target = found[0] if found else None
+            except (KeyError, IndexError, TypeError, sqlite3.Error):
+                pass
+        if target is None and worker is None:
+            return []
+        where, arg = ("d.goal=?", target) if target is not None else ("json_extract(d.body,'$.attempts[#-1].agent_id')=?", worker)
+        rows = db.execute(
+            "SELECT d.goal,d.body,s.request FROM dispatch d LEFT JOIN supervised s "
+            f"ON s.goal=d.goal WHERE {where} ORDER BY d.rowid DESC", (arg,)).fetchall()
+        records = []
+        for item_goal, raw, watched in rows:
+            try:
+                item_state = direct._mapping(json.loads(raw, object_pairs_hook=direct._unique))
+                request = direct._mapping(json.loads(watched, object_pairs_hook=direct._unique)) if watched else None
+            except (TypeError, ValueError, direct.DirectRouteError):
+                continue
+            records.append((item_goal, item_state, request))
+        return records
+    return _ledger_read(project, read)
+
+
+def _restore_parent_link(project, *, goal=None, state=None, worker=None, owner=None, rows=None):
+    """Restore the exact parent labels a watched or settled order proves."""
+    if not (project and isinstance(worker, str) and worker and isinstance(owner, str) and owner):
+        return None
+    env, watcher = os.environ.get("PASEO_AGENT_ID"), _watch_order.get()
+    if env != owner and (env or watcher is None):
+        return None
+    try:
+        info = direct._mapping(_paseo("inspect", worker))
+        if info.get("ParentAgentId") or info.get("Id") != worker or info.get("Archived") is not False:
+            return None
+        if rows is None: rows = _rows("ls", "-a", "-g", "--background")
+    except (ValueError, OSError, direct.DirectRouteError, TypeError):
+        return None
+    seats = [r for r in rows if isinstance(r, dict) and r.get("id") == worker]
+    if len(seats) != 1:
+        return None
+    labels = direct._mapping(seats[0].get("labels"))
+    if any(k in labels for k in _PARENT_LINK_LABELS):
+        return None
+    try:
+        records = _order_records(project, goal, state, worker)
+    except (ValueError, OSError, sqlite3.Error):
+        return None
+    found = None
+    for item_goal, item_state, request in records:
+        if env != owner and (request is None or watcher != (item_goal, guidance._hash(request))):
+            continue
+        if request is not None:
+            if (request.get("goal_id") != item_goal or request.get("parent") != owner or item_state.get("watch_intent") != guidance._hash(request)):
+                continue
+            try:
+                if supervision.parent_identity(owner) != request.get("parent_proof"):
+                    continue
+            except (ValueError, OSError):
+                continue
+        if item_state.get("phase") not in ("accepted", "sending", "checking", "resuming"):
+            continue
+        attempt = (item_state.get("attempts") or [{}])[-1]
+        replacement = attempt.get("correction") or attempt.get("reuse") or {}
+        recorded = replacement.get("labels") or {}
+        owners = ((attempt.get("parent_input") or {}).get("owner"),
+                  recorded.get("paseo.parent-agent-id"))
+        if (attempt.get("agent_id") != worker or not any(owners)
+                or any(value is not None and value != owner for value in owners)):
+            continue
+        if replacement:
+            if labels != {k: v for k, v in recorded.items() if k not in _PARENT_LINK_LABELS}:
+                continue
+        elif (labels.get("operation") != item_goal or labels.get("attempt") != attempt.get("nonce")
+              or [labels.get("role"), labels.get("task")] != attempt.get("work_key")):
+            continue
+        restore = {"paseo.parent-agent-id": owner}
+        if "paseo.parent-server-id" in recorded:
+            restore["paseo.parent-server-id"] = recorded["paseo.parent-server-id"]
+        found = (restore, {**labels, **restore})
+        break
+    if found is None:
+        return None
+    message = "The parent link for worker " + worker + " could not be restored; nothing was sent. Run the same command again."
+    try:
+        update = [part for key, value in found[0].items()
+                  for part in ("--label", key + "=" + value)]
+        _paseo("agent", "update", worker, *update)
+        readback = direct._mapping(_paseo("inspect", worker))
+        if (readback.get("Id") != worker or readback.get("Archived") is not False
+                or readback.get("ParentAgentId") != owner):
+            raise ValueError("Parent link readback changed.")
+    except (ValueError, OSError, TypeError, direct.DirectRouteError):
+        raise ParentLinkError(message) from None
+    for variable in (_listing, _read_listing):
+        if isinstance(variable.get(), dict): variable.get().clear()
+    updated = dict(seats[0], labels=found[1])
+    return [updated if row is seats[0] else row for row in rows]
+
+
 def _settled_unsent(db, goal: str, state: dict) -> dict | None:
     """Only the exact terminal, work-free reservation releases a predecessor."""
     attempts = state.get("attempts")
@@ -1496,9 +1619,21 @@ def _original_worker_seat(
     owner: str,
     retry: bool,
     native: bool,
+    project: str | None = None,
+    goal: str | None = None,
 ) -> tuple[dict, dict, dict[str, str], str, str]:
     """Verify the exact original worker and return its live native evidence."""
     rows = _background("ls", "-a", "-g", "--background")
+    if project and goal:
+        restored = _restore_parent_link(
+            project,
+            goal=goal,
+            worker=validated["agent_id"],
+            owner=owner,
+            rows=rows,
+        )
+        if restored is not None:
+            rows = restored
     matches = [row for row in rows if row.get("id") == validated["agent_id"]]
     if len(matches) != 1:
         raise DispatchError("Original engineer is missing or ambiguous.")
@@ -1649,6 +1784,8 @@ def _explicit_worker_check(
     *,
     allowed: tuple[str, ...] = ("closed", "idle"),
     working: bool = False,
+    project: str | None = None,
+    order_goal: str | None = None,
 ) -> dict:
     """Recheck the exact original engineer before an explicit correction effect."""
     correction = attempt.get("correction") or {}
@@ -1658,6 +1795,16 @@ def _explicit_worker_check(
         "The original engineer is missing.",
     )
     rows = _rows("ls", "-a", "-g", "--background")
+    if project and order_goal:
+        restored = _restore_parent_link(
+            project,
+            goal=order_goal,
+            worker=agent_id,
+            owner=owner,
+            rows=rows,
+        )
+        if restored is not None:
+            rows = restored
     if origin := correction.get("original_agent_id"):
         old = [row for row in rows if row.get("id") == origin]
         require(len(old) == 1 and old[0].get("workspaceId") == place["workspace_id"]
@@ -1862,6 +2009,7 @@ def _native_predecessor(
     seat, info, labels, title_hash, status = _original_worker_seat(
         place, validated, fields=fields, owner=owner,
         retry=retry or bool(probes), native=True,
+        project=project, goal=validated["failed_goal_id"],
     )
     timeline = _worker_timeline(validated["agent_id"])
     if timeline.get("agentId") != validated["agent_id"] or not isinstance(
@@ -2819,6 +2967,8 @@ def _dispatch_predecessor(
         owner=owner,
         retry=True,
         native=native_shape,
+        project=project,
+        goal=validated["failed_goal_id"],
     )
     if not prior and "placement_commit" not in attempt:
         _legacy_limits(place, validated, attempt, owner)
@@ -4901,6 +5051,8 @@ def _supervise(
                         owner,
                         route=None,
                         allowed=(info["Status"],),
+                        project=project,
+                        order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
                     )
                 else:
                     _vacant(
@@ -6117,7 +6269,7 @@ def _dispatch(
             source, findings = _ledger_read(project, lambda db: confirmation.validate_brief(
                 db, place, failure.group(1), evidence.group(1), owner, fields["brief"], bundle_directive,
             ))
-            confirmation._check_checkout(source)
+            confirmation._check_checkout(source, project=project)
             state["confirmation_findings"] = findings
             state["confirmation_review"] = _sha(lines[1])
             state["confirmation_owner"] = guidance._hash(owner.casefold())
@@ -6311,6 +6463,14 @@ def _dispatch(
         guard()
         if "review_end" not in state:
             attempt = attempts[0]
+            if owner:
+                _restore_parent_link(
+                    project,
+                    goal=goal,
+                    state=state,
+                    worker=attempt.get("agent_id"),
+                    owner=owner,
+                )
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
             info, rows = _inspect(place, attempt, labels, title, owner)
             if info["Status"] == "closed":
@@ -6568,7 +6728,17 @@ def _dispatch(
                         check_handoff(path, host, route_value)
                         readiness_route = fresh
                     _explicit_worker_check(
-                        place, attempt_value, owner, route=fresh
+                        place,
+                        attempt_value,
+                        owner,
+                        route=fresh,
+                        project=project,
+                        order_goal=(
+                            (state.get("correction_proof") or {}).get(
+                                "failed_goal_id"
+                            )
+                            or (explicit_validated or {}).get("failed_goal_id")
+                        ),
                     )
                     recheck_orders()
                 else:
@@ -6644,7 +6814,12 @@ def _dispatch(
                             "Checkout or branch changed. Preserve work.",
                         )
                     _explicit_worker_check(
-                        place, attempt_value, owner, route=route_value
+                        place,
+                        attempt_value,
+                        owner,
+                        route=route_value,
+                        project=project,
+                        order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
                     )
                     return False
                 if probe == "capacity":
@@ -6872,6 +7047,22 @@ def _dispatch(
                     allow_correction=allow_correction,
                     project=project,
                 )
+                if seat is not None and owner and not explicit_correction:
+                    restored = _restore_parent_link(
+                        project,
+                        worker=seat.get("id"),
+                        owner=owner,
+                    )
+                    if restored is not None:
+                        refreshed = [
+                            row for row in restored
+                            if row.get("id") == seat.get("id")
+                        ]
+                        require(
+                            len(refreshed) == 1,
+                            "The worker changed. Run the command again.",
+                        )
+                        seat = direct._mapping(refreshed[0])
                 if correction_worker and (
                     seat is None or seat.get("id") != correction_worker
                 ):
@@ -6887,6 +7078,14 @@ def _dispatch(
                 correction_worker = None
         else:
             attempt = _effective(state)
+            if owner:
+                _restore_parent_link(
+                    project,
+                    goal=goal,
+                    state=state,
+                    worker=attempt.get("agent_id"),
+                    owner=owner,
+                )
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
             info, rows = _inspect(place, attempt, labels, title, owner)
             if sealed_review is not None:
@@ -7346,7 +7545,14 @@ def _dispatch(
                 "Checkout or branch changed. Preserve work.",
             )
         if explicit_correction:
-            _explicit_worker_check(place, attempt, owner, route=route)
+            _explicit_worker_check(
+                place,
+                attempt,
+                owner,
+                route=route,
+                project=project,
+                order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
+            )
         else:
             _vacant(
                 place,
@@ -7441,7 +7647,14 @@ def _dispatch(
                 "Ambiguous placement.",
             )
             if explicit_correction:
-                _explicit_worker_check(place, attempt, owner, route=route)
+                _explicit_worker_check(
+                    place,
+                    attempt,
+                    owner,
+                    route=route,
+                    project=project,
+                    order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
+                )
             else:
                 _vacant(
                     place,
