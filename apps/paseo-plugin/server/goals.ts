@@ -7,6 +7,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { goalCardKind, goalSchema, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
+import { isPersonMessage } from "./chat-title";
 import { fleetCommand, runEditCommand, type RunEdit } from "./fleet";
 import { parentBinding } from "./labels";
 
@@ -180,9 +181,35 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     return { goal, saved: true, message: await tell(agentId, answer) ? null : "Saved. The lead could not be told; it sees the goal with its next step." };
   });
   // A lead only leaves orders during its own turn, so Kontor always has a host by then.
-  const stopBefore = server.addHook("agent.turn.before", async (_, { paseo: api }) => { paseo = api; });
-  const stopHook = server.addHook("agent.turn.after", async ({ agent }, { paseo: api }) => {
+  // A reply changes attention only. Never use a timeline entry as approval or replay its text.
+  async function acknowledgeReply(api: PaseoApi, owner: string, turnId: string | null) {
+    if (!turnId || stopped) return;
+    const question = goals.find(g => g.owner === owner);
+    if (!question || question.status !== "needs" || question.button || question.suggested || question.waiting) return;
+    const since = Date.parse(question.history[0]?.at ?? "");
+    if (!Number.isFinite(since)) return;
+    const agent = await lead(owner);
+    if (!agent || agent.archivedAt) return;
+    const page = await api.agents.ref(owner).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1, wholeTurns: true });
+    if (page.error || page.agentId !== owner || (page.agent && page.agent.id !== owner)
+      || !page.entries.some(entry => entry.turnId === turnId && Date.parse(entry.timestamp) > since && isPersonMessage(entry))) return;
+    await inTurn(owner, async () => {
+      readGoals(names());
+      const latest = goals.find(g => g.owner === owner);
+      if (stopped || latest?.id !== question.id || latest.version !== question.version || latest.now !== question.now
+        || latest.status !== "needs" || latest.button || latest.waiting || latest.suggested) return;
+      await program(["act", "--lead", owner, "--action", "answered", "--version", String(question.version)]);
+      readGoals(names());
+    });
+  }
+  const stopBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo: api }) => {
     paseo = api;
+    // The first message may still be in flight. Check again after the turn, without delaying it.
+    if (agent) void acknowledgeReply(api, agent.id, turnId).catch(() => {});
+  });
+  const stopHook = server.addHook("agent.turn.after", async ({ agent, turnId }, { paseo: api }) => {
+    paseo = api;
+    await acknowledgeReply(api, agent.id, turnId).catch(() => {});
     if (quietSince.has(agent.id)) quietSince.set(agent.id, now());
   });
   const timers = deps.timers === false ? [] : [setInterval(() => void look(), LOOK_MS), setInterval(() => void remind(), REMIND_MS)];

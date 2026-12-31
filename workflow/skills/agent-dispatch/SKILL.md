@@ -6,7 +6,7 @@ description: Use when a short request must start or delegate work to a declared 
 # Agent dispatch
 
 Use [review cycles](../epic-orchestration/references/fleet-selection.md#review-cycles) for independent challenge before complex work, correction evidence before QA and design reassessment on repeat rejection.
-Builder proof goes to QA. Use synthetic or redacted examples only. Keep secrets, personal data and raw logs out of the handoff.
+QA receives only a reference to the checked builder proof. Use synthetic or redacted examples only. Keep secrets, personal data and raw logs out of the handoff.
 
 Turns a bounded short request into one correctly placed, briefed occupant for a
 **declared logical seat**. Dispatch selects **who** may launch **which** seat under
@@ -81,7 +81,9 @@ work, use the
 
 ## Seat start and communication
 
-For a full Direct delivery, first agree on
+Discuss and act on explicit requests within existing authority without
+requiring a Goal. Never invent tickets or treat a preflight as a live reply.
+For Goal-managed Direct delivery, first agree on
 [the goal of the lead chat](../epic-orchestration/references/fleet-selection.md#work-under-the-goal-of-the-lead-chat).
 The operator's tap on Start is its one approval. Then inspect the roles
 and remaining allocation with the `team` command shown there.

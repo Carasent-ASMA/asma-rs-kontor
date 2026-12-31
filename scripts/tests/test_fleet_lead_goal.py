@@ -486,9 +486,46 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
         self.case.start()
 
+    def test_free_conversation_without_a_goal_does_not_grant_or_block(self):
+        self.assertIn("optional", lead_goal.status(self.watch)["next"])
+        self.assertEqual(self.plan()["reason"], "goal_missing")
+        self.case.start()  # The fixture has its own supervised authorization.
+        self.assertIsNone(lead_goal.status(self.watch)["goal"])
+
+    def test_chat_reply_only_retires_the_question_it_saw(self):
+        self.begin(limit=dict(runs=2))
+        self.plan()
+        for question in ("Try five roles?", "Which five roles?"):
+            previous = self.goal()["version"]
+            lead_goal.submit("say", dict(kind="needs", text=question))
+            with self.assertRaisesRegex(ValueError, "goal_moved"):
+                self.tap("answered", version=previous)
+        before = self.goal()
+        result = self.tap("answered")
+        self.assertEqual((result["status"], result["notice"]), ("saved", None))
+        after = self.goal()
+        self.assertEqual(after["status"], "checking")
+        for field in ("id", "name", "result", "limit", "runs", "release", "merge", "mark", "epic"):
+            self.assertEqual(before[field], after[field])
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+        lead_goal.submit("say", dict(kind="needs", text="Which target?"))
+        self.change(release=True, why="The build is ready.")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+        self.assertFalse(self.goal()["release"])
+        self.tap("keep")
+        self.finish()
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+        self.tap("pause")
+        with self.assertRaisesRegex(ValueError, "goal_moved"):
+            self.tap("answered")
+
     def test_a_declined_suggestion_holds_no_ordinary_work(self):
         self.propose()
         self.tap("decline")
+        self.assertIn("optional", lead_goal.status(self.watch)["next"])
         self.case.start()
 
     def test_stop_reaches_running_work_and_only_a_tap_starts_it_again(self):
@@ -1155,6 +1192,23 @@ class LeadGoal(unittest.TestCase):
             db.execute("UPDATE results SET outcome='verified' WHERE assignment_id=(SELECT assignment_id FROM pins WHERE goal_id='audit-1')")
         self.assertEqual(self.finish(qa)["status"], "done")
 
+    def test_only_the_same_separation_can_replace_a_settled_failure(self):
+        self.begin(epic="SYN-1")
+        self.real_audit(1, "pass", outcome="inconclusive")
+        self.plan()
+        self.assertEqual(self.case.deliver()["status"], "accepted")
+        self.case.worker = self.h.state(self.case.root)["attempts"][-1]["agent_id"]
+        self.h.world.process_requests()
+        self.suite.settle(self.case.root, 0)
+        qa = self.checked("QA")
+        self.real_audit(2, "pass")
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review',goal) WHERE goal IN ('audit-1','audit-2')")
+        self.assertIn("Repeat the exact separation", self.finish(qa)["action"])
+        with guidance._history(self.h.project) as db:
+            db.execute("UPDATE dispatch SET body=json_set(body,'$.separation_review','audit-1') WHERE goal='audit-2'")
+        self.assertEqual(self.finish(qa)["status"], "done")
+
     def test_substantive_audit_cannot_answer_a_planned_separation(self):
         self.begin(epic="SYN-1")
         self.real_audit(1, None, separation=True)
@@ -1579,7 +1633,8 @@ class LeadGoal(unittest.TestCase):
         found = lead_goal.status(self.watch, "SYN-1", "SYN-2")
         self.assertEqual((found["goal"], found["mandate"], found["status"]), (None, None, "unavailable"))
         self.assertIn("operator", found["approves"])
-        self.assertIn("propose", found["next"])
+        self.assertIn("optional", found["next"])
+        self.assertNotIn("propose", found["next"])
         self.begin(merge=True)
         key = self.plan()["delivery_id"]
         found = lead_goal.status(self.watch, "SYN-1", "SYN-2")

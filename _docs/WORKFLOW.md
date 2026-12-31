@@ -185,7 +185,11 @@ Check supervision and recovery support before promising unattended operation.
 
 ### Manual assistance
 
-At **L0** the human team directs each step. In the Kontor plugin,
+At **L0** the human team directs each step. Start with a free conversation.
+A Goal card is optional. Stay here as long as useful, even for a large
+investigation. Handle direct requests within the lead's existing permissions.
+Offer a Goal later when the person wants it or a specific delivery step needs
+a sustained mandate. A chat reply cannot start, widen or resume one. In the Kontor plugin,
 **New chat** on the Adam desk starts an ad hoc LSA. The LSA can inspect
 evidence, design a fix, challenge an assumption or check a revision within
 its role. A fleet selection or fallback changes which model serves the
@@ -256,7 +260,7 @@ On Paseo-direct work, send a correction to the same worker with `fleet dispatch`
 and a new goal ID; a chat message is only for a hint while the job is open. On
 a Kontor-governed epic, a correction goes through the TPM and the gates.
 
-For Direct delivery the operator approves the goal once on the Kontor card.
+For Goal-managed Direct delivery the operator approves the goal once on the Kontor card.
 The current approved goal is the delivery request. It covers the named work
 and prerequisite recovery. Verify the merge and release settings before
 acting. For governed work follow the governing workflow record.

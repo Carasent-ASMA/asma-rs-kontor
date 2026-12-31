@@ -570,10 +570,13 @@ def _say(root, owner, body, supervisor):
         return _wait(root, goal, body, supervisor)
     d._require(body.keys() == {"kind", "text"} and body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     goal.pop("waiting", None)
+    if body["kind"] == "needs" or goal["status"] == "needs":
+        # A reply to the previous question cannot retire its replacement.
+        goal["version"] += 1
     goal.update(status=body["kind"], now=_line(body["text"], 300), button=None)
     _save(root, goal, "The lead: " + goal["now"] if body["kind"] != "working" else None)
     if body["kind"] == "needs":
-        return dict(status="needs", action="A question grants nothing. Check the existing task owner first. "
+        return dict(status="needs", action="A chat reply grants nothing. Read it and update with --now or ask the remaining question with --needs. "
                     "If rights must change, propose the smallest change on the goal with --why.")
     return dict(status=goal["status"])
 
@@ -713,20 +716,28 @@ def _prove(db, goal, identity, receipts):
                                         (goal["epic"],)):
         state = json.loads(body)
         if state.get("separation_review"):  # It has a fixed answer. Only that answer is recorded as verified.
-            separations[state["delivery"]["id"]] = (name, _outcome(db, state))
+            separations[state["delivery"]["id"]] = (name, _outcome(db, state), state["separation_review"])
         elif name not in done:
             audits.setdefault(state["attempts"][-1]["work_key"][1], []).append((order, state))
+    # A later attempt can resolve a settled separation only for the same native
+    # challenge (purpose, assignment, evidence, owner and scope) and baseline.
+    decisions = {}
     # An ownership decision cannot replace an audit of the work, or vice versa.
     for key in goal["audits"]:
         raw = records.get(key)
         need(raw, "The approval of an ordered audit is missing.")
         task, name = raw["terms"]["task"], raw["terms"]["root_goal"]
         if key in separations or key in goal.get("separation_audits", []):
-            need(separations.get(key) == (name, "verified"),
+            order, outcome, challenge = separations.get(key, (None, None, None))
+            need(order == name and outcome,
                  f"The audit of {task} that you planned has no confirmed result. Record the separation decision.")
-            proven.add(key)
+            decisions[task, challenge, raw["terms"]["baseline"]] = key, outcome
         else:
             latest[task] = key, name
+    for (task, _, _), (key, outcome) in decisions.items():
+        need(outcome == "verified",
+             f"The audit of {task} that you planned has no confirmed result. Repeat the exact separation check.")
+        proven.add(key)
     for task, (key, name) in latest.items():
         proven.add(key)
         if name in done:
@@ -929,8 +940,17 @@ def act(owner, action, supervisor, *, version=None, draft=None):
         status = goal["status"]
         allowed = dict(save=("start", "stopped", "done", *OPEN), start=("start", "stopped"), decline=("start",),
                        accept=OPEN, keep=OPEN, pause=("working", "needs", "checking"), resume=("paused", "needs", "checking"),
-                       stop=OPEN, done=OPEN)
+                       stop=OPEN, done=OPEN, answered=("needs",))
         d._require(status in allowed.get(action, ()) and (action not in ("accept", "keep") or goal["suggested"]), "goal_moved")
+        if action == "answered":
+            # A chat reply updates attention only. It never grants or changes authority.
+            d._require(goal["button"] is None and not goal.get("suggested") and not goal.get("waiting")
+                       and not goal.get("halted") and draft is None
+                       and not re.search(r"^Waiting for (?:goal |the )?[A-Z][A-Z0-9_]*-[1-9][0-9]*\b|"
+                                         r"\b[Ii]n the [A-Z][A-Z0-9_]*-[1-9][0-9]* chat\b", goal["now"]), "goal_moved")
+            goal.update(status="checking", now="Reply in chat. The lead checks whether anything is still needed.",
+                        reminded=0, version=goal["version"] + 1)
+            return dict(status="saved", goal=_save(root, goal, "Reply in chat. Goal permissions unchanged."), notice=None)
         if action == "done":
             d._require(status == "needs" and goal["button"] == "done", "goal_moved")
         if action == "resume":
@@ -1136,7 +1156,9 @@ def status(supervisor, epic=None, task=None):
     holds = state in OPEN and (goal.get("waiting") or goal["button"] == "resume"
                                or state == "needs" and goal["button"] != "limit")  # What the card says still applies.
     answer["next"] = (
-        f"Suggest a goal once the operator agrees on the result: {COMMAND}propose --help" if state in (None, "done", "stopped")
+        "Free conversation. Explore and handle requested work within existing authority. A Goal is optional."
+        if state in (None, "done") or state == "stopped" and not goal["halted"]
+        else "Wait for Start before new orders." if state == "stopped"
         else "Wait for the operator's tap. Do not start the goal's work." if state == "start"
         else "Paused. Start nothing new." if state == "paused"
         else used + " " + _limit_advice(goal) if used

@@ -137,7 +137,7 @@ lease, reconstruct a receipt or approve the same correction twice.
 
 #### Delegate from one approved goal
 
-New work uses [the goal of the lead chat](#work-under-the-goal-of-the-lead-chat).
+Goal-managed delivery uses [the goal of the lead chat](#work-under-the-goal-of-the-lead-chat).
 The operator decides on the card. The plugin records the decision and
 Fleet validates each assignment. Use the card for pause, resume and stop.
 Preserve cancellations and revocations. Reconcile already running work
@@ -267,14 +267,16 @@ Design challenge: {"scope":["KEY-100","KEY-101","failed evidence digest"],"risk"
 From three include `architecture`, `approach` and `implementer`. From four
 add `strategyDecision` equal to `change` with `newStrategy` or `continue`
 with `justification`. Keep the existing recovery authorization separately.
-Tell the builder before dispatch that QA receives all six proof fields and
-may use another approved provider. Use only synthetic or redacted examples.
+Tell the builder that Fleet checks the native proof locally. QA receives
+only its digest and fixed instructions for independent reproduction. Use only synthetic or redacted examples.
 Keep secrets, personal data, source identifiers and raw logs in private
 evidence. If the proof is unsafe to share, stop the handoff and regenerate
 a safe example. Mark `examples` as `synthetic` or `redacted` only after checking
 every field. Ask for one line in the final reply, using the assignment ID
-of the correction. Fleet reads this line directly and includes the proof
-as data in the QA order. Regenerate the order with `fleet cycle` on change.
+of the correction. Fleet reads the latest native reply directly. If an
+extra turn displaced the proof, request the exact scoped line again.
+Regenerate the QA order with `fleet cycle` on change. A digest grants no
+authority and proves no outcome.
 
 ```text
 Correction proof: {"scope":["writer assignment","failed evidence digest","corrected commit"],"examples":"synthetic","reproduction":"case","cause":"root cause","related":"adjacent results","test":"test name","before":"observed failure","after":"observed success"}
@@ -293,7 +295,10 @@ Review data: {"areas":["settings/recovery"],"confirmed":["missing-folder"]}
 
 The first example is QA and the second is audit. Read `kontor-fleet quality report`
 for the selected project. Portfolio uses recorded Direct reviews
-on newly planned tasks. No history is backfilled. Count first decisive QA,
+on newly planned tasks. Use stable epic and task IDs of 1 to 64 characters
+starting with an ASCII letter or digit. Other characters may be periods,
+underscores or hyphens. Free-text labels are excluded from reports.
+No history is backfilled. Count first decisive QA,
 distinct rejected revisions, findings on multiple revisions, reported regressions,
 repeated checks per role and revision including sealed holds, and confirmed distinct QA findings.
 Missing coverage stays unknown. After the first five complex tasks compare
@@ -302,7 +307,23 @@ rank implementers or choose a route using these numbers.
 
 #### Work under the goal of the lead chat
 
-Each lead chat of the operator has one visible goal in Kontor. The chip
+A lead chat starts as a free conversation. A Goal is optional. Answer
+questions, investigate, compare ideas and follow explicit requests within
+existing authority. No Goal, Jira key or fixed outcome is needed to explore.
+An authorized one-off task may stay in the same chat, small or large. Keep
+applicable role, ownership, ticket, team, review and release rules. A job's
+technical goal ID is distinct from a Goal on the card.
+
+Check the applicable scope and stops before taking action. Offer a Goal
+when requested or when unattended work needs a delivery mandate. Explain
+which step needs that authority and continue everything already allowed.
+Never turn a discussion into a proposal by default. A missing or declined
+card grants nothing and does not prevent ordinary help. A pause, stop or
+revocation cannot be avoided by calling work informal. Configuration
+preflight alone does not start a team or demonstrate a worker reply.
+Never invent tickets or launch real assignments to simulate a test.
+
+Each lead chat can have one current Goal in Kontor. The chip
 above the message box shows it and the operator can start, change, pause
 or stop it there. The tap on Start approves all work of that goal.
 This is the only approval a full delivery needs. A chat message,
@@ -321,9 +342,9 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 
 | Step | Rule |
 | --- | --- |
-| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue planning and start no agreed work. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
+| `propose` | Agree on the wording in the chat first. The answer `waiting` means that the operator has not tapped yet. Continue discussing and doing independently authorized work. Wait for Start before acting under the proposal. Repeat it with only the fields that change, for example `--release "dev, stage"`, `--no-release`, `--no-merge`, `--runs 20` or `--no-limit`. Every change of a started goal waits for a tap while work goes on under the current goal. Suggest the current values again to take an open suggestion back. |
 | `plan` | After the start, name the epic and the exact task checkouts. Repeat it with more tasks when the work grows. A saved task never changes, and a ticket belongs to one plan. |
-| `say` | Report one sentence with `--now`, a question for the operator with `--needs` or the start of the final check with `--checking`. |
+| `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it and report progress with `--now`. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Add the receipt that Kontor asks for. If that answer was no PASS, the operator decides whether to close the goal anyway. Without `--check` the operator can close the goal manually. That stops outstanding orders without proving any check or satisfying a release gate. |
 
 **When a setting prevents completion**
@@ -695,7 +716,7 @@ Keep these records and their original allocations for work already
 admitted under this format. Never move a running placement to a new
 record to restore capacity.
 
-For new work use the goal card and `goal plan`. For existing single orders,
+For new Goal-managed orders use the goal card and `goal plan`. For existing single orders,
 Kontor reads the approved private JSON record
 under `$XDG_STATE_HOME/kontor/delivery/<delivery_id>.json` (default state
 root `~/.local/state`). Use a private directory (0700) and a regular
@@ -1110,7 +1131,10 @@ a particular assignment can be transferred or that a result can be ignored.
    An exact replay reports false. After an uncertain write reconcile the
    same request. Preserve the inventory and the original order. A changed
    outcome or adverse reassessment requires a fresh review. Fleet retains
-   all prior decisions. Only current, independently verified decisions
+   all prior decisions. At goal close, the latest settled attempt for the
+same separation challenge and baseline must be verified. An unanswered
+order, a different challenge or a normal audit cannot satisfy it.
+Only current, independently verified decisions
    constrain a new one. A separation can coexist with proof of a different
    origin. Conflicting current decisions stop the change. Prior receipts
    lacking parent, vendor and evidence checks cannot establish scope.
