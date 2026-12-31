@@ -203,6 +203,50 @@ class ReviewEnd(unittest.TestCase):
             end(tool("Write", "write"), True)
         self.assertFalse((self.cli / "requests").exists())
 
+    def test_ended_background_commands_can_settle_and_open_ones_are_held(self):
+        def moved(task="b1", call="toolu_long", text="Command did not complete within its 120s timeout and was moved to the background (ID: %s). Output"):
+            return dict(type="tool_call", name="Bash", callId=call, status="completed", error=None,
+                        detail=dict(type="shell", command="slow", output="Part one\n" + text % task))
+
+        def notice(task="b1", call="toolu_long", status="completed", detail="plain_text", **meta):
+            return dict(type="tool_call", name="task_notification", callId=f"task_notification_{task}_{status}",
+                        status="failed" if status == "failed" else "completed",
+                        error=dict(message="slow") if status == "failed" else None,
+                        detail=dict(type=detail, label="slow", text="slow"),
+                        metadata=dict(dict(synthetic=True, source="claude_task_notification", taskId=task,
+                                           toolUseId=call, status=status), **meta))
+
+        def stop(task="b1"):
+            return dict(type="tool_call", name="TaskStop", callId="toolu_stop", status="completed", error=None,
+                        detail=dict(type="unknown", input=dict(task_id=task), output=dict(output=dict(message="stopped"))))
+
+        def end(*rows):
+            native.NativeReply.write(self, *rows, success(), native.answer("Report\nREJECT"))
+            rows = [dispatch._parent_input(r, PARENT) if reply.peer(r) else r for r in self.a["rows"]]
+            return reply.review_end(self.state, self.attempt, self.place, self.title, self.labels, rows)
+
+        started = "Command running in background with ID: %s. Output"
+        foreground = dict(moved(), detail=dict(type="shell", command="slow", output="done"))
+        for rows in (
+            (moved(), notice()), (moved(), notice(status="failed")), (moved(), notice(status="stopped"), stop()),
+            (moved(), stop(), notice(status="stopped")), (moved(text=started), notice()), (foreground, notice()),
+            (moved(), moved("b2", "toolu_two"), notice("b2", "toolu_two"), notice()),
+        ):
+            with self.subTest(rows=rows):
+                self.assertTrue(end(*rows)["adverse"])
+        for rows in (
+            (moved(),), (moved(), stop()), (notice(), moved()), (moved(), notice("b2")), (moved(), notice(call="toolu_two")),
+            (moved(), dict(foreground, callId="toolu_two"), notice(call="toolu_two")),
+            (moved(), moved("b2", "toolu_two"), notice()), (moved(), moved("b1", "toolu_two"), notice()),
+            (moved(), notice(status="running")), (moved(), notice(synthetic=False)), (moved(), notice(source="other")),
+            (moved(), notice(detail="shell")), (moved(), notice(), stop("b9")), (stop(),), (notice(),),
+            (moved(text="Command was moved to the background (%s)"), notice()),
+            (moved(text="Command running in background with ID: %s\nCommand running in background with ID: b7"), notice()),
+            (dict(moved(), name="Read", detail=dict(type="read", output="Command running in background with ID: b1")), notice()),
+        ):
+            with self.subTest(held=rows), self.assertRaises((ValueError, KeyError, TypeError)):
+                end(*rows)
+
     def test_registered_watcher_retains_no_verdict(self):
         expected = self.read()
         self.a["info"].update(

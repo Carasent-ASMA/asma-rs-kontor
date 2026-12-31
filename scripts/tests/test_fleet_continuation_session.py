@@ -363,6 +363,43 @@ class SessionRead(unittest.TestCase):
         with self.subTest(case="agent message name"):
             self.assert_refused(entries=entries)
 
+    def test_notice_of_an_ended_command_of_the_accepted_turn_is_inert(self):
+        base = self.entries()
+        base.insert(3, self.entry(4, "order-turn", dict(type="tool_call", name="Bash", callId="toolu_long", status="completed")))
+        meta = dict(synthetic=True, source="claude_task_notification", taskId="b1", toolUseId="toolu_long", status="completed")
+        item = dict(type="tool_call", name="task_notification", callId="task_notification_1", status="completed",
+                    detail=dict(type="plain_text"), metadata=meta)
+
+        def with_notice(**changes):
+            rows = deepcopy(base)
+            rows[5]["item"] = dict(item, **changes)
+            return self.renumber(rows)
+
+        for status in ("completed", "failed", "stopped"):
+            with self.subTest(status=status):
+                rows = with_notice(metadata=dict(meta, status=status))
+                self.assertIs(self.read(entries=rows)["inert"], True)
+                self.idle(entries=rows)
+        for name, changes in dict(
+            running=dict(metadata=dict(meta, status="running")),
+            foreign_command=dict(metadata=dict(meta, toolUseId="toolu_other")),
+            no_command=dict(metadata=dict(meta, toolUseId=None)),
+            not_synthetic=dict(metadata=dict(meta, synthetic=False)),
+            other_source=dict(metadata=dict(meta, source="other")),
+            no_metadata=dict(metadata=None),
+            other_tool=dict(name="Bash"),
+            other_detail=dict(detail=dict(type="shell")),
+        ).items():
+            with self.subTest(name):
+                self.assert_refused(entries=with_notice(**changes))
+        with self.subTest("notice is the last entry"):
+            self.assert_refused(entries=with_notice()[:6])
+        with self.subTest("command of an earlier turn"):
+            rows = with_notice()
+            rows[3]["item"]["callId"] = "toolu_new"
+            rows[1]["item"] = dict(type="tool_call", name="Bash", callId="toolu_long", status="completed")
+            self.assert_refused(entries=rows)
+
     def test_trailing_sequences_must_be_gapless_after_accepted_turn(self):
         base = self.entries()
         entries = deepcopy(base)
