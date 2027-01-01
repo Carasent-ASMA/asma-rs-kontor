@@ -399,6 +399,13 @@ session without reissuing the work or changing the receipt. Restore that
 evidence if missing. A withdrawn watch alone does not invalidate the
 retained proof.
 
+For an already enrolled standalone plan, the original advisor chat can
+remain closed during initial QA registration and identical replay. Fleet must
+still read the original native turn and provider history and reproduce
+the exact saved proof. Interrupted or archived chats, additional inputs
+and missing evidence stay held. Closure cannot establish the first
+receipt or grant verification credit.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private
@@ -1252,10 +1259,12 @@ reviewer, role and revision. Only the original lead may record verdict
 evidence and the integration hold. If the writer was already reassessed,
 new review admission remains blocked by `writer_unsettled`. Use the
 original registered watch or reattach to that exact accepted review.
-Only its adverse observation can be retained on this path. It cannot
-start, resume or replace work. This settles custody without certifying
-a verdict, charging a new failure or opening a same-revision retry. Confirm
-the defect separately and reconcile the writer result as described above.
+This records the observation without certifying a verdict or charging a
+failure. If the writer still awaits initial QA, run the normal cycle with
+`--pending-writer` on that revision. The new independent reviewer must
+read the report, reproduce the findings and explain any disagreement.
+Use the new evidence to settle the writer. Never reuse the earlier answer
+as a verdict. For an already settled writer, confirm the defect separately.
 A correction still needs its own authority, original worker, remaining
 budget and deadline. Require fresh independent checks on the corrected
 revision. When a native answer lacks a receipt or histories conflict, the

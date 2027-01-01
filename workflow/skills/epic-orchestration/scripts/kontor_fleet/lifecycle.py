@@ -485,7 +485,7 @@ def _later(db, identity, review, state, order):
 
 
 def _next(db, identity, review, *, keep=None):
-    """Only proven non-delivery, a sealed inconclusive reply or a new wanted result allows a successor.
+    """Recheck an unresolved review without treating its observation as a verdict.
 
     `keep` names an order that exists. It stays valid when a later check of the same revision is allowed.
     """
@@ -499,14 +499,18 @@ def _next(db, identity, review, *, keep=None):
         state = json.loads(row[0])
         prior = _settled_unsent(db, goal, state)
         if not prior:
-            # A valid rejection cannot be classified as inconclusive.
             attempt = state["attempts"][-1]
             observed = (_ended(state, attempt, goal) if "review_end" in state
                         else state.get("reply_proof"))
-            if (not observed or (state.get("review_end") or {}).get("adverse")
-                    or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
-                        WHERE goal_id=? AND assignment_id=? AND outcome='inconclusive'""",
-                        (goal, attempt["assignment_id"])).fetchone()):
+            # A pending writer needs independent confirmation before correction.
+            # Keep the intervention distinct from an inconclusive or verified result.
+            adverse = (state.get("review_end") or {}).get("adverse")
+            if adverse and not (review.get("initial") and review["role"] == "QA"):
+                return review
+            outcome = "intervention" if adverse else "inconclusive"
+            if not observed or not db.execute("""SELECT 1 FROM pins JOIN results USING(assignment_id)
+                    WHERE goal_id=? AND assignment_id=? AND outcome=?""",
+                    (goal, attempt["assignment_id"], outcome)).fetchone():
                 if goal == keep or not _later(db, identity, review, state, row[1]):
                     return review
             prior = attempt
@@ -618,6 +622,20 @@ def notice(db, review):
     before = review.get("predecessor")
     if not before:
         return ""
+    if review.get("initial"):
+        # An intervening check may have no report. Carry the findings directly.
+        adverse = [row[0] for row in db.execute("""
+            SELECT p.assignment_id FROM pins p JOIN dispatch d ON d.goal=p.goal_id
+            JOIN results r USING(assignment_id)
+            WHERE r.outcome='intervention' AND json_extract(d.body,'$.delivery.review.initial')=1
+              AND json_extract(d.body,'$.delivery.review.writer')=?
+              AND json_extract(d.body,'$.delivery.review.revision')=?
+            ORDER BY d.rowid""", (review["writer"], review["revision"]))]
+        if adverse:
+            return (f"Reconcile predecessor {before} and any findings it returned. "
+                    f"Read the full adverse reports from {', '.join(adverse)} and independently reproduce their findings. "
+                    "Return REJECT for a confirmed defect. Explain any disagreement with evidence. "
+                    "Return HOLD if an adverse report or its evidence is unavailable.")
     if db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'", (before,)).fetchone():
         return (f"Assignment {before} already gave a verdict on this revision, before the current goal or wanted result. "
                 "That verdict does not count now. Read its findings and check each open one again.")

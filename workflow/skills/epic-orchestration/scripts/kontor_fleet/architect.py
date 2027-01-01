@@ -170,7 +170,7 @@ def receive(pin, fields, place, state, request):
            and info.get("Thinking") == attempt["effort"], "The architect session changed.")
 
 
-def evidence(terms, key, request, digest, supervisor=None):
+def evidence(terms, key, request, digest, supervisor=None, *, enrolled=None):
     """Validate the actual last assistant output against the supervised native terminal seal."""
     from . import archive_check, dispatch, lead_goal, supervision
 
@@ -210,7 +210,7 @@ def evidence(terms, key, request, digest, supervisor=None):
                "Keep both checkouts linked to the same repository.")
         answer = _live(supervisor._selected(), supervisor, terms["project"], order, state, watch)
     else:
-        answer = _report(state)
+        answer = _report(state, enrolled=enrolled == attempt["assignment_id"])
     return answer, attempt["assignment_id"]
 
 
@@ -324,8 +324,8 @@ def receipt_activity(items):
     return calls
 
 
-def _report(state):
-    from . import dispatch, reply
+def _report(state, *, enrolled=False):
+    from . import dispatch, lead_goal, reply
 
     scope, attempt, proof = state["plan_challenge"], state["attempts"][-1], state["reply_proof"]
     advisor, owner = attempt["agent_id"], scope["owner"]
@@ -338,7 +338,17 @@ def _report(state):
     info = dispatch._paseo("inspect", advisor)
     check_mode(info)
     items = dispatch._worker_timeline(advisor)["items"]
-    _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner and info.get("Status") == "idle"
+    # Only callers that already verified the pinned receipt may replay an
+    # unloaded standalone turn. First acknowledgment still requires idle.
+    closed = enrolled and "epic" not in scope and info.get("Status") == "closed"
+    if closed:
+        job = lead_goal.read(owner)
+        _check(job and job["id"] == scope["goal"] and job.get("ticket") == scope["task"]
+               and job["status"] in lead_goal.OPEN and job["status"] != "paused"
+               and not job.get("halted") and not lead_goal._used(job, -1),
+               "Require current authority for the enrolled standalone task.")
+    _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner
+           and (info.get("Status") == "idle" or closed)
            and info.get("Cwd") == scope["cwd"] and not info.get("Archived")
            and all(info.get(k.title()) == attempt[k] for k in ("provider", "model", "mode"))
            and info.get("Thinking") == attempt["effort"]
@@ -356,7 +366,8 @@ def _report(state):
             labels["epic"] = scope["epic"]
         rows = [dispatch._parent_input(r, owner) if reply.peer(r) else r
                 for r in items if r.get("type") != "reasoning"]
-        _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True) == proof,
+        _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True,
+                           closed_plan=closed) == proof,
                "The original provider evidence has changed.")
     return _answer(scope, items[-1]["text"])
 

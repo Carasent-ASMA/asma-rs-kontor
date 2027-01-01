@@ -238,6 +238,12 @@ class History(unittest.TestCase):
                 path.write_text(json.dumps(history))
                 self.assertEqual(a.send()["status"], "history_unconfirmed")
                 self.assertNotIn("reply_proof", h.state("consult"))
+        for key in ("offset", "limit"):
+            with self.subTest(missing=key), patch.dict(use["input"]):
+                del use["input"][key]
+                path.write_text(json.dumps(history))
+                self.assertEqual(a.send()["status"], "history_unconfirmed")
+                self.assertNotIn("reply_proof", h.state("consult"))
         path.write_text(json.dumps(history))
         self.assertEqual(a.send()["status"], "reply_observed")
         state = h.state("consult")

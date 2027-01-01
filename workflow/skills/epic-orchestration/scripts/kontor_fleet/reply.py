@@ -1158,6 +1158,7 @@ def proof(
     comparisons=None,
     notices=None,
     retire_plan=False,
+    closed_plan=False,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -1366,11 +1367,18 @@ def proof(
             committed=guidance._sha(saved["terminal_commit_sha256"]),
             turn=guidance._sha(saved["turn_readback_sha256"]),
         )
+    if closed_plan:
+        # Replay a previously received plan, never create a new seal or
+        # reinterpret an interrupted turn as a successful completion.
+        if (closed or not standalone or not saved or not parent_final or terminal is not None
+                or saved["assignment_id"] != attempt["assignment_id"] or "planEnd" not in operation):
+            raise ValueError("Require the original standalone plan receipt.")
+        closed = True
     if closed:
         if (
             previous
             or (terminal is not None and "reviewTrace" not in operation)
-            or ("commit" not in operation and end_trace is None and "reviewTrace" not in operation)
+            or (not closed_plan and "commit" not in operation and end_trace is None and "reviewTrace" not in operation)
             or "checkpoint_proof" in state
             or recovery["watch"] != state.get("watch_intent")
             or len(inputs) != 2
@@ -1545,7 +1553,7 @@ def proof(
         through=data["seq"],
     )
     observation = dict(bound, return_readback_sha256=guidance._hash(bound))
-    if replay and observation != saved:
+    if (replay or closed_plan) and observation != saved:
         raise ValueError("Saved recheck changed.")
     if "queueResponseFor" in operation:
         digest = guidance._sha(data.get("queueResponseSha256"))

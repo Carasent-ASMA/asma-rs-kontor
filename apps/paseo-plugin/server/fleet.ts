@@ -69,15 +69,18 @@ export function editEnvironment(): NodeJS.ProcessEnv {
 
 export const runEditCommand: RunEdit = (command, args, stdin) => new Promise((resolve) => {
   const child = spawn(command, args, { env: editEnvironment(), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  let stdout = "", stderr = "", size = 0, code: number | null = null, failure: EditFailure = null, done = false;
+  const chunks: Buffer[] = [];
+  let stderr = "", size = 0, code: number | null = null, failure: EditFailure = null, done = false;
   let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
   const finish = () => {
     if (done) return;
     done = true;
     if (timer) clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
-    resolve({ stdout, stderr, code, failure });
+    resolve({ stdout: Buffer.concat(chunks).toString("utf8"), stderr, code, failure });
   };
+  // A goal reply can include both the current and suggested result, escaped as JSON.
+  const outputLimit = args[0] === "goal" ? 16 * 1024 * 1024 : FLEET_OUTPUT_LIMIT;
   const budget = args.includes("--draft") ? FLEET_CHECK_BUDGET_MS : FLEET_READ_BUDGET_MS;
   timer = setTimeout(() => {
     if (done) return;
@@ -88,8 +91,8 @@ export const runEditCommand: RunEdit = (command, args, stdin) => new Promise((re
   child.stdout?.on("data", (chunk: Buffer) => {
     if (done) return;
     size += chunk.length;
-    if (size > FLEET_OUTPUT_LIMIT) { failure = "size"; child.kill("SIGKILL"); finish(); return; }
-    stdout += chunk.toString("utf8");
+    if (size > outputLimit) { failure = "size"; child.kill("SIGKILL"); finish(); return; }
+    chunks.push(chunk);
   });
   child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8"); });
   child.on("error", (error) => {

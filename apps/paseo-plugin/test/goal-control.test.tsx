@@ -37,6 +37,14 @@ function setup(removeFooter?: () => void) {
   return { chips, client, closed, stop, feed: (goals: Goal[]) => feed({ goals }), list: (entries: DirectoryEntry[], complete?: boolean) => directory.listener!(state(entries, complete)) };
 }
 
+it("reads long saved goals and proposals independently of the current word setting", () => {
+  const result = "one two\n\n".repeat(6000);
+  const { name, merge, release, limit } = GOAL;
+  const goal = { ...GOAL, result, suggested: { why: "Review", draft: { name, merge, release, limit, result } } };
+  expect(goalSchema.parse(goal)).toEqual(goal);
+  expect(goalSchema.safeParse({ ...goal, result: "🚀".repeat(131073) }).success).toBe(false);
+});
+
 describe("goal chip", () => {
   beforeEach(() => { vi.useRealTimers(); });
 

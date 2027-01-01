@@ -454,6 +454,13 @@ class ReviewEnd(unittest.TestCase):
                 self.read()
 
     def test_one_inconclusive_review_allows_one_successor(self):
+        self.check_successor("PASS", "inconclusive")
+
+    def test_unsettled_writer_gets_independent_confirmation_after_adverse_end(self):
+        self.state["delivery"]["review"].update(role="QA", initial=True, writer="a" * 64)
+        self.check_successor("REJECT", "intervention")
+
+    def check_successor(self, verdict, outcome):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.executescript("""
@@ -466,7 +473,7 @@ class ReviewEnd(unittest.TestCase):
         goal = lifecycle.child_id(identity, review)
         self.state["delivery"]["goal"] = self.labels["operation"] = goal
         self.a["seat"]["labels"]["operation"] = goal
-        self.state["review_end"] = self.read()
+        self.state["review_end"] = self.read("Report\n" + verdict)
         db.execute("insert into dispatch values (?,?)", (goal, json.dumps(self.state)))
         original = self.attempt["assignment_id"]
         db.execute("insert into pins values (?,?)", (original, goal))
@@ -475,9 +482,15 @@ class ReviewEnd(unittest.TestCase):
             return lifecycle._next(db, identity, review)
 
         self.assertEqual(next_review(), review)
-        db.execute("insert into results values (?,?)", (original, "inconclusive"))
+        db.execute("insert into results values (?,?)", (original, outcome))
         successor = dict(review, predecessor=original)
         self.assertEqual(next_review(), successor)
+        if outcome == "intervention":
+            self.assertIn("reproduce", lifecycle.notice(db, successor))
+            self.assertEqual(db.execute("select outcome from results").fetchall(), [(outcome,)])
+            db.execute("update results set outcome='inconclusive'")
+            self.assertEqual(next_review(), review)
+            db.execute("update results set outcome='intervention'")
         child = lifecycle.child_id(identity, successor)
         self.assertNotEqual(child, goal)
         db.execute(
@@ -494,6 +507,16 @@ class ReviewEnd(unittest.TestCase):
             ),
         )
         self.assertEqual(next_review(), successor)
+        if outcome == "intervention":
+            # A later review may have no answer to pass on, or itself be inconclusive.
+            second = "e" * 64
+            db.execute("insert into pins values (?,?)", (second, child))
+            for status in ("failed", "inconclusive"):
+                db.execute("insert into results values (?,?)", (second, status))
+                note = lifecycle.notice(db, dict(review, predecessor=second))
+                self.assertIn(original, note)
+                self.assertIn("reproduce", note)
+                db.execute("delete from results where assignment_id=?", (second,))
         db.execute(
             "update dispatch set body=? where goal=?",
             (

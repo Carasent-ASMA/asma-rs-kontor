@@ -11,9 +11,15 @@ export const placesOf = (text: string) => text.normalize("NFC").replace(/[\u00ad
 export const placesFit = (places: readonly string[]) => places.join(", ").length <= 120
   && places.every((place) => PLACE.test(place) && !/^(none|no|yes|true|false)$/i.test(place));
 
+// The selected Fleet configuration controls new drafts. A lower limit must never hide saved goals.
+export const RESULT_BYTES = 512 * 1024;
+export const resultFits = (text: string) => text.length <= RESULT_BYTES && new TextEncoder().encode(text).length <= RESULT_BYTES;
+export const goalLimits = defineRpc({ name: "goals.limits", input: z.object({}).strict(),
+  output: z.object({ resultMaxWords: z.number().int().positive().nullable() }) });
+
 export const goalDraft = z.object({
   name: z.string().min(1).max(48),
-  result: z.string().min(1).max(600),
+  result: z.string().min(1).refine(resultFits),
   merge: z.boolean(),
   /** Where the team may release, in the person's words, or false. Goals from before this choice say true for this Mac. */
   release: z.union([z.boolean(), z.string().min(1).max(120)]).transform((place) => place === true ? "this Mac" : place),

@@ -710,6 +710,101 @@ class Architect(unittest.TestCase):
         self.assertFalse(architect.original(dict(state, attempts=[attempt, attempt]), attempt))
         self.assertEqual(self.f.plan(order).get("status"), "active")
 
+    def test_closed_received_plan_registers_initial_qa(self):
+        h, f = self.h, self.f
+        order = self.consult()
+        first = f.plan(order)
+        self.assertEqual(first["status"], "active", first)
+        self.assertEqual(f.case.deliver()["status"], "accepted")
+        f.case.worker = h.state(f.case.root)["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        f.suite.settle(f.case.root, 0)
+        writer, state = h.state(f.case.root), h.state("consult")
+        frozen = h.root / "initial-qa"
+        h.git_at(h.cwd, "worktree", "add", "-q", "--detach", str(frozen), f.suite.commit)
+        qa = dict(order, initial_qa={TASK: dict(cwd=str(frozen), workspace_id="w2")})
+        worker = state["attempts"][-1]["agent_id"]
+        h.world.close_worker(worker)
+        seat = h.world.agents[worker]
+        messages = deepcopy(seat["messages"])
+        original = f.saved(first["delivery_id"])
+        from kontor_fleet import lead_goal
+        expired = dict(f.goal(), limit=dict(until="2000-01-01T00:00:00Z"))
+        with patch.object(lead_goal, "read", return_value=expired):
+            self.assertEqual(f.plan(qa)["status"], "held")
+        with patch.object(f.watch, "read_grant", return_value=({}, "a" * 64)):
+            self.assertEqual(f.plan(qa)["status"], "held")
+        self.assertEqual(f.saved(first["delivery_id"]), original)
+        result = f.plan(qa)
+        self.assertEqual(result["status"], "active", result)
+        self.assertEqual(result["delivery_id"], first["delivery_id"])
+        updated = f.saved(result["delivery_id"])
+        self.assertEqual(updated["lifecycle"]["initial_qa"], qa["initial_qa"])
+        self.assertEqual(updated["lifecycle"]["quality"], original["lifecycle"]["quality"])
+        self.assertEqual(f.plan(qa), result)
+        changed = dict(qa, initial_qa={TASK: dict(cwd=str(frozen), workspace_id="different")})
+        self.assertEqual(f.plan(changed)["status"], "held")
+        self.assertEqual(f.saved(result["delivery_id"]), updated)
+        self.assertEqual(h.state("consult"), state)
+        self.assertEqual(h.state(f.case.root), writer)
+        self.assertEqual(seat["messages"], messages)
+        self.assertEqual(seat["status"], "closed")
+        self.assertEqual(set(h.world.agents), {worker, f.case.worker})
+        with guidance._history(h.project) as db:
+            self.assertEqual(db.execute("SELECT outcome FROM results ORDER BY sequence").fetchall(),
+                             [("received",), ("verified",)])
+
+    def test_closed_plan_only_repeats_a_received_turn(self):
+        h, f = self.h, self.f
+
+        def before_ack(worker, payload):
+            with patch.dict(h.world.agents[worker]), patch.object(team, "_supervisor", return_value=f.watch):
+                h.world.close_worker(worker)
+                with self.assertRaises(ValueError):
+                    h.record("consult", outcome="received", executor=worker, verifier=f.lead, evidence=payload)
+            h.world.write()
+
+        order = self.consult(idle=True, before_ack=before_ack)
+        state = h.state("consult")
+        worker = state["attempts"][-1]["agent_id"]
+        seat = h.world.agents[worker]
+        with patch.dict(seat):
+            h.world.close_worker(worker)
+            self.assertEqual(f.plan(order)["status"], "held")
+        h.world.write()
+        first = f.plan(order)
+        self.assertEqual(first["status"], "active", first)
+        h.world.close_worker(worker)
+        for change in (dict(parentAgentId=str(uuid.uuid4())), dict(status="running"), dict(archivedAt="2026-10-10T10:00:00Z"),
+                       dict(attentionReason="interrupted"), dict(lastError="stopped"),
+                       dict(backgroundWork=dict(runningCount=1)), dict(providerUnavailable=True)):
+            with self.subTest(change=change), patch.dict(seat, change):
+                h.world.write()
+                self.assertEqual(f.plan(order)["status"], "held")
+        with patch.dict(seat, entries=deepcopy(seat["entries"])):
+            seat["entries"][-1]["item"]["text"] += " additional objection"
+            h.world.write()
+            self.assertEqual(f.plan(order)["status"], "held")
+        with patch.dict(seat, entries=deepcopy(seat["entries"])):
+            seat["entries"].insert(-1, deepcopy(seat["entries"][-2]))
+            h.world.write()
+            self.assertEqual(f.plan(order)["status"], "held")
+        h.world.write()
+        path = h.cli / ("provider-" + state["reply_proof"]["reviewer"]["session_id"] + ".json")
+        data = path.read_bytes()
+        history = json.loads(data)
+        history[-1]["message"]["stop_reason"] = "interrupted"
+        path.write_text(json.dumps(history))
+        self.assertEqual(f.plan(order)["status"], "held")
+        self.assertEqual(f.records(), [first["delivery_id"]])
+        path.write_bytes(data)
+        result = f.plan(order)
+        self.assertEqual(result["status"], "active", result)
+        self.assertEqual(h.state("consult"), state)
+        self.assertEqual(seat["status"], "closed")
+        self.reassess_report()
+        self.assertEqual(f.plan(order)["status"], "held")
+
     def consult(self, *, idle=False, before_ack=None):
         h, f = self.h, self.f
         self.assertEqual(self.send()["status"], "accepted")
