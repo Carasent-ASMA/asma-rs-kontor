@@ -12,13 +12,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { getPaseoClient } = vi.hoisted(() => ({ getPaseoClient: vi.fn() }));
 
-vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient }));
+const ui = await vi.hoisted(async () => {
+  const { deferredReact } = await import("./hermes-scoping");
+  return { fresh: deferredReact, hooks: deferredReact(), state: {} as object };
+});
+vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
+  useEffect: (run: () => void, deps: unknown[]) => ui.hooks.react.useEffect(run, deps) }));
+vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient, useSettings: (definition: unknown) => {
+  expect(definition).toBe(kontorDisplay);
+  return ui.state;
+} }));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, View: "View" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 // The popover body is drawn by the host; this suite checks only what the pill hands it.
 vi.mock("../client/start-switch-sheet", () => ({ StartSwitchPopover: function StartSwitchPopover() { return null; } }));
 
 import type { ReactElement } from "react";
+import { contributeKontorChip, kontorDisplay } from "../client/kontor-chip";
 import { contributePlanControl } from "../client/plan-control";
 import { handOffOpen, takeHandOff } from "../client/session-actions";
 import { SummaryAttachmentAvailability } from "../client/summary-attachments";
@@ -307,6 +317,119 @@ describe("Kontor composer controls share one host directory", () => {
     await disposeRetainedDirectories();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  function chipHost() {
+    const controls = fakeControls();
+    let display!: () => null;
+    const remove = vi.fn();
+    const addComposerPillItem = vi.fn(({ Component }: { Component: () => null }) => { display = Component; return remove; });
+    const client = Object.assign(controls.client, { addComposerPillItem });
+    const stop = contributeKontorChip(client, "sessions", true);
+    const pane = () => {
+      const hooks = ui.fresh();
+      return {
+        draw(state: object) {
+          ui.state = state;
+          ui.hooks = hooks;
+          return hooks.render(display);
+        },
+        unmount: hooks.unmount,
+      };
+    };
+    return { controls, pane, stop, remove, addComposerPillItem };
+  }
+
+  const saved = (show: boolean) => ({ status: "ready", values: { show } });
+
+  it("keeps Kontor opt-in independently of Teams and restores the switcher without a directory event", async () => {
+    expect(kontorDisplay).toMatchObject({ id: "show-kontor-chip", scope: "device", version: 1 });
+    expect(kontorDisplay.schema.parse({})).toEqual({ show: false });
+    const host = fakeHost("host-a", [agentPage("s", { workspaceId: "desk" })]);
+    startHostDirectory("host-a");
+    await settle();
+    const { controls, pane, stop, remove } = chipHost();
+    const chat = pane();
+    try {
+      expect(controls.activePills()).toHaveLength(0);
+      for (const state of [saved(false), { status: "loading" }, { status: "invalid" }, { status: "error", values: { show: true } }]) {
+        expect(chat.draw(state)).toBeNull();
+        expect(controls.activePills()).toHaveLength(0);
+      }
+      chat.draw(saved(true));
+      expect(controls.activePills()).toHaveLength(1);
+      const pill = controls.pillFor("s", RETURN_CONTROL_ID)!;
+      expect(pill.contribution.button.label).toBe("Kontor");
+      const wrapper = popover(pill)({ host: { id: "host-a" }, close: vi.fn() });
+      expect(wrapper.props).toMatchObject({ value: true });
+      chat.draw(saved(false));
+      expect(pill.registration.remove).toHaveBeenCalledOnce();
+      expect(controls.activePills()).toHaveLength(0);
+      host.emitUpdate({ kind: "upsert", agent: agentPage("other", { workspaceId: "two" }).agent } as PaseoAgentUpdate);
+      await settle();
+      expect(controls.activePills()).toHaveLength(0);
+      chat.draw(saved(true));
+      expect(controls.activePills()).toHaveLength(2);
+      chat.draw({ status: "error", values: { show: true } });
+      expect(controls.activePills()).toHaveLength(0);
+      expect(host.subscribes).toHaveLength(1);
+    } finally { chat.unmount(); stop(); }
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
+  it("shares pills across panes and preserves a pending navigation when switching away from the last chat", async () => {
+    fakeHost("host-a", [agentPage("s", { workspaceId: "desk" })]);
+    const { controls, pane, stop, remove } = chipHost();
+    const a = pane(), b = pane();
+    a.draw(saved(true));
+    b.draw(saved(true));
+    startHostDirectory("host-a");
+    await settle();
+    expect(controls.addComposerPill).toHaveBeenCalledOnce();
+    a.unmount();
+    expect(controls.activePills()).toHaveLength(1);
+    const target = { kind: "session", agentId: "s" } as const;
+    const key = handOffOpen("host-a", target);
+    b.unmount();
+    expect(controls.activePills()).toHaveLength(0);
+    expect(takeHandOff("host-a", key)).toEqual(target);
+    const pending = handOffOpen("host-a", target);
+    stop();
+    expect(takeHandOff("host-a", pending)).toBeNull();
+    stop();
+    pane().draw(saved(true));
+    expect(remove).toHaveBeenCalledOnce();
+    expect(controls.activePills()).toHaveLength(0);
+  });
+
+  it("does not enable the chip when no device preference component can mount", async () => {
+    const controls = fakeControls();
+    const one = contributeKontorChip(controls.client, "sessions", false);
+    const two = contributeKontorChip(Object.assign(controls.client, {
+      addComposerPillItem() { throw Error("unsupported"); },
+    }), "sessions", false);
+    fakeHost("host-a", [agentPage("s", { workspaceId: "desk" })]);
+    startHostDirectory("host-a");
+    await settle();
+    expect(controls.addComposerPill).not.toHaveBeenCalled();
+    one();
+    two();
+  });
+
+  it("cleans up other pills and the preference observer even if removing one pill fails", async () => {
+    fakeHost("host-a", ["a", "b"].map(id => agentPage(id, { workspaceId: "desk" })));
+    const { controls, pane, stop, remove } = chipHost();
+    const chat = pane();
+    chat.draw(saved(true));
+    startHostDirectory("host-a");
+    await settle();
+    controls.pillFor("a")!.registration.remove.mockImplementation(() => { throw Error("remove boom"); });
+    const second = controls.pillFor("b")!;
+    expect(stop).toThrow("remove boom");
+    expect(second.registration.remove).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+    chat.unmount();
+    expect(second.registration.remove).toHaveBeenCalledOnce();
   });
 
   it("registers pills from the first page and removes only after a complete walk", async () => {

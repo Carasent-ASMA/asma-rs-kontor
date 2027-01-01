@@ -3,7 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TeamSnapshot } from "../shared/team-runs";
 import { HideSubagentsCard, SubagentDisplay, covered, subagentDisplay, webPills, hideRule, type Tab } from "../client/hide-subagents";
-import { ShowTeamsCard, teamsDisplay } from "../client/show-teams";
+import { ShowKontorCard, kontorDisplay } from "../client/kontor-chip";
+import { ShowChipCard, ShowTeamsCard, teamsDisplay } from "../client/show-teams";
 import { Action } from "../client/page-controls";
 import { readSessionSubagents } from "../shared/session-subagents";
 
@@ -15,6 +16,7 @@ vi.mock("react", async original => ({ ...await original<typeof import("react")>(
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useState: (x: unknown) => mock.harness.react.useState(x),
   useEffect: (fn: () => void, deps: unknown[]) => mock.harness.react.useEffect(fn, deps) }));
+vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() }));
 vi.mock("react-native", () => ({ View: "View" }));
 vi.mock("../client/page-controls", () => ({ Action: "Action", Card: "Card", Copy: "Copy" }));
 vi.mock("@getpaseo/plugin/client", () => ({
@@ -37,6 +39,7 @@ const render = (s: TeamSnapshot) => mock.harness.render(() => SubagentDisplay({ 
 function actions(node: ReactNode): Record<string, unknown>[] {
   if (Array.isArray(node)) return node.flatMap(actions);
   if (!isValidElement<Record<string, unknown>>(node)) return [];
+  if (node.type === ShowChipCard) return actions(ShowChipCard(node.props as Parameters<typeof ShowChipCard>[0]));
   return node.type === Action ? [node.props] : actions(node.props.children as ReactNode);
 }
 const card = (supported = true) => actions(HideSubagentsCard({ colors: {} as never, supported }));
@@ -237,11 +240,18 @@ it("rejects even an otherwise valid provider answer arriving past the deadline",
   expect(render(data)).toBeNull();
 });
 
-it("saves Show Teams independently on this device, including without a browser", () => {
+it.each([
+  { name: "Teams", Card: ShowTeamsCard, setting: teamsDisplay },
+  { name: "Kontor", Card: ShowKontorCard, setting: kontorDisplay },
+])("saves Show $name independently on this device, including without a browser", ({ name, Card, setting }) => {
   vi.stubGlobal("document", undefined);
-  expect(teamsDisplay).toMatchObject({ scope: "device", id: "show-teams-chip" });
-  expect(teamsDisplay.schema.parse({})).toEqual({ show: false });
-  const showCard = (supported = true) => actions(ShowTeamsCard({ colors: {} as never, supported }));
+  expect(setting).toMatchObject({ scope: "device", id: `show-${name.toLowerCase()}-chip` });
+  expect(setting.schema.parse({})).toEqual({ show: false });
+  const showCard = (supported = true) => {
+    const element = Card({ colors: {} as never, supported });
+    expect(element.props.setting).toBe(setting);
+    return actions(element);
+  };
   expect(showCard(false)).toEqual([]);
   for (const show of [false, true]) {
     const state = { ...ready(false), values: { show } };
@@ -249,7 +259,7 @@ it("saves Show Teams independently on this device, including without a browser",
     const options = showCard();
     expect(options[Number(show)]?.selected).toBe(true);
     const toggle = options[Number(!show)]!;
-    expect(toggle.accessibilityLabel).toBe("Show Teams chip: " + (show ? "Off" : "On"));
+    expect(toggle.accessibilityLabel).toBe(`Show ${name} chip: ` + (show ? "Off" : "On"));
     (toggle.onPress as () => void)();
     expect(state.save).toHaveBeenCalledExactlyOnceWith({ show: !show }, "rev");
   }

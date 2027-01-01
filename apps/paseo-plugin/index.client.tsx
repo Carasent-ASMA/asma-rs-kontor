@@ -9,7 +9,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { useHosts } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { contributeReturnControl } from "./client/return-control";
+import { contributeKontorChip } from "./client/kontor-chip";
 import { contributePromotionCommand } from "./client/promotion-command";
 import { registerTopicOffer } from "./client/topic-offer";
 import { registerLimitNote } from "./client/limit-switch";
@@ -171,7 +171,7 @@ export default function contribute(client: PluginClientContext): () => void {
     const key = handOffOpen(ownServerId, { kind: "session", agentId });
     return openKontor(input => client.openScreen(input), SESSIONS_SCREEN_ID, key, ownServerId);
   });
-  const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
+  const stopReturnControl = contributeKontorChip(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
   // Paseo lists every offered id and lets a plugin see and move only a choice of an id it offers. So the old ids are

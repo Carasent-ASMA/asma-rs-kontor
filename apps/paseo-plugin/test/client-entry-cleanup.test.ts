@@ -9,6 +9,9 @@ const { hosts } = vi.hoisted(() => ({
   hosts: new Map<string, { client: { agents: { list: unknown } } }>(),
 }));
 
+vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
+  useEffect: (effect: () => void) => { effect(); },
+}));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   ActivityIndicator: () => null,
   KeyboardAvoidingView: () => null,
@@ -23,6 +26,7 @@ vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
+  useSettings: () => ({ status: "ready", values: { show: true } }),
   useHosts: () => [],
   getPaseoClient: (hostId: string) => {
     const host = hosts.get(hostId);
@@ -160,6 +164,7 @@ describe("Kontor client entry cleanup", () => {
       addSidebarView: () => () => cleanups.push("sidebar view"),
       addSidebarFooterItem: () => () => cleanups.push("footer"),
       addCommandCenterItem: () => () => cleanups.push("command"),
+      addComposerPillItem: ({ Component }: { Component: () => void }) => { Component(); return () => {}; },
       addComposerPill: () => {
         const registration = {
           update: vi.fn(),
