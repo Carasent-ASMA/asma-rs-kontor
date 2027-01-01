@@ -1,6 +1,6 @@
 import { createElement, useEffect, useState, type ComponentType } from "react";
 import { View } from "react-native";
-import { defineSettings } from "@getpaseo/plugin";
+import { defineSettings, type PluginAgentSnapshot } from "@getpaseo/plugin";
 import { useAgents, useSettings, type PluginClientContext } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { readSessionSubagents } from "../shared/session-subagents";
@@ -39,9 +39,13 @@ export function covered(snapshot: TeamSnapshot, children: readonly { hostId: str
 
 export function SubagentDisplay({ snapshot, client }: { snapshot: TeamSnapshot; client: PluginClientContext }) {
   const preference = useSettings(subagentDisplay);
-  const children = useAgents({ where: a => !a.background && a.parentAgent?.hostId === snapshot.serverId &&
-    a.parentAgent.id === snapshot.lead });
-  const eligible = preference.status === "ready" && preference.values.hide && covered(snapshot, children);
+  const child = (a: PluginAgentSnapshot) => !a.background && a.parentAgent?.hostId === snapshot.serverId &&
+    a.parentAgent.id === snapshot.lead;
+  const children = useAgents({ where: child });
+  // A new permission can leave the set of child refs unchanged between Teams polls.
+  const pending = useAgents({ where: a => child(a) && (a.attentionReason === "permission" ||
+    ("pendingPermissions" in a && Array.isArray(a.pendingPermissions) && a.pendingPermissions.length > 0)) });
+  const eligible = preference.status === "ready" && preference.values.hide && !pending.length && covered(snapshot, children);
   const [until, setUntil] = useState(0);
   useEffect(() => {
     if (!until) return;

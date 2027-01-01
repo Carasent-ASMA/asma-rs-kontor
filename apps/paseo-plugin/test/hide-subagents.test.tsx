@@ -8,7 +8,7 @@ import { readSessionSubagents } from "../shared/session-subagents";
 
 const mock = await vi.hoisted(async () => {
   const { deferredReact } = await import("./hermes-scoping");
-  return { harness: deferredReact(), fresh: deferredReact, settings: {} as Record<string, unknown> };
+  return { harness: deferredReact(), fresh: deferredReact, attention: {} as Record<string, unknown>, settings: {} as Record<string, unknown> };
 });
 vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
@@ -19,7 +19,7 @@ vi.mock("../client/page-controls", () => ({ Action: "Action", Card: "Card", Copy
 vi.mock("@getpaseo/plugin/client", () => ({
   useSettings: () => mock.settings,
   useAgents: ({ where }: { where: (a: unknown) => boolean }) => [
-    { hostId: "host", id: "a", parentAgent: { id: "lead", hostId: "host" } },
+    { ...mock.attention, hostId: "host", id: "a", parentAgent: { id: "lead", hostId: "host" } },
     { hostId: "host", id: "b", parentAgent: { id: "lead", hostId: "elsewhere" } },
     { hostId: "host", id: "c", parentAgent: { id: "other", hostId: "host" } },
     { hostId: "host", id: "d", parentAgent: { id: "lead", hostId: "host" }, background: true },
@@ -42,6 +42,7 @@ const card = (supported = true) => actions(HideSubagentsCard({ colors: {} as nev
 
 beforeEach(() => {
   mock.harness = mock.fresh();
+  mock.attention = {};
   mock.settings = ready(true);
   rpc.mockReset().mockResolvedValue(empty);
   vi.useFakeTimers();
@@ -197,4 +198,16 @@ it("still contributes Teams when the optional web registration fails", async () 
     await vi.advanceTimersByTimeAsync(1);
     expect(addComposerPill).toHaveBeenCalledOnce();
   } finally { stop(); }
+});
+
+it("restores the native chip immediately for a permission before the Teams poll", async () => {
+  const data = snapshot();
+  for (const attention of [{ attentionReason: "permission" }, { pendingPermissions: [{ id: "request" }] }]) {
+    mock.attention = {};
+    render(data);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(render(data)).not.toBeNull();
+    mock.attention = attention;
+    expect(render(data)).toBeNull();
+  }
 });
