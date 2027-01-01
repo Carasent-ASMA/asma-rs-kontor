@@ -48,7 +48,7 @@ pub(crate) fn load_for_matches(matches: &ArgMatches) -> Result<(), String> {
     let Some((name, sub)) = matches.subcommand() else {
         return Ok(());
     };
-    if matches!(name, "shell-init" | "project-init") {
+    if matches!(name, "shell-init" | "project-init" | "config") {
         return Ok(());
     }
     if crate::commands::EXPLICIT_GROUPS.contains(&name) {

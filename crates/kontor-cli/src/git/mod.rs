@@ -425,10 +425,7 @@ pub(crate) enum WorkspaceChange<'a> {
 
 /// The nearest ancestor of `start` that holds the workspace repository catalog.
 pub(crate) fn workspace_root_upward(start: &Path, repository_catalog: &str) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .find(|candidate| candidate.join(repository_catalog).is_file())
-        .map(Path::to_path_buf)
+    kontor_config::workspace_root_upward(start, repository_catalog)
 }
 
 pub(crate) fn resolve_workspace_root(

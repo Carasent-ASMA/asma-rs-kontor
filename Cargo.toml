@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/kontor-core",
+    "crates/kontor-config",
     "crates/kontor-store",
     "crates/kontor-catalog",
     "crates/kontor-runtime",

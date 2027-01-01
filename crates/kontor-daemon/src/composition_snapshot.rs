@@ -178,6 +178,7 @@ pub fn preview_selected_composition(
     let invalid = |problem| ConfigError {
         path: folder.root().join(ENTRY),
         problem,
+        detail: None,
     };
     let pack = folder
         .realm_pack

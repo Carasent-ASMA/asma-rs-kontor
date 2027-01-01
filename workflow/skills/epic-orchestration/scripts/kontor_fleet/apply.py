@@ -24,7 +24,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import direct, guidance, replica, tracking, watcher
-from .project import Project, _digest, _read_local, _regular, _yaml
+from .project import (
+    Project,
+    _digest,
+    _read_local,
+    _regular,
+    _same_folder,
+    _yaml,
+    enrolled,
+    physical_folder,
+    registered_local_folder,
+)
 
 _FLEET = Path("orchestration/fleet.yml")
 _ENTRY = Path("orchestration/orchestration.yml")
@@ -60,6 +70,61 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _service_folder(folder: Path) -> Path:
+    """Resolve machine aliases in the parent, keeping the named folder a real leaf."""
+    if not folder.is_absolute():
+        raise ApplyError(
+            "The service --config-dir launch setting must name an absolute directory path without links."
+        )
+    if folder.name in ("", ".", ".."):
+        raise ApplyError(
+            "The service --config-dir launch setting must name an existing absolute directory without links."
+        )
+    try:
+        parent = folder.parent.resolve(strict=True)
+    except FileNotFoundError:
+        raise ApplyError(
+            "The service --config-dir launch setting is stale: it names a folder that does not exist and must name an existing absolute directory without links."
+        ) from None
+    except (OSError, ValueError, RuntimeError):
+        raise ApplyError(
+            "The service --config-dir launch setting must name an existing absolute directory without links."
+        ) from None
+    try:
+        return physical_folder(parent / folder.name)
+    except FileNotFoundError:
+        raise ApplyError(
+            "The service --config-dir launch setting is stale: it names a folder that does not exist and must name an existing absolute directory without links."
+        ) from None
+    except (OSError, ValueError, RuntimeError, ApplyError):
+        raise ApplyError(
+            "The service --config-dir launch setting must name an existing absolute directory without links."
+        ) from None
+
+
+def _job_environment(report: str, name: str) -> str | None:
+    """Read one launchd job environment setting, refusing conflicting copies."""
+    sections = re.findall(
+        r"^\tenvironment = \{\n(.*?)^\t\}$", report, re.M | re.S
+    )
+    if not sections:
+        return None
+    values: list[str] = []
+    for section in sections:
+        for line in section.splitlines():
+            match = re.match(r"^\t\t" + re.escape(name) + r" => (.*)$", line)
+            if match:
+                values.append(match.group(1).strip().strip('"'))
+    unique = list(dict.fromkeys(values))
+    if len(unique) > 1:
+        raise ApplyError(
+            f"The service launch setting has conflicting {name} entries; keep one."
+        )
+    if not unique or not unique[0].strip():
+        return None
+    return unique[0].strip()
+
+
 @dataclass(frozen=True)
 class Service:
     """The running local Kontor job, read from launchd and never from a guess."""
@@ -69,29 +134,93 @@ class Service:
     state: Path
     folder: Path
     url: str
+    # True when the job reads the registered project folder itself; legacy
+    # jobs keep a separate service copy and allow only that own-copy mode.
+    registered: bool = False
 
     @classmethod
     def read(cls, label: str) -> Service:
         _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", label), "Invalid service label.")
         target = f"gui/{os.getuid()}/{label}"
+        report = watcher._job_report(target)
         found = re.findall(
-            r"^\targuments = \{\n(.*?)^\t\}$", watcher._job_report(target), re.M | re.S
+            r"^\targuments = \{\n(.*?)^\t\}$", report, re.M | re.S
         )
         _require(len(found) == 1, "Cannot read the running Kontor service.")
         args = [line[2:] for line in found[0].splitlines()]
 
+        def all_options(name: str) -> list[str]:
+            values = []
+            for index, argument in enumerate(args):
+                if argument == name:
+                    if index + 1 >= len(args):
+                        raise ApplyError(f"The service {name} launch setting has no value.")
+                    values.append(args[index + 1])
+                elif argument.startswith(name + "="):
+                    values.append(argument.split("=", 1)[1])
+            return values
+
         def option(name: str) -> str:
-            _require(args.count(name) == 1 and args[-1] != name, f"The service has no {name}.")
-            return args[args.index(name) + 1]
+            values = all_options(name)
+            _require(len(values) == 1, f"The service has no {name}.")
+            return values[0]
+
+        def single(name: str, *, required: bool = False) -> str | None:
+            values = all_options(name)
+            if len(values) > 1:
+                raise ApplyError(
+                    f"The service launch setting has conflicting {name} entries; keep one."
+                )
+            if not values:
+                if required:
+                    raise ApplyError(f"The service has no {name}.")
+                return None
+            value = values[0].strip()
+            if not value:
+                raise ApplyError(f"The service {name} launch setting has no value.")
+            return value
 
         daemon = [Path(arg) for arg in args if Path(arg).name == "kontor-daemon"]
         _require(len(daemon) == 1, "This job does not run the Kontor service.")
+        configured = single("--config-dir")
+        explicit_environment = _job_environment(report, "KONTOR_CONFIG_DIR")
+        if configured is not None:
+            selected = configured
+        elif explicit_environment is not None:
+            selected = explicit_environment
+        else:
+            try:
+                registered = _service_folder(enrolled())
+            except ApplyError as error:
+                raise ApplyError(
+                    "The service has no --config-dir launch setting and no usable registered "
+                    f"project folder: {error}"
+                ) from None
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ApplyError(
+                    "The service has no --config-dir launch setting and no usable registered "
+                    f"project folder: {_reason(error)}"
+                ) from None
+            return cls(
+                target,
+                daemon[0].with_name("kontor"),
+                Path(option("--state-root")).resolve(strict=True),
+                registered,
+                f"http://127.0.0.1:{int(option('--port'))}",
+                True,
+            )
+        folder = _service_folder(Path(selected))
+        # The registered folder itself is the single-source mode. A launch
+        # setting naming another existing folder remains the legacy own-copy
+        # mode, whose own-copy guard stays in apply/edit.
+        registered = registered_local_folder(folder) is not None
         return cls(
             target,
             daemon[0].with_name("kontor"),
             Path(option("--state-root")).resolve(strict=True),
-            Path(option("--config-dir")).resolve(strict=True),
+            folder,
             f"http://127.0.0.1:{int(option('--port'))}",
+            registered,
         )
 
     def process(self) -> str | None:
@@ -643,13 +772,26 @@ def prepare(config: Path) -> Plan:
         profile["source"] == "local" and "shared_fleet" not in profile,
         "This project follows another fleet source. Change the fleet there.",
     )
+    try:
+        project.check_pending()
+    except (ValueError, OSError) as reason:
+        raise ApplyError(_reason(reason)) from None
     files, folder = _load(project.config), _read_local(project.config, None)
     _require(_FLEET in files and _HOST in files and _ENTRY in files,
              "The folder needs fleet.yml, orchestration.yml and host.yml.")
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = Service.read(guidance._text(labels.get("daemon")))
-    _require(service.folder != project.config, "The service must keep its own copy of the fleet.")
+    if service.registered:
+        _require(
+            _same_folder(service.folder, project.config),
+            "The service reads another project's configuration folder.",
+        )
+    else:
+        _require(
+            not _same_folder(service.folder, project.config),
+            "The service must keep its own copy of the fleet.",
+        )
     copies = _load(service.folder)
     removed = [str(name) for name in _DESK if name in copies and name not in files]
     _require(
@@ -715,8 +857,14 @@ def prepare(config: Path) -> Plan:
         raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
     if moved:
         # Work from an earlier version reads the service's file by its path.
-        blocked = [job["goal_id"] for job in _open_jobs(project.identity)
-                   if Path(job["host"]).resolve() in (service.folder / _HOST, project.config / _HOST)]
+        blocked = [
+            job["goal_id"]
+            for job in _open_jobs(project.identity)
+            if any(
+                _same_folder(Path(job["host"]), candidate)
+                for candidate in (service.folder / _HOST, project.config / _HOST)
+            )
+        ]
         _require(not blocked, "Wait for these older jobs, they still read the accounts file: "
                  + ", ".join(sorted(blocked)))
     before, after = _chains(_yaml(running)), _chains(_yaml(files[_FLEET]))
@@ -805,21 +953,27 @@ def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
         elif now != old:
             later.append(str(name))
     broken = False
+    published = False
     try:
         plan.project.current(force=True, _locked=locked)
         now = _read_local(plan.project.config, None)
         later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
                   if name not in managed and now.get(name) != plan.folder.get(name)]
+    except tracking.SelectionPublished:
+        published = True
     except Exception:  # Kontor is back, so a later mistake in the folder is only reported.
         broken = True
     text = ["The previous fleet is back in Kontor."]
     if later:
         text.append("These files changed again during the update and stay as they are now: "
                     f"{', '.join(later)}. New work follows them.")
-    if broken:
+    if published:
+        text.append("The configuration folder has been restored, but its project selector "
+                    "could not be confirmed on disk. Run the same command again to retry.")
+    elif broken:
         text.append("The configuration folder has another mistake and cannot be selected. "
                     "Correct it and run again.")
-    if not later and not broken:
+    if not later and not broken and not published:
         text.append("The configuration folder is back too.")
     return " ".join([*text, f"Your edits are in {aside}"])
 
@@ -835,6 +989,10 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             plan.current() and _load(plan.service.folder) == plan.copies,
             "The files changed after the check. Run it again.",
         )
+        try:
+            plan.project.recover_pending(_locked=locked)
+        except (ValueError, OSError) as reason:
+            raise ApplyError(_reason(reason)) from None
         try:
             _, active = _target(plan.service, plan.realm).current()
         except replica._Hold as reason:
@@ -859,21 +1017,26 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             pin = plan.project.current(force=True, _locked=locked)
             _require(pin.name == plan.snapshot, "The files changed during the update.")
         except BaseException as reason:
+            reason_text = (
+                "The new selection could not be confirmed on disk."
+                if isinstance(reason, tracking.SelectionPublished)
+                else _reason(reason)
+            )
             try:
                 with _ignore_stops():
                     outcome = _undo(plan, restarted=restarted, locked=locked)
             except BaseException as failure:
                 raise ApplyError(
-                    f"{_reason(reason)} The previous fleet could NOT be restored: "
+                    f"{reason_text} The previous fleet could NOT be restored: "
                     f"{_reason(failure)} Run the same command again to see what is active."
                 ) from None
-            raise ApplyError(f"{_reason(reason)} {outcome}") from None
+            raise ApplyError(f"{reason_text} {outcome}") from None
     return dict(status="applied", snapshot=pin.name, policy_hash=_sha(plan.files[_FLEET]),
                 roles=len(plan.roles), restarted=plan.restart)
 
 
 def _reason(error: BaseException) -> str:
-    """Return a short refusal reason without host values, paths or secrets."""
+    """Return a short refusal reason without host values or secrets."""
     if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
                           guidance.GuidanceError)):
         return str(error)
@@ -883,7 +1046,10 @@ def _reason(error: BaseException) -> str:
             return text
         return "The operation was refused."
     if isinstance(error, OSError):
-        return error.strerror or "The operating system refused the operation."
+        text = error.strerror or "The operating system refused the operation."
+        if error.filename is not None:
+            return f"{text}: {error.filename}"
+        return text
     if isinstance(error, sqlite3.Error):
         return "The local record could not be read or written."
     if isinstance(error, direct.yaml.YAMLError):

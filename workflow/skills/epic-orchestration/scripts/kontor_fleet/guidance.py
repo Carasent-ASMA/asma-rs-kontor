@@ -81,9 +81,16 @@ def _text(value: object) -> str:
 
 def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, dict]:
     try:
-        root = config_dir.resolve(strict=True)
+        try:
+            root = config_dir.resolve(strict=True)
+        except OSError as error:
+            raise direct._error_with_path(error, config_dir)
         path = direct._reference(root, "orchestration/orchestration.yml")
-        data = direct._mapping(direct.load_settings(path.read_bytes()))
+        try:
+            raw = path.read_bytes()
+        except OSError as error:
+            raise direct._error_with_path(error, path)
+        data = direct.load_entry(raw)
         project = direct._mapping(data.get("project"))
         roots = direct._mapping(project.get("resource_roots"))
         if data.get("schema_version") != 1 or not roots:
@@ -96,14 +103,19 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
         )
         settings = {}
         if include_settings:
+            tooling_path = root / "orchestration/tooling.yml"
             try:
-                (root / "orchestration/tooling.yml").lstat()
+                tooling_path.lstat()
             except FileNotFoundError:
                 return identity, settings
+            except OSError as error:
+                raise direct._error_with_path(error, tooling_path)
             path = direct._reference(root, "orchestration/tooling.yml")
-            tooling = direct._mapping(
-                direct.load_settings(path.read_bytes())
-            )
+            try:
+                raw = path.read_bytes()
+            except OSError as error:
+                raise direct._error_with_path(error, path)
+            tooling = direct._mapping(direct.load_settings(raw))
             # Keep existing empty-settings pins. Never hide a type error such
             # as 2.0 in place of 2 from the native evaluator.
             settings = dict(direct._mapping(tooling.get("guidance", {})))
@@ -111,7 +123,9 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
                 if type(settings.get(key)) is type(default) and settings[key] == default:
                     del settings[key]
         return identity, settings
-    except (OSError, TypeError, ValueError, direct.yaml.YAMLError):
+    except FileNotFoundError:
+        raise GuidanceError("Cannot verify the selected guidance configuration.") from None
+    except (TypeError, ValueError, direct.yaml.YAMLError):
         raise GuidanceError("Cannot verify the selected guidance configuration.") from None
 
 

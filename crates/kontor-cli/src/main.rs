@@ -20,6 +20,7 @@
 mod async_run;
 mod cli_env;
 mod commands;
+mod config;
 mod confluence;
 mod fleet;
 mod git;
@@ -32,6 +33,7 @@ mod screen;
 mod selection;
 mod session;
 mod surface;
+mod trial;
 mod work_settings;
 mod workspace;
 
@@ -63,6 +65,10 @@ fn main() -> std::process::ExitCode {
     }
 
     let matches = commands::build().get_matches();
+    if let Err(problem) = crate::trial::guard_matches(&matches) {
+        output::note(problem);
+        return std::process::ExitCode::from(ExitClass::Local.code());
+    }
     if let Err(problem) = cli_env::load_for_matches(&matches) {
         output::note(problem);
         return std::process::ExitCode::from(ExitClass::Local.code());
@@ -123,8 +129,8 @@ fn run_help(arguments: &[String]) -> std::process::ExitCode {
 /// Connect, dispatch one tool and print exactly one document.
 async fn run(matches: clap::ArgMatches) -> ExitClass {
     if let Some((
-        group @ ("confluence" | "fleet" | "git" | "jira" | "plan" | "prompt" | "session" | "sync"
-        | "worktree" | "workspace" | "acp" | "acpupr"),
+        group @ ("config" | "confluence" | "fleet" | "git" | "jira" | "plan" | "prompt" | "session"
+        | "sync" | "worktree" | "workspace" | "acp" | "acpupr"),
         group_matches,
     )) = matches.subcommand()
     {
@@ -133,6 +139,10 @@ async fn run(matches: clap::ArgMatches) -> ExitClass {
             return ExitClass::Local;
         }
         return match group {
+            "config" if matches.get_one::<String>("state_root").is_some() => {
+                output::note("config is a local command, so it takes no --state-root");
+                ExitClass::Local
+            }
             "fleet" if matches.get_one::<String>("state_root").is_some() => {
                 output::note(
                     "fleet uses the service that host.yml names, so it takes no --state-root",
@@ -147,6 +157,7 @@ async fn run(matches: clap::ArgMatches) -> ExitClass {
                 output::note("session is a local command, so it takes no --state-root");
                 ExitClass::Local
             }
+            "config" => config::run(group_matches),
             "confluence" => confluence::run(group_matches),
             "fleet" => fleet::run(group_matches),
             "plan" => fleet::run_plan(group_matches),

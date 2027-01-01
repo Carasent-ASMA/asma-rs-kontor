@@ -13,6 +13,7 @@ pub(crate) fn read(folder: &ConfigFolder) -> Result<Option<CheckoutInputs>, Conf
     let refuse = |problem| ConfigError {
         path: folder.root().join("host.yml"),
         problem,
+        detail: None,
     };
     let Some(host) = folder.optional::<Value>("host.yml")? else {
         return Ok(None);

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -392,6 +394,25 @@ def test_invalid_project_reference_fails_before_native_reads(
     with pytest.raises(DirectRouteError, match="project-relative"):
         resolve_direct(catalog.folder, catalog.host, KEY)
     assert not catalog.queries
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_reference_preserves_os_errors_with_failing_path(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    target = catalog.policy
+    real = os.stat
+
+    def failing(path, *args, **kwargs):
+        if not isinstance(path, int) and os.fspath(path) == str(target):
+            raise OSError(code, os.strerror(code), str(target))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", failing)
+    with pytest.raises(OSError) as raised:
+        direct._reference(catalog.folder, "orchestration/fleet.yml")
+    assert raised.value.errno == code
+    assert str(target) in str(raised.value)
 
 
 def test_conflicting_project_references_are_refused(catalog: Catalog) -> None:

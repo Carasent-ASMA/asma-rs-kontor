@@ -76,6 +76,21 @@ describe("fleet server program and view", () => {
     expect(fleetCommand({ cliCommand: "/opt/kontor/bin/kontor" })).toBe("/opt/kontor/bin/kontor-fleet");
     expect(fleetCommand({ cliCommand: "kontor" })).toBe("kontor-fleet");
     expect(editEnvironment()).toMatchObject({ PATH: expect.any(String), HOME: expect.any(String) });
+    const saved = { config: process.env.KONTOR_CONFIG_DIR, root: process.env.KONTOR_TRIAL_ROOT, port: process.env.KONTOR_TRIAL_PORT };
+    process.env.KONTOR_CONFIG_DIR = "/tmp/trial/config";
+    process.env.KONTOR_TRIAL_ROOT = "/tmp/trial";
+    process.env.KONTOR_TRIAL_PORT = "8123";
+    try {
+      expect(editEnvironment()).toMatchObject({
+        KONTOR_CONFIG_DIR: "/tmp/trial/config",
+        KONTOR_TRIAL_ROOT: "/tmp/trial",
+        KONTOR_TRIAL_PORT: "8123",
+      });
+    } finally {
+      for (const [key, value] of [["KONTOR_CONFIG_DIR", saved.config], ["KONTOR_TRIAL_ROOT", saved.root], ["KONTOR_TRIAL_PORT", saved.port]] as const) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
   });
 
   it("joins team names from the existing team templates and keeps other labels from the shared map", () => {

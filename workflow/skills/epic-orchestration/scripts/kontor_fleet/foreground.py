@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import continuation, dispatch, guidance, supervision, watcher
 from .dispatch import require
-from .project import _digest, _read_local
+from .project import _matches_local_snapshot
 
 _CRASHES = (-signal.SIGKILL, -signal.SIGSEGV, -signal.SIGBUS)
 
@@ -41,7 +41,7 @@ def _inputs(project, arguments):
     )
     shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
     require(
-        pin == project.selected() and _digest(_read_local(project.config, shared)) == pin.name,
+        pin == project.selected() and _matches_local_snapshot(project.config, shared, pin.name),
         "Local selection changed.",
     )
     place, placement_hash = guidance._json(placement)

@@ -700,6 +700,7 @@ impl Daemon {
                 (Some(folder), Some(_)) => return Err(config_folder::ConfigError {
                     path: folder.root().join(config_folder::ENTRY),
                     problem: "composed connector specs conflict with selected project.tracker.spec",
+                    detail: None,
                 }
                 .into()),
             };

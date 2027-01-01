@@ -41,6 +41,7 @@ pub(crate) fn read(
     let invalid = |problem| ConfigError {
         path: path.clone(),
         problem,
+        detail: None,
     };
     let manifest: Tracker = folder
         .optional(source)?
@@ -58,6 +59,7 @@ pub(crate) fn read(
         let invalid = |problem| ConfigError {
             path: path.clone(),
             problem,
+            detail: None,
         };
         let value: serde_json::Value = folder
             .optional(&reference.path)?

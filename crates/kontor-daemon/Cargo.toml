@@ -22,6 +22,9 @@ path = "src/main.rs"
 [dependencies]
 kontor-api = { path = "../kontor-api", version = "=0.6.0" }
 kontor-core = { path = "../kontor-core", version = "=0.6.0" }
+# ASMA-9861: the daemon and its operator commands use the one shared project
+# registration and selection contract instead of a second resolver.
+kontor-config = { path = "../kontor-config", version = "=0.6.0" }
 kontor-runtime = { path = "../kontor-runtime", version = "=0.6.0" }
 # The composition root is where a configured runtime family becomes a live
 # adapter, so it is the one crate that depends on the provider adapters. Nothing
