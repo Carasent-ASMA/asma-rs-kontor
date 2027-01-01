@@ -1007,7 +1007,8 @@ Subagents available or restore it. The daemon rechecks membership before
 each renewal. A covered chat checks every five seconds independently
 of the Teams list. Slow checks never overlap. While connected, a lost
 renewal restores the original records within 15 seconds. Working badges
-use the same rotating mark as the sidebar and respect Reduce Motion.
+use the sidebar’s running indicator. Reduce Motion stops the size pulse
+while the colors continue to change.
 
 Only this mobile connection receives temporary background flags for those
 foreground chats. The phone may cache them, skip automatic tabs and omit
