@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import test_fleet_architect as fixture
 from test_fleet_architect import PLAN, TASK, TOPIC
-from test_fleet_lead_goal import GRANT
+from test_fleet_lead_goal import DRAFT, GRANT
 from kontor_fleet import (architect, delegation, delivery, dispatch, guidance, lead_goal, plan_history,
                           plan_retirement, quality, supervision, team, verified_qa)
 
@@ -332,6 +332,16 @@ class History(unittest.TestCase):
 
         return patch.object(dispatch, "_inspect", side_effect=disconnect)
 
+    def test_retry_limit(self):
+        self.f.tap("save", draft=dict(DRAFT, limit=dict(runs=1)))
+        with (self.disconnect_first(), patch.object(dispatch.continuation, "QUIET", 0),
+              self.assertRaisesRegex(ValueError, "limit")):
+            self.a.send()
+        self.assertEqual(len(self.h.world.agents), 1)
+        with guidance._history(self.h.project) as db:
+            self.assertEqual(lead_goal._count(db, self.f.goal()), 1)
+        self.assertEqual(self.h.state("consult")["phase"], "capacity")
+
     def test_automatic_retry(self):
         with self.disconnect_first(), patch.object(dispatch.continuation, "QUIET", 0):
             self.review("consult")
@@ -451,6 +461,8 @@ class History(unittest.TestCase):
         self.assertFalse(f.records())
         self.assertIn("reason", f.plan(latest))
         self.assertEqual(h.state("consult"), original)
+        with guidance._history(h.project) as db, self.assertRaises(ValueError):
+            plan_history.check(db, TASK, policy, supplied=supplied)
 
     def check_bindings(self, policy, supplied, original, report, identity):
         with guidance._history(self.h.project) as db:
@@ -473,7 +485,7 @@ class History(unittest.TestCase):
                 check()
             self.objections(original, report)
             with self.assertRaises(ValueError):
-                check(report=report + " altered")
+                check(report=report + "\nFurther objection outside the structured answer.")
             notes = deepcopy(supplied[identity]["resolved"])
             notes["integration"]["decision"] = "pending"
             with self.assertRaises(ValueError):
@@ -494,6 +506,11 @@ class History(unittest.TestCase):
                 altered = deepcopy(original)
                 if field == "prompt_hash":
                     altered["attempts"][0][field] = "0"*64
+                    with self.assertRaises(ValueError):
+                        plan_history._pins(db, "consult", altered)
+                elif field == "project_id":
+                    altered["plan_challenge"][field] = "other"
+                    altered["slot"] = guidance._hash(["other", altered["plan_challenge"]["workspace_id"]])
                 elif field == "return_readback_sha256":
                     altered["reply_proof"][field] = "0"*64
                 elif field == "watch":

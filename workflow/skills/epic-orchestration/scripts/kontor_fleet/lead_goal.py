@@ -382,7 +382,11 @@ def gate(db, state, request):
     if goal["status"] == "paused":
         raise _hold("goal_paused", "The goal of this chat is paused. Wait until the operator taps Resume.", human=True)
     attempt = state["attempts"][-1]
-    used = _used(goal, _count(db, goal, apart=attempt.get("assignment_id")))
+    # The new attempt is not in dispatch yet. A stopped standalone probe
+    # can share its assignment and still have consumed a charged run.
+    challenge = state.get("plan_challenge")
+    apart = None if challenge and "epic" not in challenge else attempt.get("assignment_id")
+    used = _used(goal, _count(db, goal, apart=apart))
     if used:
         raise _hold("goal_limit", used + " " + _limit_advice(goal), human=True)
     until = (goal["limit"] or {}).get("until")
