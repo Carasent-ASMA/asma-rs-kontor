@@ -23,6 +23,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Guarded upgrades can now verify a daemon that reads the registered project
+  configuration without a launch argument. The operator pins the expected
+  folder and keeps the existing startup configuration.
 - A question about one ticket no longer stops unrelated eligible work.
   A global stop or an unresolved issue on the affected ticket still blocks it.
 - A replacement can take over when the original worker is confirmed unavailable.

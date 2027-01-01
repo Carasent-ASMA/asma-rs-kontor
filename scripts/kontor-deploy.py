@@ -179,6 +179,7 @@ class Job:
     state_root: Path | None
     port: int | None
     guarded: tuple[str, ...] = ()
+    registered_config: Path | None = None
 
     @property
     def service(self) -> str:
@@ -198,6 +199,7 @@ def resolve_job(
     host: Host,
     command: str,
     guarded: tuple[str, ...] = (),
+    registered_config: Path | None = None,
 ) -> Job:
     """The target guard: name the job, or refuse before any process starts."""
     if not LABEL_PATTERN.fullmatch(label):
@@ -237,6 +239,8 @@ def resolve_job(
             f"--production-deploy declares a production deploy, but {label} is not "
             f"{PRODUCTION_LABEL}",
         )
+    if registered_config is not None and not guarded:
+        raise Refused("guard_scope", "registered config requires a guarded release")
     if guarded and (
         command != "replace" or label != PRODUCTION_LABEL or domain_uid != host.uid
     ):
@@ -248,9 +252,9 @@ def resolve_job(
     try:
         data, document = _read_plist(plist)
         if guarded:
-            target = verify_guarded_target(host, plist, guarded)
+            target = verify_guarded_target(host, plist, guarded, registered_config)
             assert target.port is not None
-            return Job(label, domain, None, target.daemon, target.state_root, target.port, guarded)
+            return Job(label, domain, None, target.daemon, target.state_root, target.port, guarded, registered_config)
         daemon, state_root, port = _program(document, plist)
     except Refused:
         if command == "bootout":
@@ -431,7 +435,7 @@ def _loaded_production_target(
 def _guarded_command(arguments: list[str]) -> ProductionTarget:
     """Parse only the pinned volume guard contract, never search argv for a daemon."""
     try:
-        interpreter, flags, guard, verb, raw, daemon, root_opt, root, port_opt, port, cfg_opt, cfg = arguments
+        interpreter, flags, guard, verb, raw, daemon, root_opt, root, port_opt, port, *tail = arguments
         settings = json.loads(raw)
         if not (
             Path(interpreter).name == "python3" and flags == "-IBS"
@@ -442,9 +446,10 @@ def _guarded_command(arguments: list[str]) -> ProductionTarget:
             and all(isinstance(folder, str) and folder and not Path(folder).is_absolute()
                     and ".." not in Path(folder).parts for folder in settings["folders"])
             and all(Path(path).is_absolute() for path in
-                    (interpreter, guard, settings["mount"], settings["cwd"], daemon, root, cfg))
+                    (interpreter, guard, settings["mount"], settings["cwd"], daemon, root))
             and Path(daemon).name == "kontor-daemon"
-            and (root_opt, port_opt, cfg_opt) == ("--state-root", "--port", "--config-dir")
+            and (root_opt, port_opt) == ("--state-root", "--port")
+            and (not tail or (len(tail) == 2 and tail[0] == "--config-dir" and Path(tail[1]).is_absolute()))
             and port.isascii() and port.isdigit() and 0 < int(port) <= 65535
         ):
             raise ValueError
@@ -453,7 +458,9 @@ def _guarded_command(arguments: list[str]) -> ProductionTarget:
     return ProductionTarget(Path(daemon), Path(root), int(port))
 
 
-def verify_guarded_target(host: Host, plist: Path, pins: tuple[str, ...]) -> ProductionTarget:
+def verify_guarded_target(
+    host: Host, plist: Path, pins: tuple[str, ...], registered_config: Path | None = None,
+) -> ProductionTarget:
     """Require independent release digests, a matching loaded job and the guard's own check."""
     data, document = _read_plist(plist)
     arguments = document.get("ProgramArguments")
@@ -465,6 +472,8 @@ def verify_guarded_target(host: Host, plist: Path, pins: tuple[str, ...]) -> Pro
             or not isinstance(arguments, list) or not all(isinstance(a, str) for a in arguments)):
         raise Refused("guard_definition", "guarded job does not match the approved definition")
     target = _guarded_command(arguments)
+    if (len(arguments) == 10) != (registered_config is not None):
+        raise Refused("guard_config", "pin the registered folder only for a default-config launch")
     try:
         if (tuple(digest(Path(path)) for path in (arguments[0], arguments[2], target.daemon)) != pins[1:]
                 or _recorded_production_target(host.home) != target
@@ -473,7 +482,21 @@ def verify_guarded_target(host: Host, plist: Path, pins: tuple[str, ...]) -> Pro
         probe = host.run([*arguments[:3], "check", *arguments[4:]])
         if probe.returncode or not probe.stdout.startswith(f"PASS {PRODUCTION_LABEL} "):
             raise Refused("guard_unavailable", "volume guard did not confirm the target")
-    except (OSError, subprocess.SubprocessError) as error:
+        if registered_config is not None:
+            # Check the effective selection without overriding it. Repeat just before the stop.
+            report = host.run([str(target.install_dir / "kontor"), "config", "status"])
+            status = json.loads(report.stdout)
+            selection = status["selection"]
+            service = status["components"]["service"]
+            if (report.returncode or not registered_config.is_absolute()
+                    or not registered_config.is_dir() or status["ok"] is not True
+                    or selection["origin"] != "registered"
+                    or selection["config_dir"] != str(registered_config)
+                    or service["installed"] is not True or service["matches_registered"] is not True
+                    or service["configured_config_dir"] is not None
+                    or service["stale"] != [] or service["problems"] != []):
+                raise Refused("guard_config", "registered service folder differs from the approved target")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as error:
         raise Refused("guard_unreadable", "cannot verify the approved installation") from error
     return target
 
@@ -756,7 +779,7 @@ def replace(
 
     if job.guarded:
         canonical = host.home / "Library" / "LaunchAgents" / f"{PRODUCTION_LABEL}.plist"
-        if verify_guarded_target(host, canonical, job.guarded) != ProductionTarget(
+        if verify_guarded_target(host, canonical, job.guarded, job.registered_config) != ProductionTarget(
             job.daemon, job.state_root, job.port
         ):
             raise Refused("guard_changed", "release target changed during preparation")
@@ -835,6 +858,8 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         help="SHA-256 pins from the approved installation for a guarded production replace. "
              "Verify the loaded job and volume, gracefully stop and kickstart without re-registration.",
     )
+    parser.add_argument("--registered-config", type=Path,
+                        help="Expected registered folder for a guarded launch without --config-dir")
     parser.add_argument("--label", required=True, help="the job's launchd label")
     parser.add_argument(
         "--domain", required=True, help="the job's launchd domain: gui/<uid> or user/<uid>"
@@ -932,6 +957,7 @@ def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
             host,
             arguments.command,
             tuple(arguments.guarded_release or ()),
+            arguments.registered_config,
         )
     except Refused as refusal:
         print(f"kontor-deploy: refused {refusal}", file=sys.stderr)
