@@ -75,9 +75,9 @@ function jiraRead(): SourceRead {
     provenance: { path: "/jira/history.json", sha256: hash("5"), capturedEpics: 3 },
     selection: ["ASMA-100", "ASMA-200", "ASMA-300"],
     epics: [
-      { key: "ASMA-100", status: "In Progress", cat: "indeterminate", children: [
+      { key: "ASMA-100", status: "Done", cat: "done", children: [
         { key: "ASMA-101", status: "Done", cat: "done" },
-        { key: "ASMA-102", status: "In Progress", cat: "indeterminate" },
+        { key: "ASMA-102", status: "Done", cat: "done" },
       ] },
       { key: "ASMA-200", status: "In Progress", cat: "indeterminate", children: [
         { key: "ASMA-201", status: "Done", cat: "done" },
@@ -124,6 +124,10 @@ function evidence(options: { exact?: boolean } = {}): PortfolioDeliveryEvidence 
     sources: [
       {
         id: "git", status: "ready", stale: false, partial: false, asOf: readAt, checkedAt: readAt,
+        coverage: { basis: "history", from: "2025-01-01T00:00:00Z", to: readAt, complete: true, truncated: false, gaps: [] }, detail: null,
+      },
+      {
+        id: "usage", status: "ready", stale: false, partial: false, asOf: readAt, checkedAt: readAt,
         coverage: { basis: "history", from: "2025-01-01T00:00:00Z", to: readAt, complete: true, truncated: false, gaps: [] }, detail: null,
       },
       { id: "issues", status: "ready", stale: false, partial: false, asOf: readAt, checkedAt: readAt,
@@ -241,8 +245,8 @@ describe("PortfolioDelivery production component", () => {
     expect(chart?.getAttribute("aria-label")).toContain("Previous period 31 Oct – 29 Nov: 1");
     const bars = [...doc.querySelectorAll('[role="progressbar"]')];
     expect(bars).toHaveLength(3);
-    expect(bars[0]?.getAttribute("aria-label")).toContain("4 of 5 milestones done");
-    expect(bars[0]?.getAttribute("aria-valuenow")).toBe("4");
+    expect(bars[0]?.getAttribute("aria-label")).toContain("5 of 5 milestones done");
+    expect(bars[0]?.getAttribute("aria-valuenow")).toBe("5");
     // Selecting a goal opens its evidence, dependency, decision, investment and inventory detail.
     await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
     const detail = byTestId(doc, "portfolio-goal-detail");
@@ -254,10 +258,10 @@ describe("PortfolioDelivery production component", () => {
     expect(detailText).toContain("Released");
     expect(detailText).toContain("Deployed");
     expect(detailText).toContain("Verified · 28 Dec 13:00");
-    expect(detailText).toContain("Captured tasks: 1 of 2 captured tasks done");
+    expect(detailText).toContain("Captured tasks: 2 of 2 captured tasks done");
     expect(detailText).toContain("Dependencies: No open dependencies in the plan graph.");
     expect(detailText).toContain("wider window");
-    expect(detailText).toContain("per-goal attribution is unknown");
+    expect(detailText).toContain("unknown. Per-goal attribution is unknown.");
     expect(detailText).toContain("1 session · 1 running");
     // A merged-only goal never claims deployed.
     await click(doc, byTestId(doc, "portfolio-goal-ASMA-200"));
@@ -488,6 +492,80 @@ describe("PortfolioDelivery production component", () => {
     const detail = byTestId(doc, "portfolio-goal-detail")?.textContent ?? "";
     expect(detail).toContain("Choose rollout · open");
     expect(detail).toContain("Owner Lead");
+  });
+
+  it("keeps a partly delivered goal open and labels its milestone category as deployed evidence", async () => {
+    const data = input();
+    const jira = data.reads.jira!;
+    data.reads = {
+      ...data.reads,
+      jira: {
+        ...jira,
+        jiraHistory: {
+          ...jira.jiraHistory!,
+          epics: jira.jiraHistory!.epics.map((epic) => epic.key === "ASMA-100"
+            ? { ...epic, status: "In Progress", cat: "indeterminate", children: [
+              { key: "ASMA-101", status: "Done", cat: "done" },
+              { key: "ASMA-102", status: "To Do", cat: "new" },
+            ] }
+            : epic),
+        },
+      },
+    };
+    const doc = await mount(<PortfolioDelivery {...data} colors={COLORS} wide />);
+    expect(text(doc)).toContain("3 listed goals · 0 delivered · 3 open");
+    expect(text(doc)).toContain("Deployed 1");
+    const row = byTestId(doc, "portfolio-goal-ASMA-100");
+    expect(row?.getAttribute("aria-label")).toContain("Deployed evidence");
+    expect(row?.getAttribute("aria-label")).not.toContain("Delivered");
+    await click(doc, byLabel(doc, "Open goals"));
+    expect(byTestId(doc, "portfolio-goal-ASMA-100")).toBeTruthy();
+    await click(doc, byLabel(doc, "Delivered goals"));
+    expect(byTestId(doc, "portfolio-goal-ASMA-100")).toBeNull();
+    expect(byTestId(doc, "portfolio-goals-card")?.textContent).toContain("No goals match this list filter");
+    await click(doc, byLabel(doc, "All goals"));
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
+    const detail = byTestId(doc, "portfolio-goal-detail")?.textContent ?? "";
+    expect(detail).toContain("Captured tasks: 1 of 2 captured tasks done");
+    expect(detail).toContain("Deployed");
+    expect(detail).not.toContain("Only a proven deployment counts as delivered");
+  });
+
+  it("hides unverified effort totals for a stale usage source and uses a complete sentence", async () => {
+    const exact = evidence({ exact: true });
+    const stale: PortfolioDeliveryEvidence = {
+      ...exact,
+      sources: exact.sources!.map((entry) => entry.id === "usage"
+        ? {
+            ...entry, status: "stale", stale: true, partial: true, asOf: "2026-12-25T10:00:00Z",
+            coverage: {
+              basis: "history", from: "2025-01-01T00:00:00Z", to: "2026-12-25T10:00:00Z", complete: false, truncated: false,
+              gaps: [{ from: "2026-12-25T10:00:00Z", to: new Date(NOW).toISOString(), reason: "Usage ledger has not checked the rest of the requested window." }],
+            },
+          }
+        : entry),
+      effort: { available: true, timed: true, roles: [], totals: { activeSeconds: 0, tokens: 0, requests: 0, cost: 0, unpricedTokens: 0 } },
+    };
+    const doc = await mount(<PortfolioDelivery {...input({ evidence: stale })} colors={COLORS} wide />);
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
+    const detail = byTestId(doc, "portfolio-goal-detail")?.textContent ?? "";
+    expect(detail).not.toContain("Tokens ·");
+    expect(detail).not.toContain("API-equivalent cost");
+    expect(detail).not.toContain("Agent time ·");
+    expect(detail).toContain("Usage ledger is stale, so effort coverage is incomplete. Per-goal attribution is unknown.");
+    expect(detail).not.toContain(". per-goal attribution");
+  });
+
+  it("keeps the five stage headings without mid-word breaking styles", async () => {
+    const doc = await mount(<PortfolioDelivery {...input()} colors={COLORS} wide />);
+    for (const label of ["plan", "build", "qualify", "merge", "deploy"]) {
+      const heading = byTestId(doc, `portfolio-stage-heading-${label}`);
+      expect(heading?.textContent).toBe(label[0]!.toUpperCase() + label.slice(1));
+      expect(heading?.style.wordBreak).not.toBe("break-word");
+      expect(heading?.style.overflowWrap).not.toBe("anywhere");
+      expect(heading?.getAttribute("style") ?? "").not.toContain("break-word");
+      expect(heading?.getAttribute("style") ?? "").not.toContain("anywhere");
+    }
   });
 
   it("includes the past year in custom period labels", async () => {

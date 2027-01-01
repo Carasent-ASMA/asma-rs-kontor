@@ -127,6 +127,26 @@ async function geometry(page, requestedWidth, requestedHeight, enlarged) {
     const stageHeadings = stageLabels.map((key) => rect(document.querySelector(`[data-testid="portfolio-stage-heading-${key}"]`)));
     const stageBars = stageLabels.map((key) => rect(firstRow?.querySelector(`[data-testid="portfolio-stage-bar-${key}"]`) ?? null));
     const stageHeadingTexts = stageLabels.map((key) => document.querySelector(`[data-testid="portfolio-stage-heading-${key}"]`)?.textContent ?? null);
+    const stageHeadingFits = stageLabels.map((key) => {
+      const element = document.querySelector(`[data-testid="portfolio-stage-heading-${key}"]`);
+      if (!element) return null;
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const textRects = [...range.getClientRects()].filter((entry) => entry.width > 0 && entry.height > 0);
+      const box = element.getBoundingClientRect();
+      const lines = new Set(textRects.map((entry) => Math.round(entry.top * 100) / 100)).size;
+      return {
+        key,
+        textRects: textRects.length,
+        lines,
+        scrollWidth: element.scrollWidth,
+        clientWidth: element.clientWidth,
+        textLeft: textRects.length ? round(Math.min(...textRects.map((entry) => entry.left))) : null,
+        textRight: textRects.length ? round(Math.max(...textRects.map((entry) => entry.right))) : null,
+        boxLeft: round(box.left),
+        boxRight: round(box.right),
+      };
+    });
     const evidenceCounts = rows.map((row) => ({
       id: row.getAttribute("data-testid"),
       visibleCount: ((row.innerText ?? "").match(/Evidence \d+ of \d+ proven/g) ?? []).length,
@@ -165,6 +185,7 @@ async function geometry(page, requestedWidth, requestedHeight, enlarged) {
       stageHeadings,
       stageBars,
       stageHeadingTexts,
+      stageHeadingFits,
       trendCard: rect(document.querySelector('[data-testid="portfolio-trend-card"]')),
       goalsCard: rect(document.querySelector('[data-testid="portfolio-goals-card"]')),
       detailPanes: document.querySelectorAll('[data-testid="portfolio-goal-detail"]').length,
@@ -212,6 +233,15 @@ function checkGeometry(label, width, height, metrics, dpr, enlarged) {
     trendAsOf: metrics.trendAsOf,
   });
   check(metrics.stageHeadingTexts.join(",") === "Plan,Build,Qualify,Merge,Deploy", `${label} stage heading labels`, metrics.stageHeadingTexts);
+  for (const heading of metrics.stageHeadingFits ?? []) {
+    check(Boolean(heading), `${label} stage heading measured`);
+    if (!heading) continue;
+    check(heading.lines === 1, `${label} stage heading ${heading.key} stays on one intact line`, heading);
+    check(heading.textRects === 1, `${label} stage heading ${heading.key} is not split`, heading);
+    check(heading.scrollWidth <= heading.clientWidth + 1, `${label} stage heading ${heading.key} is not clipped`, heading);
+    check(Boolean(heading.textLeft !== null && heading.textRight !== null
+      && heading.textLeft >= heading.boxLeft - 0.5 && heading.textRight <= heading.boxRight + 0.5), `${label} stage heading ${heading.key} text stays inside its column`, heading);
+  }
   for (let index = 0; index < 5; index++) {
     const heading = metrics.stageHeadings[index];
     const bar = metrics.stageBars[index];
@@ -251,9 +281,11 @@ async function verifyOpenDetail(page, label) {
   const headers = await page.getByRole("heading", { name: "Evidence milestones", exact: true }).count();
   check(headers === 1, `${label} one Evidence milestones header`, { headers });
   const text = await detail.innerText();
-  for (const expected of ["Evidence milestones", "Merged", "Qualified", "Released", "Deployed", "Investment", "per-goal attribution is unknown", "wider window"]) {
+  for (const expected of ["Evidence milestones", "Merged", "Qualified", "Released", "Deployed", "Investment", "unknown. Per-goal attribution is unknown.", "wider window"]) {
     check(text.includes(expected), `${label} detail text ${expected}`);
   }
+  check(!text.includes("Tokens ·") && !text.includes("API-equivalent cost") && !text.includes("Agent time ·"), `${label} unknown effort hides unqualified totals`, { text });
+  check(!text.includes(". per-goal attribution"), `${label} unknown effort sentence casing`, { text });
   const asOf = await page.getByTestId("portfolio-trend-asof").innerText();
   check(asOf.includes("Current period in progress") && asOf.includes("evidence as of"), `${label} as-of disclosure visible with detail`, { asOf });
 }
@@ -345,6 +377,19 @@ async function exerciseNormal(page, width, theme) {
   await (phone ? page.getByRole("button", { name: /All goals/ }).tap() : page.getByRole("button", { name: /All goals/ }).click());
   await (phone ? page.getByRole("button", { name: /Workstream All/ }).tap() : page.getByRole("button", { name: /Workstream All/ }).click());
   check((await page.getByTestId("portfolio-goal-ASMA-4101").count()) === 1, `${label} clearing filters restores rows`);
+  const deliveredFilter = page.getByRole("button", { name: /Delivered goals/ });
+  const openFilter = page.getByRole("button", { name: /Open goals/ });
+  const allFilter = page.getByRole("button", { name: /All goals/ });
+  await (phone ? deliveredFilter.tap() : deliveredFilter.click());
+  check((await page.getByTestId("portfolio-goal-ASMA-4101").count()) === 1, `${label} delivered filter includes fully delivered Harbor`);
+  check((await page.getByTestId("portfolio-goal-ASMA-4104").count()) === 0, `${label} delivered filter excludes incomplete Search`);
+  await (phone ? openFilter.tap() : openFilter.click());
+  check((await page.getByTestId("portfolio-goal-ASMA-4101").count()) === 0, `${label} open filter excludes fully delivered Harbor`);
+  check((await page.getByTestId("portfolio-goal-ASMA-4104").count()) === 1, `${label} open filter keeps incomplete Search`);
+  const openCountText = await page.locator("body").innerText();
+  check(openCountText.includes("5 listed goals · 0 delivered · 5 open"), `${label} open state totals truthful`, { openCountText });
+  await (phone ? allFilter.tap() : allFilter.click());
+  check((await page.getByTestId("portfolio-goal-ASMA-4101").count()) === 1, `${label} all filter restores Harbor`);
   if (width === 1440) await exercisePeriodAndTools(page, label);
 }
 
@@ -426,6 +471,11 @@ try {
         check(text.includes("Delivery history unavailable"), `${label} label`);
         check(!text.includes("0 vs 0"), `${label} no fake zero`);
       }
+      await page.getByTestId("portfolio-goal-ASMA-4104").click();
+      await page.getByTestId("portfolio-goal-detail").waitFor();
+      const detailText = await page.getByTestId("portfolio-goal-detail").innerText();
+      check(!detailText.includes("Tokens ·") && !detailText.includes("API-equivalent cost") && !detailText.includes("Agent time ·"), `${label} hides unqualified effort totals`, { detailText });
+      check(detailText.includes("Per-goal attribution is unknown."), `${label} explains unknown attribution`, { detailText });
       const metrics = await geometry(page, 1440, height, false);
       check(metrics.scrollWidth <= 1441, `${label} no horizontal overflow`, metrics);
       await screenshot(page, `1440-dark-${variant}-full`, { fullPage: true, dpr, width: 1440, height });

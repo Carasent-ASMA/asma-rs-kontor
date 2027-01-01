@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import {
   DEFAULT_PORTFOLIO_PERIOD,
   formatDayShort,
@@ -90,7 +90,7 @@ function formatWhen(value: string | null, zone: string): string {
 
 function categoryLabel(category: DeliveryMilestoneCategory): string {
   switch (category) {
-    case "deployed": return "Delivered";
+    case "deployed": return "Deployed";
     case "released": return "Released";
     case "qualified": return "Qualified";
     case "merged": return "Merged only";
@@ -117,6 +117,7 @@ function stageFill(goal: DeliveryGoal, state: string, colors: Colors): string {
 
 function goalStatusLabel(goal: DeliveryGoal): string {
   if (goal.delivered) return "Delivered";
+  if (goal.milestoneCategory === "deployed") return "Deployed evidence";
   if (goal.milestoneCategory === "released") return "Released";
   if (goal.milestoneCategory === "qualified") return "Qualified";
   if (goal.milestoneCategory === "merged") return "Merged only";
@@ -140,7 +141,7 @@ function goalStagesLabel(goal: DeliveryGoal): string {
   return `${goal.milestonesDone} of ${goal.milestonesTotal} milestones done · ${goal.stages.map((stage) => `${stage.label} ${stage.state}`).join(", ")}`;
 }
 
-function MilestoneBar({ goal, colors }: { goal: DeliveryGoal; colors: Colors }) {
+function MilestoneBar({ goal, colors, wrapStages }: { goal: DeliveryGoal; colors: Colors; wrapStages: boolean }) {
   return <View
     accessibilityRole="progressbar"
     accessibilityLabel={`${goal.title}: ${goalStagesLabel(goal)}`}
@@ -149,13 +150,15 @@ function MilestoneBar({ goal, colors }: { goal: DeliveryGoal; colors: Colors }) 
     aria-valuemax={goal.milestonesTotal}
     aria-valuenow={goal.milestonesDone}
     aria-valuetext={`${goal.milestonesDone} of ${goal.milestonesTotal} milestones`}
-    style={{ flexDirection: "row", alignItems: "center", gap: 4, flex: 1 }}
+    style={wrapStages
+      ? { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4, width: "100%" }
+      : { flexDirection: "row", alignItems: "center", gap: 4, flex: 1 }}
   >
     {goal.stages.map((stage) => <View
       key={stage.key}
       testID={`portfolio-stage-bar-${stage.key}`}
       style={{
-        flex: 1,
+        ...(wrapStages ? { width: "47%", flexGrow: 0, flexShrink: 0 } : { flex: 1 }),
         height: 9,
         borderRadius: 3,
         backgroundColor: stageFill(goal, stage.state, colors),
@@ -173,16 +176,17 @@ const STAGE_HEADING = {
   flexShrink: 1,
   minWidth: 0,
   textAlign: "center" as const,
-  overflowWrap: "anywhere",
-  wordBreak: "break-word",
 } as const;
 
-function StageColumns({ colors }: { colors: Colors }) {
-  return <View testID="portfolio-stage-headings" style={{ flexDirection: "row", flexWrap: "nowrap", gap: 4, paddingHorizontal: 11 }}>
+function StageColumns({ colors, wrapStages }: { colors: Colors; wrapStages: boolean }) {
+  return <View testID="portfolio-stage-headings" style={{ flexDirection: "row", flexWrap: wrapStages ? "wrap" : "nowrap", gap: 4, paddingHorizontal: 11 }}>
     {["Plan", "Build", "Qualify", "Merge", "Deploy"].map((label) => <Text
       key={label}
       testID={`portfolio-stage-heading-${label.toLowerCase()}`}
-      style={{ ...STAGE_HEADING, color: colors.foregroundMuted, ...SMALL } as never}
+      numberOfLines={1}
+      style={{ ...(wrapStages
+        ? { width: "47%", flexGrow: 0, flexShrink: 0, minWidth: 0, textAlign: "center" as const }
+        : STAGE_HEADING), color: colors.foregroundMuted, ...SMALL } as never}
     >{label}</Text>)}
   </View>;
 }
@@ -324,7 +328,7 @@ function MilestonesCard({ scope, colors }: { scope: ReturnType<typeof selectPort
       </View>)}
     </View>
     <Text style={{ color: colors.foreground, fontSize: 18, lineHeight: 24, fontWeight: "600" }}>
-      {`${totals.delivered} deployed · ${categories.released} released · ${categories.qualified} qualified · ${categories.merged} merged only`}
+      {`${totals.delivered} delivered · ${categories.released} released · ${categories.qualified} qualified · ${categories.merged} merged only`}
     </Text>
     <Copy small muted colors={colors}>{`${categories.earlier} earlier stage${categories.earlier === 1 ? "" : "s"} · ${decisionsSummary(scope.visibleGoals, totals.decisions)}`}</Copy>
   </View>;
@@ -393,7 +397,7 @@ function GoalDetail({ goal, investment, period, zone, colors, onBack, onOpenGoal
       <Copy small muted colors={colors}>{`${goal.id} · ${goal.workstreamLabel}${goal.workstreamConflict ? ` (${goal.workstreamSignals.join(", ")})` : ""}${goal.status ? ` · ${goal.status}` : ""}`}</Copy>
     </View>
     <Section title="Evidence milestones" colors={colors}>
-      <Copy small muted colors={colors}>Merged, qualified, released and deployed are separate facts. Only a proven deployment counts as delivered.</Copy>
+      <Copy small muted colors={colors}>Merged, qualified, released and deployed are separate facts. A goal is delivered only when its epic and captured tasks are complete and every linked item is proven deployed.</Copy>
       <View style={{ gap: 6 }}>
         {goal.evidenceSteps.map((step) => <View key={step.key} style={{ flexDirection: "row", gap: 8, alignItems: "flex-start", padding: 8, borderRadius: 8, backgroundColor: colors.surface2 }}>
           <Text style={{ color: step.state === "proven" ? success : colors.foregroundMuted, ...SMALL, fontWeight: "600", width: 70 }}>{step.label}</Text>
@@ -470,7 +474,10 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
   } = props;
   const now = props.now ?? Date.now();
   const zone = props.timeZone ?? localTimeZone();
+  const dimensions = useWindowDimensions();
   const [width, setWidth] = useState(0);
+  const effectiveWidth = width > 0 ? width : dimensions?.width ?? 0;
+  const wrapStages = (dimensions?.fontScale ?? 1) >= 1.3 && effectiveWidth > 0 && effectiveWidth < 500;
   const wide = props.wide ?? width >= 1000;
   const threePane = props.wide === true ? width === 0 || width >= 1240 : width >= 1240;
   const [internalPeriod, setInternalPeriod] = useState<PortfolioPeriodSelection>(() => props.initialView?.period ?? DEFAULT_PORTFOLIO_PERIOD);
@@ -590,7 +597,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
         onPress={() => setGoalFilter(filter.key)}
       />)}
     </View>
-    <StageColumns colors={colors} />
+    <StageColumns colors={colors} wrapStages={wrapStages} />
     {scope.visibleGoals.length === 0 ? <View style={{ gap: 8, alignItems: "flex-start", paddingVertical: 8 }}>
       <Copy colors={colors} small>{board.totalGoals === 0 ? "No goals are configured in the selected plan, Jira or session sources." : "No goals match this list filter. The trend above still covers the whole portfolio."}</Copy>
       {board.totalGoals > 0 ? <Action small label="Clear list filter" accessibilityLabel="Clear list filter" colors={colors} onPress={clearFilters} /> : null}
@@ -620,7 +627,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
             <Text style={{ color: colors.foreground, ...ROW_TITLE, fontWeight: "600", flex: 1 }}>{goal.title}</Text>
             <Text style={{ color: categoryColor(goal.milestoneCategory, colors), ...SMALL, fontWeight: "600", flexShrink: 1 }}>{status}</Text>
           </View>
-          <MilestoneBar goal={goal} colors={colors} />
+          <MilestoneBar goal={goal} colors={colors} wrapStages={wrapStages} />
           <Text style={{ color: colors.foregroundMuted, ...SMALL }}>{`${goal.id} · ${goal.workstreamLabel} · ${goal.milestonesDone} of ${goal.milestonesTotal} milestones`}</Text>
           <Text style={{ color: goal.dependencies.state === "blocked" ? colors.statusWarning : goal.openDecisions > 0 ? colors.statusWarning : colors.foregroundMuted, ...SMALL }}>{goalSummaryLine(goal)}</Text>
         </Pressable>

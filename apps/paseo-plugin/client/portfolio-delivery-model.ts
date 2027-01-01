@@ -10,7 +10,8 @@ import { isArchivedSession, type DirectoryEntry, knownWhen } from "./session-dir
  * decision and delivery sources with an optional typed live-dashboard delivery
  * evidence snapshot. Every missing or conflicting observation stays unknown,
  * partial, stale or unavailable; merged, qualified, released and deployed are
- * separate facts, and only a proven deployment counts as delivered.
+ * separate facts, item deployments stay item evidence, and a goal closes only
+ * with its own complete epic, task list, delivery coverage and linked-item proof.
  */
 
 export type PortfolioDeliveryEvidenceScope = {
@@ -704,27 +705,32 @@ function normalizedDecisionState(value: string | null | undefined): string {
   return normalizeDecisionText(value) || "unknown";
 }
 
+function hash32(text: string, seed: number): string {
+  let value = seed >>> 0;
+  for (let index = 0; index < text.length; index += 1) {
+    value ^= text.charCodeAt(index);
+    value = Math.imul(value, 0x01000193);
+  }
+  return (value >>> 0).toString(16).padStart(8, "0");
+}
+
+/** The reader's stable id for a recorded decision projected into a live snapshot. */
+function liveRecordedDecisionId(sourceId: string, recordId: string): string {
+  const idBase = recordId.length <= 180 ? `${sourceId}:${recordId}` : `${sourceId}:${recordId.slice(0, 120)}`;
+  const text = ["issues", "recorded", idBase, "", "", ""].join("\u241f");
+  return `dec_${hash32(text, 0x811c9dc5)}${hash32(text, 0x9e3779b9)}`;
+}
+
 type DecisionCandidate = {
   decision: DeliveryDecision;
   live: boolean;
   recorded: boolean;
   liveSource: string | null;
   liveKind: string | null;
+  recordedSourceId: string | null;
 };
 
-function recordedProjection(candidate: DecisionCandidate): boolean {
-  return candidate.recorded || (candidate.live && candidate.liveKind === "recorded");
-}
-
-function equivalentRecordedDecision(left: DecisionCandidate, right: DecisionCandidate): boolean {
-  if (!recordedProjection(left) || !recordedProjection(right)) return false;
-  if (normalizeDecisionText(left.decision.title) !== normalizeDecisionText(right.decision.title)) return false;
-  const leftOwner = normalizeDecisionText(left.decision.owner);
-  const rightOwner = normalizeDecisionText(right.decision.owner);
-  return !leftOwner || !rightOwner || leftOwner === rightOwner;
-}
-
-/** Merge facts for one decision; disagreeing states stay unknown and mark decision coverage unknown. */
+/** Merge facts for one proven decision identity; disagreeing facts stay unknown and mark coverage unknown. */
 function mergeDecisionCandidate(target: DecisionCandidate, incoming: DecisionCandidate): boolean {
   let conflict = false;
   const targetState = normalizedDecisionState(target.decision.state);
@@ -736,6 +742,9 @@ function mergeDecisionCandidate(target: DecisionCandidate, incoming: DecisionCan
   const targetOwner = normalizeDecisionText(target.decision.owner);
   const incomingOwner = normalizeDecisionText(incoming.decision.owner);
   if (targetOwner && incomingOwner && targetOwner !== incomingOwner) conflict = true;
+  const targetTitle = normalizeDecisionText(target.decision.title);
+  const incomingTitle = normalizeDecisionText(incoming.decision.title);
+  if (targetTitle && incomingTitle && targetTitle !== incomingTitle) conflict = true;
   if (!target.decision.owner && incoming.decision.owner) target.decision.owner = incoming.decision.owner;
   if (!target.decision.deadlineAt && incoming.decision.deadlineAt) target.decision.deadlineAt = incoming.decision.deadlineAt;
   if (!target.decision.url && incoming.decision.url) target.decision.url = incoming.decision.url;
@@ -744,6 +753,7 @@ function mergeDecisionCandidate(target: DecisionCandidate, incoming: DecisionCan
   target.recorded = target.recorded || incoming.recorded;
   if (!target.liveSource && incoming.liveSource) target.liveSource = incoming.liveSource;
   if (!target.liveKind && incoming.liveKind) target.liveKind = incoming.liveKind;
+  if (!target.recordedSourceId && incoming.recordedSourceId) target.recordedSourceId = incoming.recordedSourceId;
   return conflict;
 }
 
@@ -883,9 +893,43 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
       };
     });
     const stepByKey = Object.fromEntries(evidenceSteps.map((step) => [step.key, step])) as Record<DeliveryEvidenceStepKey, DeliveryEvidenceStep>;
-    const delivered = stepByKey.deployed.state === "proven";
+    const linkedItemsById = new Map<string, PortfolioDeliveryEvidenceItem[]>();
+    for (const linked of linkedItems) {
+      const list = linkedItemsById.get(linked.id) ?? [];
+      list.push(linked);
+      linkedItemsById.set(linked.id, list);
+    }
+    let everyLinkedItemDeployed = linkedItems.length > 0;
+    for (const entries of linkedItemsById.values()) {
+      const signatures = new Set(entries.map((entry) => JSON.stringify(entry)));
+      if (signatures.size > 1 || entries.some((entry) => entry.deployed?.state !== "proven")) {
+        everyLinkedItemDeployed = false;
+      }
+    }
+    const epicComplete = epicObservations.length > 0
+      && !epicConflict
+      && firstEpic?.cat === "done"
+      && progress.known
+      && progress.total !== null
+      && progress.total > 0
+      && progress.done === progress.total;
+    const gitSource = evidence?.sources?.find((entry) => entry.id === "git");
+    const deliveryEvidenceReady = gitSource !== undefined
+      && gitSource.status === "ready"
+      && gitSource.stale !== true
+      && gitSource.partial !== true
+      && gitSource.coverage?.basis === "history"
+      && gitSource.coverage?.truncated !== true;
+    // Item deployment events and trends stay item facts; a goal closes only
+    // when its epic, its complete captured task list, the delivery source
+    // coverage and every linked delivery item have their own proof.
+    const delivered = stepByKey.deployed.state === "proven"
+      && everyLinkedItemDeployed
+      && epicComplete
+      && deliveryEvidenceReady
+      && evidence?.delivery?.truncated !== true;
     const evidenceProven = evidenceSteps.filter((step) => step.state === "proven").length;
-    const milestoneCategory: DeliveryMilestoneCategory = delivered
+    const milestoneCategory: DeliveryMilestoneCategory = stepByKey.deployed.state === "proven"
       ? "deployed"
       : stepByKey.released.state === "proven"
         ? "released"
@@ -919,44 +963,22 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
 
     // ----- Decisions -----
     const decisionCandidates: DecisionCandidate[] = [];
-    const decisionById = new Map<string, DecisionCandidate>();
+    const decisionByKey = new Map<string, DecisionCandidate>();
+    const recordedByProjection = new Map<string, DecisionCandidate>();
     let decisionConflict = false;
-    const addDecision = (candidate: DecisionCandidate) => {
-      const existingSameId = decisionById.get(candidate.decision.id);
-      if (existingSameId) {
-        decisionConflict = mergeDecisionCandidate(existingSameId, candidate) || decisionConflict;
+    const addRecordedDecision = (candidate: DecisionCandidate, key: string, projectionId: string) => {
+      const existing = decisionByKey.get(key);
+      if (existing) {
+        decisionConflict = mergeDecisionCandidate(existing, candidate) || decisionConflict;
         return;
       }
-      const equivalent = decisionCandidates.find((entry) => equivalentRecordedDecision(candidate, entry));
-      if (equivalent) {
-        decisionConflict = mergeDecisionCandidate(equivalent, candidate) || decisionConflict;
-        return;
-      }
+      decisionByKey.set(key, candidate);
+      recordedByProjection.set(projectionId, candidate);
       decisionCandidates.push(candidate);
-      decisionById.set(candidate.decision.id, candidate);
     };
-    if (liveDecisions !== null) {
-      for (const decision of liveDecisions) {
-        if (!linkEvidence(decision, goalIdSet, evidenceGoalCanonical).includes(seed.id)) continue;
-        addDecision({
-          decision: {
-            id: decision.id,
-            title: decision.title,
-            owner: decision.owner ?? null,
-            state: String(decision.state ?? "unknown"),
-            deadlineAt: decision.deadlineAt ?? null,
-            url: decision.url ?? null,
-          },
-          live: true,
-          recorded: false,
-          liveSource: decision.source ?? null,
-          liveKind: decision.kind ?? null,
-        });
-      }
-    }
     for (const read of decisionSources) {
       for (const decision of read.records!.decisions) {
-        addDecision({
+        addRecordedDecision({
           decision: {
             id: decision.id,
             title: decision.title,
@@ -969,13 +991,63 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
           recorded: true,
           liveSource: null,
           liveKind: null,
-        });
+          recordedSourceId: read.source.id,
+        }, `recorded:${read.source.id}:${decision.id}`, liveRecordedDecisionId(read.source.id, decision.id));
       }
     }
-    const decisions = decisionCandidates.map((candidate) => candidate.decision).sort((left, right) => {
+    if (liveDecisions !== null) {
+      for (const decision of liveDecisions) {
+        if (!linkEvidence(decision, goalIdSet, evidenceGoalCanonical).includes(seed.id)) continue;
+        const candidate: DecisionCandidate = {
+          decision: {
+            id: decision.id,
+            title: decision.title,
+            owner: decision.owner ?? null,
+            state: String(decision.state ?? "unknown"),
+            deadlineAt: decision.deadlineAt ?? null,
+            url: decision.url ?? null,
+          },
+          live: true,
+          recorded: false,
+          liveSource: decision.source ?? null,
+          liveKind: decision.kind ?? null,
+          recordedSourceId: null,
+        };
+        // A projected live copy is proven only by the reader's stable
+        // source-and-record id, never by a matching title.
+        const target = decision.source === "issues" && decision.kind === "recorded"
+          ? recordedByProjection.get(decision.id)
+          : undefined;
+        if (target) {
+          decisionConflict = mergeDecisionCandidate(target, candidate) || decisionConflict;
+          continue;
+        }
+        const key = `live:${decision.source ?? ""}:${decision.kind ?? ""}:${decision.id}`;
+        const existing = decisionByKey.get(key);
+        if (existing) {
+          decisionConflict = mergeDecisionCandidate(existing, candidate) || decisionConflict;
+          continue;
+        }
+        decisionByKey.set(key, candidate);
+        decisionCandidates.push(candidate);
+      }
+    }
+    const baseIdCounts = new Map<string, number>();
+    for (const candidate of decisionCandidates) {
+      baseIdCounts.set(candidate.decision.id, (baseIdCounts.get(candidate.decision.id) ?? 0) + 1);
+    }
+    const decisions = decisionCandidates.map((candidate) => {
+      const baseId = candidate.decision.id;
+      const duplicateBase = (baseIdCounts.get(baseId) ?? 0) > 1;
+      if (!duplicateBase) return candidate.decision;
+      const qualified = candidate.recordedSourceId
+        ? `${candidate.recordedSourceId}:${baseId}`
+        : `${candidate.liveSource ?? "live"}${candidate.liveKind ? `:${candidate.liveKind}` : ""}:${baseId}`;
+      return { ...candidate.decision, id: qualified };
+    }).sort((left, right) => {
       const leftOpen = left.state === "open" ? 0 : 1;
       const rightOpen = right.state === "open" ? 0 : 1;
-      return leftOpen - rightOpen;
+      return leftOpen - rightOpen || left.id.localeCompare(right.id);
     });
     const openDecisions = decisions.filter((decision) => decision.state === "open").length;
     const decisionsKnown = !decisionConflict && (liveDecisions !== null
@@ -1480,6 +1552,15 @@ export function formatCost(cost: number): string {
   return `$${cost.toFixed(2)}`;
 }
 
+const EFFORT_BOUNDARY_TOLERANCE_MS = 1000;
+const USAGE_STALE_MS = 48 * 3600_000;
+const USAGE_FUTURE_TOLERANCE_MS = 300_000;
+
+function sentenceWithPeriod(detail: string): string {
+  const trimmed = detail.trim();
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 function emptyInvestment(status: "unavailable" | "unknown", detail: string): DeliveryInvestment {
   return {
     status,
@@ -1490,7 +1571,7 @@ function emptyInvestment(status: "unavailable" | "unknown", detail: string): Del
     unpricedTokens: null,
     timed: false,
     lines: [],
-    detail: `${detail} per-goal attribution is unknown.`,
+    detail: `${sentenceWithPeriod(detail)} Per-goal attribution is unknown.`,
     roles: [],
     asOf: null,
     inProgress: false,
@@ -1515,40 +1596,113 @@ function effortAttribution(
   if (to > observed + 300_000) {
     return { ok: false, detail: "Effort was read for a window ending after its observation time, so this period's investment is unknown." };
   }
-  if (from < period.from) {
+  if (from < period.from - EFFORT_BOUNDARY_TOLERANCE_MS) {
     return { ok: false, detail: "Effort was read for a wider window that includes an earlier period, so this period's investment is unknown." };
   }
-  if (from > period.from) {
+  if (from > period.from + EFFORT_BOUNDARY_TOLERANCE_MS) {
     return { ok: false, detail: "Effort was read for only part of this period, so this period's investment is unknown." };
   }
-  if (to > period.to) {
+  if (to > period.to + EFFORT_BOUNDARY_TOLERANCE_MS) {
     return { ok: false, detail: "Effort was read for a wider window that includes a later period, so this period's investment is unknown." };
   }
-  if (to === period.to) {
-    const observedEnd = Math.min(to, observed);
-    const inProgress = period.to > observedEnd;
-    const asOf = observedEnd;
+  const effectiveTo = Math.min(to, period.to);
+  const periodOpen = period.kind === "hours" || period.to > observed;
+  if (!periodOpen) {
+    if (effectiveTo < period.to - EFFORT_BOUNDARY_TOLERANCE_MS) {
+      return { ok: false, detail: "Effort was read for only part of this period, so this period's investment is unknown." };
+    }
     return {
       ok: true,
-      asOf,
-      inProgress,
-      detail: inProgress
-        ? `Whole-portfolio effort for the selected period as of ${formatInstantShort(asOf, period.timeZone)} (period in progress); per-goal attribution is unknown.`
-        : "Whole-portfolio effort for the selected period; per-goal attribution is unknown.",
+      asOf: Math.min(observed, period.to),
+      inProgress: false,
+      detail: "Whole-portfolio effort for the selected period; per-goal attribution is unknown.",
     };
   }
-  // The read covers only part of the selected period. That is truthful only
-  // when the selected period has not yet ended at the observation time.
-  if (period.to <= observed || to <= period.from) {
+  if (effectiveTo <= period.from) {
     return { ok: false, detail: "Effort was read for only part of this period, so this period's investment is unknown." };
   }
-  const asOf = Math.min(to, observed);
+  const asOf = Math.min(effectiveTo, observed, period.to);
+  const inProgress = period.to > asOf;
   return {
     ok: true,
     asOf,
-    inProgress: true,
-    detail: `Whole-portfolio effort for the selected period as of ${formatInstantShort(asOf, period.timeZone)} (period in progress); per-goal attribution is unknown.`,
+    inProgress,
+    detail: inProgress
+      ? `Whole-portfolio effort for the selected period as of ${formatInstantShort(asOf, period.timeZone)} (period in progress); per-goal attribution is unknown.`
+      : "Whole-portfolio effort for the selected period; per-goal attribution is unknown.",
   };
+}
+
+type UsageCoverageValidation =
+  | { ok: true }
+  | { ok: false; status: "unavailable" | "unknown"; detail: string };
+
+function validateUsageCoverage(
+  evidence: PortfolioDeliveryEvidence,
+  window: { from: number; to: number },
+): UsageCoverageValidation {
+  const source = evidence.sources?.find((entry) => entry.id === "usage");
+  if (!source) {
+    return { ok: false, status: "unknown", detail: "The usage source state is missing, so effort coverage cannot be verified." };
+  }
+  if (source.status === "absent" || source.status === "unavailable" || source.status === "invalid") {
+    return { ok: false, status: "unavailable", detail: `Usage source is ${source.status}, so effort coverage is unavailable.` };
+  }
+  if (source.stale === true || source.status === "stale") {
+    return { ok: false, status: "unknown", detail: "Usage ledger is stale, so effort coverage is incomplete." };
+  }
+  const coverage = source.coverage;
+  if (!coverage) {
+    return { ok: false, status: "unknown", detail: "Usage source has no coverage state, so effort coverage is incomplete." };
+  }
+  if (coverage.basis === "snapshot") {
+    return { ok: false, status: "unknown", detail: "Usage coverage is snapshot-only, so it cannot establish period effort." };
+  }
+  if (coverage.basis !== "history") {
+    return { ok: false, status: "unknown", detail: "Usage coverage is not historical, so effort coverage is incomplete." };
+  }
+  const coverageFrom = parseInstant(coverage.from);
+  const coverageTo = parseInstant(coverage.to);
+  if (coverageFrom === null || coverageTo === null || coverageTo <= coverageFrom) {
+    return { ok: false, status: "unknown", detail: "Usage coverage boundaries are unknown, so effort coverage is incomplete." };
+  }
+  for (const gap of coverage.gaps ?? []) {
+    const gapFrom = parseInstant(gap.from);
+    const gapTo = parseInstant(gap.to);
+    if (gapFrom === null || gapTo === null) {
+      return { ok: false, status: "unknown", detail: "Usage coverage contains an unbounded gap, so continuity is unknown." };
+    }
+    if (gapTo > window.from && gapFrom < window.to) {
+      return { ok: false, status: "unknown", detail: "Usage coverage has a gap within the requested period." };
+    }
+  }
+  if (coverage.complete !== true) {
+    return { ok: false, status: "unknown", detail: "Usage coverage is incomplete for the requested period." };
+  }
+  if (coverage.truncated === true) {
+    return { ok: false, status: "unknown", detail: "Usage coverage was truncated, so effort coverage is incomplete." };
+  }
+  if (coverageFrom > window.from) {
+    return { ok: false, status: "unknown", detail: "Usage ledger starts after the requested read window, so effort coverage is incomplete." };
+  }
+  if (coverageTo < window.to) {
+    return { ok: false, status: "unknown", detail: "Usage coverage ends before the requested read window, so effort coverage is incomplete." };
+  }
+  const observation = parseInstant(evidence.readAt) ?? parseInstant(source.checkedAt) ?? window.to;
+  const asOf = parseInstant(source.asOf) ?? coverageTo;
+  if (asOf > observation + USAGE_FUTURE_TOLERANCE_MS || coverageTo > observation + USAGE_FUTURE_TOLERANCE_MS) {
+    return { ok: false, status: "unknown", detail: "Usage observation is later than the read time, so effort coverage cannot be verified." };
+  }
+  if (observation - Math.min(asOf, coverageTo) > USAGE_STALE_MS) {
+    return { ok: false, status: "unknown", detail: "Usage ledger is stale, so effort coverage is incomplete." };
+  }
+  if (source.status === "partial" || source.partial === true) {
+    return { ok: false, status: "unknown", detail: "Usage ledger is partial, so effort coverage is incomplete." };
+  }
+  if (source.status !== "ready") {
+    return { ok: false, status: "unknown", detail: "Usage source readiness is not ready, so effort coverage is incomplete." };
+  }
+  return { ok: true };
 }
 
 export function selectDeliveryInvestment(evidence: PortfolioDeliveryEvidence | undefined, period: ResolvedPortfolioPeriod): DeliveryInvestment {
@@ -1557,24 +1711,38 @@ export function selectDeliveryInvestment(evidence: PortfolioDeliveryEvidence | u
   }
   const attribution = effortAttribution(evidence, period);
   if (!attribution.ok) return emptyInvestment("unknown", attribution.detail);
-  const timed = evidence.effort.timed !== false;
-  const totals = evidence.effort.totals;
-  const activeSeconds = timed ? totals.activeSeconds ?? null : null;
-  const tokens = totals.tokens ?? null;
-  const requests = totals.requests ?? null;
-  const cost = totals.cost ?? null;
-  const unpricedTokens = totals.unpricedTokens ?? null;
-  const lines: string[] = [];
-  if (timed && activeSeconds !== null) lines.push(`Agent time · ${formatDurationSeconds(activeSeconds)}`);
-  if (tokens !== null) lines.push(`Tokens · ${formatTokenCount(tokens)}`);
-  if (cost !== null) {
-    const suffix = (unpricedTokens ?? 0) > 0 ? ` · ${unpricedTokens} unpriced tokens excluded from cost` : "";
-    lines.push(`API-equivalent cost · ${formatCost(cost)}${suffix}`);
+  const windowFrom = parseInstant(evidence.window?.from);
+  const windowTo = parseInstant(evidence.window?.to);
+  if (windowFrom === null || windowTo === null || windowTo <= windowFrom) {
+    return emptyInvestment("unknown", "Effort has no readable read window, so this period's investment is unknown.");
   }
-  if (requests !== null) lines.push(`Requests · ${formatTokenCount(requests)}`);
+  const coverage = validateUsageCoverage(evidence, { from: windowFrom, to: windowTo });
+  if (!coverage.ok) return emptyInvestment(coverage.status, coverage.detail);
+  if (evidence.effort.timed === false) {
+    return emptyInvestment("unknown", "Active time is not recorded, so effort coverage is incomplete.");
+  }
+  const totals = evidence.effort.totals;
+  const validCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  if (!validCount(totals.tokens) || !validCount(totals.requests) || !validCount(totals.cost) || !validCount(totals.unpricedTokens)) {
+    return emptyInvestment("unknown", "Effort totals are incomplete or invalid, so this period's investment is unknown.");
+  }
+  if (!validCount(totals.activeSeconds)) {
+    return emptyInvestment("unknown", "Active time is missing or invalid, so this period's investment is unknown.");
+  }
+  const activeSeconds = totals.activeSeconds;
+  const tokens = totals.tokens;
+  const requests = totals.requests;
+  const cost = totals.cost;
+  const unpricedTokens = totals.unpricedTokens;
+  const lines: string[] = [
+    `Agent time · ${formatDurationSeconds(activeSeconds)}`,
+    `Tokens · ${formatTokenCount(tokens)}`,
+    `API-equivalent cost · ${formatCost(cost)}${unpricedTokens > 0 ? ` · ${unpricedTokens} unpriced tokens excluded from cost` : ""}`,
+    `Requests · ${formatTokenCount(requests)}`,
+  ];
   const roles: DeliveryInvestmentRole[] = (evidence.effort.roles ?? []).map((role) => ({
     role: role.role,
-    activeSeconds: timed ? role.activeSeconds ?? null : null,
+    activeSeconds: role.activeSeconds ?? null,
     tokens: role.tokens,
     requests: role.requests,
     cost: role.cost,
@@ -1587,7 +1755,7 @@ export function selectDeliveryInvestment(evidence: PortfolioDeliveryEvidence | u
     requests,
     cost,
     unpricedTokens,
-    timed,
+    timed: true,
     lines,
     detail: attribution.detail,
     roles,

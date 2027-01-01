@@ -46,11 +46,14 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(byId("ASMA-4102")).toMatchObject({ delivered: false, milestoneCategory: "earlier", openDecisions: 1 });
     expect(byId("ASMA-4102").dependencies).toMatchObject({ state: "blocked", total: 2 });
     expect(byId("ASMA-4102").dependencies.blocked[0]).toMatchObject({ taskId: "s3", dependsOnId: "s2", jira: "ASMA-5202" });
-    expect(byId("ASMA-4103")).toMatchObject({ delivered: false, milestoneCategory: "qualified", evidenceProven: 2, openDecisions: 1 });
+    expect(byId("ASMA-4103")).toMatchObject({ delivered: false, milestoneCategory: "qualified", evidenceProven: 2, openDecisions: 1, decisionsKnown: true });
     expect(byId("ASMA-4103").decisions.filter((decision) => decision.title === "Allow retry cap on shared queue?")).toEqual([
-      expect.objectContaining({ state: "open", url: "https://example.invalid/synthetic/decisions/retry-cap" }),
+      expect.objectContaining({ id: "synthetic-decision-invoice-record", state: "open", url: "https://example.invalid/synthetic/decisions/retry-cap" }),
     ]);
-    expect(byId("ASMA-4104").decisions.find((decision) => decision.title === "Earlier rollout note")?.url).toBe("https://example.invalid/synthetic/decisions/earlier-rollout");
+    expect(byId("ASMA-4102")).toMatchObject({ openDecisions: 1, decisionsKnown: true });
+    expect(byId("ASMA-4104").decisions.filter((decision) => decision.title === "Earlier rollout note")).toEqual([
+      expect.objectContaining({ id: "synthetic-decision-closed-record", state: "closed", url: "https://example.invalid/synthetic/decisions/earlier-rollout" }),
+    ]);
     expect(byId("ASMA-4105").records.find((record) => record.id === "record-account-pr")?.url).toBe("https://example.invalid/synthetic/evidence/account-pr");
     expect(byId("ASMA-4104").milestoneCategory).toBe("released");
     expect(byId("ASMA-4104").evidenceSteps.find((step) => step.key === "deployed")?.state).toBe("unknown");
@@ -63,6 +66,19 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(byId("ASMA-4106").dependencies.detail).toContain("Plan graph unavailable");
     // A release record and passed check never promote the later steps.
     expect(byId("ASMA-4104").evidenceSteps.map((step) => step.state)).toEqual(["proven", "proven", "proven", "unknown"]);
+
+    const delivered = selectDeliveryScope(base, "delivered", "all");
+    expect(delivered.visibleGoals.map((goal) => goal.id)).toEqual(["ASMA-4101"]);
+    expect(delivered.stateTotals).toMatchObject({
+      total: 1, delivered: 1, open: 0,
+      categories: { deployed: 1, released: 0, qualified: 0, merged: 0, earlier: 0 },
+    });
+    const open = selectDeliveryScope(base, "open", "all");
+    expect(open.visibleGoals.map((goal) => goal.id)).toEqual(["ASMA-4102", "ASMA-4103", "ASMA-4104", "ASMA-4105", "ASMA-4106"]);
+    expect(open.stateTotals).toMatchObject({
+      total: 5, delivered: 0, open: 5,
+      categories: { deployed: 0, released: 1, qualified: 1, merged: 1, earlier: 2 },
+    });
   });
 
   it("uses a truthful read window ending at observation time and never overstates investment", () => {
@@ -107,19 +123,21 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(unavailable.previous).toEqual({ state: "unavailable", count: null });
     expect(unavailable.currentBuckets).toBeNull();
 
+    expect(complete.evidence!.sources!.find((source) => source.id === "usage")).toMatchObject({
+      status: "ready", stale: false, partial: false,
+      coverage: { basis: "history", complete: true, truncated: false, gaps: [] },
+    });
     const investment = selectDeliveryInvestment(complete.evidence, resolved);
     expect(investment.status).toBe("unknown");
     expect(investment.lines).toEqual([]);
     expect(investment.tokens).toBeNull();
     expect(investment.detail).toContain("wider window");
-    const exactEvidence = {
-      ...complete.evidence!,
-      window: {
-        from: new Date(resolved.from).toISOString(),
-        to: new Date(PORTFOLIO_DELIVERY_NOW).toISOString(),
-        hours: Math.round((PORTFOLIO_DELIVERY_NOW - resolved.from) / 3600_000),
-      },
+    const exactWindow = {
+      from: new Date(resolved.from).toISOString(),
+      to: new Date(PORTFOLIO_DELIVERY_NOW).toISOString(),
+      hours: Math.round((PORTFOLIO_DELIVERY_NOW - resolved.from) / 3600_000),
     };
+    const exactEvidence = { ...complete.evidence!, window: exactWindow };
     const exactInvestment = selectDeliveryInvestment(exactEvidence, resolved);
     expect(exactInvestment.status).toBe("available");
     expect(exactInvestment.lines).toEqual([
@@ -130,6 +148,14 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     ]);
     expect(exactInvestment.inProgress).toBe(true);
     expect(exactInvestment.detail).toContain("as of");
+    for (const state of ["partial", "stale", "unavailable"] as const) {
+      const stateEvidence = { ...portfolioDeliverySample(state).evidence!, window: exactWindow };
+      const unavailable = selectDeliveryInvestment(stateEvidence, resolved);
+      expect(unavailable.status, state).not.toBe("available");
+      expect(unavailable, state).toMatchObject({ tokens: null, cost: null, activeSeconds: null, requests: null, lines: [] });
+      expect(unavailable.detail, state).toMatch(/gap|partial|incomplete|stale|unavailable|absent/i);
+      expect(unavailable.detail, state).not.toContain("Tokens ·");
+    }
     const week = resolvePortfolioPeriod({ kind: "preset", preset: "7d" }, PORTFOLIO_DELIVERY_NOW, { timeZone: PORTFOLIO_DELIVERY_ZONE });
     expect(selectDeliveryInvestment(complete.evidence, week).status).toBe("unknown");
   });
@@ -174,7 +200,7 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(html).toContain("Unknown");
     expect(html).toContain("Investment");
     expect(html).toContain("wider window");
-    expect(html).toContain("per-goal attribution is unknown");
+    expect(html).toContain("unknown. Per-goal attribution is unknown.");
     expect(html).toContain("Open decision source: Earlier rollout note");
     expect(html).toContain("Back to goals");
     expect(html).toContain("Related tools");

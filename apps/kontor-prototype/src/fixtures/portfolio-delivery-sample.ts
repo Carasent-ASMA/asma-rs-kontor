@@ -15,6 +15,20 @@ export type PortfolioDeliverySampleState = "complete" | "partial" | "stale" | "u
 
 const sha = (char: string) => char.repeat(64);
 const NOW_ISO = "2026-12-29T11:00:00Z";
+function hash32(text: string, seed: number): string {
+  let value = seed >>> 0;
+  for (let index = 0; index < text.length; index += 1) {
+    value ^= text.charCodeAt(index);
+    value = Math.imul(value, 0x01000193);
+  }
+  return (value >>> 0).toString(16).padStart(8, "0");
+}
+/** Matches the live dashboard reader's stable projection id for a recorded decision. */
+function liveRecordedDecisionId(sourceId: string, recordId: string): string {
+  const idBase = recordId.length <= 180 ? `${sourceId}:${recordId}` : `${sourceId}:${recordId.slice(0, 120)}`;
+  const text = ["issues", "recorded", idBase, "", "", ""].join("\u241f");
+  return `dec_${hash32(text, 0x811c9dc5)}${hash32(text, 0x9e3779b9)}`;
+}
 
 function sourceSummary(
   id: string,
@@ -314,6 +328,50 @@ function gitSource(state: PortfolioDeliverySampleState): NonNullable<PortfolioDe
   };
 }
 
+function usageSource(state: PortfolioDeliverySampleState): NonNullable<PortfolioDeliveryEvidence["sources"]>[number] {
+  const readFrom = "2026-10-30T23:00:00Z";
+  if (state === "partial") {
+    return {
+      id: "usage", status: "partial", confidence: "partial", stale: false, partial: true, asOf: NOW_ISO, checkedAt: NOW_ISO,
+      coverage: {
+        basis: "history",
+        from: "2026-12-11T00:00:00Z",
+        to: NOW_ISO,
+        complete: false,
+        truncated: false,
+        gaps: [{ from: readFrom, to: "2026-12-11T00:00:00Z", reason: "Usage ledger starts after the requested window." }],
+      },
+      detail: "Synthetic: usage ledger coverage starts after the requested period.",
+    };
+  }
+  if (state === "stale") {
+    return {
+      id: "usage", status: "stale", confidence: "stale", stale: true, partial: true, asOf: "2026-12-25T10:00:00Z", checkedAt: NOW_ISO,
+      coverage: {
+        basis: "history",
+        from: "2025-01-01T00:00:00Z",
+        to: "2026-12-25T10:00:00Z",
+        complete: false,
+        truncated: false,
+        gaps: [{ from: "2026-12-25T10:00:00Z", to: NOW_ISO, reason: "Usage ledger has not checked the rest of the requested window." }],
+      },
+      detail: "Synthetic: usage ledger is older than 48 hours.",
+    };
+  }
+  if (state === "unavailable") {
+    return {
+      id: "usage", status: "absent", confidence: "unknown", stale: false, partial: false, asOf: null, checkedAt: NOW_ISO,
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] },
+      detail: "Synthetic: no usage ledger is configured.",
+    };
+  }
+  return {
+    id: "usage", status: "ready", confidence: "confirmed", stale: false, partial: false, asOf: NOW_ISO, checkedAt: NOW_ISO,
+    coverage: { basis: "history", from: "2025-01-01T00:00:00Z", to: NOW_ISO, complete: true, truncated: false, gaps: [] },
+    detail: null,
+  };
+}
+
 export function portfolioDeliverySample(state: PortfolioDeliverySampleState = "complete") {
   const reads: Record<string, SourceRead> = {
     "plan-harbor": planRead("plan-harbor", "Harbor export", "ASMA-4101", "harbor", [
@@ -383,22 +441,25 @@ export function portfolioDeliverySample(state: PortfolioDeliverySampleState = "c
     hostId: "synthetic-preview-host",
     readAt: NOW_ISO,
     window: { from: readFrom, to: NOW_ISO, hours: readHours },
-    sources: [gitSource(state), ...decisionSourceStates],
+    sources: [gitSource(state), usageSource(state), ...decisionSourceStates],
     delivery: { items: syntheticDeployments(), truncated: false, records: [] },
     decisions: [
       {
-        id: "synthetic-decision-invoice", source: "desk", kind: "recorded", title: "Allow retry cap on shared queue?", detail: null,
-        state: "open", owner: "TPM", sourceTime: NOW_ISO, sourceRevision: "synthetic-r1", deadlineAt: "2026-12-30T08:00:00Z",
+        id: liveRecordedDecisionId("decisions-asma-4103", "synthetic-decision-invoice-record"), source: "issues", kind: "recorded",
+        title: "Allow retry cap on shared queue?", detail: null,
+        state: "open", owner: "TPM", sourceTime: NOW_ISO, sourceRevision: sha("2"), deadlineAt: null,
         confidence: "confirmed", goalId: "ASMA-4103", goalIds: ["ASMA-4103"], chatId: null, chatIds: [], issueKeys: ["ASMA-4103"], prRef: null,
       },
       {
-        id: "synthetic-decision-signal", source: "desk", kind: "recorded", title: "Route alerts through fallback?", detail: null,
-        state: "open", owner: "QA lead", sourceTime: NOW_ISO, sourceRevision: "synthetic-r2", deadlineAt: "2026-12-31T12:00:00Z",
+        id: liveRecordedDecisionId("decisions-asma-4102", "synthetic-decision-signal-record"), source: "issues", kind: "recorded",
+        title: "Route alerts through fallback?", detail: null,
+        state: "open", owner: "QA lead", sourceTime: NOW_ISO, sourceRevision: sha("2"), deadlineAt: null,
         confidence: "confirmed", goalId: "ASMA-4102", goalIds: ["ASMA-4102"], chatId: null, chatIds: [], issueKeys: ["ASMA-4102"], prRef: null,
       },
       {
-        id: "synthetic-decision-closed", source: "desk", kind: "recorded", title: "Earlier rollout note", detail: null,
-        state: "closed", owner: null, sourceTime: "2026-12-15T09:00:00Z", sourceRevision: "synthetic-r3", deadlineAt: null,
+        id: liveRecordedDecisionId("decisions-asma-4104", "synthetic-decision-closed-record"), source: "issues", kind: "recorded",
+        title: "Earlier rollout note", detail: null,
+        state: "closed", owner: null, sourceTime: NOW_ISO, sourceRevision: sha("2"), deadlineAt: null,
         confidence: "confirmed", goalId: "ASMA-4104", goalIds: ["ASMA-4104"], chatId: null, chatIds: [], issueKeys: ["ASMA-4104"], prRef: null,
       },
     ],
