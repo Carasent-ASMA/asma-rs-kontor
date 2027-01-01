@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, symlinkSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, symlinkSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -125,7 +125,7 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
 });
 
 it("allows a relocated data root and refuses linked ticket directories", () => {
-  const base = mkdtempSync(join(tmpdir(), "epic-placement-"));
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "epic-placement-")));
   roots.push(base);
   const root = join(base, "epic-projects"), link = join(base, "selected"), epic = "DEMO-1";
   const dir = join(root, epic, "DEMO-2");
