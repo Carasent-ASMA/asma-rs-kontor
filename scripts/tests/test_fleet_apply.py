@@ -1000,6 +1000,104 @@ def _fake_service_report(folder, state, label=LABEL):
     return f"{target} = {{\n\targuments = {{\n{lines}\t}}\n\tpid = 7\n}}\n"
 
 
+def _service_report_arguments(arguments, environment=None, label=LABEL):
+    target = f"gui/{os.getuid()}/{label}"
+    lines = "".join(f"\t\t{arg}\n" for arg in arguments)
+    env = ""
+    if environment:
+        entries = "".join(f"\t\t{key} => {value}\n" for key, value in environment.items())
+        env = f"\tenvironment = {{\n{entries}\t}}\n"
+    return f"{target} = {{\n\targuments = {{\n{lines}\t}}\n{env}\tpid = 7\n}}\n"
+
+
+def test_service_read_without_config_dir_uses_registered_folder(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = _configured_bare_project(root / "project-root")
+    Project(project).bind()
+    args = ["/bin/guard", "/usr/bin/kontor-daemon", "--state-root", str(state), "--port", "7717"]
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(args)
+    )
+    service = apply.Service.read(LABEL)
+    assert service.folder.samefile(project)
+    assert service.registered is True
+
+
+def test_service_read_uses_launch_environment_and_refuses_conflicts(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = _configured_bare_project(root / "project-root")
+    Project(project).bind()
+    base = ["/bin/guard", "/usr/bin/kontor-daemon", "--state-root", str(state), "--port", "7717"]
+    # No flag and no registration: the missing launch setting is named.
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(base)
+    )
+    monkeypatch.setattr(apply, "enrolled", lambda: (_ for _ in ()).throw(
+        apply.direct.DirectRouteError("This computer has no registered private folders.")
+    ))
+    with pytest.raises(apply.ApplyError, match="no --config-dir.*registered"):
+        apply.Service.read(LABEL)
+    monkeypatch.undo()
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    # Environment selection follows the same precedence as the daemon.
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: _service_report_arguments(
+            base, environment={"KONTOR_CONFIG_DIR": str(project)}
+        ),
+    )
+    assert apply.Service.read(LABEL).folder.samefile(project)
+    # Both configured sources naming different folders conflict as a launch setting.
+    duplicate = [*base, "--config-dir", str(project), "--config-dir", str(project)]
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(duplicate)
+    )
+    with pytest.raises(apply.ApplyError, match="conflicting --config-dir"):
+        apply.Service.read(LABEL)
+    # A missing configured folder is a stale launch setting.
+    stale = [*base, "--config-dir", str(root / "gone")]
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(stale)
+    )
+    with pytest.raises(apply.ApplyError, match="--config-dir.*stale.*without links"):
+        apply.Service.read(LABEL)
+    # A flag with no value is refused.
+    missing_value = [*base, "--config-dir"]
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(missing_value)
+    )
+    with pytest.raises(apply.ApplyError, match="--config-dir.*no value"):
+        apply.Service.read(LABEL)
+
+
+def test_apply_registered_service_folder_mode_with_fake_service(kontor, monkeypatch):
+    original_report = kontor.report
+    monkeypatch.setattr(
+        watcher, "_job_report",
+        lambda target: original_report(target).replace(str(kontor.folder), str(kontor.config)),
+    )
+    assert apply.Service.read(LABEL).registered is True
+    before = kontor.project.selected()
+    fleet = kontor.edit()
+    result, _ = change(kontor)
+    assert result["status"] == "applied" and result["roles"] == 1
+    assert kontor.current["policy_hash"] == digest(fleet)
+    assert (kontor.config / "orchestration/fleet.yml").read_bytes() == fleet
+    assert (kontor.config / "orchestration/orchestration.yml").read_bytes() == (
+        kontor.original_entry
+    )
+    assert kontor.events == ["activate"]
+    assert kontor.project.selected() != before
+    assert kontor.project.selected().name == result["snapshot"]
+
+
 def _configured_bare_project(root, key="ONE"):
     config = configure(root / "config", key)
     (config / "host.yml").write_text(yaml.safe_dump({
@@ -1059,9 +1157,13 @@ def test_apply_own_copy_guard_compares_physical_folders(
         return original_load(folder, *args, **kwargs)
 
     monkeypatch.setattr(apply, "_load", detect)
-    with pytest.raises(apply.ApplyError, match="own copy"):
+    # The service folder is the registered project folder itself: this is the
+    # single-source registered mode, not a legacy separate own copy.
+    with pytest.raises(_StopBeforeServiceAccess):
         apply.prepare(project_path)
-    assert calls == [normal]
+    assert calls and calls[0].samefile(normal)
+    assert all(call.samefile(normal) for call in calls)
+    assert apply.Service.read(LABEL).registered is True
     assert (normal / "host.yml").read_bytes() == config_before["host.yml"]
 
 
@@ -1320,9 +1422,13 @@ def test_apply_own_copy_guard_refuses_linked_parent_and_alias(
         return original_load(folder, *args, **kwargs)
 
     monkeypatch.setattr(apply, "_load", detect)
-    with pytest.raises(apply.ApplyError, match="own copy"):
+    # The registered project folder is accepted through an alias or linked
+    # parent; it is the same registered single source, not a separate copy.
+    with pytest.raises(_StopBeforeServiceAccess):
         apply.prepare(normal)
-    assert calls == [normal]
+    assert calls and calls[0].samefile(normal)
+    assert all(call.samefile(normal) for call in calls)
+    assert apply.Service.read(LABEL).registered is True
     assert (normal / "host.yml").read_bytes() == config_before["host.yml"]
 
 

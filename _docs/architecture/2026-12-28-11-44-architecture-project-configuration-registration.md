@@ -579,3 +579,30 @@ Not tested here: live host installation/restart, daemon/service adoption
 CLI compatibility checkout change (separate repository task checkout). The
 verification receipt records the exact branch revision and only the impacted
 checks run for this task.
+
+## Trial and operator control extensions (ASMA-9863, ASMA-9864)
+
+`kontor-config` also exposes read-only settings hashing (`settings`) and
+process-scoped trial validation (`trial`). `KONTOR_TRIAL_ROOT` names one
+private directory; `Trial::from_env` and the equivalent Node checks refuse a
+relative, missing, symlinked, group/other-writable or live-aliasing root and
+require child `HOME` at `<root>/home` with XDG, Paseo, temp, state, config and
+plugin locations inside it. `Trial::child_environment` exports the isolated
+layout and separate `KONTOR_TRIAL_PORT`; `kontor config trial run` copies the
+selected configuration folder, strips inherited credential/plugin-state
+overrides, refuses the live port 7717 and removes the root after exit unless
+`--keep` is given. The CLI guard checks explicit state roots and loopback base
+URLs, the daemon guard checks state, config and serving port before creating
+state, and the plugin reader plus install/prompt scripts refuse paths outside
+the root.
+
+`kontor config` now exposes `show`, `status`, `validate`, `diff`, `bind`,
+`apply` and `rollback` beside `resolve`. `show`/`status`/`validate`/`diff` are
+offline and hash-only; snapshot digest computation matches the workflow pack's
+`{relative_path: sha256}` canonical JSON digest. `bind` delegates to
+`kontor-fleet bind`; `apply` and `rollback` prepare one explicit approval
+digest and delegate effects to the existing `kontor-fleet apply` /
+`show --sync` and plugin `session-prompts.mjs` activate/rollback operations.
+Commands are implemented in `crates/kontor-cli/src/config.rs`, hashing helpers
+in `crates/kontor-config/src/settings.rs`, and trial validation in
+`crates/kontor-config/src/trial.rs` and `apps/paseo-plugin/{server,scripts}/trial.*`.

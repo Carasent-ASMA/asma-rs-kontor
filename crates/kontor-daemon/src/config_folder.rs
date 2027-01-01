@@ -1,6 +1,8 @@
 //! Explicit, read-only selection of a project's YAML authoring folder.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -10,14 +12,27 @@ use serde::de::DeserializeOwned;
 pub const ENTRY: &str = "orchestration/orchestration.yml";
 
 /// A named refusal, deliberately excluding parser messages and source values.
-#[derive(Debug, thiserror::Error)]
-#[error("{problem}: {path}")]
+#[derive(Debug, Clone)]
 pub struct ConfigError {
     /// The setting or file that needs attention.
     pub path: PathBuf,
     /// A stable description without potentially secret document contents.
     pub problem: &'static str,
+    /// Optional selection detail that itself contains only a name or path.
+    pub detail: Option<String>,
 }
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.problem, self.path.display())?;
+        if let Some(detail) = &self.detail {
+            write!(formatter, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigError {}
 
 /// Bootstrap project identity. Activated workflow policy remains in its artifacts.
 #[derive(Debug, Clone, Deserialize)]
@@ -107,26 +122,71 @@ impl ConfigFolder {
             .map_err(|_| refusal(&self.fleet, "invalid fleet configuration"))
     }
 
-    /// Select the flag before the environment, resolving relative paths once.
+    /// Resolve the selected folder with the shared project configuration rule:
+    /// explicit flag, then `KONTOR_CONFIG_DIR`, then the verified private
+    /// project registration. `environment` is the caller's already-read
+    /// variable value; when absent the process environment is consulted.
     ///
     /// # Errors
     /// Refuses an absent selection, missing folder, invalid YAML or bad reference.
     pub fn select(flag: Option<&Path>, environment: Option<&Path>) -> Result<Self, ConfigError> {
-        let selected = flag
-            .or(environment)
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| {
-                refusal(
-                    "--config-dir / KONTOR_CONFIG_DIR",
-                    "no config folder selected",
-                )
-            })?;
-        let root = selected
-            .canonicalize()
-            .map_err(|_| refusal(selected, "config folder does not exist or cannot be read"))?;
-        if !root.is_dir() {
-            return Err(refusal(root, "config folder is not a directory"));
-        }
+        let environment = environment.map(Path::to_path_buf);
+        let lookup = move |name: &str| -> Option<OsString> {
+            match name {
+                "KONTOR_CONFIG_DIR" => environment
+                    .as_ref()
+                    .map(|path| path.clone().into_os_string())
+                    .or_else(|| std::env::var_os(name)),
+                _ => std::env::var_os(name),
+            }
+        };
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|path| path.canonicalize().unwrap_or(path));
+        Self::select_with(lookup, flag, cwd.as_deref())
+    }
+
+    /// Resolve the selected folder with an injected environment lookup and
+    /// invocation folder. Consumers that must be deterministic in tests use
+    /// this entry point; production uses [`Self::select`].
+    ///
+    /// # Errors
+    /// Refuses an absent selection, missing folder, invalid YAML or bad reference.
+    pub fn select_with(
+        lookup: impl Fn(&str) -> Option<OsString>,
+        flag: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let root = select_root_with(lookup, flag, cwd)?;
+        Self::from_root(root)
+    }
+
+    /// Resolve only the selected folder, without parsing its project entry.
+    /// The review-desk check validates its own subset of files in this folder.
+    ///
+    /// # Errors
+    /// Returns the shared selection refusal by name.
+    pub fn select_root(
+        flag: Option<&Path>,
+        environment: Option<&Path>,
+    ) -> Result<PathBuf, ConfigError> {
+        let environment = environment.map(Path::to_path_buf);
+        let lookup = move |name: &str| -> Option<OsString> {
+            match name {
+                "KONTOR_CONFIG_DIR" => environment
+                    .as_ref()
+                    .map(|path| path.clone().into_os_string())
+                    .or_else(|| std::env::var_os(name)),
+                _ => std::env::var_os(name),
+            }
+        };
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|path| path.canonicalize().unwrap_or(path));
+        select_root_with(lookup, flag, cwd.as_deref())
+    }
+
+    fn from_root(root: PathBuf) -> Result<Self, ConfigError> {
         let entry_path = resolve_reference(&root, ENTRY)?;
         let text = std::fs::read_to_string(&entry_path)
             .map_err(|_| refusal(&entry_path, "config file cannot be read"))?;
@@ -519,9 +579,35 @@ fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
     })
 }
 
+fn select_root_with(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    flag: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let selection = kontor_config::resolve_with(lookup, flag, cwd).map_err(selection_refusal)?;
+    Ok(selection.root)
+}
+
+fn selection_refusal(detail: String) -> ConfigError {
+    if detail == kontor_config::UNREGISTERED {
+        ConfigError {
+            path: PathBuf::from("--config-dir / KONTOR_CONFIG_DIR"),
+            problem: "no config folder selected",
+            detail: Some(detail),
+        }
+    } else {
+        ConfigError {
+            path: PathBuf::from("--config-dir / KONTOR_CONFIG_DIR"),
+            problem: "config folder selection failed",
+            detail: Some(detail),
+        }
+    }
+}
+
 fn refusal(path: impl Into<PathBuf>, problem: &'static str) -> ConfigError {
     ConfigError {
         path: path.into(),
         problem,
+        detail: None,
     }
 }

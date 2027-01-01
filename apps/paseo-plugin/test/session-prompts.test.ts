@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SESSION_PROMPTS_YAML, PREVIOUS_DEFAULT_REVISIONS } from "../server/session-prompts-default";
 import {
   KINDS, SessionPromptsError, activate, applySetup, builtinCatalog, loadPromptCatalog, planSetup, preview, projectGoverned, projectGovernedRolePrompts, promptsRoot,
-  resolveSessionPrompts, rollback, selectedProject, setup, sha256, status, templateVersion, unbind, type PromptCatalog,
+  resolveSessionPrompts, rollback, selectedFolder, selectedProject, setup, sha256, status, templateVersion, unbind, type PromptCatalog,
 } from "../server/session-prompts";
 import { RETIRED_DEFAULT_TEMPLATES, adamLineagePersona, bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
 import { OPERATOR_DECISION_RULE } from "./prompt-expectations";
@@ -904,5 +904,46 @@ describe("fixed path containment", () => {
     await expect(activate(state, { ...input(exm), revision, expectedActive: "none" })).rejects.toThrow("is reached through projects/EXM/history");
     expect(await readdir(outside)).toEqual([planted]);
     expect(existsSync(join(state, "bindings"))).toBe(false);
+  });
+
+  it("resolves a registered project folder without an explicit selection and keeps explicit selections first", async () => {
+    const { root, state: paseoState } = await scratch();
+    const exm = await folder(root, "registered", "REG");
+    const real = await realpath(exm);
+    const stateRoot = join(root, "state");
+    await mkdir(join(stateRoot, "kontor/projects/placeholder"), { recursive: true });
+    const command = join(root, "fake-kontor");
+    await writeFile(command, `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") !== "config resolve") process.exit(9);
+process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", config_dir: ${JSON.stringify(real)},
+  project: { key: "REG", name: "Registered", identity: "a".repeat(64) },
+  registration: { record: ${JSON.stringify(join(stateRoot, "kontor/projects/placeholder/source.json"))}, schema_version: 1, source: "local" } }));
+`);
+    await chmod(command, 0o755);
+    vi.stubEnv("XDG_STATE_HOME", stateRoot);
+    vi.stubEnv("KONTOR_PLUGIN_CLI_COMMAND", command);
+    vi.stubEnv("KONTOR_CONFIG_DIR", "");
+    expect(await selectedFolder(undefined)).toBe(real);
+    const viewed = await preview({});
+    expect(viewed).toMatchObject({ config_dir: real, project_key: "REG" });
+    // Explicit folder and environment still win over the registry.
+    vi.stubEnv("KONTOR_CONFIG_DIR", EXAMPLES);
+    expect(await selectedFolder(undefined)).toBe(await realpath(EXAMPLES));
+    expect((await preview({})).project_key).toBe("EXM");
+    vi.stubEnv("KONTOR_CONFIG_DIR", "");
+    // Status without arguments reads the registered project's pointer too.
+    expect(await status(paseoState, DEFAULT_SESSION_PROMPTS_YAML, {})).toMatchObject({
+      project: { project_key: "REG", source: { config_dir: real } },
+    });
+    // A registered folder that vanished refuses instead of selecting another project.
+    await rm(exm, { recursive: true, force: true });
+    await expect(selectedFolder(undefined)).rejects.toThrow(/registered project folder/);
+  });
+
+  it("refuses preview without any explicit or registered project folder", async () => {
+    const { root } = await scratch();
+    vi.stubEnv("XDG_STATE_HOME", join(root, "empty-state"));
+    vi.stubEnv("KONTOR_CONFIG_DIR", "");
+    await expect(preview({})).rejects.toThrow(/no config folder selected/);
   });
 });

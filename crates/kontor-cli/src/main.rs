@@ -33,6 +33,7 @@ mod screen;
 mod selection;
 mod session;
 mod surface;
+mod trial;
 mod work_settings;
 mod workspace;
 
@@ -64,6 +65,10 @@ fn main() -> std::process::ExitCode {
     }
 
     let matches = commands::build().get_matches();
+    if let Err(problem) = crate::trial::guard_matches(&matches) {
+        output::note(problem);
+        return std::process::ExitCode::from(ExitClass::Local.code());
+    }
     if let Err(problem) = cli_env::load_for_matches(&matches) {
         output::note(problem);
         return std::process::ExitCode::from(ExitClass::Local.code());

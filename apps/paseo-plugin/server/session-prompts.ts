@@ -2,10 +2,11 @@
 //
 // Self-contained on purpose: it imports only node: modules and `yaml`, so the operator command
 // (scripts/session-prompts.mjs) loads this exact file with Node's type stripping and cannot drift from the plugin.
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 
@@ -279,11 +280,67 @@ async function makeInside(base: string, relative: string, what: string): Promise
   return inside(base, relative, what, true);
 }
 
-/** A canonical, existing config folder chosen by the caller. */
+const UNREGISTERED_PREFIX = "no registered project config folder";
+
+/**
+ * Resolve the registered project folder through the one offline JSON interface.
+ * This command keeps its executable self-contained (node builtins + yaml only),
+ * so the operator script and the plugin share this exact selection rule.
+ */
+async function registeredFolder(): Promise<string> {
+  const command = process.env.KONTOR_PLUGIN_CLI_COMMAND?.trim() || "kontor";
+  const answer = await new Promise<{ stdout: string; stderr: string; code: number | null; failed?: NodeJS.ErrnoException }>((done) => {
+    execFile(command, ["config", "resolve"], {
+      encoding: "utf8", env: process.env, timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true,
+    }, (error, stdout, stderr) => {
+      if (!error) return done({ stdout, stderr, code: 0 });
+      const raw: unknown = (error as { code?: unknown }).code;
+      const code = typeof raw === "number" ? raw : null;
+      done({ stdout: stdout ?? "", stderr: stderr ?? "", code, failed: error as NodeJS.ErrnoException });
+    });
+  });
+  if (answer.failed && typeof answer.failed.code === "string") {
+    if (answer.failed.code === "ENOENT") {
+      refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected and `kontor config resolve` is not installed");
+    }
+    refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected and `kontor config resolve` could not run");
+  }
+  if (answer.code === 2) {
+    const reason = answer.stderr.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+    if (reason.startsWith(UNREGISTERED_PREFIX)) {
+      refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected and no registered project folder");
+    }
+    if (/unrecognized subcommand|unexpected argument 'config'|unknown (?:sub)?command/i.test(reason)) {
+      refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected and the installed `kontor` does not provide `config resolve`");
+    }
+    refuse("--config-dir / KONTOR_CONFIG_DIR", reason || "no config folder selected");
+  }
+  if (answer.code !== 0) refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected");
+  let value: unknown;
+  try { value = JSON.parse(answer.stdout); } catch { refuse("--config-dir / KONTOR_CONFIG_DIR", "the registered project resolver returned invalid JSON"); }
+  const selected = value as { schema_version?: unknown; config_dir?: unknown } | null;
+  if (!selected || selected.schema_version !== 1) {
+    return refuse("--config-dir / KONTOR_CONFIG_DIR", "the registered project resolver returned an invalid selection");
+  }
+  const selectedDir = selected.config_dir;
+  if (typeof selectedDir !== "string" || !isAbsolute(selectedDir)) {
+    return refuse("--config-dir / KONTOR_CONFIG_DIR", "the registered project resolver returned an invalid selection");
+  }
+  const root = await realpath(selectedDir).catch(() => refuse("--config-dir / KONTOR_CONFIG_DIR", "the registered project folder does not exist or cannot be read"));
+  if (!(await stat(root)).isDirectory()) refuse("--config-dir / KONTOR_CONFIG_DIR", "the registered project folder is not a directory");
+  return root;
+}
+
+/** A canonical, existing config folder chosen explicitly or by verified registration. */
 export async function selectedFolder(configDir: string | undefined): Promise<string> {
-  if (!configDir?.trim()) return refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected");
-  if (!isAbsolute(configDir)) refuse("--config-dir", "must be an absolute path");
-  const root = await realpath(configDir).catch(() => refuse("--config-dir", "does not exist or cannot be read"));
+  let chosen = configDir?.trim();
+  if (!chosen) {
+    const environment = process.env.KONTOR_CONFIG_DIR?.trim();
+    if (!environment) return registeredFolder();
+    chosen = isAbsolute(environment) ? environment : resolve(process.cwd(), environment);
+  }
+  if (!isAbsolute(chosen)) refuse("--config-dir", "must be an absolute path");
+  const root = await realpath(chosen).catch(() => refuse("--config-dir", "does not exist or cannot be read"));
   if (!(await stat(root)).isDirectory()) refuse("--config-dir", "is not a directory");
   return root;
 }
@@ -750,7 +807,10 @@ export async function preview(input: { configDir?: string }) {
  * `configDir`: that project's pointer, bindings, retained revisions and whether the folder holds an unactivated edit.
  */
 export async function status(root: string, builtinText: string, input: { configDir?: string; paseoProjects?: readonly string[] }) {
-  if (!input.configDir && !input.paseoProjects?.length) refuse("status", "name --config-dir or --paseo-project");
+  if (!input.configDir && !input.paseoProjects?.length) {
+    const folder = await selectedFolder(undefined);
+    return status(root, builtinText, { ...input, configDir: folder });
+  }
   const builtin = resolveSessionPrompts(builtinText);
   const sessions = await Promise.all((input.paseoProjects ?? []).map(async (id) => {
     const catalog = await loadPromptCatalog(root, builtinText, paseoProjectId(id));

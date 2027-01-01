@@ -256,7 +256,7 @@ def test_linked_parent_service_copy_supports_read_draft_check_and_apply(
     assert kontor.project.selected().name == applied["snapshot"]
 
 
-def test_edit_own_copy_via_linked_parent_is_refused(
+def test_edit_registered_service_via_linked_parent_is_viewed(
     kontor, monkeypatch, capsys, tmp_path
 ):
     home = tmp_path.resolve()
@@ -269,21 +269,20 @@ def test_edit_own_copy_via_linked_parent_is_refused(
         lambda target: original_report(target).replace(str(kontor.folder), str(typed)),
     )
     before = state_of(kontor)
-    code, held, err = run_cli(
+    code, view, err = run_cli(
         monkeypatch, capsys, "--config-dir", str(kontor.config), "edit"
     )
-    assert code == 1 and "own copy" in err
-    assert held["status"] == "held" and "own copy" in held["reason"]
+    assert code == 0 and err == "" and view["active"] is True
+    assert view["folder"] == str(kontor.config)
     assert state_of(kontor) == before and not kontor.events
     payload = draft(kontor, lambda chains, bindings: chains.__setitem__(
         "build", [["sol"]]
     ))
-    code, held, err = run_cli(
+    code, check, err = run_cli(
         monkeypatch, capsys, "--config-dir", str(kontor.config),
         "edit", "--draft", "-", payload=payload,
     )
-    assert code == 1 and err == ""
-    assert held["status"] == "held" and "own copy" in held["reason"]
+    assert code == 0 and err == "" and check["status"] == "approval_required"
     assert state_of(kontor) == before and not kontor.events
 
 

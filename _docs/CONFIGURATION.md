@@ -4330,3 +4330,40 @@ allowed. New enrollments cannot add privileges beyond the approved
 snapshot. A changed owner or grant cannot take over older assignments.
 Restore missing inputs or reconcile a stopped project through its owner.
 Do not create a second watcher or replay an uncertain operation.
+
+## Trial isolation and configuration operations (ASMA-9863, ASMA-9864)
+
+`kontor config trial run [--root DIR] [--config-dir DIR] [--port PORT] [--keep] -- PROGRAM ...`
+runs one process and its children inside one private trial root. It sets
+separate `HOME`, `XDG_*`, `PASEO_HOME`, `TMPDIR`, `KONTOR_CONFIG_DIR`,
+`KONTOR_TRIAL_ROOT` and `KONTOR_TRIAL_PORT` locations, copies the selected
+editable configuration folder into `<root>/config`, removes inherited live
+credential and plugin-state overrides and refuses the live port 7717, live
+home/state/config aliases, symlinked or group-writable roots and non-empty
+roots. The copied configuration is the only one the trial can edit; the
+installed folder and project state stay byte-for-byte unchanged. The root is
+removed after the command exits, including a failed command, unless `--keep`
+is given. `KONTOR_TRIAL_ROOT` also makes the `kontor` CLI, `kontor-daemon`
+and the Paseo plugin refuse state, config, homes, storage, base URLs or a port
+outside the trial or one that aliases a live location. Trial mode writes no
+persistent switch and grants no live effects.
+
+`kontor config` adds offline operator commands over the same resolver and the
+existing workflow/plugin operations. Every command accepts `--config-dir`;
+without it the flag/environment/registration precedence is unchanged.
+
+| Command | Effect |
+| --- | --- |
+| `resolve` | Read-only JSON resolver projection (unchanged interface). |
+| `show` | Selected project, effective settings hash and every YAML file digest; never file contents or secret values. |
+| `status` | Component status offline: selected snapshot selector, active prompt revision and bindings, launchd launch setting, active daemon fleet hash, drift entries and pending restarts. |
+| `validate` | Parses every editable YAML document, checks required files, fleet policy shape and launch-setting consistency. Exits 1 when a check fails. |
+| `diff` | Compares selected editable files with `--against PATH`, or compares snapshot, prompt, service-copy and daemon-fleet references by hash only. |
+| `bind` | Hands enrollment/rebind to the existing `kontor-fleet bind` operation with the selected folder. |
+| `apply` | Prepares the existing `kontor-fleet apply` plan and session-prompt preview/activation plan, prints one digest, writes nothing without `--yes DIGEST`, then applies only that plan and reports partial failure truthfully. |
+| `rollback` | Restores a retained configuration snapshot (`--snapshot DIGEST`) and/or rolls the prompt pointer back (`--prompt-revision SHA256|builtin`), fenced by `--expected-prompt-active`, with one digest-qualified plan. Snapshot rollback retains the current bytes first, preserves `host.yml` and `orchestration/goals.yml`, and reports pending daemon restart separately. |
+
+`apply` and `rollback` keep existing revisions and authorizations: the fleet
+step requires the workflow program's own approval digest and the prompt step
+requires exact revision and expected-active fencing. No command reads a
+credential file, loads a login environment file or opens a network connection.

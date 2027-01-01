@@ -13,6 +13,8 @@
 mod identity;
 mod registration;
 mod resolve;
+pub mod settings;
+pub mod trial;
 
 pub use identity::{
     ENTRY, ProjectIdentity, project_identity, project_identity_digest, project_root_at,

@@ -544,6 +544,25 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     )
 
 
+def registered_local_folder(folder: Path) -> Path | None:
+    """Return the verified physical folder when it is a local registered project.
+
+    Unlike ``enrolled`` this checks one named folder without consulting the
+    working directory or making a multiple-registration choice. It never
+    writes state or repairs a record.
+    """
+    try:
+        project = Project(folder, create_state=False)
+        profile = project._profile()
+    except (OSError, ValueError, SelectionError, RuntimeError):
+        return None
+    if profile.get("source") != "local":
+        return None
+    if not registration.matches_identity_directory(project.record, profile):
+        return None
+    return project.config
+
+
 class Project:
     """One private selector per established identity. Never infer from cwd."""
 

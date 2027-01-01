@@ -3,17 +3,140 @@
 #[path = "support/config.rs"]
 mod support;
 
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
 use kontor_daemon::config_folder::{ConfigFolder, ENTRY};
 use kontor_daemon::{Daemon, DaemonConfig};
 
+fn isolated_state(root: &Path) -> PathBuf {
+    let state = root.join("isolated-state");
+    fs::create_dir_all(&state).unwrap();
+    state
+}
+
+fn lookup(state: &Path) -> impl Fn(&str) -> Option<OsString> {
+    let state = state.to_path_buf();
+    move |name: &str| match name {
+        "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
+        "KONTOR_CONFIG_DIR" => None,
+        _ => None,
+    }
+}
+
+fn register(state: &Path, folder: &Path) -> PathBuf {
+    let identity = kontor_config::verify_project(folder).unwrap().identity;
+    let directory = state.join("kontor/projects").join(&identity);
+    fs::create_dir_all(&directory).unwrap();
+    let record = directory.join("source.json");
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "config_dir": folder.canonicalize().unwrap().to_str().unwrap(),
+        "project": identity,
+        "source": "local",
+    });
+    fs::write(&record, serde_json::to_string(&document).unwrap()).unwrap();
+    let mut permissions = fs::metadata(&record).unwrap().permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&record, permissions).unwrap();
+    record
+}
+
+fn second_project_folder(root: &Path) -> PathBuf {
+    let folder = support::write_config_folder(root);
+    let entry = folder.join(ENTRY);
+    let yaml = fs::read_to_string(&entry).unwrap();
+    let yaml = yaml
+        .replacen("  key: EXM\n", "  key: EX2\n", 1)
+        .replacen("    project_key: EXM\n", "    project_key: EX2\n", 1)
+        .replace("example-org/example-project", "example-org/example-two");
+    fs::write(&entry, yaml).unwrap();
+    let tracker = folder.join("tracker/jira.yml");
+    if tracker.is_file() {
+        let text = fs::read_to_string(&tracker).unwrap();
+        fs::write(
+            &tracker,
+            text.replacen("project_key: EXM", "project_key: EX2", 1),
+        )
+        .unwrap();
+    }
+    folder
+}
+
+#[test]
+fn selection_prefers_registration_and_explicit_inputs_win() {
+    let root = tempfile::tempdir().unwrap();
+    let state = isolated_state(root.path());
+    let registered = support::write_config_folder(root.path());
+    let other = second_project_folder(&root.path().join("other"));
+    register(&state, &registered);
+    let injected = lookup(&state);
+
+    let selected = ConfigFolder::select_with(&injected, None, None).unwrap();
+    assert_eq!(selected.root(), registered.canonicalize().unwrap());
+    assert_eq!(selected.project.key, "EXM");
+
+    let flag = ConfigFolder::select_with(&injected, Some(&other), None).unwrap();
+    assert_eq!(flag.root(), other.canonicalize().unwrap());
+    assert_eq!(flag.project.key, "EX2");
+
+    let environment = ConfigFolder::select_with(
+        |name| match name {
+            "KONTOR_CONFIG_DIR" => Some(other.clone().into_os_string()),
+            _ => injected(name),
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(environment.root(), other.canonicalize().unwrap());
+
+    let missing = ConfigFolder::select_with(&injected, Some(&root.path().join("gone")), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("does not exist or cannot be read"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn selection_refuses_a_changed_registered_folder_without_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let state = isolated_state(root.path());
+    let registered = support::write_config_folder(root.path());
+    register(&state, &registered);
+    let entry = registered.join(ENTRY);
+    let yaml = fs::read_to_string(&entry).unwrap();
+    fs::write(
+        &entry,
+        yaml.replacen("  key: EXM\n", "  key: EX2\n", 1).replacen(
+            "    project_key: EXM\n",
+            "    project_key: EX2\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let error = ConfigFolder::select_with(&lookup(&state), None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("does not match the selected project"),
+        "{error}"
+    );
+}
+
 #[test]
 fn selection_is_explicit_and_the_flag_wins_over_the_environment() {
-    assert!(
-        ConfigFolder::select(None, None)
-            .unwrap_err()
-            .to_string()
-            .contains("KONTOR_CONFIG_DIR")
-    );
+    let root = tempfile::tempdir().unwrap();
+    let isolated = isolated_state(root.path());
+    let absent = ConfigFolder::select_with(&lookup(&isolated), None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(absent.contains("no config folder selected"), "{absent}");
+    assert!(absent.contains("KONTOR_CONFIG_DIR"), "{absent}");
     let root = tempfile::tempdir().unwrap();
     let folder = support::write_config_folder(root.path());
     let missing = root.path().join("missing environment selection");
@@ -726,11 +849,17 @@ fn unavailable_memory_client_does_not_migrate_an_existing_database() {
 #[test]
 fn absent_selection_and_non_folder_inputs_are_named_refusals() {
     let root = tempfile::tempdir().unwrap();
-    let state = root.path().join("uncreated state");
-    let error = Daemon::start_configured(DaemonConfig::at(&state))
+    let isolated = isolated_state(root.path());
+    let error = ConfigFolder::select_with(&lookup(&isolated), None, None)
         .unwrap_err()
         .to_string();
     assert!(error.contains("no config folder selected"), "{error}");
+    assert!(!isolated.join("kontor").exists());
+    let state = root.path().join("uncreated state");
+    let missing = Daemon::start_configured(DaemonConfig::at(&state).with_config_dir(&state))
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("config folder"), "{missing}");
     assert!(!state.exists());
     let file = root.path().join("a file");
     std::fs::write(&file, "{}").unwrap();

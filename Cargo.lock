@@ -2830,6 +2830,7 @@ dependencies = [
  "kontor-accounts",
  "kontor-api",
  "kontor-catalog",
+ "kontor-config",
  "kontor-context",
  "kontor-core",
  "kontor-fleet",

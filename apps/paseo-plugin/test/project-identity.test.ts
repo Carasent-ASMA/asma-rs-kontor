@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -46,5 +46,74 @@ describe("selected tracker and forge", () => {
       entry("ASMA", "https://tracker.invalid");
       expect(projectIdentity()).toEqual({ key: "ASMA", site: "https://tracker.invalid", organization: "selected-owner" });
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("uses the verified registered project and never falls back to the legacy ASMA identity for it", () => {
+    const root = mkdtempSync(join(tmpdir(), "identity-registered-"));
+    try {
+      const config = join(root, "config");
+      mkdirSync(join(config, "orchestration"), { recursive: true });
+      writeFileSync(join(config, "orchestration/orchestration.yml"), JSON.stringify({
+        project: { key: "REG", tracker: { kind: "jira", project_key: "REG", site: "https://registered.invalid" },
+          forge: { kind: "github", organization: "registered-org" } },
+      }));
+      const state = join(root, "state");
+      mkdirSync(join(state, "kontor/projects/placeholder"), { recursive: true });
+      const command = join(root, "fake-kontor");
+      writeFileSync(command, `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") !== "config resolve") process.exit(9);
+process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", config_dir: ${JSON.stringify(config)},
+  project: { key: "REG", name: "Registered", identity: "a".repeat(64) },
+  registration: { record: ${JSON.stringify(join(state, "kontor/projects/placeholder/source.json"))}, schema_version: 1, source: "local" } }));
+`);
+      chmodSync(command, 0o755);
+      vi.stubEnv("XDG_STATE_HOME", state);
+      vi.stubEnv("KONTOR_PLUGIN_CLI_COMMAND", command);
+      vi.stubEnv("KONTOR_CONFIG_DIR", "");
+      expect(projectIdentity()).toEqual({ key: "REG", organization: "registered-org", site: "https://registered.invalid" });
+      expect(selectedIssue("REG-1")).toBe(true);
+      expect(selectedIssue("ASMA-1")).toBe(false);
+
+      // A resolver refusal is final; it must not silently become legacy ASMA.
+      writeFileSync(command, `#!/usr/bin/env node
+process.stderr.write("project record does not match the selected project: /state/source.json\\n");
+process.exit(2);
+`);
+      expect(projectIdentity).toThrow(/does not match/);
+      // Malformed resolver output also refuses.
+      writeFileSync(command, "#!/usr/bin/env node\nprocess.stdout.write('{not json')\n");
+      expect(projectIdentity).toThrow(/invalid JSON/);
+      // A resolver answer naming another project identity refuses.
+      writeFileSync(command, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", config_dir: ${JSON.stringify(config)},
+  project: { key: "OTHER", name: "Other", identity: "a".repeat(64) },
+  registration: { record: ${JSON.stringify(join(state, "kontor/projects/placeholder/source.json"))}, schema_version: 1, source: "local" } }));
+`);
+      expect(projectIdentity).toThrow(/disagrees/);
+    } finally { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps explicit KONTOR_CONFIG_DIR ahead of the registration and legacy fallback for unconfigured hosts", () => {
+    const root = mkdtempSync(join(tmpdir(), "identity-explicit-"));
+    try {
+      const config = join(root, "config");
+      mkdirSync(join(config, "orchestration"), { recursive: true });
+      writeFileSync(join(config, "orchestration/orchestration.yml"), JSON.stringify({
+        project: { key: "EXM", tracker: { kind: "jira", project_key: "EXM", site: "https://explicit.invalid" },
+          forge: { kind: "github", organization: "explicit-org" } },
+      }));
+      const marker = join(root, "called");
+      const command = join(root, "fake-kontor");
+      writeFileSync(command, `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(marker)}, "called");\nprocess.exit(9);\n`);
+      chmodSync(command, 0o755);
+      vi.stubEnv("XDG_STATE_HOME", join(root, "state"));
+      vi.stubEnv("KONTOR_PLUGIN_CLI_COMMAND", command);
+      vi.stubEnv("KONTOR_CONFIG_DIR", config);
+      expect(projectIdentity()).toEqual({ key: "EXM", organization: "explicit-org", site: "https://explicit.invalid" });
+      expect(existsSync(marker)).toBe(false);
+      // A host with no explicit folder and no registration keeps the legacy mapping.
+      vi.stubEnv("KONTOR_CONFIG_DIR", "");
+      expect(projectIdentity()).toEqual({ key: "ASMA", organization: "Carasent-ASMA", site: "https://carasent.atlassian.net" });
+    } finally { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); }
   });
 });

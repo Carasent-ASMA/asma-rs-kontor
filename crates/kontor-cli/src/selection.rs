@@ -26,7 +26,11 @@ pub(crate) struct SelectedConfig {
 /// # Errors
 /// Returns one short diagnostic naming the problem and only the path that helps.
 pub(crate) fn selected_resolution(flag: Option<&Path>) -> Result<Selection, String> {
-    kontor_config::resolve_process(flag)
+    let selection = kontor_config::resolve_process(flag)?;
+    if let Some(trial) = kontor_config::trial::Trial::from_env()? {
+        trial.path_under(&selection.root, "selected config folder")?;
+    }
+    Ok(selection)
 }
 
 /// Apply the one rule: flag, variable, then the registered folder.

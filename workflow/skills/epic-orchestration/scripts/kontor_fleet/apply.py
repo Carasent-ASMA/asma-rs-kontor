@@ -31,7 +31,9 @@ from .project import (
     _regular,
     _same_folder,
     _yaml,
+    enrolled,
     physical_folder,
+    registered_local_folder,
 )
 
 _FLEET = Path("orchestration/fleet.yml")
@@ -72,19 +74,55 @@ def _service_folder(folder: Path) -> Path:
     """Resolve machine aliases in the parent, keeping the named folder a real leaf."""
     if not folder.is_absolute():
         raise ApplyError(
-            "The service --config-dir must name an absolute directory path without links."
+            "The service --config-dir launch setting must name an absolute directory path without links."
         )
     if folder.name in ("", ".", ".."):
         raise ApplyError(
-            "The service --config-dir must name an existing absolute directory without links."
+            "The service --config-dir launch setting must name an existing absolute directory without links."
         )
     try:
         parent = folder.parent.resolve(strict=True)
-        return physical_folder(parent / folder.name)
+    except FileNotFoundError:
+        raise ApplyError(
+            "The service --config-dir launch setting is stale: it names a folder that does not exist and must name an existing absolute directory without links."
+        ) from None
     except (OSError, ValueError, RuntimeError):
         raise ApplyError(
-            "The service --config-dir must name an existing absolute directory without links."
+            "The service --config-dir launch setting must name an existing absolute directory without links."
         ) from None
+    try:
+        return physical_folder(parent / folder.name)
+    except FileNotFoundError:
+        raise ApplyError(
+            "The service --config-dir launch setting is stale: it names a folder that does not exist and must name an existing absolute directory without links."
+        ) from None
+    except (OSError, ValueError, RuntimeError, ApplyError):
+        raise ApplyError(
+            "The service --config-dir launch setting must name an existing absolute directory without links."
+        ) from None
+
+
+def _job_environment(report: str, name: str) -> str | None:
+    """Read one launchd job environment setting, refusing conflicting copies."""
+    sections = re.findall(
+        r"^\tenvironment = \{\n(.*?)^\t\}$", report, re.M | re.S
+    )
+    if not sections:
+        return None
+    values: list[str] = []
+    for section in sections:
+        for line in section.splitlines():
+            match = re.match(r"^\t\t" + re.escape(name) + r" => (.*)$", line)
+            if match:
+                values.append(match.group(1).strip().strip('"'))
+    unique = list(dict.fromkeys(values))
+    if len(unique) > 1:
+        raise ApplyError(
+            f"The service launch setting has conflicting {name} entries; keep one."
+        )
+    if not unique or not unique[0].strip():
+        return None
+    return unique[0].strip()
 
 
 @dataclass(frozen=True)
@@ -96,29 +134,93 @@ class Service:
     state: Path
     folder: Path
     url: str
+    # True when the job reads the registered project folder itself; legacy
+    # jobs keep a separate service copy and allow only that own-copy mode.
+    registered: bool = False
 
     @classmethod
     def read(cls, label: str) -> Service:
         _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", label), "Invalid service label.")
         target = f"gui/{os.getuid()}/{label}"
+        report = watcher._job_report(target)
         found = re.findall(
-            r"^\targuments = \{\n(.*?)^\t\}$", watcher._job_report(target), re.M | re.S
+            r"^\targuments = \{\n(.*?)^\t\}$", report, re.M | re.S
         )
         _require(len(found) == 1, "Cannot read the running Kontor service.")
         args = [line[2:] for line in found[0].splitlines()]
 
+        def all_options(name: str) -> list[str]:
+            values = []
+            for index, argument in enumerate(args):
+                if argument == name:
+                    if index + 1 >= len(args):
+                        raise ApplyError(f"The service {name} launch setting has no value.")
+                    values.append(args[index + 1])
+                elif argument.startswith(name + "="):
+                    values.append(argument.split("=", 1)[1])
+            return values
+
         def option(name: str) -> str:
-            _require(args.count(name) == 1 and args[-1] != name, f"The service has no {name}.")
-            return args[args.index(name) + 1]
+            values = all_options(name)
+            _require(len(values) == 1, f"The service has no {name}.")
+            return values[0]
+
+        def single(name: str, *, required: bool = False) -> str | None:
+            values = all_options(name)
+            if len(values) > 1:
+                raise ApplyError(
+                    f"The service launch setting has conflicting {name} entries; keep one."
+                )
+            if not values:
+                if required:
+                    raise ApplyError(f"The service has no {name}.")
+                return None
+            value = values[0].strip()
+            if not value:
+                raise ApplyError(f"The service {name} launch setting has no value.")
+            return value
 
         daemon = [Path(arg) for arg in args if Path(arg).name == "kontor-daemon"]
         _require(len(daemon) == 1, "This job does not run the Kontor service.")
+        configured = single("--config-dir")
+        explicit_environment = _job_environment(report, "KONTOR_CONFIG_DIR")
+        if configured is not None:
+            selected = configured
+        elif explicit_environment is not None:
+            selected = explicit_environment
+        else:
+            try:
+                registered = _service_folder(enrolled())
+            except ApplyError as error:
+                raise ApplyError(
+                    "The service has no --config-dir launch setting and no usable registered "
+                    f"project folder: {error}"
+                ) from None
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ApplyError(
+                    "The service has no --config-dir launch setting and no usable registered "
+                    f"project folder: {_reason(error)}"
+                ) from None
+            return cls(
+                target,
+                daemon[0].with_name("kontor"),
+                Path(option("--state-root")).resolve(strict=True),
+                registered,
+                f"http://127.0.0.1:{int(option('--port'))}",
+                True,
+            )
+        folder = _service_folder(Path(selected))
+        # The registered folder itself is the single-source mode. A launch
+        # setting naming another existing folder remains the legacy own-copy
+        # mode, whose own-copy guard stays in apply/edit.
+        registered = registered_local_folder(folder) is not None
         return cls(
             target,
             daemon[0].with_name("kontor"),
             Path(option("--state-root")).resolve(strict=True),
-            _service_folder(Path(option("--config-dir"))),
+            folder,
             f"http://127.0.0.1:{int(option('--port'))}",
+            registered,
         )
 
     def process(self) -> str | None:
@@ -681,7 +783,7 @@ def prepare(config: Path) -> Plan:
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = Service.read(guidance._text(labels.get("daemon")))
     _require(
-        not _same_folder(service.folder, project.config),
+        service.registered or not _same_folder(service.folder, project.config),
         "The service must keep its own copy of the fleet.",
     )
     copies = _load(service.folder)

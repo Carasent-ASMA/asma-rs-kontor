@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -165,5 +165,58 @@ describe("readConfig Paseo host fallback", () => {
     expect(read.paseoHost).toBe("127.0.0.1:6767");
     expect(JSON.stringify(read)).not.toContain(SECRET);
     for (const log of logs) expect(log).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("readConfig trial isolation", () => {
+  const dirs: string[] = [];
+  afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
+
+  it("accepts separate homes, state, Paseo home and config inside the trial root", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kontor-trial-config-"));
+    dirs.push(root);
+    await chmod(root, 0o700);
+    const home = join(root, "home");
+    await mkdir(home);
+    const config = readConfig({
+      HOME: home,
+      XDG_STATE_HOME: join(root, "state"),
+      PASEO_HOME: join(root, "paseo"),
+      KONTOR_CONFIG_DIR: join(root, "config"),
+      KONTOR_TRIAL_ROOT: root,
+      KONTOR_PLUGIN_PLACEMENT_ROOTS: `${join(root, "repos")}`,
+    });
+    expect(config.stateRoot).toBe(join(home, ".local/state/kontor/asma"));
+    expect(config.paseoHome).toBe(join(root, "paseo"));
+    expect(config.placementRoots).toEqual([join(root, "repos")]);
+  });
+
+  it("refuses live homes, state, Paseo home, placement roots and symlink escapes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kontor-trial-config-"));
+    const live = await mkdtemp(join(tmpdir(), "kontor-live-"));
+    dirs.push(root, live);
+    await chmod(root, 0o700);
+    const home = join(root, "home");
+    await mkdir(home);
+    const base = { HOME: home, KONTOR_TRIAL_ROOT: root };
+    for (const env of [
+      { ...base, HOME: live },
+      { ...base, KONTOR_PLUGIN_STATE_ROOT: join(live, "state") },
+      { ...base, PASEO_HOME: join(live, "paseo") },
+      { ...base, KONTOR_PLUGIN_PLACEMENT_ROOTS: `${live}/repos` },
+      { ...base, KONTOR_CONFIG_DIR: join(live, "config") },
+      { ...base, HOME: "/relative" },
+      { ...base, HOME: root },
+    ]) {
+      expect(() => readConfig(env)).toThrow(/Trial mode refused/);
+    }
+    const link = join(root, "escape");
+    await symlink(live, link);
+    expect(() => readConfig({ ...base, KONTOR_CONFIG_DIR: join(link, "config") })).toThrow(/Trial mode refused/);
+    const relativeRoot = "relative-trial";
+    expect(() => readConfig({ HOME: home, KONTOR_TRIAL_ROOT: relativeRoot })).toThrow(/Trial mode refused/);
+    await chmod(root, 0o777);
+    expect(() => readConfig(base)).toThrow(/Trial mode refused/);
   });
 });

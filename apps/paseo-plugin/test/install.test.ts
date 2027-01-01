@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -54,6 +54,19 @@ const supported = (home: string) => ["plugin", "install", PLUGIN, "--json", "--h
 const reloaded = (home: string) => ["plugin", "reload", "kontor", "--json", "--home", home];
 
 describe("plugin installation entry point", () => {
+  it("refuses a trial run whose Paseo home or config escapes KONTOR_TRIAL_ROOT before any change", async () => {
+    const s = await scene();
+    const trial = await mkdtemp(join(tmpdir(), "kontor-install-trial-"));
+    dirs.push(trial);
+    await chmod(trial, 0o700);
+    const escaped = await main(["--config-dir", s.config, "--paseo-project", "prj-exm", "--paseo-home", s.home, "--paseo-command", s.installer], {
+      HOME: join(trial, "home"), PASEO_HOME: s.home, KONTOR_TRIAL_ROOT: trial, PATH: process.env.PATH ?? "",
+    });
+    expect(escaped.code).toBe(1);
+    expect(escaped.document.stage).toBe("plan");
+    expect(String(escaped.document.problem)).toMatch(/Trial mode refused/);
+    expect(await s.calls()).toEqual([]);
+  });
   it("blocks a lead before install on an inconclusive release check", async () => {
     const s = await scene();
     const gate = join(s.root, "kontor-fleet");
@@ -166,6 +179,28 @@ describe("plugin installation entry point", () => {
     expect(existsSync(s.state)).toBe(false);
   });
 
+  it("installs for the registered project folder when --config-dir and KONTOR_CONFIG_DIR are absent", async () => {
+    const s = await scene();
+    const stateRoot = join(s.root, "state");
+    await mkdir(join(stateRoot, "kontor", "projects", "placeholder"), { recursive: true });
+    const command = join(s.root, "fake-kontor");
+    const real = await realpath(s.config);
+    await writeFile(command, `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") !== "config resolve") process.exit(9);
+process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", config_dir: ${JSON.stringify(real)},
+  project: { key: "EXM", name: "Example Project", identity: "a".repeat(64) },
+  registration: { record: ${JSON.stringify(join(stateRoot, "kontor", "projects", "placeholder", "source.json"))}, schema_version: 1, source: "local" } }));
+`);
+    await chmod(command, 0o755);
+    vi.stubEnv("XDG_STATE_HOME", stateRoot);
+    vi.stubEnv("KONTOR_PLUGIN_CLI_COMMAND", command);
+    vi.stubEnv("KONTOR_CONFIG_DIR", "");
+    const result = await main(["--paseo-project", "prj-exm", "--paseo-home", s.home, "--paseo-command", s.installer], {});
+    expect(result).toMatchObject({ code: 0, document: { ok: true, plugin: { id: "kontor", status: "running" },
+      session_prompts: { project_key: "EXM", source: "default", activated: true, paseo_projects: ["prj-exm"] } } });
+    expect(await s.calls()).toEqual([listed(s.home), supported(s.home)]);
+  });
+
   it("refuses without an explicit folder and Paseo project", async () => {
     const s = await scene();
     expect(await main(["--paseo-project", "prj-exm", "--paseo-command", s.installer], {})).toMatchObject({ code: 2, document: { ok: false } });
@@ -227,6 +262,30 @@ describe("command entry through a symlinked ancestor", () => {
     expect(usage.code).toBe(2);
     expect(JSON.parse(usage.stdout)).toMatchObject({ ok: false, problem: expect.stringContaining("usage: session-prompts.mjs") });
     expect(existsSync(s.state)).toBe(false);
+  });
+
+  it("session-prompts.mjs preview uses the verified registered folder without --config-dir", async () => {
+    const scripts = await linked(), s = await scene();
+    const stateRoot = join(s.root, "state");
+    await mkdir(join(stateRoot, "kontor", "projects", "placeholder"), { recursive: true });
+    const command = join(s.root, "fake-kontor");
+    const real = await realpath(s.config);
+    await writeFile(command, `#!/usr/bin/env node
+if (process.argv.slice(2).join(" ") !== "config resolve") process.exit(9);
+process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", config_dir: ${JSON.stringify(real)},
+  project: { key: "EXM", name: "Example Project", identity: "a".repeat(64) },
+  registration: { record: ${JSON.stringify(join(stateRoot, "kontor", "projects", "placeholder", "source.json"))}, schema_version: 1, source: "local" } }));
+`);
+    await chmod(command, 0o755);
+    const { revision } = await preview({ configDir: real });
+    const done = await new Promise<{ code: number; stdout: string; stderr: string }>((finish) => {
+      execFile(process.execPath, [join(scripts, "session-prompts.mjs"), "preview"], {
+        env: { PATH: process.env.PATH ?? "", XDG_STATE_HOME: stateRoot, KONTOR_PLUGIN_CLI_COMMAND: command },
+        cwd: s.root,
+      }, (error, stdout, stderr) => finish({ code: error ? Number(error.code) : 0, stdout, stderr }));
+    });
+    expect(done).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(done.stdout)).toEqual({ command: "preview", ok: true, result: expect.objectContaining({ revision, config_dir: real, project_key: "EXM" }) });
   });
 
   it("neither command runs when a module imports it, whatever the importer's arguments, or when the entry path does not exist", async () => {

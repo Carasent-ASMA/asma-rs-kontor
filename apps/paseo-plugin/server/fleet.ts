@@ -64,6 +64,9 @@ export function editEnvironment(): NodeJS.ProcessEnv {
     PATH: process.env.PATH ?? "",
     HOME: process.env.HOME ?? "",
     ...(process.env.XDG_STATE_HOME ? { XDG_STATE_HOME: process.env.XDG_STATE_HOME } : {}),
+    ...(process.env.KONTOR_CONFIG_DIR ? { KONTOR_CONFIG_DIR: process.env.KONTOR_CONFIG_DIR } : {}),
+    ...(process.env.KONTOR_TRIAL_ROOT ? { KONTOR_TRIAL_ROOT: process.env.KONTOR_TRIAL_ROOT } : {}),
+    ...(process.env.KONTOR_TRIAL_PORT ? { KONTOR_TRIAL_PORT: process.env.KONTOR_TRIAL_PORT } : {}),
   };
 }
 
