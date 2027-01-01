@@ -988,15 +988,23 @@ without changing the separate Hide Subagents preference or the sessions.
 Subagents button beside Teams on this device. It starts off. Turn it off
 to reach Paseo’s archive and detach actions. The desktop app and web browsers
 (including mobile browsers) need declarative composer pills and CSS `:has()`.
-Native mobile apps keep the original control.
+Desktop and browser hiding depends on Paseo’s private web markup. It hides
+only the trigger, for up to 12 seconds per check, when the full foreground
+roster consists of known team members.
 
-Only the trigger changes. Each visible chat checks its Teams roster against
-Paseo’s current children. Extra helpers, unknown slots, pending specialist
-permissions and failed reads keep the native control available. Provider
-helpers are checked with the Teams refresh and a positive check expires
-after 12 seconds. The rule depends on Paseo’s private web markup. If the
-expected markers disappear, both buttons stay visible. There are no changes
-to background mode, parent links, notifications or session activity.
+On native mobile, Paseo 0.23.2 needs a daemon that answers the Kontor
+mobile display probe. The switch starts off. Teams must be visible and
+cover every foreground child, including **Other subagents**. Unknown
+slots, pending permissions, provider helpers and failed checks keep
+Subagents available or restore it. The daemon rechecks membership before
+each renewal. While connected, a lost renewal restores the original
+records within 15 seconds.
+
+Only this mobile connection receives temporary background flags for those
+foreground chats. The phone may cache them, skip automatic tabs and omit
+those chats from fallback workspace activity until refreshed. This does
+not change stored sessions, parent links, real background work or other
+devices. Switch off before using native archive or detach.
 
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
@@ -4042,3 +4050,19 @@ read access through owner-session RPCs. Reloading the plugin leaves the store
 intact. Older releases ignore it. Preserve the directory during rollback.
 No workflow pack migration is required. Grouping is read-only and never
 backfills a placement ledger or changes native activity or notifications.
+
+### Other subagents and background sessions in Teams
+
+In a lead chat with Teams, open **All** to see **Other subagents** and
+**Background sessions** below the ticket groups. These are direct Paseo
+children of this lead on this host, in the lead project or a verified
+placement workspace. Background sessions never fill a specialist slot or
+count toward completion. Select a row to open the chat. The target is
+checked again before navigation. Internal, archived, conflicting and
+out-of-scope chats stay out of these sections.
+
+The chip counts these extra chats separately. A pending permission remains
+visible even if another specialist is working. Permissions are handled in the
+owning chat. Provider-managed helpers and background tasks such as shells
+remain in Paseo's own controls. The mobile visibility experiment is separate
+from these list changes.

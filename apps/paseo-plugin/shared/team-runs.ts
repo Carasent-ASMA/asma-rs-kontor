@@ -18,12 +18,19 @@ const runSchema = z.object({
   templateId: z.string(), templateRevision: z.string(), started: z.number(), revision: z.number(),
   slots: z.array(slotSchema), decision: decisionSchema.nullable(),
 });
+const relatedSession = z.object({
+  agentId: z.string(), title: z.string(),
+  // Older hosts return only a title for ungrouped children.
+  workspaceId: z.string().optional(), state: slotSchema.shape.state.optional(),
+});
 export const snapshotSchema = z.object({
   schema: z.literal(1), serverId: z.string(), lead: z.string(), workspaceId: z.string(), project: z.string(),
   observed: z.number(), revision: z.number(), runs: z.array(runSchema),
   /** Omitted by older servers and when discovery was not requested. */
+  mobileCoverage: z.boolean().optional(),
   allChildrenListed: z.boolean().optional(),
-  ungrouped: z.array(z.object({ agentId: z.string(), title: z.string() })),
+  ungrouped: z.array(relatedSession),
+  backgroundSessions: z.array(relatedSession).optional(),
 });
 export type TeamSnapshot = z.infer<typeof snapshotSchema>;
 export type TeamRun = z.infer<typeof runSchema>;
@@ -36,3 +43,26 @@ export const teamIndex = defineRpc({
   input: z.object({ serverId: z.string().min(1), leads: z.array(teamScope.omit({ serverId: true })).max(500) }).strict(),
   output: z.array(z.uuid()),
 });
+
+// The unpatched daemon passes through version zero. A matching mobile socket
+// can negotiate version one on a probe only.
+export const teamDisplay = defineRpc({
+  name: "teams.display",
+  input: z.discriminatedUnion("action", [
+    z.object({ action: z.literal("probe") }).strict(),
+    z.object({ action: z.literal("clear"), lead: z.uuid() }).strict(),
+    teamScope.extend({ action: z.literal("renew"), ids: z.array(z.uuid()).min(1).max(80) }),
+  ]),
+  output: z.object({ version: z.union([z.literal(0), z.literal(1)]), lead: z.uuid().nullable(), ids: z.array(z.uuid()).max(80) }),
+});
+
+export function mobileMembers(snapshot: TeamSnapshot) {
+  if (!snapshot.mobileCoverage || !snapshot.runs.length) return [];
+  const rows = [...snapshot.runs.flatMap(run => run.slots), ...snapshot.ungrouped];
+  const ids: string[] = [];
+  for (const row of rows) {
+    if (!row.agentId || !row.state || row.state === "unknown" || row.state === "permission") return [];
+    ids.push(row.agentId);
+  }
+  return ids.length <= 80 && new Set(ids).size === ids.length ? ids : [];
+}
