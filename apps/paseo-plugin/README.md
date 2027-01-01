@@ -979,7 +979,8 @@ shortcut leaves existing Goals, review cards, notifications and managed
 delivery requirements in place. Turn it back on to open the full Goal controls.
 
 **Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
-chats with eligible specialists. It starts off on each device, including after
+chats with eligible specialists. Viewing a closed, unarchived lead also shows
+its team without restarting the session. The switch starts off on each device, including after
 an upgrade. It works on mobile, desktop and web with Paseo’s declarative
 composer API. Off stops Teams polling and restores Paseo’s Subagents button
 without changing the separate Hide Subagents preference or the sessions.
@@ -992,7 +993,7 @@ Desktop and browser hiding depends on Paseo’s private web markup. It hides
 only the trigger, for up to 12 seconds per check, when the full foreground
 roster consists of known team members.
 
-On native mobile, Paseo 0.23.2 needs a daemon that answers the Kontor
+On native mobile, Paseo 0.23.0 or later needs a daemon that answers the Kontor
 mobile display probe. The switch starts off. Teams must be visible and
 cover every foreground child, including **Other subagents**. Unknown
 slots, pending permissions, provider helpers and failed checks keep
