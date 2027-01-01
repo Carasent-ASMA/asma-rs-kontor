@@ -7,11 +7,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
 import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, type PromptReader, SUMMARY_DELIVERY_NOT_VERIFIED, adamLineagePersona, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { createRootWorkstreamResolver, type RootWorkstreamInput, type RootWorkstreamResolution } from "../server/workstream-assignment-service";
+import type { WorkstreamRegistry } from "../shared/read-sources";
 import { SCOPE_LABEL_RULE } from "./prompt-expectations";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { builtinCatalog, resolveSessionPrompts, templateVersion, type PromptCatalog } from "../server/session-prompts";
 import type { SummaryRevision } from "../shared/session-navigator";
-import { PROMPTS_REVISION_LABEL, deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
+import { PROMPTS_REVISION_LABEL, createOutcomeSchema, createRequestSchema, deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
 import { promotionRecordSchema } from "../shared/session-promotion";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
@@ -71,7 +73,8 @@ const dirs: string[] = [];
 afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 async function setup({ switchText = null as string | null, answerMs = 5_000, existing = [] as Agent[], offline = false, timelineText = "Handoff: the plan is approved." as string | null,
-  workspaceProblem = null as string | null, failWorkspaceCreate = false, mirrorBootstrapOnTimeline = true, prompts = undefined as PromptReader | undefined } = {}) {
+  workspaceProblem = null as string | null, failWorkspaceCreate = false, mirrorBootstrapOnTimeline = true, prompts = undefined as PromptReader | undefined,
+  resolveWorkstream = undefined as ((input: RootWorkstreamInput) => Promise<RootWorkstreamResolution>) | undefined } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-create-test-")); dirs.push(root);
   const switchFile = join(root, "create.json"), stateRoot = join(root, "state"), summaryRoot = join(root, "summaries");
   if (switchText !== null) await writeFile(switchFile, switchText);
@@ -143,7 +146,8 @@ async function setup({ switchText = null as string | null, answerMs = 5_000, exi
   } as unknown as CreateClient;
   // The OpenCode configuration is never read from the machine running the test: a synthetic host with no documents.
   const host = { env: {}, home: join(root, "home"), system: false, stopAt: root };
-  const service = createSessionCreateService(client, stateRoot, switchFile, answerMs, jira, summaryRoot, host, undefined, undefined, undefined, prompts);
+  const service = createSessionCreateService(client, stateRoot, switchFile, answerMs, jira, summaryRoot, host, undefined, undefined, undefined, prompts,
+    resolveWorkstream ?? (async () => ({ match: { status: "unmatched", reason: "No registry or plan mapping names a workstream.", suggestion: null }, registryLoaded: false, registryRevision: null })));
   return { service, client, create, workspacesCreate, list, snapshot, listFeatures, refresh, host, agents, intents, stateRoot, summaryRoot, switchFile, timeline, jira, live,
     setReadback: (patch: Partial<Agent>) => { readbackPatch = patch; }, setOffline: (value: boolean) => { offline = value; } };
 }
@@ -376,6 +380,106 @@ describe("create options", () => {
     expect(s.jira).toHaveBeenCalledTimes(1);
     expect(s.jira).toHaveBeenCalledWith({ query: "", issueClass: "eligible", openOnly: true });
     expect(options.issues.map((issue) => issue.key)).toEqual(["ASMA-100", "ASMA-102", "ASMA-103"]);
+  });
+
+  describe("Kontor-only workstream assignment at root creation", () => {
+    const workstreamRegistry: WorkstreamRegistry = {
+      path: "/fixture/config/orchestration/workstreams.yml", revision: "rev-1",
+      workstreams: { kontor: { name: "Kontor" }, sessions: { name: "Sessions" } }, desks: {}, diagnostics: [],
+    };
+    const resolverFor = (planMappings: readonly { rootKey: string; workstream: string }[], registry: WorkstreamRegistry = workstreamRegistry) =>
+      createRootWorkstreamResolver({ readRegistry: async () => registry, readPlanMappings: async () => planMappings });
+    const sidecar = async (s: Awaited<ReturnType<typeof setup>>, requestId: string) =>
+      JSON.parse(await readFile(join(dirname(s.stateRoot), "workstream-resolutions-v1", `${requestId}.json`), "utf8"));
+
+    it("keeps matched, inherited and child workstream resolutions in the sidecar, never in labels or the strict outcome", async () => {
+      const s = await setup({ resolveWorkstream: resolverFor([
+        { rootKey: "ASMA-100", workstream: "Kontor" },
+        { rootKey: "ASMA-103", workstream: "Sessions" },
+      ]) });
+      const epicRequest = request({ role: "LSA", start: "from-jira", issueKey: "ASMA-100", projectId: "prj-adam" });
+      const epic = await s.service.create(epicRequest);
+      expect(epic).toMatchObject({ state: "verified" });
+      expect(epic).not.toHaveProperty("workstream");
+      expect(createOutcomeSchema.safeParse(epic).success).toBe(true);
+      expect(s.create.mock.calls[0]![0].labels).toMatchObject({ epic: "ASMA-100" });
+      expect(s.create.mock.calls[0]![0].labels).not.toHaveProperty("workstream");
+      expect(await sidecar(s, epicRequest.requestId)).toMatchObject({
+        schema: 1, requestId: epicRequest.requestId, rootKey: "ASMA-100", rootKind: "epic", parentKey: null,
+        status: "matched", workstream: "kontor", name: "Kontor", source: "plan", candidates: [], suggestion: null, message: null,
+      });
+
+      const childRequest = request({ role: "LSA", start: "from-jira", issueKey: "ASMA-102", projectId: "prj-tickets" });
+      const child = await s.service.create(childRequest);
+      expect(child).toMatchObject({ state: "verified" });
+      expect(child).not.toHaveProperty("workstream");
+      expect(s.create.mock.calls[1]![0].labels).toMatchObject({ ticket: "ASMA-102" });
+      expect(s.create.mock.calls[1]![0].labels).not.toHaveProperty("workstream");
+      expect(await sidecar(s, childRequest.requestId)).toMatchObject({
+        requestId: childRequest.requestId, rootKey: "ASMA-102", rootKind: "issue", parentKey: "ASMA-100",
+        status: "inherit", workstream: "kontor", source: "parent", candidates: [], suggestion: null,
+      });
+
+      const topRequest = request({ role: "LSA", start: "from-jira", issueKey: "ASMA-103", projectId: "prj-tickets" });
+      const topLevel = await s.service.create(topRequest);
+      expect(topLevel).toMatchObject({ state: "verified" });
+      expect(topLevel).not.toHaveProperty("workstream");
+      expect(s.create.mock.calls[2]![0].labels).not.toHaveProperty("workstream");
+      expect(await sidecar(s, topRequest.requestId)).toMatchObject({
+        requestId: topRequest.requestId, rootKey: "ASMA-103", rootKind: "issue", status: "matched", workstream: "sessions", source: "plan",
+      });
+    });
+
+    it("records a conflict or unregistered suggestion in the sidecar and proceeds unassigned; request and outcome schemas stay strict", async () => {
+      const conflict = await setup({ resolveWorkstream: resolverFor([
+        { rootKey: "ASMA-100", workstream: "Kontor" },
+        { rootKey: "ASMA-100", workstream: "Sessions" },
+      ]) });
+      const conflictRequest = request({ role: "LSA", start: "from-jira", issueKey: "ASMA-100", projectId: "prj-adam" });
+      await expect(conflict.service.create(conflictRequest)).resolves.toMatchObject({ state: "verified" });
+      expect(conflict.create).toHaveBeenCalledOnce();
+      expect(conflict.create.mock.calls[0]![0].labels).not.toHaveProperty("workstream");
+      expect(await sidecar(conflict, conflictRequest.requestId)).toMatchObject({
+        requestId: conflictRequest.requestId, status: "conflict", workstream: null,
+        candidates: expect.arrayContaining([expect.objectContaining({ key: "kontor" }), expect.objectContaining({ key: "sessions" })]),
+      });
+      // Workstream data is not part of the strict create request or saved outcome.
+      expect(createRequestSchema.safeParse({ ...conflictRequest, workstreamChoice: "sessions" }).success).toBe(false);
+      expect(createRequestSchema.safeParse({ ...conflictRequest, workstream: "sessions" }).success).toBe(false);
+      const outcome = await conflict.service.create(request({ role: "LSA", start: "from-jira", issueKey: "ASMA-100", projectId: "prj-adam" }));
+      expect(createOutcomeSchema.safeParse({ ...outcome, workstream: { status: "matched" } }).success).toBe(false);
+
+      const unmatched = await setup({ resolveWorkstream: resolverFor([{ rootKey: "ASMA-100", workstream: "Release Train" }]) });
+      const unmatchedRequest = request({ role: "LSA", start: "from-jira", issueKey: "ASMA-100", projectId: "prj-adam" });
+      const unmatchedOutcome = await unmatched.service.create(unmatchedRequest);
+      expect(unmatchedOutcome).toMatchObject({ state: "verified" });
+      expect(unmatchedOutcome).not.toHaveProperty("workstream");
+      expect(unmatched.create.mock.calls[0]![0].labels).not.toHaveProperty("workstream");
+      expect(await sidecar(unmatched, unmatchedRequest.requestId)).toMatchObject({
+        requestId: unmatchedRequest.requestId, status: "unmatched", workstream: null,
+        suggestion: { key: "release-train", name: "Release Train" },
+      });
+      expect(workstreamRegistry.workstreams).not.toHaveProperty("release-train");
+    });
+
+    it("resolves ad hoc and unmatched roots without a workstream label or a resolver call for ad hoc", async () => {
+      const resolveWorkstream = vi.fn(resolverFor([]));
+      const s = await setup({ resolveWorkstream });
+      const unmatchedRequest = request({ role: "LSA", start: "from-jira", issueKey: "ASMA-100", projectId: "prj-adam" });
+      const unmatched = await s.service.create(unmatchedRequest);
+      expect(unmatched).toMatchObject({ state: "verified" });
+      expect(unmatched).not.toHaveProperty("workstream");
+      expect(s.create.mock.calls[0]![0].labels).not.toHaveProperty("workstream");
+      expect(await sidecar(s, unmatchedRequest.requestId)).toMatchObject({ status: "unmatched", workstream: null, suggestion: null });
+      expect(resolveWorkstream).toHaveBeenCalledTimes(1);
+      const adHocRequest = request();
+      const adHoc = await s.service.create(adHocRequest);
+      expect(adHoc).toMatchObject({ state: "verified" });
+      expect(adHoc).not.toHaveProperty("workstream");
+      expect(resolveWorkstream).toHaveBeenCalledTimes(1);
+      await expect(readFile(join(dirname(s.stateRoot), "workstream-resolutions-v1", `${adHocRequest.requestId}.json`), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      expect(s.create.mock.calls[0]![0].labels).not.toHaveProperty("workstream");
+    });
   });
 
   it("names an outage instead of silently offering no issue", async () => {

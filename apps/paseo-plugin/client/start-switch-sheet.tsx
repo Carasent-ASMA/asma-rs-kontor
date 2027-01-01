@@ -27,7 +27,7 @@ import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, type Colors } from 
 import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, type RecentRecord, type RecentState } from "./recent-sessions";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
-import { buildOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationRow } from "./session-organization";
+import { buildOrganizationTree, filterOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationProject, type OrganizationRow, type OrganizationWorkspace } from "./session-organization";
 import { byArchiveTime, byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
 import { heldOrder, type HeldOrder } from "./list-order";
 import { sessionSeparated } from "./organization-order";
@@ -310,6 +310,11 @@ type StartSwitchProps = {
     * useWindowDimensions stays tall, so the bar's bound must follow it). The composer popover
     * has no measured root and omits it. */
   frameHeight?: number;
+  /** Native workspaces/projects for the shared Kontor folder projection (including empty ones). */
+  workspaces?: readonly OrganizationWorkspace[];
+  projects?: readonly OrganizationProject[];
+  /** Kontor Sessions shows workstream wrappers and lead references; the Paseo sidebar contribution keeps them out. */
+  treeMode?: "kontor" | "paseo";
 };
 
 /**
@@ -328,7 +333,7 @@ export function popoverBodyHeight(window: number, compact: boolean, line: number
  * state strip, search and layout over this host's sessions, plus New lead as a header action when the host allows it.
  * Rows open only through `onOpen`, so each surface keeps its own single open path and its refusals.
  */
-export function useStartSwitch({ compact, colors, hostId, hostStatus, directory: shared, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0, root, rootSize }: StartSwitchProps) {
+export function useStartSwitch({ compact, colors, hostId, hostStatus, directory: shared, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0, root, rootSize, workspaces = [], projects = [], treeMode = "kontor" }: StartSwitchProps) {
   const [mode, setMode] = useState<"switch" | "new">(initialSource ? "new" : "switch");
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
@@ -655,13 +660,14 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
   else if (!rows.length && recent.record.clearedAt !== null) empty = `Cleared on this device at ${new Date(recent.record.clearedAt).toLocaleTimeString()}. Sessions you open from Kontor after that appear here.`;
   else if (!rows.length) empty = "Sessions you open from Kontor appear here, most recent first.";
   const persistence = persistenceNote(recent.persistence);
-  const closeTopLevel = matchedEntries.length > MATCHES_SHOWN;
+  const closeTopLevel = matchedEntries.length > (presentation.grouping === "folders" ? 200 : MATCHES_SHOWN);
   const tree = useMemo(() => layout === "grouped"
-    ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping,
-      leafOrder: chronological ? new Map(heldKey.split("\n").map((id, index) => [id, index])) : undefined }),
+    ? flattenOrganizationTree(filterOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping,
+      treeMode, workspaces, projects,
+      leafOrder: chronological ? new Map(heldKey.split("\n").map((id, index) => [id, index])) : undefined }), () => true),
       // Long lists start with top-level groups closed so every desk fits; choices made here win.
-      expanded, false, (group) => !(closeTopLevel && group.depth === 0))
-    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded, closeTopLevel, chronological, heldKey]);
+      expanded, false, (group) => !(closeTopLevel && group.depth === 0) && (group.defaultExpanded ?? true))
+    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, treeMode, workspaces, projects, expanded, closeTopLevel, chronological, heldKey]);
   // Top-level groups always show with their complete numbers; each open group caps its own descendants until Show more.
   const grouped = useMemo(() => {
     if (!tree) return null;
@@ -694,8 +700,15 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
     {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
     {grouped ? grouped.rows.map((item, index) => {
-      const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
+      const key = item.kind === "group" ? item.group.key : item.kind === "reference" ? `ref:${item.referenceKey}` : `${item.parentKey}:${item.entry.id}`;
+      const referenceEntry = item.kind === "reference" ? item.entry : null;
+      const referenceOpen = referenceEntry ? () => {
+        const selectingNow = selection.selecting && !remote;
+        if (selectingNow) select(referenceEntry);
+        else onOpen(referenceEntry);
+      } : undefined;
       return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
+        onOpenReference={referenceOpen}
         onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
         {item.kind === "session" ? row(item.entry, sessionSeparated(grouped.rows[index + 1]), `session-row-${item.entry.id}`) : null}
       </OrganizationRowView>;

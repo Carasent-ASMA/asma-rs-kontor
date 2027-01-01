@@ -216,7 +216,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
           <Pressable accessibilityRole="button" accessibilityLabel="Send reply" accessibilityState={{ disabled: !canSend }}
             disabled={!canSend} onPress={answer} style={({ pressed }) => ({
               flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, borderRadius: 10,
-              minHeight: 44, paddingHorizontal: 15, backgroundColor: colors.accent, opacity: !canSend ? 0.45 : pressed ? 0.75 : 1
+              minHeight: CONTROL_HEIGHT, paddingHorizontal: 15, backgroundColor: colors.accent, opacity: !canSend ? 0.45 : pressed ? 0.75 : 1
             })}>
             <Icon name="Send" color={colors.accentForeground} size={16} />
             <Text style={{ color: colors.accentForeground, fontWeight: "600", fontSize: 14 }}>{busy ? "Sending…" : "Send reply"}</Text>

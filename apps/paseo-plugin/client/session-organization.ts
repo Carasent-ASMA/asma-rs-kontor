@@ -1,3 +1,4 @@
+import { buildKontorSessionTree } from "./kontor-session-tree";
 import {
   hasSessionAttention,
   isSessionRunning,
@@ -110,6 +111,14 @@ export type OrganizationGroup = {
   readonly project?: OrganizationProject;
   /** Native metadata for an empty workspace, retained through display placement. */
   readonly workspace?: OrganizationWorkspace;
+  /** Fixed desk roots and their structural folders stay visible even when empty. */
+  readonly alwaysVisible?: boolean;
+  /** First-visit disclosure for a group when the saved choice is absent. */
+  readonly defaultExpanded?: boolean;
+  /** Empty-state note for a fixed/projection folder, such as "No sessions". */
+  readonly emptyNote?: string;
+  /** Kontor-only lead references under this group; they never count as another session. */
+  readonly references?: readonly SessionReference[];
 };
 
 export type OrganizationDisplayMapping = {
@@ -117,9 +126,18 @@ export type OrganizationDisplayMapping = {
   readonly epic?: string;
 };
 
+/** A Kontor-only reference to a session whose one real row sits elsewhere. */
+export type SessionReference = {
+  readonly entry: DirectoryEntry;
+  readonly key: string;
+  readonly association: string;
+};
+
 export type OrganizationInput = {
   readonly entries: readonly DirectoryEntry[];
-  readonly grouping?: "hierarchy" | "placement" | "role" | "flat";
+  readonly grouping?: "hierarchy" | "placement" | "role" | "flat" | "folders";
+  /** The projection mode for the folders grouping; Kontor adds workstream wrappers and lead references. */
+  readonly treeMode?: "kontor" | "paseo";
   readonly favorites?: readonly string[];
   readonly siblingOrder?: Readonly<Record<string, readonly string[]>>;
   readonly displayMappings?: Readonly<Record<string, OrganizationDisplayMapping>>;
@@ -173,11 +191,21 @@ export type OrganizationRow =
       readonly parentKey: string;
     }
   | {
+      /** A Kontor-only lead reference rendered as a light link, never a second session row. */
+      readonly kind: "reference";
+      readonly entry: DirectoryEntry;
+      readonly depth: number;
+      readonly parentKey: string;
+      readonly referenceKey: string;
+      readonly association: string;
+    }
+  | {
       /** Expanded empty workspaces and zero-workspace native desks say so explicitly. */
       readonly kind: "empty";
       readonly depth: number;
       readonly parentKey: string;
       readonly entity?: "project";
+      readonly note?: string;
     };
 
 const SEPARATOR = "\u2022";
@@ -1202,6 +1230,9 @@ function buildFlatRoot(input: {
 }
 
 export function buildOrganizationTree(organization: OrganizationInput): OrganizationGroup[] {
+  if (organization.grouping === "folders") {
+    return buildKontorSessionTree(organization);
+  }
   const leafOrder = organization.leafOrder;
   // An explicit sort ignores saved session positions without rewriting them; saved group order still applies.
   const input = leafOrder && organization.siblingOrder
@@ -1270,12 +1301,14 @@ function filterGroup(
 ): { readonly group: OrganizationGroup; readonly visible: readonly DirectoryEntry[] } | null {
   const matched = ancestorMatched || matchesGroup(current);
   const sessions = current.sessions.filter(matched ? matchesDescendant : predicate);
+  const references = current.references?.filter((reference) => matched ? matchesDescendant(reference.entry) : predicate(reference.entry));
   const children = current.groups
     .map((child) => filterGroup(child, predicate, matchesGroup, matchesDescendant, matched))
     .filter((child): child is NonNullable<typeof child> => child !== null);
   const groups = children.map((child) => child.group);
   const visible = [...children.flatMap((child) => child.visible), ...sessions];
-  if (visible.length === 0 && groups.length === 0 && !((current.kind === "workspace" || current.project !== undefined) && current.totalCount === 0 && matched)) {
+  if (visible.length === 0 && groups.length === 0 && !(references && references.length > 0)
+    && !((current.kind === "workspace" || current.project !== undefined || current.alwaysVisible === true) && current.totalCount === 0 && matched)) {
     return null;
   }
   return {
@@ -1283,6 +1316,7 @@ function filterGroup(
       ...current,
       sessions,
       groups,
+      ...(references && references.length ? { references } : references ? { references: [] } : {}),
       // A filtered workstream counts the epics it still shows.
       detail: current.kind === "workstream" ? epicCount(groups) : current.detail,
       visibleCount: visible.length,
@@ -1310,6 +1344,7 @@ export function filterOrganizationTree(
  * headers start closed, so the first screen is an overview of the roles.
  */
 export function defaultGroupExpanded(group: OrganizationGroup): boolean {
+  if (group.defaultExpanded !== undefined) return group.defaultExpanded;
   switch (group.kind) {
     case "epic":
     case "workspace":
@@ -1380,8 +1415,18 @@ export function flattenOrganizationTree(
         parentKey: current.key,
       });
     }
-    if ((current.kind === "workspace" || current.project !== undefined) && current.groups.length === 0 && current.sessions.length === 0) {
-      rows.push({ kind: "empty", depth: current.depth + 1, parentKey: current.key, ...(current.project ? { entity: "project" as const } : {}) });
+    for (const reference of current.references ?? []) {
+      rows.push({
+        kind: "reference",
+        entry: reference.entry,
+        depth: current.depth + 1,
+        parentKey: current.key,
+        referenceKey: reference.key,
+        association: reference.association,
+      });
+    }
+    if ((current.kind === "workspace" || current.project !== undefined || current.alwaysVisible || current.defaultExpanded !== undefined) && current.groups.length === 0 && current.sessions.length === 0 && !(current.references && current.references.length > 0)) {
+      rows.push({ kind: "empty", depth: current.depth + 1, parentKey: current.key, ...(current.project ? { entity: "project" as const } : {}), ...(current.emptyNote ? { note: current.emptyNote } : {}) });
     }
   }
   for (const group of groups) {

@@ -22,6 +22,9 @@ import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
 import { OPENCODE_ROUTE, readProviderCatalog } from "./provider-catalog";
 import type { HostConfigDeps } from "./opencode-config";
 import { readFloor } from "./floor";
+import { createRootWorkstreamResolver, type RootWorkstreamInput, type RootWorkstreamResolution } from "./workstream-assignment-service";
+import type { CreateWorkstreamResolution } from "../shared/workstream-assignment";
+import { createWorkstreamResolutionRootForState, writeCreateWorkstreamResolution } from "./create-workstream-resolution";
 import { DEFAULT_SESSION_PROMPTS_YAML, RETIRED_TEMPLATES } from "./session-prompts-default";
 import { KINDS, PERSONA_KINDS, SESSION_PROMPTS_STATE, builtinCatalog, loadPromptCatalog, sha256, templateVersion,
   type PersonaKind, type PromptCatalog, type ResolvedPrompts } from "./session-prompts";
@@ -377,7 +380,7 @@ export type SeatCreateSpec = {
   bootstrap: string | null;
 };
 export type SeatCreateOutcome = CreateOutcome;
-export type SeatCreatePlan = { spec: SeatCreateSpec; sourceSummary: z.infer<typeof summaryPinSchema> | null } | { refused: string; requestId: string; title: string; profile?: CreateOutcome["chatProfile"] };
+export type SeatCreatePlan = { spec: SeatCreateSpec; sourceSummary: z.infer<typeof summaryPinSchema> | null; workstreamResolution?: CreateWorkstreamResolution } | { refused: string; requestId: string; title: string; profile?: CreateOutcome["chatProfile"] };
 export type SeatCreateBuilder = () => Promise<SeatCreatePlan>;
 export type SeatCreate = (requestId: string, build: SeatCreateBuilder) => Promise<SeatCreateOutcome>;
 
@@ -817,7 +820,9 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   /** The OpenCode configuration host reads; a test injects them so it never reads the machine it runs on. */
   hostConfig: HostConfigDeps = {}, defaults?: ChatDefaults, selectChat = chatRoute, library?: LibraryReader,
   /** The session prompts per Paseo project; the default is the compiled-in revision, so a test never reads host state. */
-  readPrompts: PromptReader = builtinPrompts) {
+  readPrompts: PromptReader = builtinPrompts,
+  /** Kontor-only workstream matching at epic/top-level creation; the production entry passes the configured resolver. */
+  resolveWorkstream: (input: RootWorkstreamInput) => Promise<RootWorkstreamResolution> = createRootWorkstreamResolver()) {
   const path = (requestId: string) => join(root, `${requestId}.json`);
   async function readRecord(requestId: string): Promise<CreateRecord | null> {
     try { return recordSchema.parse(JSON.parse(await readFile(path(requestId), "utf8"))); }
@@ -1149,6 +1154,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
         return settle(record, outcome(record, "refused", null, "Creation is disabled or route health expired. Check settings."));
       const expired = effectValidityProblem(spec);
       if (expired) return settle(record, outcome(record, "refused", null, expired));
+      if (plan.workstreamResolution) {
+        // Advisory resolution beside the strict creation record; failure to write it never blocks creation.
+        await writeCreateWorkstreamResolution(createWorkstreamResolutionRootForState(root), plan.workstreamResolution).catch(() => {});
+      }
       const config = { provider: `${spec.provider}/${spec.model}`, ...(spec.modeId ? { modeId: spec.modeId } : {}), ...(spec.effort ? { thinkingOptionId: spec.effort } : {}),
         ...(record.request.featureValues ? { featureValues: record.request.featureValues } : {}) };
       const handle = await Promise.race([
@@ -1177,7 +1186,8 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     const desk = folder?.desk ?? desksOf(workspaces).find((entry) => entry.projectId === input.projectId);
     if (!desk) return refusal(deskCheckoutProblem(workspaces, input.projectId) ?? "That desk is no longer available on this host.");
     if (input.start === "from-jira" && (desk.kind === "pr-review" || desk.kind === "other")) return refusal(`${desk.project} offers ad hoc sessions only; From Jira is not available there.`);
-    let key: string | null = null, canonicalEpic: string | null = null, topic: string;
+    let key: string | null = null, canonicalEpic: string | null = null, topic: string, workstreamInput: RootWorkstreamInput | null = null;
+    let workstreamResolution: CreateWorkstreamResolution | undefined;
     if (input.start === "from-jira") {
       const wanted = (input.issueKey ?? "").trim().toUpperCase();
       if (!selectedIssue(wanted)) return refusal("Choose an issue key from the selected tracker project.");
@@ -1189,6 +1199,12 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       if (gate) return refusal(gate);
       key = wanted;
       if (issue.epic) canonicalEpic = wanted;
+      // Kontor-only workstream roots are tracker epics and standalone top-level issues; children inherit.
+      workstreamInput = issue.epic
+        ? { key: wanted, kind: "epic" }
+        : issue.parent === null
+          ? { key: wanted, kind: "issue" }
+          : { key: wanted, kind: "issue", parentKey: issue.parent.key };
       topic = input.topic === undefined ? issueTopic(issue.summary) : normalizeTopic(input.topic);
     } else {
       topic = input.autoTopic ? openingTopic(input.requestId) : normalizeTopic(input.topic ?? "");
@@ -1196,6 +1212,35 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     const problem = topicProblem(topic);
     if (problem) return refusal(problem);
     const title = leadTitle(input.role, key, topic);
+    if (workstreamInput) {
+      // Workstream matching is advisory at creation: it lives in a sidecar, never in the strict
+      // create request/outcome or as a new session label. A conflict proceeds unassigned and the
+      // screen may resolve it separately through the read-only workstreams resolver.
+      let resolution: CreateWorkstreamResolution;
+      const base = {
+        schema: 1 as const, requestId: input.requestId, rootKey: workstreamInput.key, rootKind: workstreamInput.kind,
+        parentKey: workstreamInput.parentKey ?? null, createdAt: new Date().toISOString(),
+      };
+      try {
+        const resolved = await resolveWorkstream(workstreamInput);
+        const match = resolved.match;
+        if (match.status === "matched") {
+          resolution = { ...base, status: "matched", workstream: match.workstream, name: match.name, source: match.source, candidates: [], suggestion: null, message: null };
+        } else if (match.status === "inherit") {
+          resolution = { ...base, status: "inherit", workstream: match.workstream, name: null, source: "parent", candidates: [], suggestion: null, message: null };
+        } else if (match.status === "conflict") {
+          resolution = { ...base, status: "conflict", workstream: null, name: null, source: null, candidates: match.candidates.map((candidate) => ({ ...candidate })), suggestion: null, message: match.message };
+        } else {
+          resolution = { ...base, status: "unmatched", workstream: null, name: null, source: null, candidates: [], suggestion: match.suggestion ? { ...match.suggestion } : null, message: match.reason };
+        }
+      } catch (error) {
+        resolution = {
+          ...base, status: "unmatched", workstream: null, name: null, source: null, candidates: [], suggestion: null,
+          message: `Workstream matching failed: ${errorText(error)}`,
+        };
+      }
+      workstreamResolution = resolution;
+    }
     if (input.role === "LSA" && canonicalEpic) {
       const canonical = await canonicalLeadProblem(client, root, canonicalEpic);
       if (canonical) return refusal(canonical, title);
@@ -1290,7 +1335,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     const version = templateVersion(personaKind, prompts.templates[personaKind]!, supported);
     const labels: Record<string, string> = { role: input.role, [TITLE_AUTO_LABEL]: title, persona: version, [PROMPTS_REVISION_LABEL]: prompts.revision, [CREATE_REQUEST_LABEL]: input.requestId,
       ...(key && desk.kind === "adam" ? { epic: key } : key && desk.kind === "tickets" ? { ticket: key } : {}) };
-    return { sourceSummary: pinned, spec: {
+    return { sourceSummary: pinned, ...(workstreamResolution ? { workstreamResolution } : {}), spec: {
       autoTopic: input.autoTopic,
       ...(handoff || quick ? { requireSafeMode: true as const } : {}),
       ...(quick ? { quick } : {}),
@@ -1352,11 +1397,12 @@ export function createSessionCreateService(client: CreateClient, root: string, s
 export function contributeSessionCreate(server: PluginServerContext, defaults?: ChatDefaults, getLibrary?: LibraryReader): () => void {
   const root = createStateRoot(), file = createSwitchFile();
   const prompts = installedPrompts();
+  const resolveWorkstream = createRootWorkstreamResolver();
   const service = (paseo: PaseoApi) => createSessionCreateService(paseo, root, file, undefined, undefined, undefined, {}, defaults, chatRoute, async () => {
     const library = await getLibrary?.();
     if (library && library.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Project belongs to a different Paseo host.");
     return library;
-  }, prompts);
+  }, prompts, resolveWorkstream);
   server.handle(readCreateOptions, (input, { paseo }) => service(paseo).options(input));
   server.handle(executeCreate, (input, { paseo }) => service(paseo).create(input));
   server.handle(readCreateFeatures, (input, { paseo }) => service(paseo).features(input));

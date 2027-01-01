@@ -91,7 +91,7 @@ export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, stat
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["grouped", "flat"] as const).map((layout) => <Action key={layout} colors={colors} label={layout === "flat" ? "Plain list" : "Grouped view"} selected={presentation?.layout === layout} onPress={() => update({ layout, grouping: presentation?.grouping ?? "hierarchy" })} />)}</View>
         {presentation?.layout === "grouped" ? <>
           <Copy colors={colors} muted small>Group by</Copy>
-          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["hierarchy", "role"] as const).map((grouping) => <Action key={grouping} colors={colors} label={grouping === "role" ? "Role" : "Desks & workstreams"} selected={presentation.grouping === grouping} onPress={() => update({ grouping })} />)}</View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["hierarchy", "folders", "role"] as const).map((grouping) => <Action key={grouping} colors={colors} label={grouping === "role" ? "Role" : grouping === "folders" ? "Kontor folders" : "Desks & workstreams"} selected={presentation.grouping === grouping} onPress={() => update({ grouping })} />)}</View>
         </> : null}
         <Copy colors={colors} muted small>Appearance</Copy>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["system", "light", "dark"] as const).map((appearance) => <Action key={appearance} colors={colors} label={appearance} selected={values.appearance === appearance} onPress={() => update({ appearance })} />)}</View>

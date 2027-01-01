@@ -4,7 +4,7 @@ import { tokenomicsRpc } from "../fixtures/tokenomics";
 import { capacityFixture } from "../fixtures/ai-capacity";
 import type { CapacityScope } from "../../../paseo-plugin/shared/ai-capacity";
 import type { PaseoApi } from "@getpaseo/client";
-import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
+import { DEFAULT_ORGANIZATION_SETTINGS, organizationDocumentSchema, organizationFoldersSchema, organizationSettingsSchema, type OrganizationDocumentSettings, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
 import { DEFAULT_HOST_MONITOR_SETTINGS, hostMonitorSettingsSchema, type HostMonitorSettings } from "../../../paseo-plugin/shared/host-monitor-settings";
 import { topicOfferSettingsSchema, type TopicOfferSettings } from "../../../paseo-plugin/shared/session-create";
@@ -15,9 +15,11 @@ import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSession
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
 import { archivedSessions } from "../fixtures/archived";
+import { FOLDER_PROJECTS, FOLDER_WORKSPACES, folderSessions } from "../fixtures/folders";
 import { recoverySessions } from "../fixtures/recovery";
 import { subagentAnswer, subagentSessions } from "../fixtures/subagents";
 import { fixtureLifecycle } from "./session-lifecycle";
+import { fixtureCleanup } from "./session-cleanup";
 import { fixtureCreate, fixtureDesk } from "./session-create";
 import { fixtureNavigator } from "./session-navigator";
 import { fixtureTakeover, isTakeoverSimMode } from "./session-takeover";
@@ -69,7 +71,7 @@ if (scenario.inventory === "captured") {
   try { globalThis.localStorage?.setItem(recentStorageKey(HOST_ID), JSON.stringify({ clearedAt: null, visits: captured?.visits ?? [] })); } catch { /* storage refused: Last visited starts empty */ }
 }
 const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, archived: archivedSessions, integration: integrationSessions, recovery: recoverySessions, subagents: subagentSessions,
-  captured: (): FixtureSession[] => captured?.sessions ?? [], "separate-work": separateWorkSessions }[scenario.inventory];
+  captured: (): FixtureSession[] => captured?.sessions ?? [], "separate-work": separateWorkSessions, folders: folderSessions }[scenario.inventory];
 for (const value of inventory()) sessions.set(value.agent.id, value);
 
 type Observer = { snapshot?: (value: unknown) => void; update?: (message: unknown) => void; error?: (error: unknown) => void };
@@ -136,7 +138,7 @@ function listWorkspaces(options: { page?: { limit?: number; cursor?: string } } 
   if (hostStatus !== "online") return Promise.reject(new Error("Prototype host is offline (simulated)."));
   const limit = options.page?.limit ?? 200;
   const start = Number(options.page?.cursor ?? 0);
-  const rows = scenario.inventory === "none" ? [] : scenario.inventory === "captured" ? captured?.workspaces ?? [] : scenario.inventory === "desks" ? DESK_WORKSPACES : scenario.inventory === "integration" ? [...WORKSPACES, ...DESK_WORKSPACES] : WORKSPACES;
+  const rows = scenario.inventory === "none" ? [] : scenario.inventory === "captured" ? captured?.workspaces ?? [] : scenario.inventory === "desks" ? DESK_WORKSPACES : scenario.inventory === "folders" ? FOLDER_WORKSPACES : scenario.inventory === "integration" ? [...WORKSPACES, ...DESK_WORKSPACES] : WORKSPACES;
   const hasMore = start + limit < rows.length;
   return Promise.resolve({ requestId: `req_${Date.now()}`, entries: rows.slice(start, start + limit), pageInfo: { hasMore, nextCursor: hasMore ? String(start + limit) : null } });
 }
@@ -168,7 +170,7 @@ export const fakePaseo = refusingProxy("paseo", {
       projectKey: workspace.projectId, projectDisplayName: workspace.projectDisplayName, projectCustomName: workspace.projectCustomName,
       projectRootPath: `/fixture/${workspace.projectId}`, projectKind: "non_git", projectCustomIconRevision: null, projectIconRevision: "automatic:none:v1" }])).values()];
     // The capture read no project names; its projects stay unnamed rather than invented.
-    return { requestId: "fixture-projects", projects: scenario.inventory === "none" || scenario.inventory === "captured" ? [] : scenario.inventory === "desks" ? DESK_PROJECTS : scenario.inventory === "integration" ? [...base, ...DESK_PROJECTS] : base };
+    return { requestId: "fixture-projects", projects: scenario.inventory === "none" || scenario.inventory === "captured" ? [] : scenario.inventory === "desks" ? DESK_PROJECTS : scenario.inventory === "folders" ? FOLDER_PROJECTS : scenario.inventory === "integration" ? [...base, ...DESK_PROJECTS] : base };
   } }),
   agents: refusingProxy("paseo.agents", { list: listAgents }),
   workspaces: refusingProxy("paseo.workspaces", { list: listWorkspaces }),
@@ -179,6 +181,7 @@ export const fakePaseo = refusingProxy("paseo", {
 const largeCatalog = scenario.id === "source-health" || scenario.id === "source-stale";
 const reads = largeCatalog ? sourceFixtures() : scenario.sources ? SOURCE_READS : [];
 const lifecycleRpc = fixtureLifecycle(fixtureSessions, simulateUpdate);
+const cleanupRpc = fixtureCleanup(fixtureSessions, HOST_ID);
 const navigator = fixtureNavigator(fixtureSessions, scenario.syntheticTotals === "recorded-child" ? SYNTHETIC_RECORDED_TOTALS : scenario.syntheticTotals ? SYNTHETIC_TOTALS : null);
 const takeover = fixtureTakeover({ get: fixtureSessions, update: simulateUpdate, navigator, mode: takeoverSim, add: (row) => { upsert(row); logHostEvent("simulated.update", `Created ${row.agent.id} in fixture memory only`); } });
 const NAVIGATOR_RPCS = new Set(["sessions.navigator-capabilities", "sessions.usage-totals", "sessions.summary-save", "sessions.summary-read", "sessions.summary-latest", "sessions.summary-attach"]);
@@ -227,6 +230,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   if (NAVIGATOR_RPCS.has(method)) return navigator.invoke(method, input);
   if (method.startsWith("sessions.takeover-")) return takeover.invoke(method, input);
   if (method === "sessions.topic-choice" && scenario.id === "separate-work") return separateWorkRpc(method, input);
+  if (method === "sessions.placement-reconciliation") return cleanupRpc(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
   if (method.startsWith("fleet.")) return fleetRpc(method, input);
   if (method === "pr-desk.read") {
@@ -271,7 +275,11 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
 // Plugin settings --------------------------------------------------------------
 
 type SettingsListener = () => void;
-let settingsValues: OrganizationSettings = organizationSettingsSchema.parse({ ...DEFAULT_ORGANIZATION_SETTINGS, ...scenario.settings });
+const scenarioOrganization = organizationSettingsSchema.parse({ ...DEFAULT_ORGANIZATION_SETTINGS, ...scenario.settings });
+let settingsValues: OrganizationDocumentSettings = organizationDocumentSchema.parse({
+  ...scenarioOrganization,
+  grouping: scenarioOrganization.grouping === "folders" ? "hierarchy" : scenarioOrganization.grouping,
+});
 let settingsRevision = 1;
 let saving = false;
 const settingsListeners = new Set<SettingsListener>();
@@ -282,17 +290,41 @@ export function subscribeSettings(listener: SettingsListener): () => void {
   settingsListeners.add(listener);
   return () => settingsListeners.delete(listener);
 }
-/** Stands in for the host's settings store: validates, bumps the revision, and logs every save. */
+/** Stands in for the host's v1 organization document: validates, bumps the revision, and logs every save. */
 export async function saveSettings(values: unknown, revision: string): Promise<boolean> {
   if (revision !== `rev-${settingsRevision}`) return false;
-  const parsed = organizationSettingsSchema.safeParse(values);
+  const parsed = organizationDocumentSchema.safeParse(values);
   if (!parsed.success) return false;
-  const changed = Object.keys(parsed.data).filter((key) => JSON.stringify(parsed.data[key as keyof OrganizationSettings]) !== JSON.stringify(settingsValues[key as keyof OrganizationSettings]));
+  const changed = Object.keys(parsed.data).filter((key) => JSON.stringify(parsed.data[key as keyof OrganizationDocumentSettings]) !== JSON.stringify(settingsValues[key as keyof OrganizationDocumentSettings]));
   saving = true; for (const listener of settingsListeners) listener();
   await new Promise((resolve) => setTimeout(resolve, 40));
   settingsValues = parsed.data; settingsRevision += 1; saving = false;
   logHostEvent("settings.save", `rev-${settingsRevision} · changed ${changed.join(", ") || "nothing"}${changed.includes("expandedGroups") ? ` · expandedGroups ${JSON.stringify(parsed.data.expandedGroups)}` : ""}`);
   for (const listener of settingsListeners) listener();
+  return true;
+}
+
+// The folder view choice is its own host document, so the v1 document never stores "folders".
+let foldersValues: { folders: boolean } = organizationFoldersSchema.parse({ folders: scenarioOrganization.grouping === "folders" });
+let foldersRevision = 1;
+let foldersSaving = false;
+const foldersListeners = new Set<SettingsListener>();
+export function foldersSnapshot() {
+  return { values: foldersValues, revision: `rev-${foldersRevision}`, saving: foldersSaving };
+}
+export function subscribeFolders(listener: SettingsListener): () => void {
+  foldersListeners.add(listener);
+  return () => foldersListeners.delete(listener);
+}
+export async function saveFolders(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${foldersRevision}`) return false;
+  const parsed = organizationFoldersSchema.safeParse(values);
+  if (!parsed.success) return false;
+  foldersSaving = true; for (const listener of foldersListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  foldersValues = parsed.data; foldersRevision += 1; foldersSaving = false;
+  logHostEvent("organization-folders.save", `rev-${foldersRevision} · folders ${parsed.data.folders}`);
+  for (const listener of foldersListeners) listener();
   return true;
 }
 

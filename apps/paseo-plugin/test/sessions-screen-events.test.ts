@@ -346,6 +346,8 @@ import { sessionEntry } from "./session-fixtures";
 import type { SessionStateCount } from "../client/session-state-counts";
 import { toggleSelection, WorkstreamSelector } from "../client/workstream-selector";
 import { workstreamOptionLabel } from "../client/plan-workstreams";
+import { Action } from "../client/page-controls";
+import { SessionCleanupSheet } from "../client/session-cleanup";
 
 /** The association selector as the screen configures it; its own rendering is covered in workstream-selector.test.ts. */
 function selector(): Parameters<typeof WorkstreamSelector>[0] {
@@ -1373,7 +1375,7 @@ describe("SessionsScreen toolbar events", () => {
     showInTree();
     expect(walk(harness.current()).some((node) => node.type === MobileQuickToolbar)).toBe(false);
     // The folded toolbar's Idle stays said in the applied readback.
-    expect(header()).toEqual(["sessions-layout-bar", "sessions-applied-filters", "sessions-view-controls"]);
+    expect(header()).toEqual(["sessions-layout-bar", "sessions-applied-filters", "sessions-view-controls", "sessions-cleanup-open"]);
     expect(textOf(findByTestID(harness.current(), "sessions-applied-filters"))).toBe("Idle");
     expect([textOf(peekText()), peekText().props.numberOfLines, peekText().props.accessibilityLabel]).toEqual(["In the tree · not saved", 1, "Showing “Session quiet” in the tree. Branches opened here are not saved."]);
     // A full-size Back, the 44pt touch action.
@@ -2562,7 +2564,7 @@ describe("SessionsScreen mobile filter page", () => {
     expect(readSessionView("host-a").shortcut).toBe("Desks");
     (findByTestID(harness.current(), "sessions-grouping").props.onPress as () => void)(); harness.flush();
     const items = walk(harness.current()).filter((node) => node.type === MenuItem);
-    expect(items.map((node) => node.props.label)).toEqual(["Desks & workstreams", "Desks & workspaces", "Role"]);
+    expect(items.map((node) => node.props.label)).toEqual(["Desks & workstreams", "Kontor folders", "Desks & workspaces", "Role"]);
     (items.find((node) => node.props.label === "Role")!.props.onPress as () => void)(); harness.flush();
     expect(save).toHaveBeenCalledWith({ grouping: "role", layout: "grouped" });
     closeMobileFilters();
@@ -3716,5 +3718,41 @@ describe("independent Layout, Group by and exact scope", () => {
     directory.state = catalogRunning;
     harness.flush();
     expect(hasGreySentence()).toBe(true);
+  });
+});
+
+describe("Sessions cleanup review entry", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    pulseContext.current = { live: true, visible: true };
+    clearSessionViews({ work: "all", status: "current" });
+    harness.reset();
+    directory.inputs = [];
+    directory.state = {
+      entries: [sessionEntry("session-a", { status: "idle" })],
+      status: "ready", live: true, error: null, staleReason: null, pages: 1,
+      lastUpdatedAt: 0, inventoryComplete: true, includeArchived: true, labelsComplete: true,
+    };
+    patchSessionView("host-a", { query: "", status: "current", scrollOffset: 0 });
+  });
+  afterEach(() => { harness.unmount(); vi.useRealTimers(); });
+
+  it("keeps a reachable read-only cleanup review in the layout bar and opens the investigation sheet without any write", () => {
+    renderScreen();
+    const open = walk(harness.current()).find((element) => element.type === Action && element.props.label === "Cleanup review");
+    expect(open).toMatchObject({ props: { accessibilityLabel: "Review cleanup (read-only)" } });
+    expect(walk(harness.current()).some((element) => element.type === SessionCleanupSheet)).toBe(false);
+    (open!.props.onPress as () => void)();
+    harness.flush();
+    // Opening only mounts the read-only sheet; the sheet itself is covered by session-cleanup.test.tsx.
+    const sheet = walk(harness.current()).find((element) => element.type === SessionCleanupSheet);
+    expect(sheet).toBeDefined();
+    expect(walk(harness.current()).some((element) => element.type === Action && element.props.label === "Archive")).toBe(false);
+  });
+
+  it("keeps the cleanup entry reachable on a compact phone layout too", () => {
+    renderScreen(undefined, true);
+    expect(walk(harness.current()).some((element) => element.type === Action && element.props.label === "Cleanup review")).toBe(true);
   });
 });

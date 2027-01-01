@@ -39,14 +39,14 @@ export function groupStateHelp(aggregate: OrganizationAggregate, contextual = fa
 }
 
 /** One primary state and its share, at every depth and width; the row owns focus and full help. */
-export function StateBadge({ state, aggregate, colors, compact, stale }: { state: OrganizationState | null; aggregate: OrganizationAggregate; colors: Colors; compact: boolean; stale?: boolean }) {
+export function StateBadge({ state, aggregate, colors, compact, stale, showLastKnown = true }: { state: OrganizationState | null; aggregate: OrganizationAggregate; colors: Colors; compact: boolean; stale?: boolean; showLastKnown?: boolean }) {
   // R1: the caller passes the same not-live condition its session rows gate on, so on the sessions
   // screen this label matches the muting; the start-switch tree passes nothing and mutes through
   // the surrounding context instead (drawing no label of its own).
   if (state === null) return <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, opacity: 0.75 }}>No sessions</Text>;
   const count = leadingStates(aggregate, 1)[0]!.count;
   return <View testID="organization-state-counts" style={{ alignItems: "flex-end", flexShrink: 0 }}>
-    {stale ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Last known</Text> : null}
+    {stale && showLastKnown ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Last known</Text> : null}
     <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{`${aggregate.total} session${aggregate.total === 1 ? "" : "s"}`}</Text>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
       <SessionStateMarker state={state} colors={colors} stale={stale} />
@@ -76,7 +76,7 @@ export function groupDisplayLabel(group: OrganizationGroup): string {
   return group.kind === "workspace" && group.parentKey?.includes("/kind:") ? group.label.slice(group.label.indexOf("•") + 1).trim() : group.label;
 }
 
-export function OrganizationRowView({ row, colors, compact, children, details, lifecycleAction, disabled, arranging, selected, favorite, stale, contextual = false, actions, onFavorite, onToggle, onMove, onSelect }: {
+export function OrganizationRowView({ row, colors, compact, children, details, lifecycleAction, disabled, arranging, selected, favorite, stale, showLastKnown = true, contextual = false, actions, onFavorite, onOpenReference, onToggle, onMove, onSelect }: {
   row: OrganizationRow; colors: Colors; compact: boolean; children?: ReactNode;
   /** A session's own control beside its row button, never inside it. */
   details?: ReactNode;
@@ -88,21 +88,27 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
    * not-live condition — on the sessions screen the same state.live its session rows gate on (R1);
    * undefined defers to the surrounding SessionPulseContext liveness (start-switch mutes there). */
   stale?: boolean;
+  /** Whether a stale group repeats "Last known"; common freshness may be stated once by the surface. */
+  showLastKnown?: boolean;
   /** Show in tree retains surrounding sessions outside the result filters. */
   contextual?: boolean;
   /** Contextual destinations shown under an expanded group. */
   actions?: ReactNode;
   /** Absent hides the star, for a surface whose row menu owns favorites. */
-  onFavorite?: () => void; onToggle: () => void; onMove: (distance: number) => void; onSelect: () => void;
+  onFavorite?: () => void;
+  /** Opens the session a Kontor-only lead reference points at; listing only when absent. */
+  onOpenReference?: () => void;
+  onToggle: () => void; onMove: (distance: number) => void; onSelect: () => void;
 }) {
   // R1: callers pass their not-live condition — on the sessions screen the same state.live its rows
   // gate on; undefined defers to the surrounding SessionPulseContext liveness.
   // ASMA-8851-D1: hover shows the state counts only; the full explanation stays in the accessible hint and the Legend.
-  const help = useControlHelp(row.kind === "group" ? `${stale ? "Last known: " : ""}${groupStateSummary(row.group.aggregate)}` : "", undefined, { row: true });
+  const stalePrefix = stale && showLastKnown ? "Last known: " : "";
+  const help = useControlHelp(row.kind === "group" ? `${stalePrefix}${groupStateSummary(row.group.aggregate)}` : "", undefined, { row: true });
   if (row.kind === "empty") {
     return <View style={{ minHeight: compact ? 36 : 30, justifyContent: "center", paddingLeft: indentOf(row.depth, compact) + 8 }}>
       <Guides depth={row.depth} compact={compact} colors={colors} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{row.entity === "project" ? "No native workspaces in this desk" : "No non-archived sessions in this workspace"}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{row.note ?? (row.entity === "project" ? "No native workspaces in this desk" : "No non-archived sessions in this workspace")}</Text>
     </View>;
   }
   const label = row.kind === "group" ? groupDisplayLabel(row.group) : row.entry.title;
@@ -135,6 +141,20 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
       </Pressable> : null}
     </View>;
   }
+  if (row.kind === "reference") {
+    const open = onOpenReference ?? onSelect;
+    return <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: indent }}>
+      <Guides depth={row.depth} compact={compact} colors={colors} />
+      <Pressable accessibilityRole="button" accessibilityLabel={`Reference to ${row.entry.title}, ${row.association}`}
+        accessibilityHint="Opens the session whose one row sits under its own home"
+        onPress={open}
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flex: 1, minWidth: 0, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, borderRadius: 6,
+          borderWidth: 1, borderColor: focused ? colors.foreground : "transparent", backgroundColor: pressed || focused ? colors.surface2 : undefined })}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>↗</Text>
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{row.entry.title}</Text>
+      </Pressable>
+    </View>;
+  }
   const group = row.group;
   const state = aggregateState(group.aggregate);
   const icon = organizationIcon(group);
@@ -144,7 +164,7 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
   const roleView = group.kind === "role" && group.parentKey === ROLE_ROOT_KEY;
   // A row without a known epic is not an epic, so its label alone names it.
   const name = (roleView && group.shortCode === null) || (group.kind === "epic" && group.epic === null) ? label : `${KIND_NAMES[group.kind]} ${label}`;
-  const summary = `${stale ? "Last known: " : ""}${groupStateSummary(group.aggregate)}`;
+  const summary = `${stalePrefix}${groupStateSummary(group.aggregate)}`;
   // Session visibility is already the badge's primary count. Workspaces and the prefilter total are different facts.
   const secondaryCount = group.unit === "workspaces" ? `${groupCount(group)} workspace${group.unitTotal === 1 ? "" : "s"}`
     : group.unitVisible !== group.unitTotal ? `${group.unitTotal} sessions before filters` : null;
@@ -167,7 +187,7 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
           {secondaryCount ? <Text testID="organization-unit-count" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{secondaryCount}</Text> : null}
         </View>
         <View style={{ flex: 1 }} />
-        <StateBadge state={state} aggregate={group.aggregate} colors={colors} compact={compact} stale={stale} />
+        <StateBadge state={state} aggregate={group.aggregate} colors={colors} compact={compact} stale={stale} showLastKnown={showLastKnown} />
       </Pressable>
     </View>
     {row.expanded && actions ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingLeft: compact ? 22 : 34, paddingBottom: 6 }}>{actions}</View> : null}

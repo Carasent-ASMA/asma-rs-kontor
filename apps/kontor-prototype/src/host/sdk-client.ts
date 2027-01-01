@@ -7,7 +7,7 @@
  */
 import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings, topicOfferSnapshot, subscribeTopicOffer, saveTopicOffer } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, foldersSnapshot, subscribeFolders, saveFolders, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings, topicOfferSnapshot, subscribeTopicOffer, saveTopicOffer } from "./runtime";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../../../paseo-plugin/shared/organization";
 import { logHostEvent } from "./event-log";
 
@@ -68,7 +68,7 @@ function cachedSnapshot(read: () => SettingsSnapshot): () => SettingsSnapshot {
   };
 }
 /** Settings without a scenario: they live in page memory and reset on reload. */
-function memoryDocument(name: "other" | "hide-chat-tabs", initial: unknown): SettingsDocument {
+function memoryDocument(name: "other" | "other-folders" | "hide-chat-tabs", initial: unknown): SettingsDocument {
   let current: SettingsSnapshot = { values: initial, revision: `${name}-1`, saving: false };
   const listeners = new Set<() => void>();
   return {
@@ -85,6 +85,7 @@ function memoryDocument(name: "other" | "hide-chat-tabs", initial: unknown): Set
 }
 const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
+  "organization-folders": { snapshot: cachedSnapshot(foldersSnapshot), subscribe: subscribeFolders, save: saveFolders },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
   "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
   "topic-offer": { snapshot: cachedSnapshot(topicOfferSnapshot), subscribe: subscribeTopicOffer, save: saveTopicOffer },
@@ -95,11 +96,12 @@ const DOCUMENTS: Record<string, SettingsDocument> = {
 /** The server whose Kontor draws a surface; Paseo gives each installation its own settings. */
 export const InstallationServer = createContext(HOST_ID);
 const OTHER_ORGANIZATION = memoryDocument("other", DEFAULT_ORGANIZATION_SETTINGS);
+const OTHER_FOLDERS = memoryDocument("other-folders", { folders: false });
 
 /** The plugin's settings documents — organization, keyboard, host-monitor, topic-offer, limit-switch and hide-chat-tabs — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
   const other = useContext(InstallationServer) === otherServer;
-  const document = other && definition.id === "organization" ? OTHER_ORGANIZATION : DOCUMENTS[definition.id];
+  const document = other && definition.id === "organization" ? OTHER_ORGANIZATION : other && definition.id === "organization-folders" ? OTHER_FOLDERS : DOCUMENTS[definition.id];
   if (!document) throw new Error(`Unknown settings ${definition.id}`);
   const snapshot = useSyncExternalStore(document.subscribe, document.snapshot);
   const save = useCallback((values: unknown, revision: string) => document.save(values, revision), [document]);

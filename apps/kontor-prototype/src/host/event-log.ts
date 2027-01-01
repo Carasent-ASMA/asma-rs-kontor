@@ -32,7 +32,7 @@ export type HostEvent = {
     | "captured.loaded"
     | "captured.missing"
     | "composer.pill"
-    | "host.header" | "other.rpc" | "other.settings.save" | "hide-chat-tabs.settings.save";
+    | "host.header" | "other.rpc" | "other.settings.save" | "organization-folders.save" | "other-folders.settings.save" | "hide-chat-tabs.settings.save";
   readonly detail: string;
 };
 

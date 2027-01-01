@@ -25,7 +25,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null, useTo
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: () => null, MenuItem: () => null }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: [] } }), startHostDirectory(hostId: string) { runtime.started.push(hostId); }, bindHostDirectory: () => () => {}, disposeRetainedDirectories() {} }));
-vi.mock("../client/use-workspace-directory", () => ({ forgetWorkspaceDirectories() {} }));
+vi.mock("../client/use-workspace-directory", () => ({ forgetWorkspaceDirectories() {}, useWorkspaceDirectory: () => ({ entries: [], projects: [], error: null, readAt: null, projectError: null, projectsReadAt: null }) }));
 vi.mock("../client/start-switch-sheet", () => ({ SWITCH_SHEET: "switch",
   useStartSwitch: ({ hostId, onOverview }: { hostId: string; onOverview(): void }) => {
     runtime.listed(hostId);

@@ -7,7 +7,7 @@ import { loadWorkingAs, saveWorkingAs, type ProfileStorage, type RememberedWorki
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationPresentation, type OrganizationSettings } from "../shared/organization";
 import type { EpicScope } from "./session-scope";
 
-export type SessionGrouping = "hierarchy" | "placement" | "role" | "flat";
+export type SessionGrouping = "hierarchy" | "folders" | "placement" | "role" | "flat";
 export type SessionLayout = NonNullable<OrganizationSettings["layout"]>;
 /** My work is every native session on this host; All work also lists empty workspaces and plan-only choices. */
 export type WorkScope = "mine" | "all";
