@@ -591,7 +591,7 @@ def run(args: argparse.Namespace):
             raise ValueError("Require a registered project and its selected watcher.")
         owner = _watch_owner(machine, *setting)
         if args.step == "limits":
-            return dict(status="ready", resultMaxWords=lead_goal.result_max_words(owner))
+            return dict(status="ready", resultMaxWords=lead_goal.goal_body_word_limit(owner))
         if args.step == "publication":
             from . import publication
             return publication.check(owner, args.title, args.revision, args.plugin)
