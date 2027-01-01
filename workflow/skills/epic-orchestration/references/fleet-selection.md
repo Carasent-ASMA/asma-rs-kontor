@@ -1133,10 +1133,12 @@ reviewer, role and revision. Only the original lead may record verdict
 evidence and the integration hold. If the writer was already reassessed,
 new review admission remains blocked by `writer_unsettled`. Use the
 original registered watch or reattach to that exact accepted review.
-Only its adverse observation can be retained on this path. It cannot
-start, resume or replace work. This settles custody without certifying
-a verdict, charging a new failure or opening a same-revision retry. Confirm
-the defect separately and reconcile the writer result as described above.
+This records the observation without certifying a verdict or charging a
+failure. If the writer still awaits initial QA, run the normal cycle with
+`--pending-writer` on that revision. The new independent reviewer must
+read the report, reproduce the findings and explain any disagreement.
+Use the new evidence to settle the writer. Never reuse the earlier answer
+as a verdict. For an already settled writer, confirm the defect separately.
 A correction still needs its own authority, original worker, remaining
 budget and deadline. Require fresh independent checks on the corrected
 revision. When a native answer lacks a receipt or histories conflict, the
