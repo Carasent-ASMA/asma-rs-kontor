@@ -3957,15 +3957,26 @@ no bulk provider launch or permanent-death inference is performed.
 
 ## Teams in lead chats
 
-The Teams composer pill opens the roster for one lead on this host. Ticket titles
-come from Jira at reservation time. With no title the ticket key remains visible.
+The Teams composer pill appears automatically in a lead chat with eligible
+specialists. Within this host, project and lead, one Jira key means one team.
+Matching task labels are normalized and checked against the selected project.
+The host verifies parentage and workspace scope, including attached ticket
+and QA worktrees under the same epic. A title alone never selects a ticket.
+Repeated roles are numbered, with a separate link to each native chat.
+Older foreground sessions are included without starting, registering or
+changing them. Conflicting identities cannot create an association.
+
+Ticket titles come from Jira. Opening Teams warms the title cache for discovered
+tickets. While unavailable the ticket key remains visible. Direct identifies a
+group without a pinned template. No template or successful outcome is inferred
+from a set of roles. Closing a chat does not prove completion.
 The four filters use the current roster. Only an ordinary, current Goal question
 with a specific decision, recommendation and consequences can enter Needs you.
 Choosing an option sends an ordinary reply to the lead. Native permissions and
 Goal controls retain their own authority. No notification or native row is hidden,
 created or redirected by this view.
 
-### Direct placement
+### Optional placement details
 
 The authenticated lead uses the `team_placement` tool. Its `command` has these actions.
 
@@ -3982,8 +3993,8 @@ The authenticated lead uses the `team_placement` tool. Its `command` has these a
    verified idle reuse before assignment. For replacement or takeover use
    `detach` on the old identity, then bind the new placement with its fresh
    operation. Archive, missing observation and unverified takeover leave a gap.
-   Use `retire` to close an entire run. Old native placements without this
-   contract keep native access and can appear as ungrouped children.
+   Use `retire` to close an entire run. Multiple runs of a ticket share one display group. The underlying
+   identities and decision reply checks stay separate.
 4. Record `progress` only with the exact settled work turn from readback.
    Idle time provides no evidence of delivery or acceptance. Use `decision`
    only when human input is indispensable. A stale answer is refused. Check
@@ -3993,5 +4004,5 @@ The host stores private transactional rosters and previous revisions under
 `plugin-state/kontor/team-placement-v1` in its Paseo home. The client has
 read access through owner-session RPCs. Reloading the plugin leaves the store
 intact. Older releases ignore it. Preserve the directory during rollback.
-No workflow pack migration is required. Fleet-only work orders and native
-creates made without explicit placement do not establish historical teams.
+No workflow pack migration is required. Grouping is read-only and never
+backfills a placement ledger or changes native activity or notifications.
