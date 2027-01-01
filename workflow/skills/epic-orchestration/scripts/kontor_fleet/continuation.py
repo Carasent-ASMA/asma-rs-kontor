@@ -1857,13 +1857,15 @@ try {
             Object.keys(input).some(k=>k!==key && !options.includes(k)) ||
             input.run_in_background!==undefined && input.run_in_background!==false) throw Error();
         // The native adapter projects a subset of the provider input.
-        // Compare all shared options including their camel-case aliases.
-        for (const k of Object.keys(input)) {
+        // A projected value must have a matching provider input, even
+        // when the provider omitted the option or uses a different case.
+        for (const k of [key,...options]) {
           const alias=k.replace(/_([a-z])/g,(_,c)=>c.toUpperCase());
           for (const projection of [c.detail,c.metadata,c.detail.input]) {
             for (const name of [k,alias]) {
               if (name==="type" && projection===c.detail) continue;
-              if (projection?.[name]!==undefined && pluginHash(projection[name])!==pluginHash(input[k]))
+              if (projection?.[name]!==undefined &&
+                  (input[k]===undefined || pluginHash(projection[name])!==pluginHash(input[k])))
                 throw Error();
             }
           }
