@@ -416,9 +416,12 @@ def capture(db, identity, state, payload):
         return
     # Preserve the verdict for dependent orders even on older epic tasks.
     # An empty cohort cannot match any epic or ticket in reports or escalation.
-    cohort = token.get("quality_tracking", "")
-    if not cohort and payload["verdict"] not in ("pass", "reject"):
-        return
+    cohort = token.get("quality_tracking") or ""
+    if not cohort:
+        # A standalone observation may have no task. It can settle, but
+        # cannot authorize a component input without a retained verdict.
+        if not token.get("task") or payload["verdict"] not in ("pass", "reject"):
+            return
     data = _annotations(payload["answer"], review["role"]) if cohort else {}
     db.execute("""CREATE TABLE IF NOT EXISTS review_measures (
         assignment_id TEXT PRIMARY KEY, epic TEXT, task TEXT, role TEXT,

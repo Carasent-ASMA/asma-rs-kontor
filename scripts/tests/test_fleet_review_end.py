@@ -671,6 +671,12 @@ class ReviewEnd(unittest.TestCase):
                 return_value=("writer", "digest", "builder", "time", "slot"),
             )
         )
+        # This synthetic writer is enrolled on a single-component task.
+        def read(requested, *, envelope):
+            self.assertEqual((requested, envelope), (identity, True))
+            return {"lifecycle": {"components": {}}}
+
+        self.enterContext(patch.object(lifecycle.d, "_read", read))
         original = self.attempt["assignment_id"]
         with guidance._history("test") as db:
             db.execute(
