@@ -17,7 +17,7 @@ it("keeps per-lead targets separate, drops stale/foreign reads and recovers afte
   const entries = ["a", "b"].map(id => sessionEntry(id, { workspaceId: id + "-desk", labels: { role: "LSA" } }));
   const state = { ...emptyDirectoryState(false), entries, status: "ready" as const };
   const buttons = new Map<string, () => void>();
-  let revision = 2, host = serverId;
+  let revision = 2, host = serverId, project = "first";
   const openScreen = vi.fn(), stopScreen = vi.fn();
   const client = {
     addScreen: () => stopScreen, openScreen,
@@ -27,7 +27,7 @@ it("keeps per-lead targets separate, drops stale/foreign reads and recovers afte
     },
     async rpc(contract: { name: string }, data: object) {
       if (contract.name === teamIndex.name) return ["a", "b"];
-      return { ...data, serverId: host, revision, runs: [{ id: "run", slots: [{ state: "working" }] }] };
+      return { ...data, serverId: host, revision, project, runs: [{ id: "run", slots: [{ state: "working" }] }] };
     },
   };
   vi.useFakeTimers();
@@ -51,6 +51,8 @@ it("keeps per-lead targets separate, drops stale/foreign reads and recovers afte
     expect(buttons.size).toBe(2);
     notify({ ...state, status: "stale" });
     expect(buttons.size).toBe(0);
+    project = "new";
+    revision = 1;
     notify(state);
     await vi.advanceTimersByTimeAsync(1);
     expect(buttons.size).toBe(2);

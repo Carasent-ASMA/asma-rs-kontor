@@ -68,6 +68,17 @@ async function authorize(api: PaseoApi, home: string, owner: Owner) {
   return { serverId, workspaceId: lead.workspaceId, nativeProject, lead: lead.id, project: binding.project_key };
 }
 
+// The configured data root may be on a separate volume. Only that root
+// may resolve through a link. Both task components must remain physical.
+export function verifyEpicPath(root: string, dir: string, epic: string, ticket: string) {
+  const physical = realpathSync(root), expected = join(physical, epic, ticket);
+  check((dir === join(root, epic, ticket) || dir === expected) && realpathSync(dir) === expected);
+  for (const path of [physical, join(physical, epic), expected]) {
+    const meta = lstatSync(path);
+    check(meta.isDirectory() && meta.uid === process.getuid?.() && !(meta.mode & 0o022));
+  }
+}
+
 async function target(api: PaseoApi, home: string, scope: Scope, id: string, ticket: string) {
   const w = await workspace(api, id), projectId = w.projectId!;
   // An epic has its own native workspace group. Pin that exact ID at reservation.
@@ -78,12 +89,8 @@ async function target(api: PaseoApi, home: string, scope: Scope, id: string, tic
     // checkout and both native names, never an arbitrary unbound directory.
     const dir = w.workspaceDirectory, epic = dir && basename(dirname(dir));
     check(dir && epic && belongsToProject(epic, scope.project) && belongsToProject(ticket, scope.project) &&
-      (w.projectCustomName ?? w.projectDisplayName) === "ESW • " + epic && (w.title ?? w.name) === "TSW • " + ticket &&
-      dir === join(homedir(), ".local/share/paseo/epic-projects", epic, ticket) && realpathSync(dir) === dir);
-    for (const path of [dir, dirname(dir)]) {
-      const meta = lstatSync(path);
-      check(meta.isDirectory() && meta.uid === process.getuid?.() && !(meta.mode & 0o022));
-    }
+      (w.projectCustomName ?? w.projectDisplayName) === "ESW • " + epic && (w.title ?? w.name) === "TSW • " + ticket);
+    verifyEpicPath(join(homedir(), ".local/share/paseo/epic-projects"), dir, epic, ticket);
   }
   return { projectId, workspace: id };
 }
@@ -164,9 +171,9 @@ export function placementTool(owner: Owner) {
           check(child && child.id === id && eligible(child, s, run, slot));
           evidence.binding = identity(child);
           if (action.action === "bind") check(child.labels?.["team.placement"] === slot.operation);
-          if (action.action === "move" || (action.action === "progress" && action.state === "done")) {
+          if (action.action === "bind" || action.action === "move" || (action.action === "progress" && action.state === "done")) {
             const queue = await paseo.agents.ref(id).queue.list();
-            check(cleanIdle(child) && queue.held === false && queue.items.length === 0);
+            check(turn(child) && cleanIdle(child) && queue.held === false && queue.items.length === 0);
           }
           evidence.turn = turn(child) ?? undefined;
           if (action.action === "progress") check(evidence.turn === action.turn);
@@ -240,7 +247,16 @@ export function contributeTeamRuns(server: PluginServerContext) {
     check(personalSession.safeParse(context).success);
     const { serverId, leads } = teamIndex.input.parse(input);
     check((await context.paseo.hosts.list()).self.serverId === serverId);
-    return placedLeads(resolveTrustedPaseoHome(rawHome()).root, serverId, projectIdentity().key, leads);
+    const home = resolveTrustedPaseoHome(rawHome()).root;
+    const hits = new Set(placedLeads(home, serverId, projectIdentity().key, leads));
+    const confirmed = await Promise.all(leads.filter(q => hits.has(q.lead)).map(async q => {
+      try {
+        const scope = await authorize(context.paseo, home, { agentId: q.lead, workspaceId: q.workspaceId, cwd: "" });
+        if (scope.serverId === serverId && placements(home, scope).runs.some(r => !r.retired)) return q.lead;
+      } catch { /* A lost binding is never a positive lookup. */ }
+      return null;
+    }));
+    return confirmed.filter(id => id !== null);
   });
   server.handle(readTeamRuns, async (input, context) => {
     check(personalSession.safeParse(context).success);

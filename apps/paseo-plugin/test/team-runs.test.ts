@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,7 +10,7 @@ import * as jira from "../server/session-create";
 import * as trusted from "../server/scoped-permission-goals";
 import * as project from "../server/project-identity";
 import * as prompts from "../server/session-prompts";
-import { placementTool, contributeTeamRuns } from "../server/team-runs";
+import { placementTool, contributeTeamRuns, verifyEpicPath } from "../server/team-runs";
 import { contributeGoals, goalFolder } from "../server/goals";
 import { snapshotSchema } from "../shared/team-runs";
 
@@ -69,6 +69,9 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   const bind = { request, action: "bind", revision: 1, slot: "first", operation, agentId: id };
   expect(await call(bind)).toBeNull();
   labels["team.placement"] = operation;
+  child.status = "running";
+  expect(await call(bind)).toBeNull();
+  child.status = "idle";
   expect((await call(bind)).revision).toBe(2);
   const progress = { ...bind, action: "progress", revision: 2, turn: "ready", state: "done", detail: "Reviewed" };
   expect(await call(progress)).toBeNull();
@@ -80,6 +83,12 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   mkdirSync(goalFolder(), { recursive: true });
   contributeTeamRuns(server);
   const context = { paseo, account: { service: false }, origin: { sessionId: "personal", transport: "local_ipc" } };
+  const lookup = () => handlers.get("teams.index")!({ serverId: "local", leads: [{ lead, workspaceId: "desk" }] }, context);
+  expect(await lookup()).toEqual([lead]);
+  const leadAgent = agents.get(lead)!;
+  agents.delete(lead);
+  expect(await lookup()).toEqual([]);
+  agents.set(lead, leadAgent);
   const read = async () => snapshotSchema.parse(await handlers.get("teams.runs")!(query, context));
   await expect(handlers.get("teams.runs")!(query, { ...context, account: { service: true } })).rejects.toThrow();
   await expect(handlers.get("teams.runs")!({ ...query, serverId: "elsewhere" }, context)).rejects.toThrow();
@@ -113,4 +122,19 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   child.archivedAt = new Date().toISOString();
   expect((await read()).runs[0]!.decision).toBeNull();
   expect(JSON.stringify(await call({ action: "list" }))).not.toContain(id);
+});
+
+it("allows a relocated data root and refuses linked ticket directories", () => {
+  const base = mkdtempSync(join(tmpdir(), "epic-placement-"));
+  roots.push(base);
+  const root = join(base, "epic-projects"), link = join(base, "selected"), epic = "DEMO-1";
+  const dir = join(root, epic, "DEMO-2");
+  mkdirSync(dir, { recursive: true });
+  symlinkSync(root, link);
+  verifyEpicPath(link, join(link, epic, "DEMO-2"), epic, "DEMO-2");
+  verifyEpicPath(link, dir, epic, "DEMO-2");
+  const other = join(root, epic, "DEMO-3");
+  symlinkSync(dir, other);
+  expect(() => verifyEpicPath(link, other, epic, "DEMO-3")).toThrow();
+  expect(() => verifyEpicPath(link, dir, epic, "DEMO-3")).toThrow();
 });

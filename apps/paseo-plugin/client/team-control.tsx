@@ -11,7 +11,7 @@ import { openSessionById } from "./session-actions";
 const screenId = "kontor-teams";
 type Lead = { lead: string; workspaceId: string };
 type Item = Lead & {
-  memory: ReturnType<typeof createTeamMemory>; generation: number; revision: number;
+  memory: ReturnType<typeof createTeamMemory>; generation: number; revision: number; project?: string;
   snapshot: TeamSnapshot | null; error?: string; pill?: PluginButtonRegistration; label?: string;
 };
 
@@ -49,7 +49,13 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       const snapshot = await client.rpc(readTeamRuns, { serverId, workspaceId, lead, candidates });
       if (!live(item) || generation !== item.generation) return null;
       if (snapshot.lead !== lead || snapshot.serverId !== serverId || snapshot.workspaceId !== workspaceId ||
-          snapshot.revision < item.revision || !snapshot.runs.length) throw new Error("Unconfirmed team");
+          (item.project === snapshot.project && snapshot.revision < item.revision) || !snapshot.runs.length) throw new Error("Unconfirmed team");
+      if (item.project !== snapshot.project) {
+        item.project = snapshot.project;
+        item.memory = createTeamMemory();
+      }
+      const draft = item.memory.draft;
+      if (draft && !snapshot.runs.some(r => r.id === draft.runId)) item.memory.draft = undefined;
       item.revision = snapshot.revision;
       item.snapshot = snapshot;
       item.error = undefined;

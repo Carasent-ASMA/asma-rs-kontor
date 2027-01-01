@@ -21,7 +21,7 @@ export function teamChip(snapshot: TeamSnapshot) {
 }
 export type TeamMemory = {
   filter: Filter; selected?: string; screen: "list" | "roster" | "decision"; y: number; detailY: number;
-  draft?: { key: string; text: string }; attempted?: Set<string>; feedback?: string;
+  draft?: { runId: string; key: string; text: string }; attempted?: Set<string>; feedback?: string;
 };
 export function createTeamMemory(): TeamMemory { return { filter: "all", screen: "list", y: 0, detailY: 0 }; }
 type Props = {
@@ -135,7 +135,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
       {txt(d.why)}{txt("Recommended — " + d.options[d.recommended]?.label + ". " + d.reason)}
       {d.options.map((option, i) => <Pressable testID={"option-" + i} key={option.label} accessibilityRole="radio" aria-checked={chosen === option.label}
         accessibilityState={{ checked: chosen === option.label }} disabled={busy || uncertain || !!m.draft && !chosen}
-        onPress={() => update({ draft: { key, text: option.label } })}
+        onPress={() => update({ draft: { runId: r.id, key, text: option.label } })}
         style={{ ...row, alignItems: "flex-start", gap: 10, padding: 14, borderRadius: 13,
           borderWidth: 1, borderColor: chosen === option.label ? c.statusSuccess : c.border, backgroundColor: c.surface2 }}>
         {icon(chosen === option.label ? "CircleDot" : "Circle", chosen === option.label ? c.statusSuccess : c.foregroundMuted, 19)}
