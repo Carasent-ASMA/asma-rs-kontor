@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from . import delivery as d, direct, guidance, quality, verified_qa
@@ -286,6 +287,23 @@ def history(state, attempt, place, labels, rows):
     return continuation.pool_hash(calls)
 
 
+def receipt_activity(items):
+    """A completed transport can still describe an unsuccessful command."""
+    for row in items:
+        if row.get("type") != "tool_call":
+            continue
+        _check(row.get("status") == "completed" and row.get("error") is None,
+               "A failed lookup cannot earn a consultation receipt.")
+        for detail in (row, row.get("detail", {}), row.get("metadata", {})):
+            _check(isinstance(detail, dict) and not any(detail.get(k) for k in
+                   ("signal", "timedOut", "canceled", "is_error", "error"))
+                   and detail.get("status") in (None, "completed")
+                   and all(type(detail[k]) is int and detail[k] == 0 for k in
+                           ("exit", "exitCode", "exit_code") if k in detail)
+                   and not re.match(r"Exit code [1-9]\d*(?:\r?\n|$)", str(detail.get("output", ""))),
+                   "Resolve conflicting tool evidence before receipt.")
+
+
 def _report(state):
     from . import dispatch, reply
 
@@ -309,9 +327,8 @@ def _report(state):
            and items[-1].get("messageId") == proof["message_id"],
            "The native architect reply has changed. Reconcile the exact original turn.")
     if "epic" not in scope:
-        _check("intermediate_tools_sha256" not in proof and not any(
-            r.get("type") == "tool_call" and (r.get("status") != "completed" or r.get("error") is not None)
-            for r in items), "A failed lookup cannot earn a consultation receipt.")
+        _check("intermediate_tools_sha256" not in proof, "A failed lookup cannot earn a consultation receipt.")
+        receipt_activity(items)
     if "plan_end_turn_sha256" in proof:
         # Repeat both native reads before acknowledging or enrolling a recovered plan.
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")

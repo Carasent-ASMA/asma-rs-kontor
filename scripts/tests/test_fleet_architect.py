@@ -57,6 +57,7 @@ class Architect(unittest.TestCase):
         self.place.write_text(json.dumps(self.raw))
         self.project = "DESK • TICKETS"
         self.spaces = {}
+        self.consultations = []
         self.mode = "Plan Mode"
         query = dispatch.direct._query
 
@@ -78,7 +79,7 @@ class Architect(unittest.TestCase):
             if args[:3] == ["paseo", "workspace", "ls"]:
                 return [dict(name=f"{kind} • {TASK} • {TOPIC}", project=self.project, workspaceId=key,
                              isolation="worktree", cwd=str(path)) for kind, key, path in
-                        [("ASW", getattr(self, "asw_id", "a"), self.asw), ("TSW", "w", h.cwd)]] + [
+                        [("ASW", "a", self.asw), ("TSW", "w", h.cwd), *self.consultations]] + [
                     dict(name=f"TSW • {TASK}", project="ESW • SYN-1", workspaceId="e",
                          isolation="worktree", cwd=str(h.cwd))] + [
                     dict(name=name, project="ESW • SYN-1", workspaceId=key, isolation="worktree", cwd=str(path))

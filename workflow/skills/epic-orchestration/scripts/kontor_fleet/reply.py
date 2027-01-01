@@ -1121,6 +1121,10 @@ def proof(
     recovery = state.get("recovery")
     if not recovery:
         raise ValueError("Missing session enrollment.")
+    if not retire_plan and state.get("plan_challenge") and "epic" not in state["plan_challenge"]:
+        from . import architect
+
+        architect.receipt_activity(rows)
     previous = recovery["attempts"]
     active = previous[-1] if previous else attempt
     saved = state.get("reply_proof")

@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import test_fleet_architect as fixture
 from test_fleet_architect import PLAN, TASK, TOPIC
-from kontor_fleet import (delegation, delivery, dispatch, guidance, lead_goal, plan_history,
+from test_fleet_lead_goal import GRANT
+from kontor_fleet import (architect, delegation, delivery, dispatch, guidance, lead_goal, plan_history,
                           plan_retirement, quality, supervision, team, verified_qa)
 
 
@@ -24,23 +25,24 @@ class History(unittest.TestCase):
     def review(self, name, plan=PLAN, *, unsealed=False, pending=False):
         a, h, f = self.a, self.h, self.f
         if name != "consult":
-            a.asw = h.root / name
-            a.asw_id = "a-" + name
-            h.git_at(h.cwd, "worktree", "add", "-q", "-b", name, str(a.asw), h.original_commit)
+            checkout = h.root / name
+            workspace = "a-" + name
+            a.consultations.append(("ASW", workspace, checkout))
+            h.git_at(h.cwd, "worktree", "add", "-q", "-b", name, str(checkout), h.original_commit)
             bundle = h.root / (name + "-bundle")
-            fixture.host.write_swe_bundle(bundle, cwd=a.asw, commit=h.original_commit, workspace=h.workspace,
+            fixture.host.write_swe_bundle(bundle, cwd=checkout, commit=h.original_commit, workspace=h.workspace,
                                           workspace_commit=h.workspace_commit, workspace_digest="1"*64,
                                           module_digest="2"*64)
             doc = (bundle / "SWE.md").rename(bundle / "LSA.md")
             doc.write_text(doc.read_text().replace("Verified SWE", "Verified LSA"))
-            pin = verified_qa.pin(bundle, a.asw, h.original_commit, role="LSA")
+            pin = verified_qa.pin(bundle, checkout, h.original_commit, role="LSA")
             directive = verified_qa.directive(bundle, pin, role="LSA")
             digest = hashlib.sha256(plan.encode()).hexdigest()
             a.job = h.write_assignment(name, "LSA", "plan-challenge", "consequential",
                                         f"LSA • {TASK} • {TOPIC}\nReview {h.original_commit} {digest}\n"
                                         f"Challenged plan: {json.dumps(dict(plan=plan))}\n{directive}")
             a.place = h.root / (name + ".place")
-            a.place.write_text(json.dumps(dict(a.raw, workspace_id=a.asw_id, cwd=str(a.asw), lsa_bundle=str(bundle),
+            a.place.write_text(json.dumps(dict(a.raw, workspace_id=workspace, cwd=str(checkout), lsa_bundle=str(bundle),
                                               lsa_digest=pin, plan_digest=digest)))
             a.answer = a.answer.replace(json.loads(a.answer.split(": ", 1)[1])["scope"][-1], digest)
         self.assertEqual(a.send()["status"], "accepted")
@@ -82,8 +84,7 @@ class History(unittest.TestCase):
         original = self.h.state("consult")
         latest = self.review("revised", PLAN + " Also test cancellations.")
         self.assertNotEqual(first["quality"][TASK]["advisor"], latest["quality"][TASK]["advisor"])
-        with patch.object(self.a, "asw_id", "a"), patch.object(self.a, "asw", self.h.root / "consultation"):
-            self.assertEqual(self.f.plan(first).get("reason"), "existing_order")
+        self.assertEqual(self.f.plan(first).get("reason"), "existing_order")
         self.assertIn("reason", self.f.plan(latest))
         latest["quality"][TASK]["predecessors"] = {
             original["attempts"][-1]["assignment_id"]: self.disposition(report)}
@@ -103,6 +104,7 @@ class History(unittest.TestCase):
                 result = self.f.plan(latest)
         self.assertEqual(result.get("status"), "active", result)
         self.assertEqual(self.h.state("consult"), original)
+        self.assertEqual(len(self.h.world.agents), 2)
         record = delivery._read(result["delivery_id"], envelope=True)
         self.a.reassess_report()
         with guidance._history(self.h.project) as db, self.assertRaises(ValueError):
@@ -134,6 +136,17 @@ class History(unittest.TestCase):
                                                                  stop_reason="tool_use", content=[block])),
             dict(history[2], uuid=str(uuid.uuid4()), message=dict(role="user", content=[error]))]
         path.write_text(json.dumps(history))
+        failed = seat["entries"][-2]["item"]
+        completed = dict(call, status="completed", error=None,
+                         detail=dict(call["detail"], exitCode=1, output=error["content"]))
+        clean_transport = deepcopy(history)
+        del clean_transport[4]["message"]["content"][0]["is_error"]
+        path.write_text(json.dumps(clean_transport))
+        with patch.dict(failed, completed):
+            h.world.write()
+            self.assertEqual(self.a.send()["status"], "history_unconfirmed")
+        path.write_text(json.dumps(history))
+        h.world.write()
         self.assertEqual(self.a.send()["status"], "history_unconfirmed")
         self.assertNotIn("reply_proof", h.state("consult"))
         return worker, call, history, path
@@ -167,6 +180,9 @@ class History(unittest.TestCase):
                 record()
             with patch.dict(os.environ, PASEO_AGENT_ID=checker):
                 self.check_retirement_evidence(record, worker, checker, history, path, call)
+                with (patch.object(f.watch, "registration", side_effect=[GRANT, None]),
+                      self.assertRaises(ValueError)):
+                    record()
                 settled = record()
                 self.assertTrue(settled["recorded"])
                 self.assertEqual(settled["outcome"], "intervention")
@@ -207,8 +223,7 @@ class History(unittest.TestCase):
         latest["quality"][TASK]["predecessors"] = {
             state["attempts"][-1]["assignment_id"]: self.disposition(report)}
         self.assertIn("reason", f.plan(latest))
-        with (patch.object(team, "_supervisor", return_value=f.watch),
-              patch.object(self.a, "asw_id", "a"), patch.object(self.a, "asw", h.root / "consultation")):
+        with patch.object(team, "_supervisor", return_value=f.watch):
             h.record("consult", outcome="received", executor=worker, verifier=f.lead, evidence=payload)
         self.assertEqual(f.plan(latest).get("reason"), "existing_order")
         self.assertFalse(f.records())
@@ -248,17 +263,51 @@ class History(unittest.TestCase):
 
     def test_unsent(self):
         h, f = self.h, self.f
-        with patch.object(dispatch, "_start", side_effect=RuntimeError("before launch")), self.assertRaises(RuntimeError):
+        start = dispatch._start
+
+        def lost_ack(*args, **kwargs):
+            start(*args, **kwargs)
+            raise RuntimeError("launch acknowledgement lost")
+
+        with patch.object(dispatch, "_start", side_effect=lost_ack), self.assertRaises(RuntimeError):
             self.a.send()
         state = h.state("consult")
-        self.assertFalse(h.world.agents)
-        h.record("consult", outcome="failed")
+        self.assertEqual(len(h.world.agents), 1)
+        with self.assertRaisesRegex(ValueError, "terminal readiness"):
+            h.record("consult", outcome="failed")
+        with guidance._history(h.project) as db:
+            self.assertFalse(plan_history.refused(db, "consult", state))
+
+    def test_capacity(self):
+        h, f = self.h, self.f
+        inspect, save = dispatch._inspect, dispatch._save
+
+        def disconnect(*args, **kwargs):
+            info, rows = inspect(*args, **kwargs)
+            seat = h.world.agents[info["Id"]]
+            seat["status"] = "error"
+            text = "[System Error] Connection reset by peer"
+            seat["entries"][-1]["item"]["text"] = text
+            h.world.write()
+            return dict(info, Status="error"), [rows[0], dict(rows[1], text=text)]
+
+        def stop_at_refusal(project, goal, state, phase, **kwargs):
+            save(project, goal, state, phase, **kwargs)
+            if phase == "capacity":
+                raise RuntimeError("refused")
+
+        with (patch.object(dispatch, "_inspect", side_effect=disconnect),
+              patch.object(dispatch.continuation, "QUIET", 0), patch.object(dispatch, "_save", new=stop_at_refusal),
+              self.assertRaisesRegex(RuntimeError, "refused")):
+            self.a.send()
+        state = h.state("consult")
+        h.record("consult", outcome="failed", executor=state["attempts"][-1]["agent_id"])
         latest = self.review("revised", PLAN + " Test cancellation.")
         latest["quality"][TASK]["predecessors"] = {state["attempts"][-1]["assignment_id"]: dict(unsent=True)}
         with guidance._history(h.project) as db:
             for change in (dict(send_expiry=self.a.raw["expires_at"]), dict(parent_input={}), dict(accepted_id="x")):
                 altered = dict(state, attempts=[dict(state["attempts"][-1], **change)])
-                self.assertFalse(plan_history._unsent(db, "consult", altered))
+                self.assertFalse(plan_history.refused(db, "consult", altered))
         for phase in ("placing", "sending"):
             with self.assertRaisesRegex(ValueError, "supersedes"):
                 dispatch._save(h.project, "consult", deepcopy(state), phase)
@@ -330,11 +379,13 @@ class History(unittest.TestCase):
         latest["quality"][TASK]["predecessors"] = supplied
         chosen = h.state("revised")["attempts"][-1]
         policy = dict(challenge=chosen["assignment_id"], advisor=chosen["agent_id"])
+        supervision.retire(h.project, "consult")
         with guidance._history(h.project) as db:
             def check(**changes):
                 return plan_history.check(db, TASK, policy, supplied={identity: dict(supplied[identity], **changes)})
 
             check()
+            self.objections(original, report)
             with self.assertRaises(ValueError):
                 check(report=report + " altered")
             notes = deepcopy(supplied[identity]["resolved"])
@@ -380,3 +431,33 @@ class History(unittest.TestCase):
         self.assertFalse(f.records())
         self.assertIn("reason", f.plan(latest))
         self.assertEqual(h.state("consult"), original)
+
+    def objections(self, original, report):
+        answer = json.loads(report.split(": ", 1)[1])
+        scope = original["plan_challenge"]
+
+        def respond(extra, notes):
+            text = "Plan challenge: " + json.dumps(dict(answer, **extra))
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            return plan_history._responses(scope, digest, dict(report=text, resolved=notes))
+
+        notes = self.disposition(report)["resolved"]
+        with self.assertRaises(ValueError):
+            respond(dict(report="Other objection"), notes)
+        with self.assertRaises(ValueError):
+            respond(dict(objections=["Too slow"]), notes)
+        notes["objections[0]"] = dict(decision="addressed", reason="Add a timing check.")
+        self.assertEqual(respond(dict(objections=["Too slow"]), notes).keys(), notes.keys())
+        with self.assertRaises(ValueError):
+            respond({"objections": ["Too slow"], "objections[0]": "Other concern"}, notes)
+
+
+class Receipt(unittest.TestCase):
+    def test_contradictory_exit(self):
+        call = dict(type="tool_call", name="Bash", status="completed", error=None)
+        architect.receipt_activity([dict(call, detail=dict(exitCode=0))])
+        for changed in (dict(detail=dict(exitCode=1)), dict(metadata=dict(exit=1)), dict(status="failed"),
+                        dict(detail=dict(signal=9)), dict(detail=dict(output="Exit code 1\nls: missing")),
+                        dict(detail=dict(timedOut=True)), dict(error={"message": "failed"})):
+            with self.subTest(change=changed), self.assertRaises(ValueError):
+                architect.receipt_activity([dict(call, **changed)])

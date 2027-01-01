@@ -95,10 +95,12 @@ def original_scope(state, watch):
     return place
 
 
-def _unsent(db, order, state):
+def refused(db, order, state):
     from . import lead_goal
 
-    if not dispatch._settled_unsent(db, order, state) or "reply_proof" in state or "recovery" in state:
+    # "placing" is persisted before launch. An interruption there cannot
+    # distinguish no launch from a probe still running on the native host.
+    if state["phase"] != "capacity" or "reply_proof" in state or "recovery" in state:
         return False
     for attempt in state["attempts"]:
         parent = attempt.get("parent_input")
@@ -107,15 +109,16 @@ def _unsent(db, order, state):
                 and parent.get("owner") == state["plan_challenge"]["owner"]
                 and lead_goal._LEAD.fullmatch(str(parent.get("id")))):
             return False
-        if "send_expiry" in attempt or "accepted_id" in attempt:
+        if not dispatch._unused_readiness(attempt, guidance._sha(attempt.get("prompt_hash"))):
             return False
-    return not db.execute("SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone()
+    return "supervised" not in lead_goal._tables(db) or not db.execute(
+        "SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone()
 
 
 def classify(db, order, state, result):
     """Absence of a receipt alone says nothing about whether work ended."""
     attempt = state["attempts"][-1]
-    if _unsent(db, order, state):
+    if dispatch._settled_unsent(db, order, state) and refused(db, order, state):
         return "unsent"
     if not architect.original(state, attempt):
         return "uncertain"
@@ -167,6 +170,8 @@ def _responses(scope, report, supplied):
     notes = supplied["resolved"]
     # The whole-message response covers free text outside the structured line.
     # Do not silently ignore additional fields containing objections.
+    quality.need("report" not in answer and not any(k.startswith("objections[") for k in answer),
+                 "Preserve ambiguous objection names for independent reconciliation.")
     keys = (answer.keys() - {"scope"}) | {"report"}
     if isinstance(answer.get("objections"), list):
         keys.remove("objections")

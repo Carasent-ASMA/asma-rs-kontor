@@ -3294,6 +3294,12 @@ def _workspace(place: dict) -> None:
         if r.get("name") == space or (ticket and str(r.get("name")).startswith(space + " • ")
             and not ("lsa_bundle" in place and str(r["name"]).startswith(space + " • INITIAL QA • ")))
     ]
+    if ticket and "lsa_bundle" in place:
+        # Earlier consultation worktrees can remain registered on the same
+        # ticket. Both identities must still pick one and the same linked ASW.
+        require(sum(r.get("cwd") == place["cwd"] or r.get("workspaceId") == place["workspace_id"]
+                    for r in workspaces) == 1, "Require a dedicated consultation checkout.")
+        rows = [r for r in rows if r.get("workspaceId") == place["workspace_id"]]
     require(
         len(rows) == 1
         and rows[0].get("name") == (space + " • " + ticket if ticket else space)

@@ -622,6 +622,12 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         # An uncertain send cannot become evidence for a successor.
         if (_never_sent(state) and fields["outcome"] == "failed"
                 and fields["assignment_id"] == attempt.get("assignment_id")):
+            if challenge and "epic" not in challenge and not replay:
+                from . import plan_history
+
+                order, = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (fields["assignment_id"],)).fetchone()
+                if not plan_history.refused(db, order, state) or fields["executor"] != attempt.get("agent_id"):
+                    raise GuidanceError("Require terminal readiness evidence for every unsent consultation attempt.")
             return
         raise GuidanceError("Reconcile supervised delivery before recording a result.")
     verifier = fields["verifier"]

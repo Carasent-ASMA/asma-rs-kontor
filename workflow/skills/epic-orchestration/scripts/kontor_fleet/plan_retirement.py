@@ -68,6 +68,17 @@ def _checker(config, fields, payload):
     return guidance._hash([session, reply._id(messages[-1]["messageId"]), marker])
 
 
+def _authority(config, watch, scope):
+    supervisor = team._supervisor(config)
+    retained = architect.retained_config(config, watch)
+    host = Path(watch["host"])
+    _require(supervisor._selected() == config and watch["parent"] == scope["owner"]
+             and watch["parent_proof"] == scope["parent"]
+             and watch["binding"] == scope["binding"] and watch["grant"] == scope["grant"]
+             and supervisor.registration(retained, scope["binding"], host, retained=True) == scope["grant"]
+             and (retained == config or supervisor.registration(config, scope["binding"], host) == scope["grant"]))
+
+
 def witness(config, project, fields, payload):
     """Read native evidence before taking the results write lock. Never wake or resume a worker."""
     identity = fields["assignment_id"]
@@ -86,14 +97,8 @@ def witness(config, project, fields, payload):
         if db.execute("SELECT 1 FROM results WHERE assignment_id=?", (identity,)).fetchone():
             return None
         watch = reply._registered(db, order, state["watch_intent"])
-    supervisor = team._supervisor(config)
-    retained = architect.retained_config(config, watch)
-    host = Path(watch["host"])
-    _require(supervisor._selected() == config and watch["parent"] == scope["owner"]
-             and watch["parent_proof"] == scope["parent"] == supervision.parent_identity(scope["owner"])
-             and watch["binding"] == scope["binding"] and watch["grant"] == scope["grant"]
-             and supervisor.registration(retained, scope["binding"], host, retained=True) == scope["grant"]
-             and (retained == config or supervisor.registration(config, scope["binding"], host) == scope["grant"]))
+    _require(scope["parent"] == supervision.parent_identity(scope["owner"]))
+    _authority(config, watch, scope)
     from . import plan_history
 
     place = plan_history.original_scope(state, watch)
@@ -101,7 +106,6 @@ def witness(config, project, fields, payload):
     dispatch._workspace(place)
     checker = _checker(config, fields, payload)
     observation = _observe(state, order, place, payload)
-    _require(supervisor._selected() == config)
     return order, state, watch, config, checker, observation
 
 
@@ -110,7 +114,7 @@ def retain(db, fields, digest, payload, witness):
 
     _require(witness)
     order, state, watch, config, checker, observation = witness
-    architect.retained_config(config, watch)
+    _authority(config, watch, state["plan_challenge"])
     dispatch._check_reservation(db, order, state["slot"], state)
     _require(reply._registered(db, order, state["watch_intent"]) == watch)
     scope = state["plan_challenge"]
