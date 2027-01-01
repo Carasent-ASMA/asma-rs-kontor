@@ -773,7 +773,11 @@ verify the new commit independently. Never invent a failure to move on.
 
 Recheck the upstream and dependencies when the worker accepts work.
 An interrupted continuation first reconciles the existing attempt.
-A refused attempt cannot repeatedly consume the remaining budget.
+Recheck unresolved writer conflicts before charging. If the final check
+or client confirms that no continuation went out, keep the original
+debit and reason. Reuse the debit only for that same interrupted work.
+Recheck all limits on the next attempt. An uncertain send still requires
+reconciliation. Never count it as a refusal.
 For missing render evidence, use only complete sets of authenticated
 inputs recorded before failure. Matching generated files can establish
 what the failed build used. They confer no approval.

@@ -10,6 +10,12 @@ from kontor_fleet import delivery, guidance, integration, successor
 
 class InputAncestry(unittest.TestCase):
     def test_late_ancestor_review_and_replacement(self):
+        self.check_replacement(current=False)
+
+    def test_current_review(self):
+        self.check_replacement(current=True)
+
+    def check_replacement(self, *, current):
         case = support.Refresh()
         self.addCleanup(case.doCleanups)
         case.setUp()
@@ -17,6 +23,8 @@ class InputAncestry(unittest.TestCase):
         original = Path(case.module["checks"][0])
         first = case.original(0)
         case.move_module(case.module, "derived")
+        if current:
+            original = Path(case.module["checks"][1])
         files = x.files("integrate", "cli", follows=first)
         case.interrupt(files)
         token = h.state("integrate")["delivery"]
@@ -30,7 +38,7 @@ class InputAncestry(unittest.TestCase):
             self.assertEqual(integration.inputs(db, token["id"], record, support.pair.TASK, part), inputs)
             successor._validate_history(db, record, token, inputs, sending=True)
 
-        # Reassess the ancestor's QA receipt through normal result intake.
+        # Reassess a verified review receipt through normal result intake.
         fields = json.loads(original.read_text())
         evidence = fields.pop("evidence")
         fields.update(outcome="failed", original_evidence_hash=support.pair.host.sha_file(original))
@@ -43,7 +51,8 @@ class InputAncestry(unittest.TestCase):
         guidance.record(h.root, request)
         finding = {fields["assignment_id"]: support.pair.host.sha_file(adverse)}
         with delivery._snapshot(h.project) as db:
-            self.assertEqual(successor.reassessments(db, derived["delivery"]), finding)
+            if not current:
+                self.assertEqual(successor.reassessments(db, derived["delivery"]), finding)
             successor._validate_history(db, record, token, inputs)
             with self.subTest("current"), self.assertRaisesRegex(ValueError, "writer_unsettled"):
                 integration.inputs(db, token["id"], record, support.pair.TASK, part)
@@ -53,9 +62,27 @@ class InputAncestry(unittest.TestCase):
             h.deliver(*files)
         self.assertEqual(x.counts(), before)
 
-        case.move_module(case.module, "replacement")
-        fixed = h.state("replacement")
-        self.assertEqual(fixed["delivery"]["follows"]["reassessments"], finding)
+        if current:
+            # A separate verifier confirms the actual defect in the module.
+            writer = Path(case.module["writer"])
+            data = json.loads(writer.read_text())
+            failure = dict(assignment_id=data["assignment_id"], outcome="failed",
+                           executor=data["executor"], verifier=json.loads(Path(
+                               case.module["checks"][0]).read_text())["executor"],
+                           original_evidence_hash=support.pair.host.sha_file(writer))
+            receipt = h.root / "module-adverse-evidence.json"
+            receipt.write_text(json.dumps(dict(failure, evidence=dict(
+                revision=case.module_head(), check="late failure", reports=finding))))
+            req = h.root / "module-adverse.json"
+            req.write_text(json.dumps(dict(failure, original_evidence_path=str(writer),
+                                           evidence_path=str(receipt))))
+            guidance.record(h.root, req)
+            case.repair_module("derived")
+            fixed = h.state("fixed")
+        else:
+            case.move_module(case.module, "replacement")
+            fixed = h.state("replacement")
+            self.assertEqual(fixed["delivery"]["follows"]["reassessments"], finding)
         with delivery._snapshot(h.project) as db:
             current = integration.inputs(db, token["id"], record, support.pair.TASK, part)
             self.assertEqual(current["module"]["writer"], fixed["attempts"][-1]["assignment_id"])

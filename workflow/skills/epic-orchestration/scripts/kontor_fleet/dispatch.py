@@ -3575,7 +3575,10 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         durable = "delivery" in state
         # Reconcile prior sends separately. Check dependencies before
         # opening a continuation and again in the charging transaction.
-        if phase in ("checking", "resuming") and _has_resume_inputs(state):
+        if phase == "resuming" and durable:
+            # Check the same history as the final release before charging.
+            _check_inputs(db, goal, state["slot"], state)
+        elif phase == "checking" and _has_resume_inputs(state):
             delivery.fence(db, project, state)
         if durable and phase == "placing" and pins:
             require(enrollment and state["watch_intent"] == guidance._hash(enrollment),
@@ -5552,7 +5555,7 @@ def _supervise(
         # an interrupted call is ambiguous and may only be reconciled.
         reserved = False
 
-        def withdraw():
+        def withdraw(cause):
             # Only a proven pre-call refusal may remove an intent. Compare
             # the full reservation, revision, slot and lease in one transaction.
             # A busy ledger vetoes release immediately. Only this cleanup of a
@@ -5562,6 +5565,8 @@ def _supervise(
                 if "initiator" in state:
                     authorize(lease_only=True)
                 require(previous[-1] is record, "Continuation changed.")
+                if "delivery" in state:
+                    delivery.retain_debit(state, record, cause)
                 previous.pop()
                 if checkpoint is not None:
                     state["checkpoint_proof"] = checkpoint
@@ -5616,7 +5621,7 @@ def _supervise(
             try:
                 confirm()
             except Exception:
-                withdraw()
+                withdraw("final_check")
                 raise
             reserved = True
             return confirm  # Recheck cancellation after the final native read.
@@ -5639,7 +5644,7 @@ def _supervise(
             # The qualified client explicitly refused before invoking
             # transport. EOF, timeout or missing input never reach here.
             require(reserved and previous[-1] is record, "Unexpected native refusal.")
-            withdraw()
+            withdraw("client_withheld")
             return {**state, "status": "held", "reason": "changed_before_send"}
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
@@ -5984,6 +5989,10 @@ def _correction_receipt(receipt: dict) -> dict:
 
 def _check_pending(db, goal, slot, state):
     _check_reservation(db, goal, slot, state)
+    _check_inputs(db, goal, slot, state)
+
+
+def _check_inputs(db, goal, slot, state):
     token = state.get("delivery", {})
     if "follows" in token or "checkout" in token:
         delivery.fence(db, delivery._read(token["id"])["project"], state)

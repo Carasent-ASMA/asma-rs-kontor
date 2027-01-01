@@ -824,6 +824,31 @@ def check_route(terms, route):
         raise Hold("resource_route_changed", "Use the approved provider account, model and mode.")
 
 
+def _resume_key(state, record):
+    """Match one observed interruption independently of fresh transport IDs."""
+    attempt = state["attempts"][-1]
+    action = "switch" if "switch" in record else "resume"
+    transport = record[action]
+    return guidance._hash([
+        state["delivery"]["terms_hash"], attempt["assignment_id"],
+        attempt["agent_id"], state["slot"], action,
+        {k: v for k, v in transport.items()
+         if k not in ("id", "expiry", "intent", "admission")},
+        {k: v for k, v in record.items()
+         if k not in (action, "nonce", "prompt_hash", "prior_debit", "accepted_id")},
+    ])
+
+
+def retain_debit(state, record, cause):
+    """Only withdraw calls this, in the transaction proving non-delivery."""
+    token = state["delivery"]
+    prior = record.get("prior_debit", {})
+    state["recovery"]["withheld_debit"] = dict(
+        scope=_resume_key(state, record), effect=token["effect"],
+        nonce=prior.get("nonce", record["nonce"]), cause=cause,
+        refusals=prior.get("refusals", 0) + 1)
+
+
 def reserve(db, project, goal, state, phase):
     """Part of the dispatcher CAS. Re-observation and renewal are free."""
     token = state["delivery"]
@@ -850,9 +875,27 @@ def reserve(db, project, goal, state, phase):
         attempt = state["attempts"][-1]
         key = ["place", attempt["nonce"]]
     effect = guidance._hash([goal, key])
+    # A confirmed refusal preserves the spend. A new attempt must still
+    # pass every current check and use fresh transport identifiers.
+    same = False
+    if phase == "resuming":
+        prior = state["recovery"].pop("withheld_debit", None)
+        if prior:
+            _require(prior["effect"] == token["effect"]
+                     == guidance._hash([goal, ["continue", prior["nonce"]]]),
+                     "spend_evidence_changed")
+            _budget(db, token["id"], terms)
+            if prior["scope"] == _resume_key(state, record):
+                same = True
+                effect = prior["effect"]
+                record["prior_debit"] = prior
+            else:
+                # Changed work cannot use a prior interruption's debit.
+                state["recovery"].setdefault("unused_debits", []).append(prior)
     exists = db.execute("SELECT 1 FROM delivery_spend WHERE mandate=? AND effect=? AND goal=?",
                         (token["id"], effect, goal)).fetchone()
     if not exists:
+        _require(not same, "spend_evidence_changed")
         _require(phase != "sending", "missing_reservation")
         _budget(db, token["id"], terms, debit=1)
         db.execute("INSERT INTO delivery_spend VALUES(?,?,?)", (token["id"], effect, goal))

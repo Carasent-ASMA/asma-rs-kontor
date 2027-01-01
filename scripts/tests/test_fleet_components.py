@@ -495,6 +495,18 @@ class Components(unittest.TestCase):
             self.h.deliver(*files)
         self.assertEqual(before, self.counts())
 
+    def test_rejected_input(self):
+        """A completed QA rejection is not a usable dependency."""
+        from kontor_fleet import integration
+        self.build(reject=True)
+        self.prepare_parallel()
+        identity = self.h.state(self.c.case.root)["delivery"]["id"]
+        record = delivery._read(identity, envelope=True)
+        part = integration.current(record, TASK, "cli")
+        with delivery._snapshot(self.h.project) as db:
+            with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                integration.inputs(db, identity, record, TASK, part)
+
     def test_crash_and_competitor(self):
         """Recover the reserved effect, then recover its lost reply."""
         proof = dict(self.build(), base=self.advance())

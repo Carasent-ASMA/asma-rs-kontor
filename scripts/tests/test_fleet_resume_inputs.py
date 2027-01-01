@@ -51,6 +51,60 @@ class ResumeInputs(unittest.TestCase):
             self.assertEqual(current["phase"], "accepted")
         self.assertEqual(seen, [self.before, self.before])
 
+    def test_withheld_before_transport(self):
+        """Repeated confirmed non-sends and eventual resume share one debit."""
+        def withhold(*args, reserve):
+            confirm = reserve()
+            confirm()
+            return {"withheld": True}
+
+        orders, charges, sends, requests = self.before
+        expected = (orders, charges + 1, sends, requests)
+        observed, debits = [], []
+        with patch.object(dispatch.continuation, "native_resume", withhold):
+            for _ in range(2):
+                self.sweep()
+                state = self.h.state("integrate")
+                self.assertEqual(state["phase"], "accepted")
+                self.assertEqual(state["recovery"]["attempts"], [])
+                held = state["recovery"]["withheld_debit"]
+                debits.append(held["effect"])
+                self.assertEqual(state["delivery"]["effect"], held["effect"])
+                observed.append(self.counts())
+        self.assertEqual(observed, [expected, expected])
+        self.sweep()
+        self.assertEqual(self.counts(), (orders, charges + 1, sends, requests + 1))
+        sent = self.h.state("integrate")
+        self.assertNotIn("withheld_debit", sent["recovery"])
+        self.assertEqual(debits, [sent["delivery"]["effect"]] * 2)
+        continuation, = sent["recovery"]["attempts"]
+        retained = continuation["prior_debit"]
+        self.assertEqual(retained["cause"], "client_withheld")
+        self.assertEqual(retained["refusals"], 2)
+        self.assertNotEqual(retained["nonce"], continuation["nonce"])
+        self.assertEqual(retained["effect"], dispatch.guidance._hash(
+            ["integrate", ["continue", retained["nonce"]]]))
+        key = dispatch.delivery._resume_key
+        self.assertEqual(key(sent, continuation), retained["scope"])
+        for field in ("work", "before", "route_id", "trigger_hash"):
+            self.assertNotEqual(key(sent, dict(continuation, **{field: "different"})),
+                                retained["scope"])
+
+    def test_writer_conflict_before_charge(self):
+        """An unresolved writer blocks a continuation before the reservation."""
+        original = dispatch._writer_admission
+
+        def conflict(db, goal, state):
+            original(db, goal, state)
+            if goal == "integrate":
+                raise dispatch.DispatchError("Existing writer requires reconciliation.")
+
+        with patch.object(dispatch, "_writer_admission", side_effect=conflict) as check:
+            for _ in range(2):
+                self.sweep()
+        self.assertGreaterEqual(check.call_count, 2)
+        self.assertEqual(self.counts(), self.before)
+
     def test_recover_sent_resume(self):
         resume = dispatch.continuation.native_resume
 

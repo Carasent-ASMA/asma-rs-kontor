@@ -131,6 +131,29 @@ def validate_input(db, identity, record, task, dep, writer, evidence, revision):
         (identity, writer, evidence, revision)).fetchone(), "combination_changed")
 
 
+def disputed_input(db, writer):
+    """A review can invalidate an input even while the writer remains verified."""
+    from . import quality
+
+    # A sealed rejection is a verified observation. It is never positive
+    # credit. Earlier projects may have no measurement history.
+    measured = quality._table(db)
+    for assignment, outcome, revised, adverse in db.execute("""
+        SELECT p.assignment_id, r.outcome, a.assignment_id,
+               json_extract(d.body, '$.review_end.adverse')
+        FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+        LEFT JOIN results r USING(assignment_id)
+        LEFT JOIN reassessments a USING(assignment_id)
+        WHERE json_extract(d.body, '$.delivery.review.writer')=?""", (writer,)):
+        if revised or adverse or outcome in ("failed", "intervention"):
+            return True
+        if measured and db.execute("""
+                SELECT 1 FROM review_measures WHERE assignment_id=? AND verdict='reject'
+                """, (assignment,)).fetchone():
+            return True
+    return False
+
+
 def _validate_history(db, record, token, inputs, *, sending=False):
     """Earlier work can be proven historically, even after reassessment."""
     for dep, proof in inputs.items():
@@ -141,7 +164,7 @@ def _validate_history(db, record, token, inputs, *, sending=False):
         source = integration.writer_token(db, proof["writer"])
         # Its own receipt may still be verified after an ancestor was refuted.
         expected = source.get("follows", {}).get("reassessments", {})
-        if reassessments(db, source) != expected or db.execute(
+        if disputed_input(db, proof["writer"]) or reassessments(db, source) != expected or db.execute(
                 "SELECT 1 FROM reassessments WHERE assignment_id=?",
                 (proof["writer"],)).fetchone():
             # Keep the reserved link as history, never as authority to use
@@ -342,9 +365,18 @@ def rejected_start(place: dict, intent: dict) -> bool:
                 or link.get("owner") != terms["owner"] or link.get("commit") != start):
             return False
         known = link.get("reassessments", {})
-        return any(known.get(source) != digest and row[0] == guidance._hash(
-            dict(revision=start, reassessment=digest))
-            for source, digest in reassessments(db, token).items())
+        fresh = [digest for source, digest in reassessments(db, token).items()
+                 if known.get(source) != digest]
+        if not fresh:
+            return False
+        if any(row[0] == guidance._hash(dict(revision=start, reassessment=digest))
+               for digest in fresh):
+            return True
+        raise guidance.GuidanceError(
+            "Correction baseline must predate the rejected revision unless the failure "
+            "evidence contains exactly revision and reassessment for the unchanged "
+            "commit and a new independent report on this component. Have the original "
+            "owner reconcile both receipts. Do not replace the recorded failure.")
 
 
 def correction(db, record: dict, token: dict, proof: dict) -> dict | None:
