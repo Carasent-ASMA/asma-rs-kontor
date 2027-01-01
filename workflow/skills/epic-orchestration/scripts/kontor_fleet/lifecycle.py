@@ -17,10 +17,26 @@ from . import delivery as d, direct, guidance, reconciliation, verified_qa
 OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
 
 
+def reviewers(extension, task):
+    """Legacy plans share one roster. Mixed plans pin a roster per ticket."""
+    roles = extension.get("reviewers", {})
+    if extension.get("schema") == "kontor/lifecycle@2":
+        d._require(isinstance(roles, dict) and task in roles, "review_not_delegated")
+        return roles[task]
+    return roles
+
+
+def audit_required(extension, task):
+    return (task in extension.get("required_audits", ())
+            or task in extension.get("components", {})
+            or task in extension.get("prior_writers", {})
+            or "challenge" in extension.get("quality", {}).get(task, {}))
+
+
 def validate(terms, extension):
     d._require("tasks" in terms and isinstance(extension, dict)
-               and extension.keys() - {"components", "excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before", "quality", "prior_writers"} == {"schema", "terms_hash", "authorization", "reviewers"}
-               and extension["schema"] == "kontor/lifecycle@1"
+               and extension.keys() - {"components", "excluded_vendors", "planned", "repository", "count_holds", "parent_proof", "initial_qa", "before", "quality", "prior_writers", "required_audits", "transfers"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension["schema"] in ("kontor/lifecycle@1", "kontor/lifecycle@2")
                and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
     guidance._sha(extension["authorization"])
     if "ticket_topic" in terms:
@@ -31,15 +47,53 @@ def validate(terms, extension):
     if "quality" in extension:
         from . import quality
         quality.validate(terms, extension["quality"])
+    roles = extension["reviewers"]
+    if extension["schema"] == "kontor/lifecycle@2":
+        d._require(isinstance(roles, dict) and roles.keys() == terms["tasks"].keys()
+                   and "parent_proof" in extension and "planned" not in extension)
+        for task, writer in terms["tasks"].items():
+            roster = reviewers(extension, task)
+            _validate_reviewers(terms, roster)
+            writer_key = writer["binding"]
+            d._require(writer_key.startswith("team/") and direct._single(writer_key), "ambiguous_team")
+            prefix = writer_key.rsplit("/", 1)[0] + "/"
+            d._require("QA" in roster and all(direct._single(spec["binding"])
+                                               and spec["binding"].startswith(prefix)
+                                               for spec in roster.values()), "ambiguous_team")
+    else:
+        _validate_reviewers(terms, roles)
+    audits = extension.get("required_audits", [])
+    d._require(isinstance(audits, list) and all(isinstance(k, str) for k in audits)
+               and audits == sorted(set(audits)) and set(audits) <= terms["tasks"].keys())
+    transfers = extension.get("transfers", {})
+    d._require(isinstance(transfers, dict) and transfers.keys() <= set(audits))
+    for task, proof in transfers.items():
+        d._require(isinstance(proof, dict) and proof.keys() == {
+            "binding", "reviewers", "assignment", "revision", "evidence", "decision", "reason", "version"
+        } and isinstance(proof["version"], list) and len(proof["version"]) == 2)
+        for digest in (proof["assignment"], proof["decision"], proof["evidence"], *proof["version"]):
+            guidance._sha(digest)
+        for field in ("binding", "revision", "reason"):
+            guidance._text(proof[field])
+        _validate_reviewers(terms, proof["reviewers"])
+        prefix = proof["binding"].rsplit("/", 1)[0] + "/"
+        d._require(proof["binding"].startswith("team/") and direct._single(proof["binding"])
+                   and not terms["tasks"][task]["binding"].startswith(prefix)
+                   and proof["reviewers"].keys() == {"QA"}
+                   and proof["reviewers"]["QA"]["binding"].startswith(prefix))
+    for task in terms["tasks"]:
+        if audit_required(extension, task):
+            d._require({"QA", "AUD"} <= reviewers(extension, task).keys(), "review_not_delegated")
     if "initial_qa" in extension:
         from . import team
-        d._require("parent_proof" in extension and "QA" in extension["reviewers"])
+        d._require("parent_proof" in extension and isinstance(extension["initial_qa"], dict)
+                   and all("QA" in reviewers(extension, task) for task in extension["initial_qa"]))
         team.validate_checkouts(terms, extension["initial_qa"])
     if "parent_proof" in extension:
         guidance._sha(extension["parent_proof"])
     prior = extension.get("prior_writers", {})
     d._require(isinstance(prior, dict) and prior.keys() <= extension.get("initial_qa", {}).keys()
-               and (not prior or "before" in extension and "AUD" in extension["reviewers"]))
+               and (not prior or "before" in extension and all("AUD" in reviewers(extension, task) for task in prior)))
     for pin in prior.values():
         d._require(isinstance(pin, dict) and pin.keys() == {"assignment", "state", "ceiling", "revision"})
         guidance._sha(pin["assignment"])
@@ -74,7 +128,9 @@ def validate(terms, extension):
             path = Path(guidance._text(cwd))
             d._require(path.is_absolute() and ".." not in path.parts and cwd not in paths)
             paths.add(cwd)
-    roles = extension["reviewers"]
+
+
+def _validate_reviewers(terms, roles):
     d._require(isinstance(roles, dict) and roles and roles.keys() <= OPERATIONS.keys())
     for spec in roles.values():
         d._require(isinstance(spec, dict) and spec.keys() == {"binding", "routes"})
@@ -248,6 +304,16 @@ def planned_task(record, place):
                 operation=source["operation"], role=source["role"])
 
 
+def previous_team(record, token):
+    """Only for authenticating history. A previous binding can never spend again."""
+    proof = record.get("lifecycle", {}).get("transfers", {}).get(token["task"])
+    if proof:
+        versions = record["versions"]
+        d._require(proof["version"] in versions, "goal_changed")
+        if [token.get("terms_hash"), token.get("lifecycle")] in versions[:versions.index(proof["version"]) + 1]:
+            return proof
+
+
 def extension(identity, *, expected=None):
     record = d._read(identity, envelope=True)
     value = record.get("lifecycle")
@@ -397,13 +463,14 @@ def writer_result(state, payload, *, db=None, prepared=None):
             outputs = {}
             settled = dict(revision=revision)
             part = integration.current(record, task, component)
-            if part.get("dependencies"):
+            if part:
                 d._require(prepared, "combination_changed")
                 seal, outputs = prepared
                 d._require(guidance._hash(outputs) == seal["generated"], "combination_changed")
                 integration.combination(db, token["id"], record, task, component,
                                         revision, prepared=seal)
-                settled["combination"] = seal
+                if part["dependencies"]:
+                    settled["combination"] = seal
             _writer_checkout(root, revision, state, base=base, outputs=outputs)
             if part and db is not None:
                 # The reservation describes the start. The settlement describes
@@ -777,10 +844,13 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
         record = d._read(identity, expected=expected, envelope=True)
         terms = record["terms"]
         d._require(terms["epic"] == epic and terms["project"] == project)
-        spec = record.get("lifecycle", {}).get("reviewers", {}).get(role)
+        spec = reviewers(record.get("lifecycle", {}), task).get(role)
         d._require(spec, "review_not_delegated")
         from . import integration
-        component = None if pending_writer else integration.component_of(db, record, task, evidence)
+        if pending_writer:
+            component = integration.writer_token(db, pending_writer).get("component")
+        else:
+            component = integration.component_of(db, record, task, evidence)
         source = terms["tasks"].get(task)
         if component:
             source = integration.source(record, task, component)
@@ -794,7 +864,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             """, (writer,)).fetchone()
             source = dict(cwd=cwd, workspace_id=guidance._text(workspace))
         if pending_writer:
-            source = record["lifecycle"].get("initial_qa", {}).get(task)
+            source = record["lifecycle"].get("initial_qa", {}).get(task, source)
             d._require(source, "review_not_delegated")
         root = Path(source["cwd"])
         commit = reconciliation._git(root, "rev-parse", "HEAD").decode().strip()
@@ -816,7 +886,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
         d._budget(db, identity, terms, debit=1)
     if pending_writer:
         team.idle(json.loads(body), terms)
-        _writer_checkout(_workspace(record, task), commit, json.loads(body))
+        _writer_checkout(_workspace(record, task, component), commit, json.loads(body))
     verified_qa.checkout(root, commit)
     digest = verified_qa.pin(bundle, root, commit, role=role)
     line = verified_qa.directive(bundle, digest, role=role)

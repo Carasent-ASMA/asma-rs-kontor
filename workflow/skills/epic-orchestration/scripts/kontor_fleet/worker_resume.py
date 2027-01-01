@@ -50,7 +50,7 @@ def _settled_binding(supervisor, attempt, labels):
 
 def _linked(db, project, goal, task, seat, supervisor, order, state, record):
     """An old single-ticket grant and this Goal both pinned this turn. Neither adopts the other."""
-    from . import dispatch, team
+    from . import dispatch, lifecycle, team
 
     terms, ext = record["terms"], record["lifecycle"]
     token, attempt = state["delivery"], state["attempts"][-1]
@@ -64,8 +64,7 @@ def _linked(db, project, goal, task, seat, supervisor, order, state, record):
                and attempt["writer_workspace"] == source["workspace_id"]
                and (seat is None or source["workspace_id"] == seat.get("workspaceId"))
                and state["slot"] == guidance._hash([terms["project_id"], source["workspace_id"]]), "outside_goal")
-    team._registered(supervisor._selected(), terms, supervisor,
-                     {role: spec["binding"] for role, spec in ext["reviewers"].items()})
+    team._registered(supervisor._selected(), terms, supervisor, lifecycle.reviewers(ext, task), task)
     d.check_route(terms, dispatch._effective(state))
     d._budget(db, identity, terms)
     return dict(id=identity, record=guidance._hash(record))

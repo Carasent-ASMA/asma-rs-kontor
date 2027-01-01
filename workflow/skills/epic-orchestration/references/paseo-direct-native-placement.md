@@ -242,6 +242,67 @@ key/value metadata and not the seat's display name:
   deterministic observer is available, filter unchanged scans before
   invoking a model.
 
+### Delegated Goal handoffs
+
+A single AI lead architect can own an approved Direct Goal. The Kontor AI
+team does not need a separate program manager session for these orders.
+The existing watcher checks the original native owner session, the selected
+project, the retained host, the current grant, activation and the approved
+task before it places work. It runs without an attached agent identity.
+A child launched by the watcher carries the approved routing owner in
+`kontor.delivery-owner`. Its launch nonce, session and reserved native
+message IDs bind the supervisor inputs. Existing children keep their native
+ancestry. A session title, a notice or a busy lead grants no authority.
+
+- A missing watcher grant, dirty checkout or mismatched private checkpoint
+  can hold an authenticated delegated writer request before placement.
+  The ledger retains its paths and hashes. Restore the exact inputs. A new
+  grant generation also needs a matching published Goal renewal. Editing the
+  request cannot turn it into a different order. An approved rotation can
+  carry a settled receipt forward into a new order if only the grant changed.
+  It never rewrites the authorization of an in-flight operation.
+- A delegated builder can also wait for its seat, checkout or approved run
+  limit. Before adding another builder, Fleet accounts for checks owed by
+  active work and settled receipts, including audit where required. The
+  original request stays with its owner without a new charge. The watcher
+  rotates through waiting orders across restarts. When capacity returns,
+  it checks the original objective and inputs again. Raising the limit
+  cannot carry a request into a changed objective.
+- A sealed independent rejection can be observed while the lead is busy.
+  The watcher binds the complete answer to the review proof, evidence digest
+  and writer assignment. An eligible first correction uses the existing
+  writer, the original limits and the verified finding. The same path covers
+  a selected developer. A replacement requires a proved unavailable original
+  worker and an eligible route. A busy writer still controlling the checkout
+  keeps the reservation. Later rounds require the applicable strategy and
+  independent design checks.
+- The independent recheck gets the exact revision and earlier findings.
+  For a completed correction awaiting settlement, a checked idle writer can
+  yield its checkout to QA in the reservation transaction. The writer and
+  reviewer never own that checkout concurrently. The lead must still
+  verify and record the original writer's correction result. A QA verdict
+  cannot supply the writer's evidence. A further rejection needs the
+  independent strategy review for the next round.
+- Record the exact independent verdict even during a pause or after a stop.
+  This grants no authority to continue. When the plan is active and both the
+  writer result and QA pass are verified, the watcher starts any required
+  audit. Keep the Goal open until independent settlement and the required
+  publication checks succeed.
+- A restart reads the original acceptance before taking further action.
+  A running worker can recover an expired short lease only when its exact
+  accepted input, live session, reservation and debit still match. This
+  changes neither the hard deadline nor the number of charged orders.
+- Use `kontor-fleet goal say --needs "Which view should open?" --task EXM-42`
+  for an acceptance question about that planned ticket. Repeating the
+  same question on the same scope returns the existing reply status even
+  after another question was answered. Read the actual answer before acting.
+  Acknowledgement grants no new rights. Use `--waiting`
+  with the ticket and reviewer role for a pending check. Independent tasks
+  can progress in separate worktrees. A publication still requires its own
+  permission, checks and exact target. An unscoped question or cross-goal
+  dependency keeps publication on hold. A whole-Goal pause or stop blocks
+  new effects everywhere in the Goal.
+
 <a id="capacity"></a>
 ## Capacity
 

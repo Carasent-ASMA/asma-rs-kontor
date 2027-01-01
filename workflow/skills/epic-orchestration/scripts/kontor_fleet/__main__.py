@@ -79,6 +79,7 @@ def _commands() -> argparse.ArgumentParser:
     )
     show = commands.add_parser("show", help="Report the effective pin without exposing settings.")
     choice = show.add_mutually_exclusive_group()
+    choice.add_argument("--teams", action="store_true", help="Inspect team bindings on the selected snapshot only.")
     choice.add_argument("--sync", action="store_true")
     choice.add_argument("--pin", help="Inspect a historical snapshot without activating it.")
     choice.add_argument("--worktree", type=Path, help="Check a same-project config override.")
@@ -127,7 +128,8 @@ def _commands() -> argparse.ArgumentParser:
     kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --task, --role and either --epic or --standalone.")
     say.add_argument("--standalone", action="store_true", help="Look up --task on the Tickets desk without an epic.")
     say.add_argument("--epic", action=_Once)
-    say.add_argument("--task", action=_Once)
+    say.add_argument("--task", action=_Once,
+                     help="Scope --waiting or an acceptance question in --needs to one approved ticket.")
     say.add_argument("--after", type=int, help="Wait past the existing result sequence returned by this command.")
     say.add_argument("--recommend", action=_Once, help="With --needs, offer one editable reply and a brief reason. Never an approval.")
     say.add_argument("--handoff", action=_Once, help="With --needs, retire only a request to start the Goal in this new lead chat key.")
@@ -570,6 +572,14 @@ def run(args: argparse.Namespace):
     target = machine if own else None
     config = machine.config if machine is not None else folder
     if args.action == "show":
+        if args.teams:
+            if target is None:
+                raise ValueError("Inspect teams from the registered project.")
+            pin = target.selected()
+            report = dict(target.report(pin), **direct.team_choices(pin))
+            if target.selected() != pin:
+                raise ValueError("The selected snapshot changed.")
+            return report
         if args.worktree:
             if target is not None:
                 other = Project(args.worktree, create_state=False)
@@ -638,6 +648,9 @@ def run(args: argparse.Namespace):
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
             return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
         if args.step == "say":
+            if args.needs and args.task and not any((args.epic, args.role, args.handoff)) and args.after is None:
+                return lead_goal.submit("say", dict(kind="needs", text=args.needs, task=args.task,
+                    **({"recommendation": args.recommend} if args.recommend is not None else {})))
             if args.recommend is not None:
                 if not args.needs or args.handoff is not None or any((args.epic, args.task, args.role)) or args.after is not None:
                     raise ValueError("Use --recommend only with a direct question in --needs.")

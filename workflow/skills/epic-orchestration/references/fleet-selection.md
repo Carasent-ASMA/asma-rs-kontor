@@ -926,6 +926,47 @@ requested outcome conflicts with a mandatory gate, explain the conflict
 and suggest an achievable result within the gate. Never treat a suggestion
 or a chat reply as approval.
 
+Use `kontor fleet show --teams` to compare the selected project's watched
+team bindings and model order. Treat `team_descriptions` as optional advice.
+Choose the team that fits the evidence, risk and capacity. No explanation
+or exception is needed to depart from a description. Check availability,
+activation where configured, the standing watch grant, role eligibility
+and independent reviewers before dispatch. An empty list supplies no team.
+
+Choose the writer binding separately for each ticket. Different tickets in
+one Goal can run on different teams. Keep one owner for each ticket across
+restarts. A standard task needs an eligible writer and independent QA.
+When the mandate, risk or project requires audit, include the ticket in
+`"required_audits": ["KEY-101"]` in the plan and use a team with a separate
+AUD slot. QA and audit must verify the same builder and revision. An empty
+list on extension keeps earlier requirements. Complex work and prior
+writers keep their existing checks.
+
+If a standard fix reveals a new audit requirement and the team has no AUD
+slot, wait for its writer to settle. Before review, the original lead can
+resubmit just that ticket to `goal plan`. Keep all task fields except the
+writer binding, select an eligible team with QA and AUD, include
+`required_audits` and add this field to the same private order.
+
+```json
+{
+  "audit_transfers": {
+    "KEY-101": {
+      "assignment": "latest-settled-assignment-digest",
+      "writer_receipt": "/absolute/path/to/the/verified-writer-receipt",
+      "reason": "The fix changes permissions."
+    }
+  }
+}
+```
+
+Keep the checkout and verified revision intact. Open orders, unresolved
+effects and existing reviews of that revision block this transfer.
+Resending the same decision preserves the original history and charges.
+A second transfer is refused. Upgrade all readers before using mixed
+rosters (`kontor/lifecycle@2`), audit requirements or transfers. Keep
+compatible readers on recovery and leave older records unchanged.
+
 Use [review cycles](#review-cycles) for each new task.
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.
@@ -949,7 +990,7 @@ selected team and each `baseline` from the exact clean commit.
 ```
 
 Kontor adds the project, lead, watch permission and approval itself. It
-also selects one watched QA and one AUD binding of the writer's team.
+also selects the watched QA and available AUD bindings from each writer's team.
 Add `routes` keyed by reviewer role when the approved work limits them,
 `excluded_vendors` for other contributors, and `initial_qa` keyed by task
 with `cwd` and `workspace_id` when QA must pass before the writer settles.
@@ -2268,8 +2309,7 @@ entries, staged, unstaged or untracked changes. The verified QA option allows
 no descendant commit; ordinary writer progress keeps its existing rules.
 
 For an ordinary supervised read-only audit, use a separate verified bundle.
-The `AUD` role uses `evidence-audit` on the selected team's `audit` or
-`inspector` slot. Supply contributor exclusions and preserve the approved
+Use `evidence-audit` on the selected team's configured `AUD` slot. Supply contributor exclusions and preserve the approved
 reviewer separation. Check the watch grant, account, effective model, effort,
 permissions and access to frozen inputs before releasing work. The directive
 instructs the auditor to work read-only. It grants no permissions and cannot

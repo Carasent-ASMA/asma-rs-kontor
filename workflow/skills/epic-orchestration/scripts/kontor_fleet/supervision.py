@@ -65,7 +65,9 @@ def register(db, goal, request):
     db.execute(
         "CREATE TABLE IF NOT EXISTS supervised (goal TEXT PRIMARY KEY, request TEXT NOT NULL)"
     )
+    from . import handoff
     db.execute("INSERT INTO supervised VALUES (?,?)", (goal, json.dumps(request)))
+    handoff.reserved(db, goal)
 
 
 def protect_review(db):
@@ -329,9 +331,10 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
     return False
 
 
-def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
-    """At most one observation or recovery decision per orphan per scan. Never launch."""
-    from . import dispatch, notice
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None,
+          enroll=None):
+    """Observe orphan orders and advance only already delegated, currently authorised handoffs."""
+    from . import dispatch, handoff, notice
 
     if os.environ.get("PASEO_AGENT_ID"):
         raise ValueError("A watcher cannot impersonate another placement owner.")
@@ -343,11 +346,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
     check_authority()
     project = guidance._config(path)[0]
     with guidance._history(project) as db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='supervised' AND type='table'"
-        ).fetchone():
-            return []
-        jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
+        jobs = (db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
+                if handoff._table(db, "supervised") else [])
     results = []
     listing = {}
     moved = {}
@@ -398,6 +398,10 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 if grant is None:
                     grant = (watch_grant or registration)(pin, request["binding"])
                 if not grant or request["grant"] != grant:
+                    if grant and enroll and durable and state["delivery"].get("lifecycle"):
+                        with guidance._history(project, wait=False) as db:
+                            if handoff.retire_renewed(db, goal, state, request, grant):
+                                continue
                     raise ValueError("Watch enrollment changed.")
                 with guidance._history(project, wait=False) as db:
                     # The grant check ran outside the transaction. Reconfirm
@@ -423,9 +427,16 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
                     ).fetchone()
-                    # A verified result or an already admitted successor leaves
-                    # nothing for this supervisor to correct. A rejection still
-                    # needs its one owner wake. No result permits a new send.
+                    # Settlement stores a separate evidence pointer before this
+                    # original watch retires. A transferred slot belongs to the
+                    # independent check, so the old builder can no longer act.
+                    if not done and durable and state.get("correction_proof") and db.execute("""
+                        SELECT 1 FROM dispatch d JOIN slots s USING(goal) WHERE s.slot=?
+                        AND json_extract(d.body,'$.delivery.review.handover')=?
+                        AND json_extract(d.body,'$.delivery.review.writer_state')=?
+                    """, (state["slot"], goal, guidance._hash(state))).fetchone():
+                        results.append(dict(goal_id=goal, status="independent_check"))
+                        continue
                     if done and not pending_review(db, goal) and (
                         not durable or done[0] == "verified" or not db.execute(
                             "SELECT 1 FROM slots WHERE slot=? AND goal=?", (state["slot"], goal)
@@ -466,12 +477,25 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 if durable:
                     verify()
                     decision = delivery.reconcile(project, goal, state, request)
+                    if (not done and state["delivery"].get("terms_hash")
+                            and decision["reason"] == "lease_expired" and state["phase"] == "accepted"
+                            and goal not in moved and not state.get("reply_proof")):
+                        from . import delegation
+                        try:
+                            state = delegation.renew(project, goal, state, request, verify)
+                        except (ValueError, OSError):
+                            pass  # Retain the hold until the original native input can be proved.
+                        else:
+                            decision = delivery.reconcile(project, goal, state, request)
 
                     def report(status):
                         return recovery_events.report(
                             project, goal, request, decision, done, status, verify
                         )
 
+                    if placing and request.get("handoff") and decision["status"] == "active" and not done:
+                        # The bounded pass below re-enters only this exact reservation.
+                        continue
                     if done or placing or decision["status"] != "active":
                         status = decision["status"]
                         if status == "active":
@@ -539,6 +563,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 verify()
 
                 if sealed_parent:
+                    if durable and handoff.adverse(project, goal, state, request, verify):
+                        results.append(dict(goal_id=goal, status="independent_rejection"))
+                        continue
                     # Keep the lead subscribed until independent settlement.
                     # An observed reply never authorizes another worker input.
                     if durable:
@@ -589,6 +616,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
             status = "held"
         results.append({"goal_id": goal, "status": status})
+    if enroll and watch_grant:
+        results.extend(handoff.advance(project, check_handoff, check_authority, enroll, scan_until))
     return results
 
 

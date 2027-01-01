@@ -367,6 +367,74 @@ def _delivery(root: Path) -> Document:
     return dict(settings, roles=roles, **{key: bindings for key in keys})
 
 
+def team_descriptions(policy: Document) -> Document:
+    """Validate annotations against the authored bindings, never the other way around."""
+    descriptions = _mapping(policy.get("team_descriptions", {}))
+    if not descriptions:
+        return descriptions
+    teams = {key.split("/")[1] for key in _mapping(policy.get("bindings"))
+             if key.startswith("team/") and _single(key)}
+    for team, text in descriptions.items():
+        if (team not in teams or not isinstance(text, str) or not text.strip()
+                or len(text) > 240 or not text.isprintable() or "@" in text
+                or text.startswith(("/", "~")) or "\\" in text):
+            raise DirectRouteError("Expected one short description for an existing team.")
+    return descriptions
+
+
+def team_choices(pin: Path) -> Document:
+    """Show the selected binding, role and model order. No launch or grant is implied."""
+    from .edit import _steps
+
+    settings = _delivery(pin)
+    check_team_activation(pin, settings)
+    policy = _mapping(load_settings(_fleet_bytes(pin)))
+    descriptions = team_descriptions(policy)
+    roles = _mapping(settings.get("roles"))
+    chains = _mapping(policy.get("chains"))
+    models = _mapping(policy.get("models"))
+    watched = settings.get("watch_bindings", [])
+    if not isinstance(watched, list):
+        raise DirectRouteError("Invalid team watch selection.")
+    teams, orders = {}, {}
+    for key, value in _mapping(policy.get("bindings")).items():
+        if not key.startswith("team/") or not _single(key) or key not in watched:
+            continue
+        _, team, slot = key.split("/")
+        _name(team)
+        _name(slot)
+        name = _name(value)
+        if name not in orders:
+            try:
+                orders[name] = _steps(name, chains.get(name), models)
+            except ValueError:
+                raise DirectRouteError("Invalid team model chain.") from None
+        row = teams.setdefault(team, dict(bindings={}))
+        if team in descriptions:
+            row["description"] = descriptions[team]
+        row["bindings"][key] = dict(role=_name(roles.get(key)), chain=name)
+    return dict(teams=teams, chains=orders, proposal_only=True, native_actuation_authorized=False)
+
+
+def check_team_activation(root: Path, settings: Document) -> None:
+    """A project that requires local activation must have activated these exact bytes."""
+    if "activation_realm" not in settings:
+        return
+    try:
+        realm = _name(settings["activation_realm"])
+        base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        if not base.is_absolute():
+            raise DirectRouteError("Invalid state root.")
+        record = base / "kontor" / realm / "fleet-activation.json"
+        activation = _mapping(json.loads(record.read_bytes(), object_pairs_hook=_unique))
+        if (activation.get("schema_version") == 2
+                and activation.get("policy_hash") == hashlib.sha256(_fleet_bytes(root)).hexdigest()):
+            return
+    except (OSError, ValueError, yaml.YAMLError):
+        pass
+    raise DirectRouteError("Verify activation of the selected team policy.")
+
+
 def _leadership_root(root: Path, binding: str, digest: str) -> Path:
     """Only the local activated bundle resolver can prove a leadership seat."""
     settings = _delivery(root)

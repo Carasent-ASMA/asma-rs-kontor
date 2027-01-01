@@ -269,6 +269,8 @@ def _save(root, goal, text=None):
         goal.pop("askedAt", None)
         goal.pop("handoffKey", None)
         goal.pop("recommendation", None)
+        goal.pop("question_task", None)
+        goal.pop("question_key", None)
     if text:
         _log(goal, text)
     _write(root / (goal["owner"] + ".json"), goal)
@@ -669,6 +671,12 @@ def _check_wait(root, db, goal):
     return None
 
 
+def _answers(goal, task):
+    # Older records retained the most recent acknowledgement as a single digest.
+    answers = goal.get("question_answers", {}).get(task, [])
+    return [answers] if isinstance(answers, str) else answers
+
+
 def _say(root, owner, body, supervisor):
     goal = _working(root, owner)
     if goal["status"] == "paused":
@@ -676,13 +684,31 @@ def _say(root, owner, body, supervisor):
     if body.get("kind") == "waiting":
         return _wait(root, goal, body, supervisor)
     d._require(body.keys() == {"kind", "text"} or body.get("kind") == "needs" and
-               body.keys() in ({"kind", "text", "handoff"}, {"kind", "text", "recommendation"}), "goal_invalid")
+               body.keys() in ({"kind", "text", "handoff"}, {"kind", "text", "recommendation"},
+                               {"kind", "text", "task"}, {"kind", "text", "task", "recommendation"}), "goal_invalid")
     d._require(body["kind"] in ("working", "needs", "checking"), "goal_invalid")
     if body["kind"] == "needs":
         if goal["button"] == "limit":
             raise _hold("goal_waiting", "Resolve the limit before asking another question.")
+        key = None
+        if "task" in body:
+            task = guidance._text(body["task"])
+            scopes = [record["terms"]["tasks"][task] for record in _records(goal).values()
+                      if task in record["terms"].get("tasks", {}) and _belongs(record, goal)]
+            d._require(_KEY.fullmatch(task) and len(scopes) == 1, "outside_goal")
+            key = guidance._hash([goal["id"], goal["mark"], goal["result"], goal["limit"],
+                                  goal["merge"], goal["release"], scopes[0], body])
+            if _question(goal) and goal.get("question_key") == key:
+                return dict(status="needs", action="The same ticket question is already open.")
+            if key in _answers(goal, task):
+                return dict(status="answer_available", task=task,
+                            action="Read the existing reply for this ticket. It grants no additional authority.")
         goal.pop("handoffKey", None)
         goal.pop("recommendation", None)
+        goal.pop("question_task", None)
+        goal.pop("question_key", None)
+        if key:
+            goal.update(question_task=task, question_key=key)
         if "recommendation" in body:
             goal["recommendation"] = _line(body["recommendation"], 300)
         if "handoff" in body:
@@ -792,12 +818,11 @@ def _live_plan(supervisor, goal, record, task):
     """Revalidate the native parent and current registrations, even after a sealed PASS."""
     from . import supervision, team
 
-    lifecycle, terms = record["lifecycle"], record["terms"]
+    ext, terms = record["lifecycle"], record["terms"]
     d._require(_belongs(record, goal) and terms["owner"] == goal["owner"]
-               and task in {**terms["tasks"], **lifecycle.get("planned", {})}, "outside_goal")
-    d._require(supervision.parent_identity(goal["owner"]) == lifecycle["parent_proof"], "parent_changed")
-    team._registered(supervisor._selected(), terms, supervisor,
-                     {role: spec["binding"] for role, spec in lifecycle["reviewers"].items()})
+               and task in {**terms["tasks"], **ext.get("planned", {})}, "outside_goal")
+    d._require(supervision.parent_identity(goal["owner"]) == ext["parent_proof"], "parent_changed")
+    team._registered(supervisor._selected(), terms, supervisor, lifecycle.reviewers(ext, task), task)
     d._time(terms["deadline"] or d._NO_DEADLINE)
 
 
@@ -831,8 +856,15 @@ def release_check(supervisor, task, revision, receipts, destination=None, *, rep
     d._require(re.fullmatch("[0-9a-f]{40}", revision) and _KEY.fullmatch(task), "goal_invalid")
     with _custody(owner) as root:
         goal = _working(root, owner)
-        d._require(goal["status"] in ("working", "checking") and not goal.get("waiting")
-                   and not goal["halted"] and not goal["suggested"] and not goal["button"], "goal_waiting")
+        # Unknown and cross-goal dependencies stay blocking. Only a named, unrelated
+        # ticket can leave this publication boundary open.
+        wait = goal.get("waiting")
+        other_check = (wait and wait["role"] in ("QA", "AUD") and wait["owner"] == owner
+                       and wait["source"] == goal["id"] and wait["task"] != task)
+        other_question = _question(goal) and goal.get("question_task") not in (None, task)
+        d._require((goal["status"] in ("working", "checking") or other_question)
+                   and (not wait or other_check) and not goal["halted"]
+                   and not goal["suggested"] and not goal["button"], "goal_waiting")
         d._require(goal["epic"] or goal.get("ticket") == task, "missing_history")
         if destination is None:
             d._require(goal["merge"] is True, "merge_not_approved")
@@ -915,7 +947,7 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
     repaired = set()
     for key in goal["audits"]:
         task = records.get(key, {}).get("terms", {}).get("task")
-        if task in prior:
+        if task in prior and target in (None, task):
             from . import prior_writer
             prior_writer.interrupted_audit(db, key, record["terms"], task, prior[task], goal,
                                            record["lifecycle"]["authorization"])
@@ -958,11 +990,13 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
                      f"{role} must be independent of the lead and builder.")
         if task in record["lifecycle"].get("prior_writers", {}):
             need({"QA", "AUD"} <= reviews.keys(), f"The earlier builder of {task} needs both QA and an independent audit.")
-        if task in repaired and part is None:
+        if task in record["lifecycle"].get("required_audits", []):
+            need({"QA", "AUD"} <= reviews.keys(), f"Require both independent QA and audit for {task}.")
+        if (task in repaired and part is None) or task in record["lifecycle"].get("required_audits", []):
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
             builder = qa["delivery"]["review"]["builder"]
             revision = qa["delivery"]["review"]["revision"]
-            need((writer != prior[task]["assignment"] or revision == prior[task]["revision"])
+            need((task not in prior or writer != prior[task]["assignment"] or revision == prior[task]["revision"])
                  and audit["delivery"]["review"]["builder"] == builder
                  and revision == audit["delivery"]["review"]["revision"]
                  and len({goal["owner"], builder, qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 4,
@@ -995,7 +1029,7 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
                     and _outcome(db, state) in ("verified", "reassessed") and not _passed(db, state, given, unshown, what)):
                 earlier.append(what)
     need(fresh, "No check is newer than the wanted result.")
-    # One-time audits read older work. Each one of this epic counts, also from an earlier goal.
+    # One-time audits apply to their ticket at release and to every ticket at completion.
     done = {row[0] for row in db.execute("SELECT audit_goal FROM verification_delegations WHERE accepted_receipt IS NOT NULL")
             } if "verification_delegations" in _tables(db) else set()  # These answered by confirming another check.
     proven, audits, latest = {identity}, {}, {}
@@ -1017,6 +1051,8 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
         raw = records.get(key)
         need(raw, "The approval of an ordered audit is missing.")
         task, name = raw["terms"]["task"], raw["terms"]["root_goal"]
+        if target and task != target:
+            continue
         if key in separations or key in goal.get("separation_audits", []):
             order, state = separations.get(key, (None, None))
             outcome = state and _outcome(db, state)
@@ -1056,6 +1092,8 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
         need(not missing, f"The audit of {task} that you planned {missing}")
         need(_counts(mark, order, _answered(db, state)), f"The wanted result changed after the audit of {task} was ordered. Plan a new one.")
     for task, orders in audits.items():
+        if target and task != target:
+            continue
         passed, what = None, f"an earlier audit of {task}"
         for _, state in reversed(orders):  # A PASS settles the rejections of older versions, never one of its own version.
             if task in repaired and state["delivery"]["id"] in goal["audits"]:
@@ -1095,7 +1133,7 @@ def _plan(root, owner, body, supervisor):
     if "audit" in body:
         d._require(not goal.get("ticket"), "outside_goal")
         return _audit(root, goal, body, base, pin, supervisor)
-    options = {"routes", "excluded_vendors", "initial_qa", "quality", "components"}
+    options = {"components", "routes", "excluded_vendors", "initial_qa", "quality", "required_audits", "audit_transfers"}
     standalone = "ticket_topic" in body
     required = {"ticket_topic" if standalone else "epic", "project_id", "tasks"}
     d._require(required <= body.keys() <= required | options, "goal_invalid")
@@ -1123,6 +1161,9 @@ def _plan(root, owner, body, supervisor):
     if raw is not None and raw["terms"]["limits"] == _LEGACY_LIMITS:
         terms["limits"] = _LEGACY_LIMITS
     chosen = {key: body[key] for key in options & body.keys()}
+    if "audit_transfers" in body:
+        d._require(raw is not None and not standalone and body.keys() <= required | {
+            "quality", "required_audits", "audit_transfers"}, "goal_invalid")
     chosen["approved_goal"] = goal
     from . import quality
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw, supervisor=supervisor)
@@ -1304,6 +1345,9 @@ def act(owner, action, supervisor, *, version=None, draft=None):
                        and not goal.get("halted") and draft is None
                        and not re.search(r"^Waiting for (?:goal |the )?[A-Z][A-Z0-9_]*-[1-9][0-9]*\b|"
                                          r"\b[Ii]n the [A-Z][A-Z0-9_]*-[1-9][0-9]* chat\b", goal["now"]), "goal_moved")
+            if goal.get("question_key"):
+                task = goal["question_task"]
+                goal.setdefault("question_answers", {})[task] = [*_answers(goal, task), goal["question_key"]]
             progress = (goal["waiting"]["text"] if goal.get("waiting")
                         else "Question answered. The lead is checking.")
             goal.update(status="checking", now=progress, reminded=0, version=goal["version"] + 1)
@@ -1564,6 +1608,8 @@ def status(supervisor, epic=None, task=None):
         answer["goal"]["proven"] = goal.get("proven")
     if state in OPEN:
         answer["goal"].update(waiting=goal.get("waiting"), verified=goal.get("verified"))
+        if goal.get("question_task"):
+            answer["goal"]["question_task"] = goal["question_task"]
         with d._reader(_project(supervisor), False) as db:
             answer["goal"]["runs"] = _count(db, goal)
         used = _used(goal, answer["goal"]["runs"])
@@ -1592,7 +1638,8 @@ def status(supervisor, epic=None, task=None):
                 identity, expected = d._enrolled(db, project, epic, task)
                 answer["mandate"] = None
                 if identity:
-                    terms = d._read(identity, expected=expected)
+                    record = d._read(identity, expected=expected, envelope=True)
+                    terms = record["terms"]
                     if "tasks" in terms and task not in terms["tasks"]:
                         answer["next"] += " No plan names that exact task. Check the project plan before assigning it."
                     else:
@@ -1600,6 +1647,11 @@ def status(supervisor, epic=None, task=None):
                                                  deadline=terms["deadline"])
                         if terms["owner"] != owner:
                             answer["next"] += " Coordinate with the existing owner first. This grants no rights to this chat."
+                        elif (goal and _question(goal) and not used and not goal["halted"]
+                              and not goal.get("waiting") and not goal["suggested"] and _belongs(record, goal)
+                              and goal.get("question_task") in terms.get("tasks", {}) and goal["question_task"] != task):
+                            answer["next"] = (f"Continue eligible work on {task} within the approved limits. "
+                                              f"The question about {goal['question_task']} stays open.")
             except d.Hold as error:
                 answer["mandate"] = error.fact
     return answer

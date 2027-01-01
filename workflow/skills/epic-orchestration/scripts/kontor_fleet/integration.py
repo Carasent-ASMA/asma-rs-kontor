@@ -208,7 +208,8 @@ def validate(terms: dict, extension: dict) -> None:
         d._require(guidance._sha(plan["result"])
                    and len(parts) > 1 and task in tasks, "goal_changed")
         originals = []
-        repos = set()
+        branches, admins = set(), set()
+        repositories = {}
         for key, item in parts.items():
             if item["workspace_id"] == tasks[task]["workspace_id"]:
                 d._require(all(item[k] == tasks[task][k] for k in
@@ -221,13 +222,21 @@ def validate(terms: dict, extension: dict) -> None:
                 names.add(item["workspace_id"])
                 roots.add(item["cwd"])
             directory = tuple(item["checkout"]["directory"])
-            d._require(item["common"] not in repos
+            # Linked worktrees share the object store. They must still use
+            # separate checked-out branches and administrative directories.
+            branch = (item["common"], item["branch"])
+            admin = item["checkout"]["git_dir"]
+            target = (item["origin"], item["upstream"])
+            d._require(branch not in branches and admin not in admins
+                       and repositories.setdefault(item["common"], target) == target
+                       and item["checkout"]["branch"] == item["branch"]
                        and directory not in directories
                        and item["checkout"]["common"] == item["common"]
                        and isinstance(item["dependencies"], list)
                        and set(item["dependencies"]) <= parts.keys(),
                        "repository_mismatch")
-            repos.add(item["common"])
+            branches.add(branch)
+            admins.add(admin)
             directories.add(directory)
         d._require(len(originals) == 1, "task_fixed")
         remaining = set(parts)
@@ -386,7 +395,9 @@ def combination(db, identity: str, record: dict, task: str, component,
                    and guidance._sha(prepared["generated"]), "combination_changed")
         return prepared, {}
     outputs = report["outputs"].get(name, {})
-    d._require(not dependencies or outputs, "combination_changed")
+    # An independent writer needs project validation, never authority
+    # to replace generated files without their checked inputs.
+    d._require(bool(dependencies) == bool(outputs), "combination_changed")
     return dict(seal, generated=guidance._hash(outputs)), outputs
 
 
@@ -410,7 +421,7 @@ def prepare_result(project, assignment, payload):
         record = d._read(identity, expected=token["terms_hash"], envelope=True)
         component = token.get("component")
         contract = plan(record, task)
-        if not contract or not contract["parts"][key(record, task, component)]["dependencies"]:
+        if not contract:
             return None
         revision = payload.get("revision")
         d._require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision),
@@ -431,8 +442,8 @@ def prepare_publication(identity, record, only=None):
         if contract.get("retired") or (only and task != only):
             continue
         for name, part in contract["parts"].items():
-            if not part["dependencies"]:
-                continue
+            # Even a peer without inputs may be forbidden to change a pin.
+            # Recheck old results as well as newly settled revisions.
             with d._reader(record["terms"]["project"], False) as db:
                 # An enrolled consumer may not have started yet. Its base
                 # need not contain a pin or any generated output at all.
@@ -477,6 +488,13 @@ def publication_target(record: dict, task: str, repository: str | None,
         d._require(repository and source_root, "repository_required")
         names = [k for k, part in contract["parts"].items()
                  if slug(part["origin"]) == repository]
+        if len(names) > 1:
+            # A shared repository name cannot select the publication branch.
+            # Require the registered source and its original worktree identity.
+            actual = Path(source_root)
+            names = [k for k in names if Path(contract["parts"][k]["cwd"]) == actual]
+            d._require(len(names) == 1, "repository_mismatch")
+            current(record, task, names[0])
         d._require(len(names) == 1, "repository_mismatch")
         name = names[0] if names[0] != primary else None
     if source_root or repository:
@@ -523,12 +541,12 @@ def verify(db, record: dict, goal: dict, identity: str, task: str,
     successor.checks(db, token, writer, qa["builder"], goal["owner"],
                      revision, given)
     if contract:
-        part = contract["parts"][key(record, task, component)]
-        if part["dependencies"]:
-            candidate = prepared.get((task, key(record, task, component)))
-            d._require(candidate, "combination_changed")
-            seal, _ = combination(db, identity, record, task,
-                                  component, revision, prepared=candidate)
+        name = key(record, task, component)
+        candidate = (prepared or {}).get((task, name))
+        d._require(candidate, "combination_changed")
+        seal, _ = combination(db, identity, record, task,
+                              component, revision, prepared=candidate)
+        if contract["parts"][name]["dependencies"]:
             for _, state in reviews.values():
                 d._require(state["delivery"]["review"].get("combination")
                            == seal, "combination_changed")

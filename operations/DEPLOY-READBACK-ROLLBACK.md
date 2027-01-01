@@ -63,6 +63,13 @@ before any retry. Preserve newer work and keep compatible readers.
 
 ## 1. Preconditions
 
+For a guarded production replacement, keep the loaded job unchanged.
+If it relies on project registration and omits `--config-dir`, supply
+`--registered-config` with the expected absolute configuration directory
+alongside the existing `--guarded-release` pins. The deploy command checks
+the selection and service against that folder again before stopping the job.
+For a job with an explicit `--config-dir`, omit `--registered-config`.
+
 | Fact | Where it comes from |
 |---|---|
 | Deploy script | `scripts/kontor-deploy.py` (KR-05) |

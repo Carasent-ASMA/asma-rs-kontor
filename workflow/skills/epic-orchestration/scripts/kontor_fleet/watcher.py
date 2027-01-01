@@ -262,12 +262,10 @@ def pending(project: str) -> bool:
         return False
     try:
         with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            return bool(
-                db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supervised'"
-                ).fetchone()
-                and db.execute("SELECT 1 FROM supervised LIMIT 1").fetchone()
-            )
+            from . import handoff
+            return bool(next(handoff.pending(db), None) or (
+                handoff._table(db, "supervised") and db.execute("SELECT 1 FROM supervised LIMIT 1").fetchone()
+            ))
     except sqlite3.Error:
         raise ValueError("Unreadable watcher ledger.") from None
 
@@ -279,6 +277,8 @@ def check_handoff(pin: Path, host: Path, route: dict) -> None:
         binding = route.get("binding_key")
         if isinstance(binding, str) and binding.startswith("leadership/"):
             direct._leadership_root(pin, binding, hashlib.sha256(fleet).hexdigest())
+        if isinstance(binding, str) and binding.startswith("team/") and guidance._delivery_configured(pin):
+            direct.check_team_activation(pin, _settings(pin))
         window = route["receipt"]["body"]["selected_validity"]
         start, end = (
             datetime.strptime(window[key], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -635,6 +635,7 @@ class Watcher:
             check_handoff,
             active_digest,
             watch_grant=partial(self.registration, retained=True),
+            enroll=self.registration,
             review_target=self.review_target,
         )
 

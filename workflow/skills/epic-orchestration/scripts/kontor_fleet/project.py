@@ -207,6 +207,7 @@ def _identity(root: Path) -> str:
         for k in ("domains", "models", "chains", "bindings")
     ):
         raise SelectionError("Invalid fleet policy.")
+    direct.team_descriptions(policy)
     return guidance._config(root, include_settings=True)[0]
 
 
