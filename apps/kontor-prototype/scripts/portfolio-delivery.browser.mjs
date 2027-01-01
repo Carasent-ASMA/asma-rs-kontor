@@ -123,6 +123,10 @@ async function geometry(page, requestedWidth, requestedHeight, enlarged) {
     const firstRow = rows[0] ?? null;
     const title = firstRow ? [...firstRow.querySelectorAll("*")].find((element) => hasOwnText(element) && (element.textContent ?? "").trim() === "Harbor export") ?? null : null;
     const milestone = firstRow?.querySelector('[role="progressbar"]') ?? null;
+    const stageLabels = ["plan", "build", "qualify", "merge", "deploy"];
+    const stageHeadings = stageLabels.map((key) => rect(document.querySelector(`[data-testid="portfolio-stage-heading-${key}"]`)));
+    const stageBars = stageLabels.map((key) => rect(firstRow?.querySelector(`[data-testid="portfolio-stage-bar-${key}"]`) ?? null));
+    const stageHeadingTexts = stageLabels.map((key) => document.querySelector(`[data-testid="portfolio-stage-heading-${key}"]`)?.textContent ?? null);
     const evidenceCounts = rows.map((row) => ({
       id: row.getAttribute("data-testid"),
       visibleCount: ((row.innerText ?? "").match(/Evidence \d+ of \d+ proven/g) ?? []).length,
@@ -157,6 +161,10 @@ async function geometry(page, requestedWidth, requestedHeight, enlarged) {
       firstMilestone: rect(milestone),
       firstRowAria: firstRow?.getAttribute("aria-label") ?? null,
       trendScope: document.querySelector('[data-testid="portfolio-trend-scope"]')?.textContent ?? null,
+      trendAsOf: document.querySelector('[data-testid="portfolio-trend-asof"]')?.textContent ?? null,
+      stageHeadings,
+      stageBars,
+      stageHeadingTexts,
       trendCard: rect(document.querySelector('[data-testid="portfolio-trend-card"]')),
       goalsCard: rect(document.querySelector('[data-testid="portfolio-goals-card"]')),
       detailPanes: document.querySelectorAll('[data-testid="portfolio-goal-detail"]').length,
@@ -200,6 +208,23 @@ function checkGeometry(label, width, height, metrics, dpr, enlarged) {
   check((metrics.trendScope ?? "").includes("Whole portfolio") && (metrics.trendScope ?? "").includes("delivery history"), `${label} portfolio-wide trend scope explicit`, {
     trendScope: metrics.trendScope,
   });
+  check((metrics.trendAsOf ?? "").includes("Current period in progress") && (metrics.trendAsOf ?? "").includes("evidence as of"), `${label} current period as-of disclosure`, {
+    trendAsOf: metrics.trendAsOf,
+  });
+  check(metrics.stageHeadingTexts.join(",") === "Plan,Build,Qualify,Merge,Deploy", `${label} stage heading labels`, metrics.stageHeadingTexts);
+  for (let index = 0; index < 5; index++) {
+    const heading = metrics.stageHeadings[index];
+    const bar = metrics.stageBars[index];
+    check(Boolean(heading && bar && heading.width > 0 && bar.width > 0), `${label} stage column ${index} present`, { heading, bar });
+    if (!heading || !bar) continue;
+    const headingCenter = heading.left + heading.width / 2;
+    const barCenter = bar.left + bar.width / 2;
+    check(Math.abs(headingCenter - barCenter) <= 1.5, `${label} stage heading ${index} aligned with bar`, {
+      heading, bar, headingCenter: Math.round(headingCenter * 100) / 100, barCenter: Math.round(barCenter * 100) / 100,
+    });
+    check(Math.abs(heading.width - bar.width) <= 1.5, `${label} stage heading ${index} width matches bar`, { heading, bar });
+    check(heading.right <= metrics.visualWidth + 0.5 && heading.left >= -0.5, `${label} stage heading ${index} within viewport`, heading);
+  }
   if (width < 1000) {
     check(Boolean(metrics.trendCard && metrics.goalsCard && metrics.trendCard.top >= metrics.goalsCard.bottom - 0.5), `${label} compact trend below list`, {
       trend: metrics.trendCard, goals: metrics.goalsCard,
@@ -226,9 +251,11 @@ async function verifyOpenDetail(page, label) {
   const headers = await page.getByRole("heading", { name: "Evidence milestones", exact: true }).count();
   check(headers === 1, `${label} one Evidence milestones header`, { headers });
   const text = await detail.innerText();
-  for (const expected of ["Evidence milestones", "Merged", "Qualified", "Released", "Deployed", "Investment", "per-goal attribution is unknown"]) {
+  for (const expected of ["Evidence milestones", "Merged", "Qualified", "Released", "Deployed", "Investment", "per-goal attribution is unknown", "wider window"]) {
     check(text.includes(expected), `${label} detail text ${expected}`);
   }
+  const asOf = await page.getByTestId("portfolio-trend-asof").innerText();
+  check(asOf.includes("Current period in progress") && asOf.includes("evidence as of"), `${label} as-of disclosure visible with detail`, { asOf });
 }
 
 async function backFromDetail(page, phone, label) {
@@ -286,6 +313,11 @@ async function exerciseNormal(page, width, theme) {
     await page.keyboard.press("Enter");
   }
   await verifyOpenDetail(page, label);
+  const decisionSource = page.getByRole("button", { name: "Open decision source: Earlier rollout note" });
+  check((await decisionSource.count()) === 1, `${label} decision source action available`, { count: await decisionSource.count() });
+  if (phone) await decisionSource.tap(); else await decisionSource.click();
+  const sourceNotice = await page.getByTestId("portfolio-preview-notice").innerText();
+  check(sourceNotice.includes("https://example.invalid/synthetic/decisions/earlier-rollout"), `${label} safe decision source callback`, { sourceNotice });
   await screenshot(page, `${width}-${theme}-normal-detail`, { fullPage: false, dpr: width <= 390 ? 2 : 1, width, height: HEIGHTS[width] });
   await backFromDetail(page, phone, label);
   if (!phone) {
@@ -419,6 +451,25 @@ try {
     } finally {
       if (restored) await restored.context.close().catch(() => {});
       if (conflicting) await conflicting.context.close().catch(() => {});
+    }
+  }
+  {
+    const label = "1440 dark evidence source link";
+    let session;
+    try {
+      session = await open(1440, "dark", "&goal=ASMA-4105");
+      const { page } = session;
+      await page.getByTestId("portfolio-goal-detail").waitFor();
+      const evidenceLink = page.getByRole("button", { name: "Open evidence: Synthetic routing pull request" });
+      check((await evidenceLink.count()) === 1, `${label} evidence action available`, { count: await evidenceLink.count() });
+      await evidenceLink.click();
+      const notice = await page.getByTestId("portfolio-preview-notice").innerText();
+      check(notice.includes("https://example.invalid/synthetic/evidence/account-pr"), `${label} safe evidence source callback`, { notice });
+      check((await page.getByTestId("portfolio-goal-detail").innerText()).includes("wider window"), `${label} detail keeps unknown investment`);
+    } catch (error) {
+      failures.push({ name: `${label} scenario`, detail: error?.stack ?? String(error) });
+    } finally {
+      if (session) await session.context.close().catch(() => {});
     }
   }
   check(denied.length === 0, "no external requests", denied);

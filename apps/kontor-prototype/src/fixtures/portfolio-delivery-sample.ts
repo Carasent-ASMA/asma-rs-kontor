@@ -87,6 +87,20 @@ function deliveryRecordsRead(epic: string, records: NonNullable<NonNullable<Sour
   };
 }
 
+function decisionsRead(epic: string, records: NonNullable<NonNullable<SourceRead["records"]>["decisions"]>): SourceRead {
+  return {
+    source: sourceSummary(`decisions-${epic.toLowerCase()}`, `Synthetic decision records for ${epic}`, "decisions", epic, null),
+    status: "ready",
+    revision: sha("2"),
+    readAt: NOW_ISO,
+    modifiedAt: NOW_ISO,
+    content: null,
+    graph: null,
+    records: { teams: [], decisions: records, delivery: [] },
+    diagnostics: [],
+  };
+}
+
 function jiraRead(): SourceRead {
   const epics: JiraHistory["epics"] = [
     {
@@ -264,7 +278,7 @@ function gitSource(state: PortfolioDeliverySampleState): NonNullable<PortfolioDe
       coverage: {
         basis: "history",
         from: "2026-12-11T00:00:00Z",
-        to: "2026-12-29T23:00:00Z",
+        to: NOW_ISO,
         complete: false,
         truncated: false,
         gaps: [],
@@ -332,9 +346,18 @@ export function portfolioDeliverySample(state: PortfolioDeliverySampleState = "c
     ], false),
     jira: jiraRead(),
     "delivery-account": deliveryRecordsRead("ASMA-4105", [
-      { id: "record-account-pr", title: "Synthetic routing pull request", kind: "pull request", state: "merged", recordedAt: "2026-12-22T10:00:00Z" },
-      { id: "record-account-check", title: "Synthetic publication check", kind: "check", state: "COMPLETED: SUCCESS", recordedAt: "2026-12-22T09:30:00Z" },
-      { id: "record-account-release", title: "Synthetic release note", kind: "release", state: "Captured release", recordedAt: "2026-12-22T11:00:00Z" },
+      { id: "record-account-pr", title: "Synthetic routing pull request", kind: "pull request", state: "merged", recordedAt: "2026-12-22T10:00:00Z", url: "https://example.invalid/synthetic/evidence/account-pr" },
+      { id: "record-account-check", title: "Synthetic publication check", kind: "check", state: "COMPLETED: SUCCESS", recordedAt: "2026-12-22T09:30:00Z", url: "https://example.invalid/synthetic/evidence/account-check" },
+      { id: "record-account-release", title: "Synthetic release note", kind: "release", state: "Captured release", recordedAt: "2026-12-22T11:00:00Z", url: "https://example.invalid/synthetic/evidence/account-release" },
+    ]),
+    "decisions-invoice": decisionsRead("ASMA-4103", [
+      { id: "synthetic-decision-invoice-record", title: "Allow retry cap on shared queue?", state: "open", owner: "TPM", url: "https://example.invalid/synthetic/decisions/retry-cap" },
+    ]),
+    "decisions-signal": decisionsRead("ASMA-4102", [
+      { id: "synthetic-decision-signal-record", title: "Route alerts through fallback?", state: "open", owner: "QA lead", url: "https://example.invalid/synthetic/decisions/fallback-route" },
+    ]),
+    "decisions-search": decisionsRead("ASMA-4104", [
+      { id: "synthetic-decision-closed-record", title: "Earlier rollout note", state: "closed", url: "https://example.invalid/synthetic/decisions/earlier-rollout" },
     ]),
   };
   const entries = [
@@ -345,12 +368,22 @@ export function portfolioDeliverySample(state: PortfolioDeliverySampleState = "c
     sessionEntry("synthetic-session-search-1", "Search latency profile", "ASMA-4104", "lumen", "idle"),
     sessionEntry("synthetic-session-account-1", "Account routing fallback", "ASMA-4105", "signal", "running"),
   ];
+  const readFrom = "2026-10-30T23:00:00Z";
+  const readHours = Math.round((PORTFOLIO_DELIVERY_NOW - Date.parse(readFrom)) / 3600_000);
+  const decisionSourceStates: NonNullable<PortfolioDeliveryEvidence["sources"]> = [
+    { id: "issues", status: "ready", confidence: "confirmed", stale: false, partial: false, asOf: NOW_ISO, checkedAt: NOW_ISO,
+      coverage: { basis: "snapshot", from: NOW_ISO, to: NOW_ISO, complete: false, truncated: false, gaps: [] }, detail: null },
+    { id: "desk", status: "absent", confidence: "unknown", stale: false, partial: false, asOf: null, checkedAt: NOW_ISO,
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: "Synthetic: no PR desk state." },
+    { id: "keeper", status: "absent", confidence: "unknown", stale: false, partial: false, asOf: null, checkedAt: NOW_ISO,
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: "Synthetic: no Keeper state." },
+  ];
   const evidence: PortfolioDeliveryEvidence = {
     schema: "kontor/live-dashboard@1",
     hostId: "synthetic-preview-host",
     readAt: NOW_ISO,
-    window: { from: "2026-10-30T22:00:00Z", to: "2026-12-29T23:00:00Z", hours: 1441 },
-    sources: [gitSource(state)],
+    window: { from: readFrom, to: NOW_ISO, hours: readHours },
+    sources: [gitSource(state), ...decisionSourceStates],
     delivery: { items: syntheticDeployments(), truncated: false, records: [] },
     decisions: [
       {

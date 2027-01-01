@@ -62,6 +62,13 @@ function deliveryRead(epic: string, records: NonNullable<NonNullable<SourceRead[
     records: { teams: [], decisions: [], delivery: records }, diagnostics: [],
   };
 }
+function decisionsRead(epic: string, records: NonNullable<NonNullable<SourceRead["records"]>["decisions"]>): SourceRead {
+  return {
+    source: source(`decisions-${epic}`, `Decisions ${epic}`, "decisions", epic), status: "ready", revision: hash("2"),
+    readAt: "2026-12-29T10:00:00Z", modifiedAt: "2026-12-29T09:00:00Z", content: null, graph: null,
+    records: { teams: [], decisions: records, delivery: [] }, diagnostics: [],
+  };
+}
 function jiraRead(): SourceRead {
   const history: JiraHistory = {
     schema: "consumption/data@2", generated: "2026-12-29T10:00:00Z",
@@ -105,16 +112,27 @@ function reads(): Record<string, SourceRead> {
     ]),
   };
 }
-function evidence(): PortfolioDeliveryEvidence {
+function evidence(options: { exact?: boolean } = {}): PortfolioDeliveryEvidence {
   const period = resolvePortfolioPeriod({ kind: "preset", preset: "30d" }, NOW, { timeZone: OSLO });
   const stage = (state: "proven" | "unknown", at: string | null = null) => ({ state, at });
+  const from = options.exact ? period.from : period.previous.from;
+  const to = NOW;
+  const readAt = new Date(NOW).toISOString();
   return {
-    schema: "kontor/live-dashboard@1", hostId: "srv_test", readAt: new Date(NOW).toISOString(),
-    window: { from: new Date(period.previous.from - 3600_000).toISOString(), to: new Date(period.to).toISOString(), hours: Math.ceil((period.to - (period.previous.from - 3600_000)) / 3600_000) },
-    sources: [{
-      id: "git", status: "ready", stale: false, partial: false, asOf: new Date(NOW).toISOString(), checkedAt: new Date(NOW).toISOString(),
-      coverage: { basis: "history", from: "2025-01-01T00:00:00Z", to: new Date(NOW).toISOString(), complete: true, truncated: false, gaps: [] }, detail: null,
-    }],
+    schema: "kontor/live-dashboard@1", hostId: "srv_test", readAt,
+    window: { from: new Date(from).toISOString(), to: new Date(to).toISOString(), hours: Math.ceil((to - from) / 3600_000) },
+    sources: [
+      {
+        id: "git", status: "ready", stale: false, partial: false, asOf: readAt, checkedAt: readAt,
+        coverage: { basis: "history", from: "2025-01-01T00:00:00Z", to: readAt, complete: true, truncated: false, gaps: [] }, detail: null,
+      },
+      { id: "issues", status: "ready", stale: false, partial: false, asOf: readAt, checkedAt: readAt,
+        coverage: { basis: "snapshot", from: readAt, to: readAt, complete: false, truncated: false, gaps: [] }, detail: null },
+      { id: "desk", status: "absent", stale: false, partial: false, asOf: null, checkedAt: readAt,
+        coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: null },
+      { id: "keeper", status: "absent", stale: false, partial: false, asOf: null, checkedAt: readAt,
+        coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: null },
+    ],
     delivery: {
       items: [
         {
@@ -223,8 +241,8 @@ describe("PortfolioDelivery production component", () => {
     expect(chart?.getAttribute("aria-label")).toContain("Previous period 31 Oct – 29 Nov: 1");
     const bars = [...doc.querySelectorAll('[role="progressbar"]')];
     expect(bars).toHaveLength(3);
-    expect(bars[0]?.getAttribute("aria-label")).toContain("5 of 5 milestones done");
-    expect(bars[0]?.getAttribute("aria-valuenow")).toBe("5");
+    expect(bars[0]?.getAttribute("aria-label")).toContain("4 of 5 milestones done");
+    expect(bars[0]?.getAttribute("aria-valuenow")).toBe("4");
     // Selecting a goal opens its evidence, dependency, decision, investment and inventory detail.
     await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
     const detail = byTestId(doc, "portfolio-goal-detail");
@@ -238,8 +256,7 @@ describe("PortfolioDelivery production component", () => {
     expect(detailText).toContain("Verified · 28 Dec 13:00");
     expect(detailText).toContain("Captured tasks: 1 of 2 captured tasks done");
     expect(detailText).toContain("Dependencies: No open dependencies in the plan graph.");
-    expect(detailText).toContain("Tokens · 1.24M");
-    expect(detailText).toContain("API-equivalent cost · $12.50");
+    expect(detailText).toContain("wider window");
     expect(detailText).toContain("per-goal attribution is unknown");
     expect(detailText).toContain("1 session · 1 running");
     // A merged-only goal never claims deployed.
@@ -358,5 +375,130 @@ describe("PortfolioDelivery production component", () => {
     const trend = byTestId(doc, "portfolio-trend-card");
     expect(trend.compareDocumentPosition(goals) & runtime.dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(byTestId(doc, "portfolio-trend-scope")?.textContent).toContain("Whole portfolio");
+  });
+
+  it("shows exact-period investment with an as-of disclosure and does not claim later coverage", async () => {
+    const data = input({ evidence: evidence({ exact: true }) });
+    const doc = await mount(<PortfolioDelivery {...data} colors={COLORS} wide />);
+    expect(byTestId(doc, "portfolio-trend-asof")?.textContent).toContain("Current period in progress · evidence as of 29 Dec 12:00");
+    expect(byTestId(doc, "portfolio-trend-card")?.textContent).toContain("Current period in progress");
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
+    const detail = byTestId(doc, "portfolio-goal-detail")?.textContent ?? "";
+    expect(detail).toContain("Tokens · 1.24M");
+    expect(detail).toContain("API-equivalent cost · $12.50");
+    expect(detail).toContain("as of 29 Dec 12:00");
+  });
+
+  it("preserves a restored goal selection while initial data is still loading", async () => {
+    const doc = await mount(<PortfolioDelivery
+      colors={COLORS}
+      entries={[]}
+      reads={{}}
+      directory={{ labelsComplete: false, inventoryComplete: false }}
+      now={NOW}
+      timeZone={OSLO}
+      wide
+      initialView={{ selectedGoalId: "ASMA-200" }}
+    />);
+    expect(byTestId(doc, "portfolio-goal-detail")).toBeNull();
+    await runtime.React.act(async () => {
+      mounted!.root.render(<PortfolioDelivery {...input()} colors={COLORS} wide initialView={{ selectedGoalId: "ASMA-200" }} />);
+    });
+    expect(byTestId(doc, "portfolio-goal-detail")?.textContent).toContain("Beta live");
+  });
+
+  it("exposes validated evidence and decision source actions only in their goal detail", async () => {
+    const data = input();
+    const readsMap = data.reads as Record<string, SourceRead>;
+    readsMap["delivery-beta"] = deliveryRead("ASMA-200", [
+      { id: "pr-beta", title: "Beta pull request", kind: "pull request", state: "merged", recordedAt: "2026-12-20T10:00:00Z", url: "https://example.com/evidence/beta" },
+    ]);
+    readsMap["decisions-beta"] = decisionsRead("ASMA-200", [
+      { id: "dec-beta", title: "Recorded beta decision", state: "open", owner: "TPM", url: "https://example.com/decision/beta" },
+    ]);
+    const onExternalLink = vi.fn();
+    const doc = await mount(<PortfolioDelivery {...data} colors={COLORS} wide onExternalLink={onExternalLink} />);
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-200"));
+    const evidenceAction = byLabel(doc, "Open evidence: Beta pull request");
+    const decisionAction = byLabel(doc, "Open decision source: Recorded beta decision");
+    expect(evidenceAction).toBeTruthy();
+    expect(decisionAction).toBeTruthy();
+    await click(doc, evidenceAction);
+    expect(onExternalLink).toHaveBeenCalledWith("https://example.com/evidence/beta");
+    await click(doc, decisionAction);
+    expect(onExternalLink).toHaveBeenCalledWith("https://example.com/decision/beta");
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
+    expect(byLabel(doc, "Open evidence: Beta pull request")).toBeNull();
+    expect(byLabel(doc, "Open decision source: Recorded beta decision")).toBeNull();
+    expect(onExternalLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("never opens absent or unsafe source URLs and reports unavailable opening", async () => {
+    for (const url of ["http://example.com/evidence", "javascript:alert(1)", "https://user:secret@example.com/x", "https://example..com/x", "https:/malformed", "https://example.com:99999"]) {
+      const data = input();
+      const readsMap = data.reads as Record<string, SourceRead>;
+      readsMap["delivery-beta"] = deliveryRead("ASMA-200", [
+        { id: "pr-beta", title: "Beta pull request", kind: "pull request", state: "merged", recordedAt: "2026-12-20T10:00:00Z", url },
+      ]);
+      readsMap["decisions-beta"] = decisionsRead("ASMA-200", [
+        { id: "dec-beta", title: "Recorded beta decision", state: "open", owner: "TPM", url },
+      ]);
+      const onExternalLink = vi.fn();
+      const doc = await mount(<PortfolioDelivery {...data} colors={COLORS} wide onExternalLink={onExternalLink} />);
+      await click(doc, byTestId(doc, "portfolio-goal-ASMA-200"));
+      expect(byLabel(doc, "Open evidence: Beta pull request")).toBeNull();
+      expect(byLabel(doc, "Open decision source: Recorded beta decision")).toBeNull();
+      expect(text(doc)).toContain("Source link unavailable: a valid HTTPS URL without credentials is required.");
+      expect(onExternalLink).not.toHaveBeenCalled();
+    }
+    const data = input();
+    const readsMap = data.reads as Record<string, SourceRead>;
+    readsMap["delivery-beta"] = deliveryRead("ASMA-200", [
+      { id: "pr-beta", title: "Beta pull request", kind: "pull request", state: "merged", recordedAt: "2026-12-20T10:00:00Z", url: "https://example.com/evidence/beta" },
+    ]);
+    const doc = await mount(<PortfolioDelivery {...data} colors={COLORS} wide />);
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-200"));
+    const disabled = byLabel(doc, "Open evidence: Beta pull request");
+    expect(disabled?.getAttribute("aria-disabled")).toBe("true");
+    expect(text(doc)).toContain("Source link opening is unavailable on this host.");
+  });
+
+  it("aligns the five stage headings with the five milestone columns", async () => {
+    const doc = await mount(<PortfolioDelivery {...input()} colors={COLORS} wide />);
+    expect(byTestId(doc, "portfolio-stage-headings")).toBeTruthy();
+    for (const label of ["plan", "build", "qualify", "merge", "deploy"]) {
+      expect(byTestId(doc, `portfolio-stage-heading-${label}`)?.textContent).toBe(label[0]!.toUpperCase() + label.slice(1));
+      expect(byTestId(doc, `portfolio-stage-bar-${label}`)).toBeTruthy();
+    }
+  });
+
+  it("preserves a recorded open decision in the UI when the live decision source is unavailable", async () => {
+    const data = input();
+    const readsMap = data.reads as Record<string, SourceRead>;
+    readsMap["decisions-alpha"] = decisionsRead("ASMA-100", [
+      { id: "dec-alpha", title: "Choose rollout", state: "open", owner: "Lead" },
+    ]);
+    const snapshot = evidence();
+    snapshot.sources = [{ id: "issues", status: "unavailable", stale: false, partial: true, asOf: null, checkedAt: new Date(NOW).toISOString(), coverage: null, detail: "Unavailable" }];
+    snapshot.decisions = [];
+    const doc = await mount(<PortfolioDelivery {...data} evidence={snapshot} colors={COLORS} wide />);
+    expect(text(doc)).toContain("1 recorded open decision · coverage unknown");
+    expect(text(doc)).not.toContain("0 open decisions");
+    await click(doc, byTestId(doc, "portfolio-goal-ASMA-100"));
+    const detail = byTestId(doc, "portfolio-goal-detail")?.textContent ?? "";
+    expect(detail).toContain("Choose rollout · open");
+    expect(detail).toContain("Owner Lead");
+  });
+
+  it("includes the past year in custom period labels", async () => {
+    const onClick = vi.fn();
+    const doc = await mount(<PortfolioPeriodControl
+      colors={COLORS}
+      selection={{ kind: "custom", from: "2025-12-01", to: "2025-12-10" }}
+      onChange={onClick}
+      now={NOW}
+      timeZone={OSLO}
+    />);
+    expect(text(doc)).toContain("1 Dec 2025 – 10 Dec 2025 · Oslo");
   });
 });

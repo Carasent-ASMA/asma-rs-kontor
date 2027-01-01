@@ -1,6 +1,6 @@
 import type { JiraHistory, SourceRead } from "../shared/read-sources";
 import type { PortfolioBucket, PortfolioPeriodSelection, ResolvedPortfolioPeriod } from "../shared/portfolio-period";
-import { bucketIndexAt } from "../shared/portfolio-period";
+import { bucketIndexAt, formatInstantShort } from "../shared/portfolio-period";
 import { confirmedEpic } from "./page-data";
 import { capturedWorkstreams, declaredPlanWorkstream } from "./plan-workstreams";
 import { isArchivedSession, type DirectoryEntry, knownWhen } from "./session-directory";
@@ -56,6 +56,7 @@ export type PortfolioDeliveryEvidenceRecord = {
   goalIds?: readonly string[];
   issueKeys?: readonly string[];
   prRef?: string | null;
+  url?: string | null;
 };
 
 export type PortfolioDeliveryEvidenceDecision = {
@@ -76,6 +77,7 @@ export type PortfolioDeliveryEvidenceDecision = {
   chatIds?: readonly string[];
   issueKeys?: readonly string[];
   prRef?: string | null;
+  url?: string | null;
 };
 
 export type PortfolioDeliveryEvidenceGoal = {
@@ -217,6 +219,7 @@ export type DeliveryDecision = {
   owner: string | null;
   state: string;
   deadlineAt: string | null;
+  url: string | null;
 };
 
 export type DeliveryRecord = {
@@ -225,6 +228,7 @@ export type DeliveryRecord = {
   kind: string;
   state: string;
   recordedAt: string | null;
+  url: string | null;
 };
 
 export type DeliveryMilestoneCategory = "deployed" | "released" | "qualified" | "merged" | "earlier";
@@ -313,6 +317,12 @@ export type DeliveryTrend = {
   conflicts: number;
   window: { from: number; to: number };
   previousWindow: { from: number; to: number };
+  /** Observation instant of the evidence; later times were not observed. */
+  asOf: number | null;
+  /** True while the selected period extends beyond the observation instant (or is the rolling 24h current period). */
+  inProgress: boolean;
+  /** The interval actually counted for the current period; never extends past `asOf`. */
+  coveredWindow: { from: number; to: number };
 };
 
 export type DeliveryInvestment = {
@@ -326,6 +336,10 @@ export type DeliveryInvestment = {
   lines: string[];
   detail: string;
   roles: DeliveryInvestmentRole[];
+  /** Effort read window end used for attribution; null when unavailable/unknown. */
+  asOf: number | null;
+  /** True when effort covers the elapsed part of a period still in progress. */
+  inProgress: boolean;
 };
 
 export type DeliveryInvestmentRole = {
@@ -668,6 +682,71 @@ type EvidenceRecordSource = {
   linkedGoals: string[];
 };
 
+const DECISION_LIVE_SOURCE_IDS = ["issues", "desk", "keeper"] as const;
+
+function liveDecisionCaptureComplete(evidence: PortfolioDeliveryEvidence | undefined): boolean {
+  if (!evidence || !Array.isArray(evidence.sources)) return false;
+  for (const id of DECISION_LIVE_SOURCE_IDS) {
+    const state = evidence.sources.find((entry) => entry.id === id);
+    if (!state) return false;
+    if (state.stale === true || state.partial === true) return false;
+    if (state.status === "ready" || state.status === "absent") continue;
+    return false;
+  }
+  return true;
+}
+
+function normalizeDecisionText(value: string | null | undefined): string {
+  return (value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function normalizedDecisionState(value: string | null | undefined): string {
+  return normalizeDecisionText(value) || "unknown";
+}
+
+type DecisionCandidate = {
+  decision: DeliveryDecision;
+  live: boolean;
+  recorded: boolean;
+  liveSource: string | null;
+  liveKind: string | null;
+};
+
+function recordedProjection(candidate: DecisionCandidate): boolean {
+  return candidate.recorded || (candidate.live && candidate.liveKind === "recorded");
+}
+
+function equivalentRecordedDecision(left: DecisionCandidate, right: DecisionCandidate): boolean {
+  if (!recordedProjection(left) || !recordedProjection(right)) return false;
+  if (normalizeDecisionText(left.decision.title) !== normalizeDecisionText(right.decision.title)) return false;
+  const leftOwner = normalizeDecisionText(left.decision.owner);
+  const rightOwner = normalizeDecisionText(right.decision.owner);
+  return !leftOwner || !rightOwner || leftOwner === rightOwner;
+}
+
+/** Merge facts for one decision; disagreeing states stay unknown and mark decision coverage unknown. */
+function mergeDecisionCandidate(target: DecisionCandidate, incoming: DecisionCandidate): boolean {
+  let conflict = false;
+  const targetState = normalizedDecisionState(target.decision.state);
+  const incomingState = normalizedDecisionState(incoming.decision.state);
+  if (targetState !== incomingState) {
+    conflict = true;
+    target.decision.state = "unknown";
+  }
+  const targetOwner = normalizeDecisionText(target.decision.owner);
+  const incomingOwner = normalizeDecisionText(incoming.decision.owner);
+  if (targetOwner && incomingOwner && targetOwner !== incomingOwner) conflict = true;
+  if (!target.decision.owner && incoming.decision.owner) target.decision.owner = incoming.decision.owner;
+  if (!target.decision.deadlineAt && incoming.decision.deadlineAt) target.decision.deadlineAt = incoming.decision.deadlineAt;
+  if (!target.decision.url && incoming.decision.url) target.decision.url = incoming.decision.url;
+  if (!target.decision.title && incoming.decision.title) target.decision.title = incoming.decision.title;
+  target.live = target.live || incoming.live;
+  target.recorded = target.recorded || incoming.recorded;
+  if (!target.liveSource && incoming.liveSource) target.liveSource = incoming.liveSource;
+  if (!target.liveKind && incoming.liveKind) target.liveKind = incoming.liveKind;
+  return conflict;
+}
+
 export function buildPortfolioDelivery(input: PortfolioDeliveryInput): PortfolioDeliveryBase {
   const captures = indexJira(input.reads);
   const { seeds, evidenceGoalCanonical } = collectGoals(input, captures);
@@ -681,10 +760,12 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
       kind: String(record.kind ?? "record"),
       state: String(record.state ?? "unknown"),
       recordedAt: record.recordedAt ?? null,
+      url: record.url ?? null,
     },
     linkedGoals: linkEvidence(record, goalIdSet, evidenceGoalCanonical),
   }));
   const liveDecisions = evidence && Array.isArray(evidence.decisions) ? evidence.decisions : null;
+  const liveDecisionComplete = liveDecisions !== null && liveDecisionCaptureComplete(evidence);
   const capturedWorkstreamMap = capturedWorkstreams(Object.values(input.reads));
   const labelsComplete = input.directory?.labelsComplete === true;
   const workstreamLabels: Record<string, string> = { ...(input.registry ? Object.fromEntries(Object.entries(input.registry.workstreams).map(([key, value]) => [key, value.name])) : {}), ...(input.workstreamLabels ?? {}) };
@@ -694,7 +775,10 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
     const planSourceId = isPlanOnly ? seed.id.slice("plan:".length) : null;
     const plans = Object.values(input.reads).filter((read) => read.source.kind === "plan" && (planSourceId ? read.source.id === planSourceId : sourceEpicOf(read) === seed.id));
     const deliverySources = Object.values(input.reads).filter((read) => read.source.kind === "delivery" && read.status === "ready" && sourceEpicOf(read) === seed.id && read.records);
-    const decisionSources = Object.values(input.reads).filter((read) => read.source.kind === "decisions" && read.status === "ready" && sourceEpicOf(read) === seed.id && read.records);
+    const decisionReadsForGoal = Object.values(input.reads).filter((read) => read.source.kind === "decisions" && sourceEpicOf(read) === seed.id);
+    const decisionSources = decisionReadsForGoal.filter((read) => read.records !== null);
+    const recordedReady = decisionReadsForGoal.some((read) => read.status === "ready" && read.records !== null);
+    const recordedIncomplete = decisionReadsForGoal.some((read) => read.status !== "ready" || read.records === null);
 
     // ----- Jira task progress and conflict checks -----
     const epicObservations = !isPlanOnly ? captures.epics.get(seed.id) ?? [] : [];
@@ -750,6 +834,7 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
           kind: record.kind,
           state: record.state,
           recordedAt: record.recordedAt ?? null,
+          url: record.url ?? null,
         };
         if (!recordsById.has(normalized.id)) recordsById.set(normalized.id, normalized);
       }
@@ -810,65 +895,92 @@ export function buildPortfolioDelivery(input: PortfolioDeliveryInput): Portfolio
             ? "merged"
             : "earlier";
 
-    const stages: DeliveryStage[] = delivered
-      ? STAGE_KEYS.map((key) => ({ key, label: DELIVERY_STAGE_LABELS[key], state: "done" }))
-      : STAGE_KEYS.map((key) => {
-          if (key === "plan") {
-            const state: DeliveryStageValue = plans.length === 0 ? "unknown" : plans.some((plan) => plan.status === "ready") ? "done" : "unknown";
-            return { key, label: DELIVERY_STAGE_LABELS[key], state };
-          }
-          if (key === "build") {
-            return { key, label: DELIVERY_STAGE_LABELS[key], state: computeBuildStage(plans, graphAvailable, captures) };
-          }
-          if (key === "qualify") {
-            return { key, label: DELIVERY_STAGE_LABELS[key], state: stepByKey.qualified.state === "proven" ? "done" : "unknown" };
-          }
-          if (key === "merge") {
-            return { key, label: DELIVERY_STAGE_LABELS[key], state: stepByKey.merged.state === "proven" ? "done" : "unknown" };
-          }
-          const deployState: DeliveryStageValue = stepByKey.deployed.state === "proven"
-            ? "done"
-            : stepByKey.released.state === "proven"
-              ? "current"
-              : "unknown";
-          return { key, label: DELIVERY_STAGE_LABELS[key], state: deployState };
-        });
+    const stages: DeliveryStage[] = STAGE_KEYS.map((key) => {
+      if (key === "plan") {
+        const state: DeliveryStageValue = plans.length === 0 ? "unknown" : plans.some((plan) => plan.status === "ready") ? "done" : "unknown";
+        return { key, label: DELIVERY_STAGE_LABELS[key], state };
+      }
+      if (key === "build") {
+        return { key, label: DELIVERY_STAGE_LABELS[key], state: computeBuildStage(plans, graphAvailable, captures) };
+      }
+      if (key === "qualify") {
+        return { key, label: DELIVERY_STAGE_LABELS[key], state: stepByKey.qualified.state === "proven" ? "done" : "unknown" };
+      }
+      if (key === "merge") {
+        return { key, label: DELIVERY_STAGE_LABELS[key], state: stepByKey.merged.state === "proven" ? "done" : "unknown" };
+      }
+      const deployState: DeliveryStageValue = stepByKey.deployed.state === "proven"
+        ? "done"
+        : stepByKey.released.state === "proven"
+          ? "current"
+          : "unknown";
+      return { key, label: DELIVERY_STAGE_LABELS[key], state: deployState };
+    });
 
     // ----- Decisions -----
-    const decisionMap = new Map<string, DeliveryDecision>();
-    if (liveDecisions) {
+    const decisionCandidates: DecisionCandidate[] = [];
+    const decisionById = new Map<string, DecisionCandidate>();
+    let decisionConflict = false;
+    const addDecision = (candidate: DecisionCandidate) => {
+      const existingSameId = decisionById.get(candidate.decision.id);
+      if (existingSameId) {
+        decisionConflict = mergeDecisionCandidate(existingSameId, candidate) || decisionConflict;
+        return;
+      }
+      const equivalent = decisionCandidates.find((entry) => equivalentRecordedDecision(candidate, entry));
+      if (equivalent) {
+        decisionConflict = mergeDecisionCandidate(equivalent, candidate) || decisionConflict;
+        return;
+      }
+      decisionCandidates.push(candidate);
+      decisionById.set(candidate.decision.id, candidate);
+    };
+    if (liveDecisions !== null) {
       for (const decision of liveDecisions) {
         if (!linkEvidence(decision, goalIdSet, evidenceGoalCanonical).includes(seed.id)) continue;
-        decisionMap.set(decision.id, {
-          id: decision.id,
-          title: decision.title,
-          owner: decision.owner ?? null,
-          state: String(decision.state ?? "unknown"),
-          deadlineAt: decision.deadlineAt ?? null,
+        addDecision({
+          decision: {
+            id: decision.id,
+            title: decision.title,
+            owner: decision.owner ?? null,
+            state: String(decision.state ?? "unknown"),
+            deadlineAt: decision.deadlineAt ?? null,
+            url: decision.url ?? null,
+          },
+          live: true,
+          recorded: false,
+          liveSource: decision.source ?? null,
+          liveKind: decision.kind ?? null,
         });
       }
-    } else {
-      for (const read of decisionSources) {
-        for (const decision of read.records!.decisions) {
-          if (!decisionMap.has(decision.id)) {
-            decisionMap.set(decision.id, {
-              id: decision.id,
-              title: decision.title,
-              owner: decision.owner ?? null,
-              state: decision.state,
-              deadlineAt: null,
-            });
-          }
-        }
+    }
+    for (const read of decisionSources) {
+      for (const decision of read.records!.decisions) {
+        addDecision({
+          decision: {
+            id: decision.id,
+            title: decision.title,
+            owner: decision.owner ?? null,
+            state: decision.state,
+            deadlineAt: null,
+            url: decision.url ?? null,
+          },
+          live: false,
+          recorded: true,
+          liveSource: null,
+          liveKind: null,
+        });
       }
     }
-    const decisions = [...decisionMap.values()].sort((left, right) => {
+    const decisions = decisionCandidates.map((candidate) => candidate.decision).sort((left, right) => {
       const leftOpen = left.state === "open" ? 0 : 1;
       const rightOpen = right.state === "open" ? 0 : 1;
       return leftOpen - rightOpen;
     });
     const openDecisions = decisions.filter((decision) => decision.state === "open").length;
-    const decisionsKnown = liveDecisions !== null || decisionSources.length > 0;
+    const decisionsKnown = !decisionConflict && (liveDecisions !== null
+      ? liveDecisionComplete && !recordedIncomplete
+      : recordedReady && !recordedIncomplete);
 
     // ----- Session counts -----
     const sessionKnown = knownWhen<{ total: number; running: number }>(
@@ -1059,32 +1171,21 @@ function dedupeDeployments(items: readonly PortfolioDeliveryEvidenceItem[]): {
   return { events, conflicts, provenWithoutTime };
 }
 
-function evidenceWindowCoversCurrent(
-  evidence: PortfolioDeliveryEvidence | undefined,
-  period: ResolvedPortfolioPeriod,
-): boolean {
+type DeliveryReadWindow = {
+  from: number;
+  to: number;
+  /** Latest instant the read observed: never later than read time or the read window end. */
+  observedEnd: number;
+};
+
+function evidenceReadWindow(evidence: PortfolioDeliveryEvidence | undefined): DeliveryReadWindow | null {
   const from = parseInstant(evidence?.window?.from);
   const to = parseInstant(evidence?.window?.to);
-  if (from === null || to === null) return false;
-  // The read must cover the selected reporting window. A read covering an
-  // adjacent wider window still covers the current period; a read for another
-  // period does not.
-  return from <= period.from && to >= period.to;
-}
-
-function windowMatchesPeriodForTotals(
-  window: PortfolioDeliveryEvidence["window"] | undefined,
-  period: ResolvedPortfolioPeriod,
-): boolean {
-  const from = parseInstant(window?.from);
-  const to = parseInstant(window?.to);
-  if (from === null || to === null) return false;
-  if (from > period.from || to < period.to) return false;
-  const span = to - from;
-  const currentSpan = period.to - period.from;
-  const combinedSpan = period.to - period.previous.from;
-  const tolerance = 2 * 3600_000;
-  return Math.abs(span - currentSpan) <= tolerance || Math.abs(span - combinedSpan) <= tolerance;
+  if (from === null || to === null || to <= from) return null;
+  const readAt = parseInstant(evidence?.readAt);
+  const observedEnd = readAt !== null ? Math.min(to, readAt) : to;
+  if (observedEnd <= from) return null;
+  return { from, to, observedEnd };
 }
 
 type WindowCountResult = {
@@ -1100,6 +1201,7 @@ function computeWindowCount(
   events: readonly CountedDeployment[],
   source: PortfolioDeliverySourceState,
   evidence: PortfolioDeliveryEvidence,
+  read: DeliveryReadWindow | null,
 ): WindowCountResult {
   const coverage = source.coverage;
   if (!coverage || coverage.basis === "none" || source.status === "absent" || source.status === "unavailable" || source.status === "invalid") {
@@ -1123,23 +1225,39 @@ function computeWindowCount(
   if (covTo !== null && covTo <= window.from) {
     return { state: stale ? "stale" : "unsupported", count: null, buckets: null, detail: "History ends before the requested window." };
   }
-  const partialStart = covFrom === null || covFrom > window.from;
-  const partialEnd = covTo !== null && covTo < window.to && coverage.complete !== true;
+  const readFrom = read ? read.from : window.from;
+  const readTo = read ? read.observedEnd : window.to;
+  if (readTo <= window.from) {
+    return { state: stale ? "stale" : "unsupported", count: null, buckets: null, detail: "Delivery evidence read ends before the requested window." };
+  }
+  if (readFrom >= window.to) {
+    return { state: stale ? "stale" : "unsupported", count: null, buckets: null, detail: "Delivery evidence read starts after the requested window." };
+  }
+  const coveragePartialStart = covFrom === null || covFrom > window.from;
+  const coveragePartialEnd = covTo !== null && covTo < window.to && coverage.complete !== true;
+  const readPartialStart = readFrom > window.from;
+  const readPartialEnd = readTo < window.to;
   const partialSource = source.partial === true || source.status === "partial" || coverage.complete !== true
     || coverage.truncated === true || evidence.delivery?.truncated === true;
-  const partialReason = partialStart
+  const partialReason = coveragePartialStart
     ? "History starts after the requested window."
-    : partialEnd
+    : coveragePartialEnd
       ? "History does not cover the rest of the requested window."
-      : null;
+      : readPartialStart
+        ? "Delivery evidence starts after the requested period."
+        : readPartialEnd
+          ? "Delivery evidence does not cover the rest of the requested period."
+          : null;
   const state: DeliveryTrendState = stale
     ? "stale"
     : partialReason || partialSource
       ? "partial"
       : "complete";
-  const effectiveFrom = Math.max(window.from, covFrom ?? window.from);
-  const effectiveTo = Math.min(window.to, coverage.complete === true || stale ? window.to : covTo ?? window.to);
-  const inRange = events.filter((event) => event.at >= effectiveFrom && event.at < effectiveTo);
+  const effectiveFrom = Math.max(window.from, covFrom ?? window.from, readFrom);
+  const effectiveTo = Math.min(window.to, covTo ?? window.to, readTo);
+  const inRange = effectiveTo > effectiveFrom
+    ? events.filter((event) => event.at >= effectiveFrom && event.at < effectiveTo)
+    : [];
   const bucketCounts = buckets.map(() => 0);
   for (const event of inRange) {
     const index = bucketIndexAt(buckets, event.at);
@@ -1171,26 +1289,62 @@ export function selectDeliveryTrend(input: PortfolioDeliveryInput, period: Resol
       conflicts: 0,
       window,
       previousWindow,
+      asOf: null,
+      inProgress: false,
+      coveredWindow: window,
     };
   }
-  if (!evidenceWindowCoversCurrent(evidence, period)) {
+  const read = evidenceReadWindow(evidence);
+  if (!read) {
     return {
       status: "unknown",
-      label: "Delivery evidence read for another period",
-      detail: "Delivery evidence was read for another period, so this period's trend is unknown.",
+      label: "Delivery period unknown",
+      detail: "Delivery evidence has no readable observation window, so this period's trend is unknown.",
       current: { state: "unknown", count: null },
       previous: { state: "unknown", count: null },
       currentBuckets: null,
       previousBuckets: null,
       delta: null,
       deltaPercent: null,
-      comparisonLabel: "Comparison unavailable · evidence for another period",
+      comparisonLabel: "Comparison unavailable · evidence window unknown",
       provenWithoutTime: 0,
       conflicts: 0,
       window,
       previousWindow,
+      asOf: null,
+      inProgress: false,
+      coveredWindow: window,
     };
   }
+  const anotherPeriod = (): DeliveryTrend => ({
+    status: "unknown",
+    label: "Delivery evidence read for another period",
+    detail: "Delivery evidence was read for another period, so this period's trend is unknown.",
+    current: { state: "unknown", count: null },
+    previous: { state: "unknown", count: null },
+    currentBuckets: null,
+    previousBuckets: null,
+    delta: null,
+    deltaPercent: null,
+    comparisonLabel: "Comparison unavailable · evidence for another period",
+    provenWithoutTime: 0,
+    conflicts: 0,
+    window,
+    previousWindow,
+    asOf: read.observedEnd,
+    inProgress: false,
+    coveredWindow: { from: period.from, to: Math.max(period.from, Math.min(period.to, read.observedEnd)) },
+  });
+  if (read.observedEnd <= period.from || read.from >= period.to) return anotherPeriod();
+  const periodOpen = period.kind === "hours" || period.to > input.now;
+  const countWindow = periodOpen
+    ? { from: period.from, to: Math.min(period.to, read.observedEnd) }
+    : window;
+  if (countWindow.to <= countWindow.from) return anotherPeriod();
+  const inProgress = periodOpen && period.to > read.observedEnd;
+  const countedFrom = Math.max(countWindow.from, read.from);
+  const countedTo = Math.min(countWindow.to, read.observedEnd);
+  const coveredWindow = countedTo > countedFrom ? { from: countedFrom, to: countedTo } : countWindow;
   const source = evidence.sources?.find((entry) => entry.id === "git");
   const { events, conflicts, provenWithoutTime } = dedupeDeployments(evidence.delivery?.items ?? []);
   if (!source) {
@@ -1209,10 +1363,23 @@ export function selectDeliveryTrend(input: PortfolioDeliveryInput, period: Resol
       conflicts,
       window,
       previousWindow,
+      asOf: read.observedEnd,
+      inProgress,
+      coveredWindow,
     };
   }
-  const currentResult = computeWindowCount(window, period.buckets, events, source, evidence);
-  const previousResult = computeWindowCount(previousWindow, period.previousBuckets, events, source, evidence);
+  const currentResult = computeWindowCount(countWindow, period.buckets, events, source, evidence, read);
+  const readCoversPrevious = read.from <= previousWindow.from && read.observedEnd >= previousWindow.to;
+  let previousResult: WindowCountResult;
+  if (readCoversPrevious) {
+    previousResult = computeWindowCount(previousWindow, period.previousBuckets, events, source, evidence, read);
+  } else {
+    const sourceProbe = computeWindowCount(previousWindow, period.previousBuckets, events, source, evidence, null);
+    const stale = source.stale === true || source.status === "stale";
+    previousResult = sourceProbe.state === "unavailable" || sourceProbe.state === "unsupported" || sourceProbe.state === "stale" || sourceProbe.state === "unknown"
+      ? sourceProbe
+      : { state: stale ? "stale" : "unsupported", count: null, buckets: null, detail: "Delivery evidence read does not cover the previous period." };
+  }
   const current: DeliveryTrendCount = { state: currentResult.state, count: currentResult.count };
   const previous: DeliveryTrendCount = { state: previousResult.state, count: previousResult.count };
   const stale = source.stale === true || source.status === "stale";
@@ -1260,7 +1427,10 @@ export function selectDeliveryTrend(input: PortfolioDeliveryInput, period: Resol
         : status === "unknown"
           ? "Delivery period unknown"
           : "Verified deployments";
-  const detail = currentResult.detail || previousResult.detail;
+  const baseDetail = currentResult.detail || previousResult.detail;
+  const detail = inProgress
+    ? `${baseDetail} Current period in progress; evidence as of ${formatInstantShort(read.observedEnd, period.timeZone)} does not cover later times.`
+    : baseDetail;
   return {
     status,
     label,
@@ -1276,6 +1446,9 @@ export function selectDeliveryTrend(input: PortfolioDeliveryInput, period: Resol
     conflicts,
     window,
     previousWindow,
+    asOf: read.observedEnd,
+    inProgress,
+    coveredWindow,
   };
 }
 
@@ -1317,8 +1490,64 @@ function emptyInvestment(status: "unavailable" | "unknown", detail: string): Del
     unpricedTokens: null,
     timed: false,
     lines: [],
-    detail,
+    detail: `${detail} per-goal attribution is unknown.`,
     roles: [],
+    asOf: null,
+    inProgress: false,
+  };
+}
+
+type EffortAttribution =
+  | { ok: true; asOf: number; inProgress: boolean; detail: string }
+  | { ok: false; detail: string };
+
+function effortAttribution(
+  evidence: PortfolioDeliveryEvidence,
+  period: ResolvedPortfolioPeriod,
+): EffortAttribution {
+  const from = parseInstant(evidence.window?.from);
+  const to = parseInstant(evidence.window?.to);
+  if (from === null || to === null || to <= from) {
+    return { ok: false, detail: "Effort has no readable read window, so this period's investment is unknown." };
+  }
+  const readAt = parseInstant(evidence.readAt);
+  const observed = readAt !== null ? readAt : to;
+  if (to > observed + 300_000) {
+    return { ok: false, detail: "Effort was read for a window ending after its observation time, so this period's investment is unknown." };
+  }
+  if (from < period.from) {
+    return { ok: false, detail: "Effort was read for a wider window that includes an earlier period, so this period's investment is unknown." };
+  }
+  if (from > period.from) {
+    return { ok: false, detail: "Effort was read for only part of this period, so this period's investment is unknown." };
+  }
+  if (to > period.to) {
+    return { ok: false, detail: "Effort was read for a wider window that includes a later period, so this period's investment is unknown." };
+  }
+  if (to === period.to) {
+    const observedEnd = Math.min(to, observed);
+    const inProgress = period.to > observedEnd;
+    const asOf = observedEnd;
+    return {
+      ok: true,
+      asOf,
+      inProgress,
+      detail: inProgress
+        ? `Whole-portfolio effort for the selected period as of ${formatInstantShort(asOf, period.timeZone)} (period in progress); per-goal attribution is unknown.`
+        : "Whole-portfolio effort for the selected period; per-goal attribution is unknown.",
+    };
+  }
+  // The read covers only part of the selected period. That is truthful only
+  // when the selected period has not yet ended at the observation time.
+  if (period.to <= observed || to <= period.from) {
+    return { ok: false, detail: "Effort was read for only part of this period, so this period's investment is unknown." };
+  }
+  const asOf = Math.min(to, observed);
+  return {
+    ok: true,
+    asOf,
+    inProgress: true,
+    detail: `Whole-portfolio effort for the selected period as of ${formatInstantShort(asOf, period.timeZone)} (period in progress); per-goal attribution is unknown.`,
   };
 }
 
@@ -1326,9 +1555,8 @@ export function selectDeliveryInvestment(evidence: PortfolioDeliveryEvidence | u
   if (!evidence || !evidence.effort || !evidence.effort.available || !evidence.effort.totals) {
     return emptyInvestment("unavailable", "Effort for this period is unavailable.");
   }
-  if (!windowMatchesPeriodForTotals(evidence.window, period)) {
-    return emptyInvestment("unknown", "Effort was read for another period; this period's investment is unknown.");
-  }
+  const attribution = effortAttribution(evidence, period);
+  if (!attribution.ok) return emptyInvestment("unknown", attribution.detail);
   const timed = evidence.effort.timed !== false;
   const totals = evidence.effort.totals;
   const activeSeconds = timed ? totals.activeSeconds ?? null : null;
@@ -1361,8 +1589,10 @@ export function selectDeliveryInvestment(evidence: PortfolioDeliveryEvidence | u
     unpricedTokens,
     timed,
     lines,
-    detail: "Whole-portfolio effort for the selected period; per-goal attribution is unknown.",
+    detail: attribution.detail,
     roles,
+    asOf: attribution.asOf,
+    inProgress: attribution.inProgress,
   };
 }
 

@@ -47,6 +47,11 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(byId("ASMA-4102").dependencies).toMatchObject({ state: "blocked", total: 2 });
     expect(byId("ASMA-4102").dependencies.blocked[0]).toMatchObject({ taskId: "s3", dependsOnId: "s2", jira: "ASMA-5202" });
     expect(byId("ASMA-4103")).toMatchObject({ delivered: false, milestoneCategory: "qualified", evidenceProven: 2, openDecisions: 1 });
+    expect(byId("ASMA-4103").decisions.filter((decision) => decision.title === "Allow retry cap on shared queue?")).toEqual([
+      expect.objectContaining({ state: "open", url: "https://example.invalid/synthetic/decisions/retry-cap" }),
+    ]);
+    expect(byId("ASMA-4104").decisions.find((decision) => decision.title === "Earlier rollout note")?.url).toBe("https://example.invalid/synthetic/decisions/earlier-rollout");
+    expect(byId("ASMA-4105").records.find((record) => record.id === "record-account-pr")?.url).toBe("https://example.invalid/synthetic/evidence/account-pr");
     expect(byId("ASMA-4104").milestoneCategory).toBe("released");
     expect(byId("ASMA-4104").evidenceSteps.find((step) => step.key === "deployed")?.state).toBe("unknown");
     expect(byId("ASMA-4104").stages.find((stage) => stage.key === "deploy")?.state).toBe("current");
@@ -58,6 +63,14 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(byId("ASMA-4106").dependencies.detail).toContain("Plan graph unavailable");
     // A release record and passed check never promote the later steps.
     expect(byId("ASMA-4104").evidenceSteps.map((step) => step.state)).toEqual(["proven", "proven", "proven", "unknown"]);
+  });
+
+  it("uses a truthful read window ending at observation time and never overstates investment", () => {
+    const sample = portfolioDeliverySample("complete");
+    const readAt = Date.parse(sample.evidence!.readAt!);
+    expect(Date.parse(sample.evidence!.window!.to)).toBeLessThanOrEqual(readAt);
+    expect(Date.parse(sample.evidence!.window!.from)).toBeLessThanOrEqual(period().previous.from + 1000);
+    expect(selectDeliveryInvestment(sample.evidence, period()).status).toBe("unknown");
   });
 
   it("computes independent trend, coverage and investment oracles", () => {
@@ -95,13 +108,28 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(unavailable.currentBuckets).toBeNull();
 
     const investment = selectDeliveryInvestment(complete.evidence, resolved);
-    expect(investment.status).toBe("available");
-    expect(investment.lines).toEqual([
+    expect(investment.status).toBe("unknown");
+    expect(investment.lines).toEqual([]);
+    expect(investment.tokens).toBeNull();
+    expect(investment.detail).toContain("wider window");
+    const exactEvidence = {
+      ...complete.evidence!,
+      window: {
+        from: new Date(resolved.from).toISOString(),
+        to: new Date(PORTFOLIO_DELIVERY_NOW).toISOString(),
+        hours: Math.round((PORTFOLIO_DELIVERY_NOW - resolved.from) / 3600_000),
+      },
+    };
+    const exactInvestment = selectDeliveryInvestment(exactEvidence, resolved);
+    expect(exactInvestment.status).toBe("available");
+    expect(exactInvestment.lines).toEqual([
       "Agent time · 35h",
       "Tokens · 12.4M",
       "API-equivalent cost · $128.40",
       "Requests · 540",
     ]);
+    expect(exactInvestment.inProgress).toBe(true);
+    expect(exactInvestment.detail).toContain("as of");
     const week = resolvePortfolioPeriod({ kind: "preset", preset: "7d" }, PORTFOLIO_DELIVERY_NOW, { timeZone: PORTFOLIO_DELIVERY_ZONE });
     expect(selectDeliveryInvestment(complete.evidence, week).status).toBe("unknown");
   });
@@ -130,12 +158,14 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
       timeZone: sample.timeZone,
       wide: true,
       initialView: { selectedGoalId: "ASMA-4104" },
+      onExternalLink: () => {},
       onOpenTools: { capacity: () => {}, tokenomics: () => {} },
     }));
     expect(html).toContain("Where work stands");
     expect(html).toContain("Whole portfolio · all 4 workstreams · all work · delivery history");
     expect(html).toContain("10 vs 6 previously");
     expect(html).toContain("Verified deployments");
+    expect(html).toContain("Current period in progress · evidence as of 29 Dec 12:00");
     expect(html).toContain("Current milestones");
     expect(html).toContain("Goals today");
     expect(html).toContain("Evidence milestones");
@@ -143,7 +173,9 @@ describe("synthetic Portfolio Delivery fixture oracle", () => {
     expect(html).toContain("Released");
     expect(html).toContain("Unknown");
     expect(html).toContain("Investment");
-    expect(html).toContain("Tokens · 12.4M");
+    expect(html).toContain("wider window");
+    expect(html).toContain("per-goal attribution is unknown");
+    expect(html).toContain("Open decision source: Earlier rollout note");
     expect(html).toContain("Back to goals");
     expect(html).toContain("Related tools");
     expect(html).toContain("role=\"progressbar\"");

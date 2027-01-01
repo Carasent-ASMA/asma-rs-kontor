@@ -157,11 +157,19 @@ export function formatDayShort(dayKey: string): string {
   return `${day.day} ${MONTHS[day.month - 1] ?? ""}`.trim();
 }
 
-export function formatDayRange(fromDay: string, toDay: string): string {
-  if (fromDay === toDay) return formatDayShort(fromDay);
+export function formatDayRange(fromDay: string, toDay: string, referenceYear?: number): string {
   const from = parseLocalDate(fromDay);
   const to = parseLocalDate(toDay);
-  if (from && to && from.year === to.year) return `${formatDayShort(fromDay)} – ${formatDayShort(toDay)}`;
+  if (fromDay === toDay) {
+    const short = formatDayShort(fromDay);
+    return from && referenceYear !== undefined && from.year !== referenceYear ? `${short} ${from.year}` : short;
+  }
+  if (from && to && from.year === to.year) {
+    const short = `${formatDayShort(fromDay)} – ${formatDayShort(toDay)}`;
+    return referenceYear !== undefined && from.year !== referenceYear
+      ? `${formatDayShort(fromDay)} ${from.year} – ${formatDayShort(toDay)} ${to.year}`
+      : short;
+  }
   const fromDate = from ? ` ${from.year}` : "";
   const toDate = to ? ` ${to.year}` : "";
   return `${formatDayShort(fromDay)}${fromDate} – ${formatDayShort(toDay)}${toDate}`;
@@ -320,8 +328,9 @@ export function resolvePortfolioPeriod(
   const bucketCount = options.bucketCount ?? Math.min(days, 10);
   const buckets = dayBuckets(fromDay, days, bucketCount, timeZone);
   const previousBuckets = dayBuckets(previousFromDay, days, buckets.length, timeZone);
-  const label = formatDayRange(fromDay, toDay);
-  const previousLabel = formatDayRange(previousFromDay, previousToDay);
+  const currentYear = parseLocalDate(todayDay)?.year;
+  const label = formatDayRange(fromDay, toDay, currentYear);
+  const previousLabel = formatDayRange(previousFromDay, previousToDay, currentYear);
   const zoneName = timeZoneLabel(timeZone);
   return {
     selection,

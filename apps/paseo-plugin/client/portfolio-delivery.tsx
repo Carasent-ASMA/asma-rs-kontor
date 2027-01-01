@@ -26,7 +26,8 @@ import { PortfolioPeriodControl } from "./portfolio-period";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { readableInk, surfaceIsDark, textPrimary } from "./session-status-ink";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
-import type { SourceRead } from "../shared/read-sources";
+import { sourceReadPending, type SourceRead } from "../shared/read-sources";
+import { safeHttpsUrl } from "./plan-links";
 
 const SMALL = { fontSize: 12, lineHeight: 16 } as const;
 const BODY = { fontSize: 13, lineHeight: 20 } as const;
@@ -76,6 +77,8 @@ export type PortfolioDeliveryProps = {
   showPeriodControl?: boolean;
   showTitle?: boolean;
   onOpenGoal?: (goal: DeliveryGoal) => void;
+  /** Optional host callback for validated HTTPS evidence and decision source links. */
+  onExternalLink?: (url: string) => void;
   onOpenTools?: PortfolioDeliveryTools;
 };
 
@@ -150,6 +153,7 @@ function MilestoneBar({ goal, colors }: { goal: DeliveryGoal; colors: Colors }) 
   >
     {goal.stages.map((stage) => <View
       key={stage.key}
+      testID={`portfolio-stage-bar-${stage.key}`}
       style={{
         flex: 1,
         height: 9,
@@ -163,9 +167,48 @@ function MilestoneBar({ goal, colors }: { goal: DeliveryGoal; colors: Colors }) 
   </View>;
 }
 
+const STAGE_HEADING = {
+  flexGrow: 1,
+  flexBasis: 0,
+  flexShrink: 1,
+  minWidth: 0,
+  textAlign: "center" as const,
+  overflowWrap: "anywhere",
+  wordBreak: "break-word",
+} as const;
+
 function StageColumns({ colors }: { colors: Colors }) {
-  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, paddingHorizontal: 10 }}>
-    {["Plan", "Build", "Qualify", "Merge", "Deploy"].map((label) => <Text key={label} style={{ flexGrow: 1, flexBasis: 40, color: colors.foregroundMuted, textAlign: "center", ...SMALL }}>{label}</Text>)}
+  return <View testID="portfolio-stage-headings" style={{ flexDirection: "row", flexWrap: "nowrap", gap: 4, paddingHorizontal: 11 }}>
+    {["Plan", "Build", "Qualify", "Merge", "Deploy"].map((label) => <Text
+      key={label}
+      testID={`portfolio-stage-heading-${label.toLowerCase()}`}
+      style={{ ...STAGE_HEADING, color: colors.foregroundMuted, ...SMALL } as never}
+    >{label}</Text>)}
+  </View>;
+}
+
+function SourceLinkAction({ url, label, title, colors, onOpen }: {
+  url: string | null;
+  label: "Open evidence" | "Open decision source";
+  title: string;
+  colors: Colors;
+  onOpen?: (url: string) => void;
+}) {
+  if (!url) return null;
+  const safe = safeHttpsUrl(url);
+  if (!safe) return <Copy small muted colors={colors}>Source link unavailable: a valid HTTPS URL without credentials is required.</Copy>;
+  return <View style={{ alignItems: "flex-start", gap: 2, maxWidth: 220 }}>
+    <Action
+      small
+      label={label === "Open evidence" ? "Evidence" : "Source"}
+      icon="ExternalLink"
+      iconOnly
+      accessibilityLabel={`${label}: ${title}`}
+      colors={colors}
+      disabled={!onOpen}
+      onPress={() => onOpen?.(safe)}
+    />
+    {!onOpen ? <Copy small muted colors={colors}>Source link opening is unavailable on this host.</Copy> : null}
   </View>;
 }
 
@@ -189,8 +232,9 @@ function TrendCard({ trend, period, compare, colors, zone }: {
   const max = countKnown && currentBuckets
     ? Math.max(1, ...currentBuckets, ...(compare && previousBuckets ? previousBuckets : []))
     : 1;
+  const asOfLabel = trend.inProgress && trend.asOf !== null ? formatInstantShort(trend.asOf, zone) : null;
   const chartLabel = countKnown && currentBuckets
-    ? `Verified deployments chart. Current period ${period.label}: ${trend.current.count}${trend.current.state === "partial" ? " observed lower bound" : ""}. Previous period ${period.previousLabel}: ${trend.previous.count ?? "unavailable"}. ${compare && previousBuckets ? "Current and previous bars are shown." : "Current period bars are shown."}`
+    ? `Verified deployments chart. Current period ${period.label}: ${trend.current.count}${trend.current.state === "partial" ? " observed lower bound" : ""}. Previous period ${period.previousLabel}: ${trend.previous.count ?? "unavailable"}.${asOfLabel ? ` Current period in progress; evidence as of ${asOfLabel}.` : ""} ${compare && previousBuckets ? "Current and previous bars are shown." : "Current period bars are shown."}`
     : `Verified deployments chart unavailable: ${trend.label}. ${trend.detail}`;
   const leftAxis = period.kind === "hours" ? formatInstantShort(period.from, zone) : formatDayShort(period.fromDay);
   const rightAxis = period.kind === "hours" ? formatInstantShort(period.to - 1, zone) : formatDayShort(period.toDay);
@@ -211,6 +255,7 @@ function TrendCard({ trend, period, compare, colors, zone }: {
       {compare ? <Text style={{ color: colors.foregroundMuted, ...BODY, flexShrink: 1 }}>{trend.comparisonLabel}</Text>
         : <Text style={{ color: colors.foregroundMuted, ...BODY, flexShrink: 1 }}>{period.label}</Text>}
     </View>
+    {asOfLabel ? <View testID="portfolio-trend-asof"><Copy small muted colors={colors}>{`Current period in progress · evidence as of ${asOfLabel}; later times are not covered.`}</Copy></View> : null}
     {trend.current.state === "partial" || trend.previous.state === "partial"
       ? <Text style={{ color: colors.statusWarning, ...SMALL }}>Observed lower bound · coverage does not establish a complete count.</Text>
       : null}
@@ -326,7 +371,7 @@ function DecisionsCard({ goals, colors, zone, onSelect }: {
   </View>;
 }
 
-function GoalDetail({ goal, investment, period, zone, colors, onBack, onOpenGoal }: {
+function GoalDetail({ goal, investment, period, zone, colors, onBack, onOpenGoal, onExternalLink }: {
   goal: DeliveryGoal;
   investment: DeliveryInvestment;
   period: ResolvedPortfolioPeriod;
@@ -334,6 +379,7 @@ function GoalDetail({ goal, investment, period, zone, colors, onBack, onOpenGoal
   colors: Colors;
   onBack: () => void;
   onOpenGoal?: (goal: DeliveryGoal) => void;
+  onExternalLink?: (url: string) => void;
 }) {
   const success = textPrimary(colors);
   return <View testID="portfolio-goal-detail" style={{ ...CARD, borderColor: colors.border, backgroundColor: colors.surface1, gap: 12 }}>
@@ -375,6 +421,7 @@ function GoalDetail({ goal, investment, period, zone, colors, onBack, onOpenGoal
             {`${decision.title} · ${decision.state}`}
           </Text>
           <Copy small muted colors={colors}>{`${decision.owner ? `Owner ${decision.owner} · ` : ""}${decision.deadlineAt ? `Deadline ${formatWhen(decision.deadlineAt, zone)}` : "No deadline"}`}</Copy>
+          <SourceLinkAction url={decision.url} label="Open decision source" title={decision.title} colors={colors} onOpen={onExternalLink} />
         </View>)}
     </Section>
     <Section title="Investment" colors={colors}>
@@ -389,7 +436,10 @@ function GoalDetail({ goal, investment, period, zone, colors, onBack, onOpenGoal
       <Copy small colors={colors}>{goal.sessionCount === null ? "Sessions unknown · shared catalog rows carry no labels." : `${goal.sessionCount} session${goal.sessionCount === 1 ? "" : "s"} · ${goal.runningSessions ?? 0} running`}</Copy>
       <Copy small muted colors={colors}>{`${goal.planCount} configured plan${goal.planCount === 1 ? "" : "s"}`}</Copy>
       {goal.records.length > 0 ? <View style={{ gap: 3 }}>
-        {goal.records.map((record) => <Copy key={record.id} small muted colors={colors}>{`${record.kind} · ${record.state}${record.recordedAt ? ` · ${formatWhen(record.recordedAt, zone)}` : ""} · ${record.title}`}</Copy>)}
+        {goal.records.map((record) => <View key={record.id} style={{ gap: 2 }}>
+          <Copy small muted colors={colors}>{`${record.kind} · ${record.state}${record.recordedAt ? ` · ${formatWhen(record.recordedAt, zone)}` : ""} · ${record.title}`}</Copy>
+          <SourceLinkAction url={record.url} label="Open evidence" title={record.title} colors={colors} onOpen={onExternalLink} />
+        </View>)}
       </View> : <Copy small muted colors={colors}>No recorded delivery records for this goal.</Copy>}
       <Copy small muted colors={colors}>Recorded facts stay as recorded: a merged pull request, passed check or release record does not prove qualification, release or deployment.</Copy>
     </Section>
@@ -415,6 +465,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
     showPeriodControl = true,
     showTitle = false,
     onOpenGoal,
+    onExternalLink,
     onOpenTools,
   } = props;
   const now = props.now ?? Date.now();
@@ -444,9 +495,12 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
   ), [entries, reads, directory, workstreamLabels, registry, now, zone, evidence, resolved, selection, compare, goalFilter, workstream, selectedGoalId]);
 
   const selectedGoal = view.selectedGoal;
+  const dataLoading = view.base.totalGoals === 0
+    || Object.values(reads).some(sourceReadPending)
+    || (Object.keys(reads).length === 0 && directory?.inventoryComplete !== true);
   useEffect(() => {
-    if (selectedGoalId && !selectedGoal) setSelectedGoalId(null);
-  }, [selectedGoalId, selectedGoal]);
+    if (selectedGoalId && !selectedGoal && !dataLoading) setSelectedGoalId(null);
+  }, [selectedGoalId, selectedGoal, dataLoading]);
   useEffect(() => {
     props.onViewChange?.({ period: selection, compare, goalFilter, workstream, selectedGoalId });
   }, [selection, compare, goalFilter, workstream, selectedGoalId, props.onViewChange]);
@@ -578,6 +632,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
           colors={colors}
           onBack={() => setSelectedGoalId(null)}
           onOpenGoal={onOpenGoal}
+          onExternalLink={onExternalLink}
         /> : null}
       </View>;
     })}
@@ -591,6 +646,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
     colors={colors}
     onBack={() => setSelectedGoalId(null)}
     onOpenGoal={onOpenGoal}
+    onExternalLink={onExternalLink}
   /> : null;
 
   const tools = onOpenTools;

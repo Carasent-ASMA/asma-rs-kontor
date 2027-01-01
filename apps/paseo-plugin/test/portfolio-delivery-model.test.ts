@@ -116,9 +116,19 @@ const item = (id: string, overrides: Partial<NonNullable<NonNullable<PortfolioDe
   merged: { state: "unknown" as const, at: null }, qualified: stage(), released: stage(), deployed: stage(),
   ...overrides,
 });
+function decisionSourceStates(readAt: string = new Date(NOW).toISOString()) {
+  return [
+    { id: "issues", status: "ready", stale: false, partial: false, asOf: readAt, checkedAt: readAt,
+      coverage: { basis: "snapshot", from: readAt, to: readAt, complete: false, truncated: false, gaps: [] }, detail: null },
+    { id: "desk", status: "absent", stale: false, partial: false, asOf: null, checkedAt: readAt,
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: null },
+    { id: "keeper", status: "absent", stale: false, partial: false, asOf: null, checkedAt: readAt,
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: null },
+  ];
+}
 function cover(period: ReturnType<typeof period30>, extra: Partial<PortfolioDeliveryEvidence> = {}): PortfolioDeliveryEvidence {
-  const from = new Date(period.previous.from - 3600_000).toISOString();
-  const to = new Date(period.to).toISOString();
+  const from = new Date(period.previous.from).toISOString();
+  const to = new Date(NOW).toISOString();
   const hours = Math.ceil((Date.parse(to) - Date.parse(from)) / 3600_000);
   return {
     schema: "kontor/live-dashboard@1", hostId: "srv_test", readAt: new Date(NOW).toISOString(),
@@ -126,12 +136,20 @@ function cover(period: ReturnType<typeof period30>, extra: Partial<PortfolioDeli
     sources: [
       { id: "git", status: "ready", stale: false, partial: false, asOf: new Date(NOW).toISOString(), checkedAt: new Date(NOW).toISOString(),
         coverage: { basis: "history", from: "2025-01-01T00:00:00Z", to: new Date(NOW).toISOString(), complete: true, truncated: false, gaps: [] }, detail: null },
+      ...decisionSourceStates(),
     ],
     delivery: { items: [], truncated: false, records: [] },
     effort: { available: true, timed: true, roles: [{ role: "SWE", activeSeconds: 4500, tokens: 1_240_000, requests: 52, cost: 12.5, unpricedTokens: 0 }],
       totals: { activeSeconds: 4500, tokens: 1_240_000, requests: 52, cost: 12.5, unpricedTokens: 0 } },
     ...extra,
   };
+}
+function effortCover(period: ReturnType<typeof period30>, extra: Partial<PortfolioDeliveryEvidence> = {}): PortfolioDeliveryEvidence {
+  const from = new Date(period.from).toISOString();
+  const to = new Date(Math.min(period.to, NOW)).toISOString();
+  const hours = Math.ceil((Date.parse(to) - Date.parse(from)) / 3600_000);
+  const evidence = cover(period, extra);
+  return { ...evidence, window: { from, to, hours } };
 }
 
 describe("portfolio delivery goals from existing epic, plan and delivery inputs", () => {
@@ -244,9 +262,9 @@ describe("portfolio delivery goals from existing epic, plan and delivery inputs"
         item("deployed", { issueKeys: ["ASMA-300"], merged: { state: "merged", at: "2026-12-20T10:00:00Z" }, qualified: stage("proven", "2026-12-20T11:00:00Z"), released: stage("proven", "2026-12-21T10:00:00Z"), deployed: stage("proven", "2026-12-28T12:00:00Z") }),
       ], truncated: false, records: [] },
       decisions: [
-        { id: "live-dec", source: "issues", kind: "recorded", title: "Choose rollout", detail: null, state: "open", owner: "TPM", sourceTime: null, sourceRevision: null,
+        { id: "live-dec", source: "issues", kind: "recorded", title: "Choose beta rollout", detail: null, state: "open", owner: "TPM", sourceTime: null, sourceRevision: null,
           deadlineAt: "2026-12-30T08:00:00Z", confidence: "confirmed", goalId: "goal-beta", goalIds: ["goal-beta"], chatId: null, chatIds: [], issueKeys: ["ASMA-200"], prRef: null },
-        { id: "closed-dec", source: "issues", kind: "recorded", title: "Old", detail: null, state: "closed", owner: null, sourceTime: null, sourceRevision: null,
+        { id: "closed-dec", source: "issues", kind: "recorded", title: "Earlier decision", detail: null, state: "closed", owner: null, sourceTime: null, sourceRevision: null,
           deadlineAt: null, confidence: "confirmed", goalId: "goal-beta", goalIds: ["goal-beta"], chatId: null, chatIds: [], issueKeys: [], prRef: null },
       ],
     });
@@ -270,7 +288,10 @@ describe("portfolio delivery goals from existing epic, plan and delivery inputs"
     expect(base.needsDecision[0]).toMatchObject({ goalId: "ASMA-200", deadlineAt: "2026-12-30T08:00:00Z" });
     expect(gamma.delivered).toBe(true);
     expect(gamma.milestoneCategory).toBe("deployed");
-    expect(gamma.stages.every((entry) => entry.state === "done")).toBe(true);
+    expect(gamma.stages.map((entry) => [entry.key, entry.state])).toEqual([
+      ["plan", "done"], ["build", "pending"], ["qualify", "done"], ["merge", "done"], ["deploy", "done"],
+    ]);
+    expect(gamma.milestonesDone).toBe(4);
     expect(gamma.evidenceSteps.map((step) => step.state)).toEqual(["proven", "proven", "proven", "proven"]);
   });
 });
@@ -280,7 +301,7 @@ describe("portfolio delivery trend, comparison, coverage and investment", () => 
   const baseEvidence = () => cover(period, {
     delivery: { items: [
       item("from-boundary", { deployed: stage("proven", "2026-11-29T23:00:00Z") }),
-      item("last-ms", { deployed: stage("proven", "2026-12-29T22:59:59.999Z") }),
+      item("observed-last", { deployed: stage("proven", new Date(NOW - 1).toISOString()) }),
       item("at-end", { deployed: stage("proven", "2026-12-29T23:00:00Z") }),
       item("prev-from", { deployed: stage("proven", "2026-10-30T23:00:00Z") }),
       item("prev-last", { deployed: stage("proven", "2026-11-29T22:59:59.999Z") }),
@@ -308,10 +329,35 @@ describe("portfolio delivery trend, comparison, coverage and investment", () => 
     expect(trend.previousBuckets).toHaveLength(10);
     expect(trend.currentBuckets!.reduce((sum, value) => sum + value, 0)).toBe(4);
     expect(trend.previousBuckets!.reduce((sum, value) => sum + value, 0)).toBe(2);
-    // The deployment at the exclusive end is in neither current nor previous; the one at `from` is current.
+    // The deployment at `from` is current; one after the observation time is not fabricated into the current period.
     expect(trend.currentBuckets![0]).toBe(1);
     expect(trend.currentBuckets![9]).toBe(1);
     expect(trend.currentBuckets![3]).toBe(2);
+    expect(trend.asOf).toBe(NOW);
+    expect(trend.inProgress).toBe(true);
+    expect(trend.coveredWindow.to).toBe(NOW);
+  });
+
+  it("keeps the half-open boundary exact for a completed custom period", () => {
+    const custom = resolvePortfolioPeriod({ kind: "custom", from: "2026-12-01", to: "2026-12-10" }, NOW, { timeZone: OSLO });
+    const evidence = cover(period, {
+      window: {
+        from: new Date(custom.previous.from).toISOString(),
+        to: new Date(NOW).toISOString(),
+        hours: Math.ceil((NOW - custom.previous.from) / 3600_000),
+      },
+      delivery: { items: [
+        item("at-from", { deployed: stage("proven", new Date(custom.from).toISOString()) }),
+        item("before-to", { deployed: stage("proven", new Date(custom.to - 1).toISOString()) }),
+        item("at-to", { deployed: stage("proven", new Date(custom.to).toISOString()) }),
+        item("previous-from", { deployed: stage("proven", new Date(custom.previous.from).toISOString()) }),
+        item("previous-to", { deployed: stage("proven", new Date(custom.previous.to).toISOString()) }),
+      ], truncated: false, records: [] },
+    });
+    const trend = selectDeliveryTrend(baseInput({ evidence }), custom);
+    expect(trend.status).toBe("complete");
+    expect(trend.current).toEqual({ state: "complete", count: 3 });
+    expect(trend.previous).toEqual({ state: "complete", count: 1 });
   });
 
   it("never equates a merged pull request with a verified deployment", () => {
@@ -370,8 +416,15 @@ describe("portfolio delivery trend, comparison, coverage and investment", () => 
   it("marks a one-year window unsupported where recorded history does not reach it", () => {
     const year = resolvePortfolioPeriod({ kind: "preset", preset: "1y" }, NOW, { timeZone: OSLO });
     const evidence = cover(period);
-    evidence.window = { from: new Date(year.from - 3600_000).toISOString(), to: new Date(year.to).toISOString(), hours: 8760 };
-    evidence.sources = [{ ...evidence.sources![0]!, coverage: { basis: "history", from: "2026-06-01T00:00:00Z", to: new Date(NOW).toISOString(), complete: false, truncated: false, gaps: [] } }];
+    evidence.window = {
+      from: new Date(year.from).toISOString(),
+      to: new Date(NOW).toISOString(),
+      hours: Math.round((NOW - year.from) / 3600_000),
+    };
+    evidence.sources = [
+      { ...evidence.sources![0]!, coverage: { basis: "history", from: "2026-06-01T00:00:00Z", to: new Date(NOW).toISOString(), complete: false, truncated: false, gaps: [] } },
+      ...evidence.sources!.slice(1),
+    ];
     const trend = selectDeliveryTrend(baseInput({ evidence }), year);
     expect(trend.status).toBe("partial");
     expect(trend.label).toContain("unsupported");
@@ -449,7 +502,7 @@ describe("portfolio delivery trend, comparison, coverage and investment", () => 
   });
 
   it("reports investment with the same period only, and leaves unavailable values unknown", () => {
-    const evidence = cover(period);
+    const evidence = effortCover(period);
     expect(formatDurationSeconds(4500)).toBe("1h 15m");
     expect(formatTokenCount(1_240_000)).toBe("1.24M");
     expect(formatCost(12.5)).toBe("$12.50");
@@ -499,6 +552,171 @@ describe("portfolio delivery trend, comparison, coverage and investment", () => 
     const staleSelection = selectPortfolioDelivery(baseInput(), restoredPeriod, { ...view, workstream: "alpha" });
     expect(staleSelection.scope.visibleGoals.map((goal) => goal.id)).not.toContain("ASMA-200");
     expect(staleSelection.selectedGoal).toBeNull();
+  });
+});
+
+describe("audit 491 period, evidence and decision truthfulness", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const gitState = (from: string, to: string) => ({
+    id: "git", status: "ready", stale: false, partial: false, asOf: to, checkedAt: to,
+    coverage: { basis: "history", from, to, complete: true, truncated: false, gaps: [] }, detail: null,
+  });
+  const decisionSourcesReady = [
+    { id: "issues", status: "ready", stale: false, partial: false, asOf: iso(NOW), checkedAt: iso(NOW),
+      coverage: { basis: "snapshot", from: iso(NOW), to: iso(NOW), complete: false, truncated: false, gaps: [] }, detail: null },
+    { id: "desk", status: "absent", stale: false, partial: false, asOf: null, checkedAt: iso(NOW),
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: null },
+    { id: "keeper", status: "absent", stale: false, partial: false, asOf: null, checkedAt: iso(NOW),
+      coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] }, detail: null },
+  ];
+  const truthful = (fromMs: number, toMs: number, extra: Partial<PortfolioDeliveryEvidence> = {}): PortfolioDeliveryEvidence => ({
+    schema: "kontor/live-dashboard@1", readAt: iso(NOW),
+    window: { from: iso(fromMs), to: iso(toMs), hours: Math.round((toMs - fromMs) / 3600_000) },
+    sources: [gitState("2025-01-01T00:00:00Z", iso(toMs)), ...decisionSourcesReady],
+    decisions: [], goals: [], delivery: { items: [], truncated: false, records: [] },
+    effort: { available: true, timed: true, roles: [], totals: { activeSeconds: 7200, tokens: 2000, requests: 20, cost: 20, unpricedTokens: 0 } },
+    ...extra,
+  });
+
+  it("counts truthful reads ending at observation time for current periods and tolerates 24h drift", () => {
+    const evidence = truthful(NOW - 8760 * 3600_000, NOW, {
+      delivery: { items: [item("d1", { issueKeys: ["ASMA-100"], deployed: stage("proven", "2026-12-27T10:00:00Z") })], truncated: false, records: [] },
+    });
+    for (const [selection, now] of [
+      [{ kind: "preset", preset: "7d" }, NOW],
+      [{ kind: "preset", preset: "30d" }, NOW],
+      [{ kind: "preset", preset: "90d" }, NOW],
+      [{ kind: "preset", preset: "1y" }, NOW],
+      [{ kind: "custom", from: "2026-12-01", to: "2026-12-29" }, NOW],
+      [{ kind: "preset", preset: "24h" }, NOW],
+      [{ kind: "preset", preset: "24h" }, NOW + 1000],
+    ] as const) {
+      const period = resolvePortfolioPeriod(selection, now, { timeZone: OSLO });
+      const trend = selectDeliveryTrend(baseInput({ now, evidence }), period);
+      expect(trend.status, JSON.stringify(selection)).toBe("complete");
+      expect(trend.current.count, JSON.stringify(selection)).toBe(selection.preset === "24h" ? 0 : 1);
+    }
+    const period = resolvePortfolioPeriod({ kind: "preset", preset: "30d" }, NOW, { timeZone: OSLO });
+    const trend = selectDeliveryTrend(baseInput({ evidence }), period) as ReturnType<typeof selectDeliveryTrend> & { asOf?: number | null; inProgress?: boolean };
+    expect(trend.inProgress).toBe(true);
+    expect(trend.asOf).toBe(NOW);
+    expect(trend.detail).toMatch(/as of/i);
+    expect(trend.coveredWindow?.to).toBe(NOW);
+  });
+
+  it("marks a completed period whose read stops early as partial rather than current or complete", () => {
+    const custom = resolvePortfolioPeriod({ kind: "custom", from: "2026-12-08", to: "2026-12-14" }, NOW, { timeZone: OSLO });
+    const early = Date.parse("2026-12-10T12:00:00Z");
+    const evidence = truthful(custom.from, early, {
+      readAt: iso(early),
+      sources: [gitState("2025-01-01T00:00:00Z", iso(early)), ...decisionSourcesReady],
+      delivery: { items: [item("d1", { issueKeys: ["ASMA-100"], deployed: stage("proven", "2026-12-09T10:00:00Z") })], truncated: false, records: [] },
+    });
+    const trend = selectDeliveryTrend(baseInput({ evidence }), custom);
+    expect(trend.status).toBe("partial");
+    expect(trend.current.state).toBe("partial");
+    expect(trend.inProgress).toBe(false);
+    expect(trend.detail).toContain("does not cover the rest of the requested period");
+    expect(trend.coveredWindow.to).toBe(early);
+  });
+
+  it("does not present a wider read window's effort as the selected period's investment", () => {
+    const period = resolvePortfolioPeriod({ kind: "custom", from: "2026-12-08", to: "2026-12-14" }, NOW, { timeZone: OSLO });
+    const wider = truthful(period.previous.from, period.to, {
+      sources: [gitState("2025-01-01T00:00:00Z", iso(period.to)), ...decisionSourcesReady],
+    });
+    const widerInvestment = selectDeliveryInvestment(wider, period);
+    expect(widerInvestment.status).toBe("unknown");
+    expect(widerInvestment.tokens).toBeNull();
+    expect(widerInvestment.cost).toBeNull();
+    expect(widerInvestment.lines).toEqual([]);
+    expect(widerInvestment.detail).toMatch(/wider/i);
+
+    const exact = truthful(period.from, period.to, {
+      sources: [gitState("2025-01-01T00:00:00Z", iso(period.to)), ...decisionSourcesReady],
+    });
+    const exactInvestment = selectDeliveryInvestment(exact, period);
+    expect(exactInvestment).toMatchObject({ status: "available", tokens: 2000, cost: 20, inProgress: false });
+  });
+
+  it("keeps effort available for an exact in-progress read with an as-of disclosure", () => {
+    const period = resolvePortfolioPeriod({ kind: "preset", preset: "30d" }, NOW, { timeZone: OSLO });
+    const exactCurrent = truthful(period.from, NOW, {
+      sources: [gitState("2025-01-01T00:00:00Z", iso(NOW)), ...decisionSourcesReady],
+    });
+    const investment = selectDeliveryInvestment(exactCurrent, period);
+    expect(investment).toMatchObject({ status: "available", tokens: 2000, cost: 20, inProgress: true, asOf: NOW });
+    expect(investment.detail).toMatch(/as of/i);
+  });
+
+  it("derives each stage only from its own proof instead of marking every stage done on deployment", () => {
+    const jira = jiraRead([{
+      key: "ASMA-100", status: "In Progress", cat: "indeterminate", children: [
+        { key: "ASMA-101", status: "Done", cat: "done" },
+        { key: "ASMA-102", status: "To Do", cat: "new" },
+        { key: "ASMA-103", status: "To Do", cat: "new" },
+      ],
+    }]);
+    const evidence = truthful(NOW - 86_400_000, NOW, {
+      delivery: { items: [item("d1", { issueKeys: ["ASMA-100"], deployed: stage("proven", iso(NOW - 3600_000)) })], truncated: false, records: [] },
+    });
+    const goal = buildPortfolioDelivery(baseInput({ reads: { jira }, evidence })).goals.find((entry) => entry.id === "ASMA-100")!;
+    expect(goal.delivered).toBe(true);
+    expect(goal.progress.detail).toBe("1 of 3 captured tasks done");
+    expect(goal.evidenceSteps.map((step) => [step.key, step.state])).toEqual([
+      ["merged", "unknown"], ["qualified", "unknown"], ["released", "unknown"], ["deployed", "proven"],
+    ]);
+    expect(goal.stages.map((entry) => [entry.key, entry.state])).toEqual([
+      ["plan", "unknown"], ["build", "unknown"], ["qualify", "unknown"], ["merge", "unknown"], ["deploy", "done"],
+    ]);
+    expect(goal.milestonesDone).toBe(1);
+    expect(goal.milestonesTotal).toBe(5);
+  });
+
+  it("preserves recorded open decisions when a live source is unavailable and never claims a known zero", () => {
+    const decisions: SourceRead = decisionsRead("dec", "ASMA-100", [
+      { id: "x", title: "Choose rollout", state: "open", owner: "Lead" },
+    ]);
+    const base = baseInput({ reads: { jira: readBase().jira!, dec: decisions } });
+    const without = buildPortfolioDelivery(base).goals.find((goal) => goal.id === "ASMA-100")!;
+    expect(without.openDecisions).toBe(1);
+    expect(without.decisionsKnown).toBe(true);
+    const withSnapshot = buildPortfolioDelivery({
+      ...base,
+      evidence: truthful(NOW - 86_400_000, NOW, {
+        sources: [{ id: "issues", status: "unavailable", stale: false, partial: true, asOf: null, checkedAt: iso(NOW), coverage: null, detail: "Unavailable" }],
+        decisions: [],
+      }),
+    }).goals.find((goal) => goal.id === "ASMA-100")!;
+    expect(withSnapshot.openDecisions).toBe(1);
+    expect(withSnapshot.decisionsKnown).toBe(false);
+  });
+
+  it("deduplicates equivalent live and recorded decisions, preserves URLs, and keeps conflicts unknown", () => {
+    const deliveryRead: SourceRead = {
+      ...deliveryRecordsRead("delivery-alpha", "ASMA-100", [
+        { id: "pr-alpha", title: "Alpha pull request", kind: "pull request", state: "merged", recordedAt: "2026-12-20T10:00:00Z", url: "https://example.com/pr/1" },
+      ]),
+    };
+    const decisions: SourceRead = decisionsRead("dec", "ASMA-100", [
+      { id: "rec-open", title: "Choose rollout", state: "open", owner: "Lead", url: "https://example.com/dec/1" },
+      { id: "rec-conflict", title: "Conflict", state: "closed", owner: "Lead" },
+    ]);
+    const evidence = truthful(NOW - 86_400_000, NOW, {
+      decisions: [
+        { id: "live-open", source: "issues", kind: "recorded", title: "Choose rollout", state: "open", owner: "Lead", deadlineAt: "2026-12-30T08:00:00Z", goalId: "ASMA-100", goalIds: ["ASMA-100"], issueKeys: ["ASMA-100"] },
+        { id: "rec-conflict", source: "issues", kind: "recorded", title: "Conflict", state: "open", owner: "Lead", goalId: "ASMA-100", goalIds: ["ASMA-100"], issueKeys: ["ASMA-100"] },
+      ],
+    });
+    const goal = buildPortfolioDelivery(baseInput({ reads: { ...readBase(), "delivery-alpha": deliveryRead, decisions }, evidence }))
+      .goals.find((entry) => entry.id === "ASMA-100")!;
+    expect(goal.records.find((record) => record.id === "pr-alpha")?.url).toBe("https://example.com/pr/1");
+    expect(goal.decisions.filter((decision) => decision.title === "Choose rollout")).toEqual([
+      expect.objectContaining({ id: "live-open", state: "open", deadlineAt: "2026-12-30T08:00:00Z", url: "https://example.com/dec/1" }),
+    ]);
+    expect(goal.decisions.find((decision) => decision.title === "Conflict")?.state).toBe("unknown");
+    expect(goal.openDecisions).toBe(1);
+    expect(goal.decisionsKnown).toBe(false);
   });
 });
 

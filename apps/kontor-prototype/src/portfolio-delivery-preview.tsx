@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Text, View } from "react-native";
+import { Linking, Text, View } from "react-native";
 import { PortfolioDelivery } from "../../paseo-plugin/client/portfolio-delivery";
 import { PortfolioPeriodControl } from "../../paseo-plugin/client/portfolio-period";
 import { ALL_WORKSTREAM, type PortfolioDeliveryGoalFilter, type PortfolioDeliveryViewState } from "../../paseo-plugin/client/portfolio-delivery-model";
@@ -84,6 +84,10 @@ function Preview() {
         initialView={{ workstream: initialWorkstream, goalFilter: initialFilter, selectedGoalId: initialGoal ?? null }}
         onViewChange={setView}
         onOpenGoal={(goal) => setNotice(`Preview only: ${goal.id} stays selected in Portfolio; the host opens its linked goal.`)}
+        onExternalLink={(url) => {
+          void Linking.openURL(url);
+          setNotice(`Preview only: validated safe source link handed to the host: ${url}`);
+        }}
         onOpenTools={{
           capacity: () => announceTool("Capacity & cost"),
           effort: () => announceTool("Effort & effectiveness"),

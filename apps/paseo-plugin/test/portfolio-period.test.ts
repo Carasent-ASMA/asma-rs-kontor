@@ -185,4 +185,27 @@ describe("shared portfolio period control model", () => {
     expect(formatDayRange("2025-12-30", "2026-12-29")).toBe("30 Dec 2025 – 29 Dec 2026");
     expect(localDateKey(Date.parse("2026-12-29T23:00:00Z"), OSLO)).toBe("2026-12-30");
   });
+
+  it("includes the year for custom ranges in a past year", () => {
+    const custom = resolvePortfolioPeriod(
+      { kind: "custom", from: "2025-12-01", to: "2025-12-10" },
+      NOW,
+      { timeZone: OSLO },
+    );
+    expect(custom.label).toBe("1 Dec 2025 – 10 Dec 2025");
+    expect(custom.previousLabel).toBe("21 Nov 2025 – 30 Nov 2025");
+    expect(custom.accessibleLabel).toContain("1 Dec 2025 – 10 Dec 2025");
+    const single = resolvePortfolioPeriod(
+      { kind: "custom", from: "2025-12-29", to: "2025-12-29" },
+      NOW,
+      { timeZone: OSLO },
+    );
+    expect(single.label).toBe("29 Dec 2025");
+    const currentYear = resolvePortfolioPeriod(
+      { kind: "custom", from: "2026-12-01", to: "2026-12-10" },
+      NOW,
+      { timeZone: OSLO },
+    );
+    expect(currentYear.label).toBe("1 Dec – 10 Dec");
+  });
 });
