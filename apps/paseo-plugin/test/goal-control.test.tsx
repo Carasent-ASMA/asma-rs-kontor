@@ -4,13 +4,24 @@ import { goalSchema, placesFit, placesOf, type Goal } from "../shared/goal";
 import type { DirectoryEntry, DirectoryState } from "../client/session-directory";
 
 const directory = vi.hoisted(() => ({ listener: null as null | ((state: unknown) => void) }));
-vi.mock("@getpaseo/plugin/client", () => ({ useRpc: vi.fn() }));
+const ui = await vi.hoisted(async () => {
+  const { deferredReact } = await import("./hermes-scoping");
+  return { fresh: deferredReact, hooks: deferredReact(), state: {} as object };
+});
+vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
+  useEffect: (run: () => void, deps: unknown[]) => ui.hooks.react.useEffect(run, deps) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: vi.fn(), useSettings: (definition: unknown) => {
+  expect(definition).toBe(goalDisplay);
+  return ui.state;
+} }));
 vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
 vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 32, Action: "Action", Copy: "Copy", Disclosure: "Disclosure", IconButton: "IconButton" }));
 vi.mock("../client/use-session-directory", () => ({ bindHostDirectory: (listener: (state: unknown) => void) => { directory.listener = listener; return () => { directory.listener = null; }; } }));
 
 import { contributeGoalControl, goalChip, hasGoal, pendingGoal } from "../client/goal-control";
+import { goalDisplay } from "../client/goal-chip";
+import { goalOf } from "../client/goal-store";
 import { relatedLead } from "../client/goal-status";
 import { changes, reviewPrompt, utcOf, when } from "../client/goal-view";
 
@@ -19,23 +30,45 @@ const GOAL: Goal = { owner: "lead", id: "goal-1", version: 1, status: "working",
 const entry = (id: string, patch: Partial<DirectoryEntry> = {}) => ({ id, labels: { role: "LSA" }, parentAgentId: null, archivedAt: null, workspaceId: "wks", ...patch }) as DirectoryEntry;
 const state = (entries: DirectoryEntry[], complete = true) => ({ entries, status: "ready", inventoryComplete: complete }) as unknown as DirectoryState;
 
-function setup(removeFooter?: () => void) {
+function setup(removeFooter?: () => void, supported = true) {
+  let display!: () => null;
+  const removeItem = vi.fn(), removeCard = vi.fn();
+  const pane = () => {
+    const hooks = ui.fresh();
+    return {
+      draw(show: boolean, status = "ready") {
+        ui.hooks = hooks;
+        ui.state = { status, values: { show } };
+        return hooks.render(display);
+      },
+      unmount: hooks.unmount,
+    };
+  };
   const chips = new Map<string, { button: { label: string; title: string }; removed: boolean }>();
   let feed!: (event: { goals: Goal[] }) => void;
   const closed: { onClosed?: () => void } = {};
   const client = {
+    addComposerPillItem: supported ? vi.fn(({ Component }: { Component: () => null }) => { display = Component; return removeItem; }) : undefined,
     addComposerPill: vi.fn(({ agentId, button }: { agentId: string; button: { label: string; title: string } }) => {
       const chip = { button: { ...button }, removed: false };
       chips.set(agentId, chip);
       return { update: (patch: object) => Object.assign(chip.button, patch), remove: () => { chip.removed = true; chips.delete(agentId); } };
     }),
     addChatFooterItem: removeFooter ? vi.fn(() => removeFooter) : undefined,
-    addTimelineRenderer: vi.fn(() => () => {}),
+    addTimelineRenderer: vi.fn(() => removeCard),
     subscribe: vi.fn((_contract: unknown, _input: unknown, onEvent: typeof feed, options: typeof closed) => { feed = onEvent; Object.assign(closed, options); return { ready: Promise.resolve(), release: async () => {} }; }),
   };
   const stop = contributeGoalControl(client as unknown as PluginClientContext);
-  return { chips, client, closed, stop, feed: (goals: Goal[]) => feed({ goals }), list: (entries: DirectoryEntry[], complete?: boolean) => directory.listener!(state(entries, complete)) };
+  return { pane, removeItem, removeCard, chips, client, closed, stop, feed: (goals: Goal[]) => feed({ goals }), list: (entries: DirectoryEntry[], complete?: boolean) => directory.listener!(state(entries, complete)) };
 }
+
+it("reads long saved goals and proposals independently of the current word setting", () => {
+  const result = "one two\n\n".repeat(6000);
+  const { name, merge, release, limit } = GOAL;
+  const goal = { ...GOAL, result, suggested: { why: "Review", draft: { name, merge, release, limit, result } } };
+  expect(goalSchema.parse(goal)).toEqual(goal);
+  expect(goalSchema.safeParse({ ...goal, result: "🚀".repeat(131073) }).success).toBe(false);
+});
 
 describe("goal chip", () => {
   beforeEach(() => { vi.useRealTimers(); });
@@ -102,8 +135,77 @@ describe("goal chip", () => {
       expect(hasGoal(entry("a", patch))).toBe(false);
   });
 
+  it("keeps lead chats free of Goal pills by default while reviews and questions stay live", () => {
+    const footer = vi.fn(), f = setup(footer);
+    expect(f.client.addComposerPillItem).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "goal-display" }));
+    expect(goalDisplay).toMatchObject({ id: "show-goal-chip", scope: "device", version: 1 });
+    const a = f.pane(), b = f.pane();
+    a.draw(goalDisplay.schema.parse({}).show);
+    f.feed([GOAL]);
+    expect(goalOf("lead")).toEqual(GOAL);
+    for (const status of ["loading", "invalid", "error"]) {
+      a.draw(true, status);
+      expect(directory.listener).toBeNull();
+    }
+    expect(f.client.addComposerPill).not.toHaveBeenCalled();
+    a.draw(true);
+    b.draw(true);
+    f.list([entry("lead")]);
+    expect(f.chips.get("lead")?.button.label).toBe("Working · Dashboard");
+    a.unmount();
+    expect(f.chips.size).toBe(1);
+    const stale = directory.listener!;
+    b.draw(false);
+    f.feed([{ ...GOAL, status: "needs" }]);
+    stale(state([entry("lead")]));
+    expect(f.chips.size).toBe(0);
+    expect(goalOf("lead")?.status).toBe("needs");
+    expect(footer).not.toHaveBeenCalled();
+    expect(f.removeCard).not.toHaveBeenCalled();
+    b.draw(true);
+    f.list([entry("lead")]);
+    expect(f.chips.get("lead")?.button.label).toBe("View question · Dashboard");
+    expect(f.client.subscribe).toHaveBeenCalledOnce();
+    b.draw(true, "error");
+    expect(f.chips.size).toBe(0);
+    b.draw(true);
+    f.list([entry("lead")]);
+    f.stop();
+    b.unmount();
+    expect(f.chips.size).toBe(0);
+    expect(f.removeItem).toHaveBeenCalledOnce();
+    expect(f.removeCard).toHaveBeenCalledOnce();
+    expect(footer).toHaveBeenCalledOnce();
+    expect(goalOf("lead")).toBeNull();
+  });
+
+  it("removes the remaining chips if one host registration throws", () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const f = setup(), pane = f.pane();
+    try {
+      pane.draw(true);
+      f.list([entry("one"), entry("two")]);
+      const failure = Error("already disposed");
+      f.client.addComposerPill.mock.results[0]!.value.remove = () => { throw failure; };
+      pane.draw(false);
+      expect(log).toHaveBeenCalledWith("Kontor could not remove a goal chip", failure);
+      expect(f.chips.has("two")).toBe(false);
+    } finally { pane.unmount(); f.stop(); log.mockRestore(); }
+  });
+
+  it("keeps reviews available without declarative composer support", () => {
+    const f = setup(vi.fn(), false);
+    f.feed([{ ...GOAL, status: "start" }]);
+    expect(pendingGoal(goalOf("lead"))).toBe(true);
+    expect(f.client.addChatFooterItem).toHaveBeenCalledOnce();
+    expect(f.client.addTimelineRenderer).toHaveBeenCalledOnce();
+    expect(directory.listener).toBeNull();
+    f.stop();
+  });
+
   it("follows the goal of its own chat and leaves other chats alone", () => {
     const f = setup();
+    f.pane().draw(true);
     f.list([entry("lead"), entry("other"), entry("worker", { labels: { role: "SWE" }, parentAgentId: "lead" })]);
     expect([...f.chips.keys()]).toEqual(["lead", "other"]);
     f.feed([GOAL]);

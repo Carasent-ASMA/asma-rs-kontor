@@ -27,15 +27,24 @@ from .tracking import SelectionError  # noqa: E402
 from .project import (  # noqa: E402
     OtherConfiguration,
     Project,
-    _digest,
+    SelectionError,
+    Unregistered,
     _fleet,
     _folder,
     _identity,
-    _read_local,
+    _matches_local_snapshot,
     _regular,
+    _same_folder,
     _yaml,
     enrolled,
+    physical_folder,
 )
+
+
+def _config_path(value: str) -> Path:
+    if not value:
+        raise ValueError("--config-dir needs PATH.")
+    return Path(value)
 
 
 class _Once(argparse.Action):
@@ -47,7 +56,7 @@ class _Once(argparse.Action):
 
 def _commands() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config-dir", type=Path, action=_Once, help="Optional for apply, edit, goal, plan, quality and archive-check.")
+    parser.add_argument("--config-dir", type=_config_path, action=_Once, help="Optional for apply, edit, goal, plan, quality and archive-check.")
     parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
     archive = commands.add_parser("archive-check", allow_abbrev=False, help="Check Fleet obligations without archiving any session.")
@@ -63,8 +72,14 @@ def _commands() -> argparse.ArgumentParser:
     sources.add_argument("--repository", type=Path, help="Follow the approved Git branch.")
     sources.add_argument("--shared-fleet", type=Path, help="Use a shared local fleet file.")
     bind.add_argument("--branch", default="master")
+    bind.add_argument(
+        "--rebind",
+        action="store_true",
+        help="Explicitly replace an existing binding for the same project.",
+    )
     show = commands.add_parser("show", help="Report the effective pin without exposing settings.")
     choice = show.add_mutually_exclusive_group()
+    choice.add_argument("--teams", action="store_true", help="Inspect team bindings on the selected snapshot only.")
     choice.add_argument("--sync", action="store_true")
     choice.add_argument("--pin", help="Inspect a historical snapshot without activating it.")
     choice.add_argument("--worktree", type=Path, help="Check a same-project config override.")
@@ -85,13 +100,14 @@ def _commands() -> argparse.ArgumentParser:
     goal = commands.add_parser("goal", allow_abbrev=False,
                                help="The visible goal of a lead chat. The operator approves it with one tap in Kontor.")
     steps = goal.add_subparsers(dest="step", required=True)
+    steps.add_parser("limits", help="Show the selected project's word limit for a goal result.")
     find = steps.add_parser("status", help="Lead: show the goal, what it allows and the next step.")
     for name in ("epic", "task"):
         find.add_argument("--" + name, action=_Once, help="Also show which approval covers this task.")
     find.add_argument("--standalone", action="store_true", help="Look up --task on the Tickets desk without an epic.")
     offer = steps.add_parser("propose", help="Lead: suggest a goal or the smallest change needed. The operator decides on the goal card.")
     offer.add_argument("--name", action=_Once, help="A short name, at most 48 characters.")
-    offer.add_argument("--result", action=_Once, help="What must be true at the end.")
+    offer.add_argument("--result", action=_Once, help="What must be true at the end. Use - to read the result from standard input.")
     offer.add_argument("--merge", action=argparse.BooleanOptionalAction, help="The team may also merge.")
     places = offer.add_mutually_exclusive_group()
     places.add_argument("--release", metavar="WHERE", action=_Once,
@@ -112,7 +128,8 @@ def _commands() -> argparse.ArgumentParser:
     kinds.add_argument("--waiting", help="Evidence needed from a planned check. Give --task, --role and either --epic or --standalone.")
     say.add_argument("--standalone", action="store_true", help="Look up --task on the Tickets desk without an epic.")
     say.add_argument("--epic", action=_Once)
-    say.add_argument("--task", action=_Once)
+    say.add_argument("--task", action=_Once,
+                     help="Scope --waiting or an acceptance question in --needs to one approved ticket.")
     say.add_argument("--after", type=int, help="Wait past the existing result sequence returned by this command.")
     say.add_argument("--recommend", action=_Once, help="With --needs, offer one editable reply and a brief reason. Never an approval.")
     say.add_argument("--handoff", action=_Once, help="With --needs, retire only a request to start the Goal in this new lead chat key.")
@@ -135,6 +152,10 @@ def _commands() -> argparse.ArgumentParser:
     source.add_argument("--plugin", action=_Once)
     publication.add_argument("--revision", action=_Once)
     gate = steps.add_parser("release-check", help="Verify the exact reviewed commit before merge or release.")
+    for boundary in (gate, publication):
+        boundary.add_argument("--repository", action=_Once, dest="publication_repository",
+                              metavar="OWNER/REPO", help="Repository owner/name at publication.")
+        boundary.add_argument("--source", action=_Once, type=Path, help="Actual source Git checkout.")
     gate.add_argument("--task", required=True, action=_Once)
     gate.add_argument("--revision", required=True, action=_Once)
     gate.add_argument("--check", required=True, action="append", metavar="RECEIPT")
@@ -217,7 +238,7 @@ def _commands() -> argparse.ArgumentParser:
         help="Validate and project plan dependency graphs.",
         description="Commands: validate, sync, render, export and check-changes.",
     )
-    plan.add_argument("--config-dir", type=Path, action=_Once, dest="plan_config_dir")
+    plan.add_argument("--config-dir", type=_config_path, action=_Once, dest="plan_config_dir")
     plan.add_argument("--project-key", action=_Once, dest="plan_project_key")
     plan.add_argument("options", nargs=argparse.REMAINDER, metavar="operation")
     return parser
@@ -225,7 +246,7 @@ def _commands() -> argparse.ArgumentParser:
 
 def _plan_config_key(folder: Path) -> str:
     """Read only project.tracker.project_key from the selected config folder."""
-    folder = Path(folder).expanduser().resolve()
+    folder = _folder(_resolved_input(folder))
     entry = folder / "orchestration/orchestration.yml"
     if not entry.is_file():
         raise ValueError("selected config folder has no orchestration/orchestration.yml")
@@ -266,9 +287,9 @@ def _plan_arguments(args: argparse.Namespace) -> tuple[list[str], str | None]:
                 index += 1
                 if index >= len(options):
                     raise ValueError("--config-dir needs PATH.")
-                config_dir = Path(options[index])
+                config_dir = _config_path(options[index])
             else:
-                config_dir = Path(token.split("=", 1)[1])
+                config_dir = _config_path(token.split("=", 1)[1])
             index += 1
             continue
         if token == "--project-key" or token.startswith("--project-key="):
@@ -291,9 +312,9 @@ def _plan_arguments(args: argparse.Namespace) -> tuple[list[str], str | None]:
         if config_dir is None:
             selected = os.environ.get("KONTOR_CONFIG_DIR")
             if selected and selected.strip():
-                config_dir = Path(selected)
+                config_dir = Path(selected.strip())
         if config_dir is None:
-            raise ValueError("plan needs --config-dir, KONTOR_CONFIG_DIR or --project-key")
+            config_dir = enrolled()
         project_key = _plan_config_key(config_dir)
     return forwarded, project_key
 
@@ -318,11 +339,18 @@ def _run_plan(args: argparse.Namespace) -> int:
 def _target(config: Path) -> tuple[Project | None, bool, Path]:
     """Recognise the registered machine folder; every other chosen folder is one-off."""
     folder = _folder(config)
-    owner = Project.snapshot_owner(folder)
-    if owner is not None:
-        return owner, False, folder
     try:
-        project = Project(folder, create_state=False)
+        physical = physical_folder(folder)
+    except FileNotFoundError:
+        return None, False, folder
+    owner = Project.snapshot_owner(physical)
+    if owner is not None:
+        # Physical identity finds the owner. Consumers need the verified
+        # owner's retained spelling of this exact revision, including older
+        # snapshots; never substitute the latest selection.
+        return owner, False, owner.retained(physical.name)
+    try:
+        project = Project(physical, create_state=False)
     except FileNotFoundError:
         return None, False, folder
     if not (project.record.exists() or project.record.is_symlink()):
@@ -331,7 +359,7 @@ def _target(config: Path) -> tuple[Project | None, bool, Path]:
         project._profile()
     except OtherConfiguration:
         return None, False, folder
-    return project, project.config == folder, folder
+    return project, True, project.config
 
 
 def _override_report(folder: Path) -> dict:
@@ -376,9 +404,9 @@ def _selection_changed(project: Project, pin: Path) -> bool:
         profile = project._profile()
         if profile.get("source") == "local":
             shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
-            if _digest(_read_local(project.config, shared)) != pin.name:
+            if not _matches_local_snapshot(project.config, shared, pin.name):
                 return True
-        return project.selected() != pin
+        return not _same_folder(project.selected(), pin)
     except (OSError, ValueError):
         return True
 
@@ -429,7 +457,37 @@ def _apply_owner(project: Project, label: str | None, folder: Path):
     return _watch_owner(project, label, schema)
 
 
+def _resolved_input(path: Path | None) -> Path | None:
+    """Resolve a relative CLI path once against this invocation's folder.
+
+    Only a leading ``~`` component is expanded, using an absolute ``HOME``.
+    Other leading ``~name`` spellings are refused. Machine aliases in ancestor
+    directories are normalized while the final component is preserved so an
+    explicit link is rejected just as in the Rust CLI.
+    """
+    if path is None:
+        return None
+    if not path.is_absolute() and path.parts and path.parts[0].startswith("~"):
+        if path.parts[0] != "~":
+            raise ValueError("Only ~ and ~/... home expansion is supported.")
+        home = os.environ.get("HOME")
+        if not home or not Path(home).is_absolute():
+            raise ValueError("HOME must be an absolute path")
+        path = Path(home, *path.parts[1:])
+    absolute = path.absolute()
+    if ".." in absolute.parts:
+        # Check traversal before realpath can erase a missing component.
+        traversed = absolute if absolute.name == ".." else absolute.parent
+        traversed.stat()
+    if absolute.name == "..":
+        return absolute.resolve(strict=True)
+    return absolute.parent.resolve() / absolute.name
+
+
 def run(args: argparse.Namespace):
+    args.config_dir = _resolved_input(args.config_dir)
+    args.repository = _resolved_input(getattr(args, "repository", None))
+    args.shared_fleet = _resolved_input(getattr(args, "shared_fleet", None))
     observe = getattr(args, "observe", False)
     guarded = getattr(args, "guard_dispatch", False)
     if guarded and (observe or args.label is not None or args.pin is not None):
@@ -442,7 +500,14 @@ def run(args: argparse.Namespace):
             )
     guessed = args.config_dir is None
     if guessed:
-        args.config_dir = enrolled()
+        try:
+            args.config_dir = enrolled()
+        except Unregistered:
+            if args.action == "bind":
+                raise SelectionError(
+                    "no project config folder to bind: run `kontor fleet bind --config-dir <path>`"
+                ) from None
+            raise
     if args.action == "archive-check":
         from . import archive_check
         return archive_check.report(guidance._config(args.config_dir)[0], args.lead, args.agent)
@@ -486,7 +551,12 @@ def run(args: argparse.Namespace):
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
         project = Project(args.config_dir, create_state=True)
-        pin = project.bind(repo=args.repository, branch=args.branch, shared=args.shared_fleet)
+        pin = project.bind(
+            repo=args.repository,
+            branch=args.branch,
+            shared=args.shared_fleet,
+            rebind=getattr(args, "rebind", False),
+        )
         return project.report(pin)
     if args.action == "defaults":
         from .defaults import update
@@ -502,6 +572,14 @@ def run(args: argparse.Namespace):
     target = machine if own else None
     config = machine.config if machine is not None else folder
     if args.action == "show":
+        if args.teams:
+            if target is None:
+                raise ValueError("Inspect teams from the registered project.")
+            pin = target.selected()
+            report = dict(target.report(pin), **direct.team_choices(pin))
+            if target.selected() != pin:
+                raise ValueError("The selected snapshot changed.")
+            return report
         if args.worktree:
             if target is not None:
                 other = Project(args.worktree, create_state=False)
@@ -518,7 +596,12 @@ def run(args: argparse.Namespace):
             if args.pin:
                 raise ValueError("A chosen folder has no retained snapshots.")
             return _override_report(folder)
-        pin = target.retained(args.pin) if args.pin else target.current(force=args.sync)
+        if args.pin:
+            pin = target.retained(args.pin)
+        elif args.sync:
+            pin = target.current(force=True)
+        else:
+            pin = target.selected()
         result = dict(target.report(pin))
         if not args.pin and target._profile().get("source") == "tracked":
             report = _selection(target, pin, require_sync=False, with_replicas=args.sync)
@@ -556,11 +639,18 @@ def run(args: argparse.Namespace):
             elif args.epic and not lead_goal._KEY.fullmatch(args.epic):
                 raise ValueError("Use a Jira epic key or --standalone with --task.")
         if args.step == "propose":
+            if args.result == "-":
+                args.result = sys.stdin.read(lead_goal.RESULT_BYTES + 1)
+                if len(args.result) > lead_goal.RESULT_BYTES:
+                    raise ValueError("Keep the result within 512 KiB of UTF-8 text.")
             draft = {key: getattr(args, key) for key in ("name", "result", "merge", "release") if getattr(args, key) is not None}
             if args.runs is not None or args.until or args.no_limit:
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
             return lead_goal.submit("propose", dict(epic=args.epic, why=args.why, draft=draft))
         if args.step == "say":
+            if args.needs and args.task and not any((args.epic, args.role, args.handoff)) and args.after is None:
+                return lead_goal.submit("say", dict(kind="needs", text=args.needs, task=args.task,
+                    **({"recommendation": args.recommend} if args.recommend is not None else {})))
             if args.recommend is not None:
                 if not args.needs or args.handoff is not None or any((args.epic, args.task, args.role)) or args.after is not None:
                     raise ValueError("Use --recommend only with a direct question in --needs.")
@@ -585,11 +675,15 @@ def run(args: argparse.Namespace):
         if not setting:
             raise ValueError("Require a registered project and its selected watcher.")
         owner = _watch_owner(machine, *setting)
+        if args.step == "limits":
+            return dict(status="ready", resultMaxWords=lead_goal.goal_body_word_limit(owner))
         if args.step == "publication":
             from . import publication
-            return publication.check(owner, args.title, args.revision, args.plugin)
+            return publication.check(owner, args.title, args.revision, args.plugin,
+                                     repository=args.publication_repository, source=args.source)
         if args.step == "release-check":
-            return lead_goal.release_check(owner, args.task, args.revision, args.check, args.destination)
+            return lead_goal.release_check(owner, args.task, args.revision, args.check, args.destination,
+                                           repository=args.publication_repository, source=args.source)
         if args.step == "status":
             return lead_goal.status(owner, args.epic, args.task)
         if args.step == "run":
@@ -837,8 +931,11 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "edit", "plan", "goal", "quality", "archive-check"):
-        parser.error("the following arguments are required: --config-dir")
+    try:
+        args.config_dir = _resolved_input(args.config_dir)
+    except (OSError, ValueError) as error:
+        print(_reason(error), file=sys.stderr)
+        return 1
     if args.action == "plan":
         try:
             return _run_plan(args)
@@ -846,10 +943,26 @@ def main() -> int:
             print(_reason(error), file=sys.stderr)
             return 1
     try:
+        if (
+            args.config_dir is None
+            and args.action == "bind"
+            and sys.stdin.isatty()
+            and sys.stderr.isatty()
+        ):
+            try:
+                args.config_dir = enrolled()
+            except Unregistered:
+                sys.stderr.write("Project configuration folder: ")
+                sys.stderr.flush()
+                answer = sys.stdin.readline().strip()
+                if answer:
+                    args.config_dir = _resolved_input(Path(answer))
         if args.action == "checkpoint":
             from . import tpm_supervision
             from .project_checkpoint import Scope
 
+            if args.config_dir is None:
+                args.config_dir = enrolled()
             return tpm_supervision.main(args.options, scope=Scope(args.config_dir, args.epic))
         result = run(args)
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:

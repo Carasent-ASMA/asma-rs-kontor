@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/kontor-core",
+    "crates/kontor-config",
     "crates/kontor-store",
     "crates/kontor-catalog",
     "crates/kontor-runtime",
@@ -32,7 +33,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"

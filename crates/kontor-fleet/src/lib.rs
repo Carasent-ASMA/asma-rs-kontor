@@ -110,6 +110,9 @@ pub mod rule {
     /// A schema_version 2 binding key is outside the five families.
     pub const V32: &str = "a binding key must be team/<id>/<slot>, committee/<id>/<slot>, advisor/<id> or leadership/<core-team-revision-hash>/<role-slot-id>";
 
+    /// Advisory text belongs only to a team present in the same policy.
+    pub const V34: &str = "a team description must be one short line for a bound team";
+
     /// Policy bytes do not hash to the content address they are read under.
     pub const P07: &str = "a published fleet policy does not hash to its content address";
     /// Activated bytes validate under another schema than the record names.
@@ -140,7 +143,7 @@ pub mod rule {
 
 use rule::{
     A09, F04, P07, V01, V02, V03, V04, V05, V06, V07, V08, V09, V10, V11, V12, V13, V15, V16, V17,
-    V18, V19, V20, V21, V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33,
+    V18, V19, V20, V21, V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34,
 };
 
 /// Why a fleet document could not be used as written.
@@ -227,6 +230,9 @@ struct FleetDocument {
     /// chain name -> ordered steps -> entries written `model` or `model@effort`
     chains: BTreeMap<String, Vec<Vec<String>>>,
     bindings: BTreeMap<String, String>,
+    // Preserve scalar types and reject duplicate keys. Only the lead reads this prose.
+    #[serde(default)]
+    team_descriptions: serde_yaml_ng::Mapping,
     #[serde(default)]
     rules: RulesSpec,
     #[serde(default)]
@@ -1894,6 +1900,24 @@ impl FleetDocument {
                 return Err(invalid(schema.key_rule()));
             }
         }
+        if !self.team_descriptions.is_empty() {
+            let teams: BTreeSet<_> = self
+                .bindings
+                .keys()
+                .filter_map(|key| team_template(key))
+                .collect();
+            for (team, description) in &self.team_descriptions {
+                if !team.as_str().is_some_and(|id| teams.contains(id))
+                    || !description.as_str().is_some_and(|text| {
+                        !text.trim().is_empty()
+                            && text.chars().count() <= 240
+                            && !text.chars().any(char::is_control)
+                    })
+                {
+                    return Err(invalid(V34));
+                }
+            }
+        }
         for chain in self.bindings.values() {
             if !self.chains.contains_key(chain) {
                 return Err(invalid(V24));
@@ -2006,6 +2030,11 @@ impl FleetDocument {
         for (key, chain) in &self.bindings {
             values.extend([key.as_str(), chain.as_str()]);
         }
+        values.extend(
+            self.team_descriptions
+                .values()
+                .filter_map(YamlValue::as_str),
+        );
         values.extend(self.rules.calibration_required.iter().map(String::as_str));
         values.extend(self.rules.vision_required.iter().map(String::as_str));
         for (key, other) in &self.rules.independent_of {

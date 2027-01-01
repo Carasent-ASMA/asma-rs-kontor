@@ -1,3 +1,4 @@
+import { projectRuns } from "./team-runs";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, statSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -6,7 +7,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { canReplyToGoal, reportedDependency, goalCardKind, goalSchema, goalReply, goalTap, goalsFeed, type Goal } from "../shared/goal";
+import { canReplyToGoal, reportedDependency, goalCardKind, goalLimits, goalSchema, goalReply, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
 import { createStateRoot } from "./session-create";
 import { isComposerReply } from "./chat-title";
@@ -21,7 +22,7 @@ const ORDER_FILE = /^order-[0-9]+-[0-9a-f]+\.json$/;
 const MISSING = "Kontor could not save this. Check that the kontor-fleet program is up to date, then try again.";
 
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
-type Answer = { acknowledge?: boolean; progress?: boolean; status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
+type Answer = { resultMaxWords?: number; acknowledge?: boolean; progress?: boolean; status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
   results?: { step?: string; status?: string; card?: boolean }[] };
 export type GoalDeps = { root?: string; creationRoot?: string; runEdit?: RunEdit; now?: () => number; timers?: boolean };
 
@@ -30,7 +31,7 @@ const busy = (agent: Agent) => agent.status === "running" || agent.status === "i
   || (agent.pendingPermissions?.length ?? 0) > 0 || (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) > 0;
 
 // Owner-only is the RPC default. Older SDKs lack session attribution and must use the chat instead.
-const personalSession = z.object({
+export const personalSession = z.object({
   account: z.object({ service: z.literal(false) }),
   origin: z.object({ sessionId: z.string().trim().min(1), transport: z.enum(["local_ipc", "direct", "relay", "hub"]),
     agentId: z.undefined().optional(), scheduleId: z.undefined().optional() }),
@@ -124,7 +125,7 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     const goal = goals.find(({ owner }) => owner === id);
     if (goal && answer.results?.some(({ card }) => card))
       await paseo.agents.ref(id).timeline.append({ type: "plugin", id: `goal-${goal.id}-${goal.version}`, kind: goalCardKind, version: 1,
-        data: { goalId: goal.id, version: goal.version, name: goal.name } }).catch(() => console.warn("Kontor could not show a goal card. The chip shows the goal."));
+        data: { goalId: goal.id, version: goal.version, name: goal.name } }).catch(() => console.warn("Kontor could not show a goal card."));
   }
 
   async function look() {
@@ -221,6 +222,11 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     } finally { reminding = false; }
   }
 
+  server.handle(goalLimits, async () => {
+    const answer = await program(["limits"]);
+    const words = answer.resultMaxWords;
+    return { resultMaxWords: answer.status === "ready" && words && Number.isSafeInteger(words) && words > 0 ? words : null };
+  });
   server.handle(goalsFeed, (_, { push, signal, paseo: api }) => {
     paseo = api;
     const send = (next: Goal[]) => void push({ goals: next }).catch(() => {});
@@ -232,7 +238,7 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     const parsed = goalReply.input.safeParse(input);
     if (!parsed.success || !personalSession.safeParse(context).success)
       return { sent: false, message: "Use your own Paseo session to reply in the lead chat." };
-    const { agentId, goalId, version, question, text } = parsed.data;
+    const { agentId, goalId, version, question, text, team } = parsed.data;
     const api = context.paseo;
     function current() {
       try {
@@ -246,6 +252,13 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
       const agent = await lead(agentId, api).catch(() => null);
       if (!agent || agent.archivedAt || agent.background || !current())
         return { sent: false, message: "Check the latest question in the original lead chat." };
+      if (team) {
+        const snapshot = await projectRuns(api, { lead: agentId, workspaceId: team.workspaceId, serverId: team.serverId }).catch(() => null);
+        const decision = snapshot?.runs.find(r => r.id === team.runId && r.revision === team.revision)?.decision;
+        if (!decision || decision.goalId !== goalId || decision.version !== version || decision.question !== question ||
+            !decision.options.some(o => o.label === text) || !current())
+          return { sent: false, message: "Team or question changed. Review the latest decision in the lead chat." };
+      }
       // Claim the question before sending, including across plugin restarts. Store no chat content.
       const dir = join(root, "replies"), key = replyHash([agentId, goalId, version, question]);
       const path = join(dir, key), messageId = "kontor-reply-" + replyHash([key, text]);

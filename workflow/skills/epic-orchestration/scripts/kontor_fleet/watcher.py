@@ -20,7 +20,7 @@ from functools import partial
 from pathlib import Path
 
 from . import direct, dispatch, guidance, project, supervision, tracking
-from .project import Project
+from .project import Project, _same_folder
 
 _AMENDMENT = "DIRECT-SUPERVISION.json"
 _SCHEMA = "kontor/direct-supervision@1"
@@ -262,12 +262,10 @@ def pending(project: str) -> bool:
         return False
     try:
         with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            return bool(
-                db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supervised'"
-                ).fetchone()
-                and db.execute("SELECT 1 FROM supervised LIMIT 1").fetchone()
-            )
+            from . import handoff
+            return bool(next(handoff.pending(db), None) or (
+                handoff._table(db, "supervised") and db.execute("SELECT 1 FROM supervised LIMIT 1").fetchone()
+            ))
     except sqlite3.Error:
         raise ValueError("Unreadable watcher ledger.") from None
 
@@ -279,6 +277,8 @@ def check_handoff(pin: Path, host: Path, route: dict) -> None:
         binding = route.get("binding_key")
         if isinstance(binding, str) and binding.startswith("leadership/"):
             direct._leadership_root(pin, binding, hashlib.sha256(fleet).hexdigest())
+        if isinstance(binding, str) and binding.startswith("team/") and guidance._delivery_configured(pin):
+            direct.check_team_activation(pin, _settings(pin))
         window = route["receipt"]["body"]["selected_validity"]
         start, end = (
             datetime.strptime(window[key], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -355,6 +355,8 @@ class Watcher:
         return proof
 
     def _selected(self) -> Path:
+        if isinstance(self.tracker, Project):
+            return self.tracker.selected()
         if not self.tracker.selector.is_absolute():
             raise ValueError("Expected an absolute watcher selector.")
         _owned(self.tracker.selector, private=True)
@@ -375,10 +377,10 @@ class Watcher:
             or not repo.is_absolute()
             or repo.resolve(strict=True) != repo
             or tracking._origin(repo) != profile["origin"]
-            or selected.parent != root
-            or pin.parent != root
+            or not _same_folder(selected.parent, root)
+            or not _same_folder(pin.parent, root)
             or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", pin.name)
-            or (not retained and pin != selected)
+            or (not retained and not _same_folder(pin, selected))
             or selected.name != self.tracker.tree(repo, profile["revision"])
         ):
             raise ValueError("Watcher requires the published project selection.")
@@ -443,7 +445,7 @@ class Watcher:
         _owned(stop)
         if (
             self._standing() != proof
-            or self._selected() != pin
+            or not _same_folder(self._selected(), pin)
             or any(grant[k] != v for k, v in self._source(pin).items())
         ):
             raise ValueError("Watcher authority changed before enrollment.")
@@ -576,16 +578,18 @@ class Watcher:
             if any(grant.get(k) != v for k, v in source.items()):
                 return None
             current = self._selected()
-            role, permissions, modes = _eligible(pin, binding, live=pin == current)
+            role, permissions, modes = _eligible(
+                pin, binding, live=_same_folder(pin, current)
+            )
             if isinstance(self.tracker, Project):
                 if not retained:
                     self.tracker.check_admission(pin)
                 approved = self.tracker.retained(grant["local_snapshot"])
-                if approved != pin:
+                if not _same_folder(approved, pin):
                     original_role, allowed, providers = _eligible(approved, binding, live=False)
                     if role != original_role or not permissions <= allowed or not modes <= providers:
                         return None
-            if current != pin:
+            if not _same_folder(current, pin):
                 if not retained or self._source(current) != source:
                     return None
                 current_role, current_permissions, current_modes = _eligible(current, binding)
@@ -597,7 +601,10 @@ class Watcher:
                     return None
             if isinstance(self.tracker, Project) and self._source(pin, retained=retained) != source:
                 return None
-            if self.read_grant(host=host)[1] == token and self._selected() == current:
+            if (
+                self.read_grant(host=host)[1] == token
+                and _same_folder(self._selected(), current)
+            ):
                 return token
             return None
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError):
@@ -608,7 +615,7 @@ class Watcher:
 
         def authorized() -> dict:
             grant, token = self.read_grant(executing=True)
-            if token != digest or self._selected() != pin:
+            if token != digest or not _same_folder(self._selected(), pin):
                 raise ValueError("Watcher delegation or selection changed.")
             return grant
 
@@ -628,6 +635,7 @@ class Watcher:
             check_handoff,
             active_digest,
             watch_grant=partial(self.registration, retained=True),
+            enroll=self.registration,
             review_target=self.review_target,
         )
 

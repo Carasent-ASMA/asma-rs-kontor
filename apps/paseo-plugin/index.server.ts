@@ -1,3 +1,4 @@
+import { contributeTeamRuns } from "./server/team-runs";
 import { readProjectFolder, readProjectHost } from "./shared/project-folders";
 import { inspectFolder } from "./server/project-folders";
 import { contributeProceduralTakeover } from "./server/procedural-takeover";
@@ -104,6 +105,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopCapacity = contributeCapacity(server);
   const stopFleet = contributeFleet(server);
   const goals = contributeGoals(server);
+  contributeTeamRuns(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   const stopHostMonitor = contributeHostMonitor(server);

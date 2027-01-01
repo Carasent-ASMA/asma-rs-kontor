@@ -299,7 +299,7 @@ class NativeEvent(unittest.TestCase):
                 return before;
             },"""))
 
-    def event(self, provider, mode, *, verdict="PASS", command=None, stderr=None, failure_row=None, cleanup=None, extra=()):
+    def event(self, provider, mode, *, verdict="PASS", command=None, stderr=None, failure_row=None, cleanup=None, extra=(), promoted=None):
         import socket
         import test_fleet_reply as native
         from kontor_fleet import continuation
@@ -328,6 +328,8 @@ class NativeEvent(unittest.TestCase):
         if mode == "shell":
             later.update(name="shell", metadata=dict(status="running", shellID="sh_123456789abc", pid=52),
                          detail=dict(type="shell", command="test-server --port 8000"))
+            if promoted:
+                later = promoted
 
         def setup(doc):
             doc["mode"] = mode
@@ -476,6 +478,54 @@ class NativeEvent(unittest.TestCase):
                 self.observed = self.event("codex", "ordinary", failure_row=dict(row, **wrong))
                 for witnessed in (False, True):
                     self.assertEqual(self.scan(witnessed=witnessed)[0]["status"], "history_unconfirmed")
+
+    def test_reading_previous_activity_does_not_supply_a_verdict(self):
+        import contextlib
+        import sqlite3
+        from kontor_fleet import delivery
+
+        target = str(uuid.uuid4())
+        token = self.case.state["delivery"]
+        token.update(id="1" * 64, task="SYN-3")
+        token["review"].update(predecessor="earlier", writer="writer")
+        db = self.enterContext(contextlib.closing(sqlite3.connect(":memory:")))
+        db.executescript("""
+            CREATE TABLE dispatch (goal, body);
+            CREATE TABLE pins (goal_id, assignment_id);
+            CREATE TABLE results (assignment_id);
+            INSERT INTO pins VALUES ('prior', 'earlier');
+            INSERT INTO results VALUES ('earlier');
+        """)
+        prior = dict(delivery=token, attempts=[dict(assignment_id="earlier", agent_id=target)])
+        db.execute("INSERT INTO dispatch VALUES ('prior', ?)", (json.dumps(prior),))
+        self.enterContext(patch.object(delivery, "_raw", return_value={"terms": {"project": "example"}}))
+        self.enterContext(patch.object(delivery, "_reader", return_value=contextlib.nullcontext(db)))
+        detail = dict(type="unknown", input=dict(agentId=target, limit=200),
+                      output=json.dumps(dict(agentId=target, updateCount=1, content="Previous report: PASS")))
+        row = dict(type="tool_call", name="paseo_get_agent_activity", status="completed", error=None,
+                   metadata=dict(paseoTool="get_agent_activity", truncated=False), callId="activity", detail=detail)
+        for verdict in ("PASS", "REJECT"):
+            self.observed = self.event("opencode", "ordinary", verdict=verdict, failure_row=row)
+            self.assertEqual(self.scan()[0]["status"], "reply_observed")
+            result, state = self.scan(closed=True, witnessed=False)
+            self.assertEqual(result["status"], "review_unconfirmed", result)
+            self.assertNotIn("reply_proof", state)
+            self.assertEqual(bool(state["review_end"].get("adverse")), verdict == "REJECT")
+
+        other = dict(detail, input=dict(agentId="other"), output=json.dumps(dict(agentId="other")))
+        self.observed = self.event("opencode", "ordinary", failure_row=dict(row, detail=other))
+        for witnessed in (True, False):
+            self.assertEqual(self.scan(witnessed=witnessed)[0]["status"], "history_unconfirmed")
+        def activity(item):
+            return dispatch.reply._review_activity([{}, {}, {}, item], "opencode", delivery=token)
+
+        self.assertFalse(activity(row)[1])
+        for wrong in (dict(name="paseo_send_agent_message"), dict(metadata={}), dict(status="running"),
+                      dict(detail=dict(detail, output=json.dumps(dict(agentId="other")))),
+                      dict(detail=dict(detail, output="{}")), dict(error={"message": "failed"}),
+                      dict(detail=dict(detail, input=dict(agentId="different")))):
+            with self.subTest(change=wrong), self.assertRaises(ValueError):
+                activity(dict(row, **wrong))
 
     def test_opencode_denied_local_request_must_be_exact(self):
         def denied(name, **detail):
@@ -666,7 +716,7 @@ class NativeEvent(unittest.TestCase):
                 self.assertEqual(self.scan()[0]["status"], "reply_observed")
                 self.assertEqual(self.scan(witnessed=False)[0]["status"], "review_unconfirmed")
 
-    def test_compaction_with_witness_cannot_earn_a_verdict(self):
+    def test_compaction_with_witness_requires_complete_history(self):
         for verdict in ("REJECT", "PASS"):
             with self.subTest(verdict=verdict):
                 self.observed = self.event("codex", "compacted", verdict=verdict)
@@ -679,8 +729,14 @@ class NativeEvent(unittest.TestCase):
                     self.assertEqual(state["review_end"].get("adverse", False), verdict == "REJECT")
                     retirement = "unconfirmed_reject" if verdict == "REJECT" else "unconfirmed"
                     lifecycle.verify_reply(state, self.case.attempt, dict(verdict=retirement, answer="Review\n"+verdict))
-                    with self.assertRaises(ValueError):
-                        lifecycle.verify_reply(state, self.case.attempt, dict(verdict=verdict.lower(), answer="Review\n"+verdict))
+                    review = state["delivery"]["review"]
+                    facts = dict(role=review["role"], revision=review["revision"],
+                                 verdict=verdict.lower(), answer="Review\n"+verdict)
+                    if verdict == "PASS":
+                        lifecycle.verify_reply(state, self.case.attempt, facts)
+                    else:
+                        with self.assertRaises(ValueError):
+                            lifecycle.verify_reply(state, self.case.attempt, facts)
                 self.observed["last"] = "a" * 64
                 self.assertEqual(self.scan(closed=True)[0]["status"], "history_unconfirmed")
 
@@ -1140,7 +1196,10 @@ from urllib.parse import quote
 path = "/api/shell/sh_123456789abc?location[directory]=" + quote(os.getcwd(), safe="")
 if sys.argv[1:] != ["api", "GET", path]:
     sys.exit(2)
-print(Path("shell.json").read_text())
+record = Path("shell.json").read_text()
+print(record)
+if "ShellNotFoundError" in record:
+    sys.exit(1)
 """)
         cli.chmod(0o700)
         self.enterContext(patch.dict(os.environ, PATH=str(case.cli) + os.pathsep + os.environ["PATH"]))
@@ -1154,6 +1213,50 @@ print(Path("shell.json").read_text())
             path.write_text(json.dumps(dict(location=dict(directory=str(case.cli)),
                                             data=dict(shell, **changes))))
         return path, store
+
+    def test_missing_search_requires_cleanup_and_empty_process_group(self):
+        path, _ = self.promoted_shell()
+        shell = "sh_123456789abc"
+        path.write_text(json.dumps(dict(_tag="ShellNotFoundError", id=shell)))
+        search = 'grep -Rl "keyword" /tmp/files 2>/dev/null | head -n 20'
+        def run(pid, cleanup, cmd=search):
+            row = dict(type="tool_call", name="shell", status="completed", error=None, callId="later",
+                       metadata=dict(status="running", shellID=shell, pid=pid),
+                       detail=dict(type="shell", command=cmd))
+            self.assertFalse(self.event("opencode", "shell", promoted=row, cleanup=cleanup))
+            self.assertEqual(self.scan(witnessed=False)[0]["status"], "history_unconfirmed")
+            return self.scan(witnessed=False, closed=True)
+
+        pid = 2147483646  # outside the local PID space, only used in synthetic timeline data
+        cleanup = f"kill {pid} 2>&1; echo killed"
+        result, state = run(pid, cleanup)
+        self.assertEqual(result["status"], "review_unconfirmed", result)
+        self.assertTrue(state["review_end"]["cleanup"])
+        self.assertNotIn("reply_proof", state)
+        for args in ((pid, None), (pid, "kill 42 2>&1; echo killed"),
+                     (pid, cleanup, "test-server --port 8000"), (pid, cleanup, search+"; touch file"),
+                     (os.getpid(), f"kill {os.getpid()} 2>&1; echo killed")):
+            with self.subTest(args=args):
+                self.assertEqual(run(*args)[0]["status"], "history_unconfirmed")
+        path.write_text(json.dumps(dict(_tag="ShellNotFoundError", id="wrong")))
+        self.assertEqual(run(pid, cleanup)[0]["status"], "history_unconfirmed")
+
+    def test_file_list_comparison_is_closed_retirement_only(self):
+        listing = f"<(git diff --name-only {'a'*40} {'b'*40} | sort)"
+        command = f"comm -12 {listing} {listing}; echo OVERLAP"
+        row = dict(type="tool_call", name="shell", status="completed", error=None, callId="overlap",
+                   detail=dict(type="shell", command=command), metadata=dict(status="completed", exit=0))
+        self.observed = self.event("opencode", "ordinary", failure_row=row)
+        self.assertEqual(self.scan(witnessed=False)[0]["status"], "history_unconfirmed")
+        for witnessed in (False, True):
+            result, state = self.scan(witnessed=witnessed, closed=True)
+            self.assertEqual(result["status"], "review_unconfirmed", result)
+            self.assertTrue(state["review_end"]["cleanup"])
+            self.assertNotIn("reply_proof", state)
+        for cmd in (command+" &", command.replace("sort", "touch bad"), command+"; echo ok"):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                dispatch.reply._review_shell(dict(row, detail=dict(type="shell", command=cmd)),
+                                             "opencode", comparisons=[])
 
     def test_background_shell_must_exit_first_and_remains_bound_after_unload(self):
         case = self.case

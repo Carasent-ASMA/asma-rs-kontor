@@ -16,6 +16,26 @@ goal view, `client/goal-view.tsx`, in a synthetic lead chat. The buttons at the
 top change the status. Add `&goal=start`, `&goal=needs` or another status and
 `&open=1` to link one view. No goal reaches a Paseo host.
 
+## Teams in a lead chat
+
+Open `?embed=1&scenario=teams` to preview five fictional runs with nineteen
+specialists. The chat uses the plugin's chip text and `client/teams-view.tsx`.
+The surrounding chat, specialist navigation and Goal replies are simulated
+locally. Reload to reset. Append `&open=1` for the sheet or `&teamState=partial`,
+`empty`, `loading`, `error`, `long`, `changed`, `uncertain` or `another` for alternate states.
+`long` includes two runs of one ticket and duplicate roles.
+Use `&teamState=automatic` for fourteen synthetic native chats across three tickets.
+The last ticket includes two engineers and two testers. The browser check follows
+both the role indicator and roster row to each of the fourteen chat targets.
+
+After building the prototype, run
+`EVIDENCE_DIR=/path/outside/checkout node apps/kontor-prototype/scripts/teams.browser.mjs`
+from the repository root. It uses the workspace Playwright dependency. Optionally
+set `PLAYWRIGHT` to an absolute Playwright module path and `CHROMIUM` to the browser
+executable. The script serves the build from disk, blocks external requests and
+checks phone and desktop layouts in both themes at normal and enlarged text sizes.
+These screenshots and interactions cover browser simulation only.
+
 ## Separate-work card preview
 
 Use `?scenario=separate-work` for a synthetic LSA lead chat carrying the real

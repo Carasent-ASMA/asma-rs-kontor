@@ -236,7 +236,8 @@ def snapshot(
     if bundle_pin:
         if bundle_role == "SWE":
             metadata = verified_qa.swe_metadata(
-                Path(place["swe_bundle"]), root, place["commit"], bundle_pin, resume=allow_descendant
+                Path(place["swe_bundle"]), root, place["commit"], bundle_pin, resume=allow_descendant,
+                repair=place if "correction" in place else None,
             )
             baseline = metadata.get("Instruction-Baseline-Commit") or place["commit"]
             identity = verified_qa.writer_checkout(
@@ -245,6 +246,7 @@ def snapshot(
                 timeout=timeout,
                 allow_work_changes=allow_descendant,
                 baseline=baseline,
+                repair=place if "correction" in place else None,
             )
             swe_identity = {
                 key: identity[key] for key in ("branch", "ref", "root", "git_dir")
@@ -570,6 +572,13 @@ try {
   };
   const parent=operation?.parentInput;
   function checkParent(a) {
+    if (parent?.launch || operation?.step==="ready" && operation.launch) {
+      const origin=parent?.launch ? parent : operation;
+      if (!origin.supervisor || !origin.owner || a?.parentAgentId!=null ||
+          a?.labels?.["paseo.parent-agent-id"]!=null || a.labels?.["paseo.parent-server-id"]!=null ||
+          a.labels?.["kontor.delivery-owner"]!==origin.owner || a.labels?.attempt!==origin.launch) throw Error();
+      return;
+    }
     if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
         // Paseo addresses a missing parent server label to this daemon.
         (Object.hasOwn(a.labels,"paseo.parent-server-id") &&
@@ -588,7 +597,8 @@ try {
     // reservation. Keep page.source as the native provider-switch tail.
     const probeCall="paseo-agent-message:"+parent.probe;
     let part=page;
-    while (part.hasOlder===true && !part.entries.some(e=>e.item.callId===probeCall)) {
+    while (part.hasOlder===true && !part.entries.some(e=>parent.supervisor ?
+          e.item.messageId===parent.probe : e.item.callId===probeCall)) {
       const cursor=part.startCursor;
       if (raw.length>=64000 || page.direction!=="tail" || page.agentId!==id ||
           !cursor || cursor.epoch!==page.epoch || !Number.isSafeInteger(cursor.seq) ||
@@ -599,7 +609,7 @@ try {
           part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
           [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
           part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
-          (operation.planEnd!==undefined && !Array.isArray(part.retirements)) ||
+          ((operation.planEnd!==undefined || operation.retirePlan!==undefined) && !Array.isArray(part.retirements)) ||
           pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
           !part.entries.some(e=>e.sourceSeqRanges?.some(r=>r.endSeq===cursor.seq-1)) ||
           part.entries.some(e=>e.seqStart>=cursor.seq) ||
@@ -611,7 +621,7 @@ try {
     // interval before any slicing or duplicate folding, separately from the
     // provider-switch tail. Never infer completeness from normalized rows.
     let planSource;
-    if (operation.planEnd!==undefined) {
+    if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
       if (part.hasOlder!==false || raw.length>64000 || raw[0]?.seqStart!==page.window?.minSeq ||
           page.agentId!==id || page.hasNewer!==false) throw Error();
       planSource=raw;
@@ -669,12 +679,21 @@ try {
     if (start>0) raw=raw.slice(start);
     // Keep native turn and source ranges. A peer has no clientMessageId and
     // cannot establish a committed reply just by delivering a message.
+    const reservations=new Set();
     const entries=raw.map(e=>{
       const i=e.item, m=i.agentMessage;
+      if (parent.supervisor && [parent.probe,parent.id].includes(i.messageId)) {
+        if (reservations.has(i.messageId)) throw Error();
+        reservations.add(i.messageId);
+        if (i.type!=="user_message" || m!==undefined || i.images?.length ||
+            i.callId!=null || e.rejected || typeof i.text!=="string" || !i.text.trim()) throw Error();
+        return {...e,item:{type:"parent_input",messageId:i.messageId,text:i.text} };
+      }
       if (m===undefined && i.name!=="agent_message" &&
           !i.callId?.startsWith("paseo-agent-message:")) return e;
       const match=/^paseo-agent-message:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(i.callId);
-      if (!match || e.rejected || i.type!=="tool_call" || i.name!=="agent_message" ||
+      if (!match || parent.supervisor && [parent.probe,parent.id].includes(match[1]) ||
+          e.rejected || i.type!=="tool_call" || i.name!=="agent_message" ||
           i.status!=="completed" || i.error!=null || m?.event!=="message" ||
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
@@ -701,8 +720,35 @@ try {
       const {shellID,pid}=i.metadata;
       if (i.name!=="shell" || i.status!=="completed" || !/^sh_[A-Za-z0-9]{10,64}$/.test(shellID) ||
           !Number.isSafeInteger(pid) || pid<=0 || !/^ses_[A-Za-z0-9]{10,64}$/.test(sid)) throw Error();
-      const {data:d,location}=await openCodeRead("GET","/api/shell/"+shellID+
-        "?location[directory]="+encodeURIComponent(agent.cwd));
+      let record;
+      try {
+        record=await openCodeRead("GET","/api/shell/"+shellID+
+          "?location[directory]="+encodeURIComponent(agent.cwd));
+      } catch (error) {
+        // An unloaded read-only search can retire without a verdict. The
+        // shell leader can exit while grep and head still own the pipe.
+        const missing=JSON.parse(error.stdout);
+        const search=/^grep -Rl "[\w.-]+" \/[\w./-]+ 2>\/dev\/null \| head -n \d+$/;
+        const listing=/^find \/[\w./-]+ -maxdepth \d+ -name "[\w.*-]+" 2>\/dev\/null \| head$/;
+        const [first,...rest]=i.detail.command.split(/; */);
+        if (!operation.reviewEnd || !operation.closed || missing?._tag!=="ShellNotFoundError" ||
+            missing.id!==shellID || process.platform==="win32" || /[\r\n]/.test(i.detail.command) ||
+            !search.test(first) || !rest.every(cmd=>/^echo \w+$/.test(cmd) || listing.test(cmd)) ||
+            !segment.some(e=>e.seqStart>entry.seqEnd && e.seqEnd<tail.seqStart &&
+              e.item.type==="tool_call" && e.item.name==="shell" && e.item.status==="completed" &&
+              e.item.error==null && e.item.metadata?.status==="completed" && e.item.metadata.exit===0 &&
+              ["kill "+pid,"kill "+pid+" 2>&1; echo killed"].includes(e.item.detail.command))) throw Error();
+        const {execFileSync}=await import("node:child_process");
+        const processes=execFileSync("/bin/ps",["-axo","pid=,pgid="],{encoding:"utf8",timeout:3000})
+          .trim().split("\n").map(line=>line.trim().split(/\s+/).map(Number));
+        if (!processes.some(([id])=>id===process.pid) ||
+            processes.some(pair=>pair.length!==2 || !pair.every(Number.isSafeInteger) || pair.includes(pid)))
+          throw Error();
+        exits.push([i.callId,shellID,pid,"retired"]);
+        cleanup=true;
+        continue;
+      }
+      const {data:d,location}=record;
       if (location?.directory!==agent.cwd || d?.id!==shellID || d.pid!==pid ||
           d.metadata?.sessionID!==sid || d.metadata?.callID!==i.callId || d.metadata.background!==true ||
           d.command!==i.detail.command || d.status!=="exited" ||
@@ -931,8 +977,10 @@ try {
     console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
-  } else if (operation?.step==="receive") {
-    if (!parent || process.env.PASEO_AGENT_ID!==id || parent.owner===id) throw Error();
+  } else if (operation?.step==="receive" || operation?.step==="reconcile") {
+    const observing=operation.step==="reconcile";
+    if (!parent || parent.owner===id ||
+        (observing ? process.env.PASEO_AGENT_ID!=null : process.env.PASEO_AGENT_ID!==id)) throw Error();
     const page=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
     const a=page.agent, sid=a?.persistence?.sessionId, inputs=page.entries.filter(isInput);
     const now=await readDaemonInstance(home);
@@ -1088,7 +1136,7 @@ try {
       named(a.runtimeInfo?.sessionId) && a.runtimeInfo?.provider===a.provider &&
       a.runtimeInfo?.model===a.model &&
       Object.entries(labels).every(([k,v])=>a.labels?.[k]===v) &&
-      process.env.PASEO_AGENT_ID===owner;
+      (operation.supervisor ? process.env.PASEO_AGENT_ID==null : process.env.PASEO_AGENT_ID===owner);
     async function inspectReady() {
       if (!named(id) || !named(owner) || !named(text) || !named(titleHash) ||
           !/^[a-f0-9]{64}$/.test(titleHash) || !labels || typeof labels!=="object" ||
@@ -1109,9 +1157,13 @@ try {
       if (hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
           seat?.updatedAt!==page.agent?.updatedAt || seat?.status!==page.agent?.status ||
           (seat?.attentionReason??null)!==(page.agent?.attentionReason??null) ||
-          seat?.labels?.["paseo.parent-agent-id"]!==owner ||
+          (!operation.launch && seat?.labels?.["paseo.parent-agent-id"]!==owner) ||
           (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
            seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      if (operation.launch) {
+        checkParent(seat);
+        checkParent(page.agent);
+      }
       const usable=matches(seat) && matches(page.agent);
       const blocked=matches(seat,false) && matches(page.agent,false) &&
         (!!seat?.lastError || !!seat?.providerUnavailable) &&
@@ -1179,10 +1231,12 @@ try {
         started=e.turnId;
       } else if (e.type==="timeline") {
         const i=e.item;
-        if (enrolling && !armed && !received && i?.type==="tool_call" &&
-            i.name==="agent_message" && i.callId==="paseo-agent-message:"+input &&
+        if (enrolling && !armed && !received && (parent.supervisor ?
+            i?.type==="user_message" && i.messageId===input && !i.images?.length &&
+            i.agentMessage===undefined && i.callId==null && typeof i.text==="string" && hash(i.text)===prompt :
+            i?.type==="tool_call" && i.name==="agent_message" && i.callId==="paseo-agent-message:"+input &&
             i.agentMessage?.sender?.id===parent.owner && i.agentMessage?.event==="message" &&
-            hash(i.agentMessage.text)===prompt) {
+            hash(i.agentMessage.text)===prompt)) {
           received=true;
           return;
         }
@@ -1641,12 +1695,13 @@ try {
           !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
             !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
-    // Closed replies require a durable tail for verdicts. A separate
-    // end marker can only support non-verdict retirement. Keep
+    // A closed peer check needs a matching trace or commitment. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
+    const closedPlan=closed && operation.standalonePlan!==undefined;
+    const received=closedPlan && operation.receivedPlanEnd!==undefined;
     if (closed && (prefix || following || later || inputs.length!==2 ||
-        (!operation.reviewEnd && !operation.reviewTrace && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
+        (!closedPlan && !operation.reviewEnd && !operation.reviewTrace && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
         !Array.isArray(queue.items))) throw Error();
     reviewStage='turn';
     const settled=a=>closed ?
@@ -1687,7 +1742,7 @@ try {
           (operation.reviewTrace && reviewEnd) || input.messageId!==parent.id ||
           input.clientMessageId!=null || segment.some(e=>e.turnCompletionSha256!=null) ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
-      // Only the absence of a verdict is recoverable from peer history.
+      // Preserve the trace separately from any live event.
       if (operation.reviewNotices) evidence.reviewNotices=operation.reviewNotices;
       if (reviewEnd) evidence.reviewEnd=reviewEnd;
       else evidence.reviewTrace=reviewTrace;
@@ -1733,7 +1788,7 @@ try {
             !failed.every(f=>f.seqEnd<started.at(-1).seqStart || finalFailure(f))) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
-    // Only a non-verdict may include compaction. Bind both markers to
+    // A complete context compaction preserves the turn. Bind both markers to
     // CLI activity above. Sorting spans alone cannot prove marker order.
     reviewStage='sequence';
     const spans=[];
@@ -1756,7 +1811,7 @@ try {
           (e!==accepted && e.seqStart<=accepted.seqEnd) ||
           (e!==accepted && !["assistant_message","reasoning","tool_call","todo","compaction"].includes(item.type)) ||
           (item.type==="tool_call" && item.status!=="completed" &&
-            !((rechecked || intermediate) && item.status==="failed")))
+            !((rechecked || intermediate || operation.retirePlan) && item.status==="failed")))
         throw Error();
       for (const range of ranges) spans.push(range);
     }
@@ -1786,16 +1841,30 @@ try {
       evidence.committed=committed;
       if (closed) evidence.attentionReason=agent.attentionReason;
     }
-    if (operation.planEnd!==undefined) {
-      // A read-only plan receipt, never a live event or a Paseo commitment.
+    if (operation.standalonePlan!==undefined) {
+      const tools=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
+      if (!parent || agent.provider!=="claude" || agent.currentModeId!=="plan" ||
+          operation.retirePlan!==undefined || operation.planEnd===undefined ||
+          [agent,page.agent,head.agent].some(a=>!(received && a.backgroundWork==null) &&
+            (a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0)) ||
+          pluginHash(tools)!==operation.standalonePlan) throw Error();
+      if (closedPlan) evidence.attentionReason=agent.attentionReason;
+      evidence.standalonePlan=operation.standalonePlan;
+    }
+    if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
+      // Retirement can explain a failed foreground lookup. Never emit planEnd for it.
+      const retiring=operation.retirePlan!==undefined;
+      const activity=retiring ? operation.retirePlan : operation.planEnd;
+      if (retiring && (operation.planEnd!==undefined || [agent,page.agent,head.agent].some(a=>
+          a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0))) throw Error();
       // Require both complete foreground inputs and Claude's own final stop on this session.
       const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
-      if (!parent || reuse || closed || boundary || intermediate || rechecked || commit ||
+      if (!parent || reuse || (closed && !closedPlan) || boundary || intermediate || rechecked || commit ||
           operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
           input.clientMessageId!=null || page.planSource?.length!==rows.length ||
           agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
           agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
-          calls.some(c=>c.error!=null) || pluginHash(calls)!==operation.planEnd ||
+          (retiring ? !calls.some(c=>c.status==="failed") : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Resolve only the SDK installed with the qualified local server, never the checkout.
       const {createRequire}=await import("node:module");
@@ -1811,6 +1880,70 @@ try {
               !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
               !Array.isArray(x.message.content) || !x.message.content.length ||
               x.type==="assistant" && x.message.model!==agent.model))) throw Error();
+      // Older, already enrolled plans may contain completed task notices
+      // and SDK fields outside today's allowlist. Require the exact old seal.
+      const standalone=retiring || (operation.standalonePlan!==undefined && !received);
+      const clear=x=>(x.status===undefined || x.status==="completed") &&
+        ["error","signal","timedOut","canceled","cancelled","interrupted","stopped","background",
+         "run_in_background","backgroundTaskId"].every(k=>x[k]==null || x[k]===false) &&
+        ["exit","exitCode","exit_code"].every(k=>x[k]===undefined || x[k]===0);
+      // Result metadata can sit beside the message (for example a stopped
+      // tool_result_meta entry). Never discard an unrecognized activity field.
+      const envelopeKeys=new Set(["uuid","type","session_id","message","parent_tool_use_id",
+        "parent_agent_id","timestamp","status"]);
+      const messageKeys=new Set(["id","type","model","role","content","stop_reason","stop_sequence",
+        "usage","status","container","context_management"]);
+      if (received && history.some(x=>!clear(x) || x.message &&
+          (!clear(x.message) || x.message.content.some(b=>!clear(b))))) throw Error();
+      if (standalone && history.some(x=>!clear(x) || x.type==="system" ||
+          Object.keys(x).some(k=>!envelopeKeys.has(k)) || !clear(x.message) ||
+          Object.keys(x.message).some(k=>!messageKeys.has(k)) ||
+          x.type==="user" && x.message.stop_reason!=null ||
+          x.message.content.some(b=>!clear(b)))) throw Error();
+      function checkTool(block,c) {
+        const input=block.input;
+        if (block.name!==c.name || !input || typeof input!=="object" || Array.isArray(input) ||
+            Object.keys(block).some(k=>!["type","id","name","input","status","caller"].includes(k)) ||
+            block.caller!=null && block.caller.type!=="direct") throw Error();
+        const [key,field,options]={
+          Bash:["command","command",["description","timeout","run_in_background"]],
+          Read:["file_path","filePath",["offset","limit","pages"]],
+          Glob:["pattern","query",["path"]],
+          Grep:["pattern","query",["path","glob","type","output_mode","head_limit","offset","multiline",
+                                   "-A","-B","-C","-i","-n","context"]],
+          WebFetch:["url","url",["prompt"]],
+          WebSearch:["query","query",["allowed_domains","blocked_domains"]]
+        }[block.name];
+        if (!named(input[key]) || input[key]!==c.detail[field] ||
+            Object.keys(input).some(k=>k!==key && !options.includes(k)) ||
+            input.run_in_background!==undefined && input.run_in_background!==false) throw Error();
+        // The native adapter projects a subset of the provider input.
+        // A projected value must have a matching provider input, even
+        // when the provider omitted the option or uses a different case.
+        for (const k of [key,...options]) {
+          const alias=k.replace(/_([a-z])/g,(_,c)=>c.toUpperCase());
+          for (const projection of [c.detail,c.metadata,c.detail.input]) {
+            for (const name of [k,alias]) {
+              if (name==="type" && projection===c.detail) continue;
+              if (projection?.[name]!==undefined &&
+                  (input[k]===undefined || pluginHash(projection[name])!==pluginHash(input[k])))
+                throw Error();
+            }
+          }
+        }
+      }
+      function checkResult(block,c) {
+        if (block.is_error!==undefined && block.is_error!==false ||
+            Object.keys(block).some(k=>!["type","tool_use_id","content","is_error","status"].includes(k)))
+          throw Error();
+        const parts=block.content;
+        if (Array.isArray(parts) && (!parts.length || parts.some(b=>b.type!=="text" ||
+            typeof b.text!=="string" || Object.keys(b).some(k=>!["type","text"].includes(k))))) throw Error();
+        const text=Array.isArray(parts) ? parts.map(b=>b.text).join("\n") : parts;
+        if (typeof text!=="string" || /…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]$/.test(text) ||
+            (c.name==="Bash" && /^Exit code [1-9]\d*(?:\r?\n|$)/.test(text)) ||
+            (c.detail.output!==undefined && text!==c.detail.output)) throw Error();
+      }
       // Claude can stream a single terminal message as a thinking-only
       // block followed by its text. Match only this adjacent same-ID pair at
       // the two known endpoints. The proof still seals the entire history.
@@ -1845,14 +1978,27 @@ try {
           !exact(main.at(-1),tail,"assistant",last.text)) throw Error();
       const toolIds=calls.filter(x=>x.name!=="task_notification").map(x=>x.callId);
       const pending=new Set(), issued=new Set();
+      const tool=id=>calls.find(c=>c.callId===id);
       for (const {type,message:m} of main.slice(3,-1)) {
         if (type==="assistant" && (m.stop_reason!=null && m.stop_reason!=="tool_use" ||
             m.id===last.messageId || m.id===ready.item.messageId)) throw Error();
         for (const block of m.content) {
           if (type==="user") {
-            if (block.type!=="tool_result" || block.is_error || !pending.delete(block.tool_use_id)) throw Error();
+            if (block.type!=="tool_result" || !pending.delete(block.tool_use_id)) throw Error();
+            if (standalone) {
+              const c=tool(block.tool_use_id);
+              if (retiring && c.status==="failed") {
+                if (pluginHash(block)!==pluginHash(c.error)) throw Error();
+              } else checkResult(block,c);
+            } else if (block.is_error) throw Error();
           } else if (block.type==="tool_use") {
             if (!named(block.id) || issued.has(block.id)) throw Error();
+            if (standalone) {
+              const c=calls[issued.size];
+              if (!c || c.callId!==block.id) throw Error();
+              checkTool(block,c);
+            }
+            if (retiring && Object.keys(block.input).some(k=>!["command","description"].includes(k))) throw Error();
             pending.add(block.id);
             issued.add(block.id);
           } else if (!["thinking","text"].includes(block.type)) throw Error();
@@ -1860,8 +2006,10 @@ try {
       }
       if (pending.size || issued.size!==toolIds.length || new Set(toolIds).size!==issued.size ||
           toolIds.some(key=>!issued.has(key))) throw Error();
-      evidence.planEnd=pluginHash(["kontor.plan-end-turn.v1",evidence.session,parent.owner,
-        accepted.turnId,accepted.seqStart,tail.seqEnd,operation.planEnd,history]);
+      const tag=retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
+      evidence[retiring ? "retirePlan" : "planEnd"]=pluginHash([tag,evidence.session,parent.owner,
+        accepted.turnId,accepted.seqStart,tail.seqEnd,activity,history]);
+      if (received && evidence.planEnd!==operation.receivedPlanEnd) throw Error();
     }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)
@@ -2019,7 +2167,8 @@ try {
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
       if (parent && messageId===parent.id &&
-          (process.env.PASEO_AGENT_ID!==parent.owner || priorInput!==parent.probe ||
+          ((parent.supervisor ? process.env.PASEO_AGENT_ID!=null : process.env.PASEO_AGENT_ID!==parent.owner)
+           || priorInput!==parent.probe ||
            last.text.trim()!=="READY" || entries.filter(isInput).length!==1 ||
            entries.some(e=>!["parent_input","reasoning","assistant_message"].includes(e.item.type))))
         throw Error();
@@ -2217,8 +2366,14 @@ def _client(attempt):
 
 def _with_parent(attempt, operation):
     if parent := attempt.get("parent_input"):
-        return {**(operation or {"step": "session"}),
-                "parentInput": dict(parent, probe=attempt["ready_id"])}
+        identity = dict(parent, probe=attempt["ready_id"])
+        if attempt.get("supervisor_input"):
+            identity["supervisor"] = True
+            if "correction" not in attempt:
+                identity["launch"] = attempt["nonce"]
+            elif launch := attempt.get("supervisor_launch"):
+                identity["launch"] = launch
+        return {**(operation or {"step": "session"}), "parentInput": identity}
     return operation
 
 

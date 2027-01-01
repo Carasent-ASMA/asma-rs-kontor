@@ -7,17 +7,51 @@ from pathlib import Path
 from . import delivery as d, guidance, lifecycle, reply
 
 
-def _latest(db, task):
-    return db.execute("""
+def original(db, pin):
+    """Recover the exact enrolled assignment even after its first correction."""
+    row = db.execute("""SELECT d.goal,d.body FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+                        WHERE p.assignment_id=?""", (pin["assignment"],)).fetchone()
+    d._require(row, "missing_history")
+    state = json.loads(row[1])
+    d._require(guidance._hash(state) == pin["state"]
+               and state["attempts"][-1]["assignment_id"] == pin["assignment"], "checkpoint_mismatch")
+    return row[0], state
+
+
+def follows(db, pin, proof):
+    """Match the recorded failure, including the exact evidence carried by dispatch."""
+    order, _ = original(db, pin)
+    failed = db.execute("""SELECT COALESCE(a.evidence_hash,r.evidence_hash) FROM results r
+                           LEFT JOIN reassessments a USING(assignment_id)
+                           WHERE r.assignment_id=? AND (r.outcome='failed' OR a.assignment_id IS NOT NULL)""",
+                        (pin["assignment"],)).fetchone()
+    return failed and [pin["assignment"], order, failed[0]] in (proof or {}).get("lineage", [])
+
+
+def _latest(db, task, *, primary=None, skip=None):
+    from . import dispatch
+
+    rows = db.execute("""
         SELECT rowid,goal,body FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]')=?
-        ORDER BY rowid DESC LIMIT 1""", (task,)).fetchone()
+          AND goal IS NOT ?
+          AND (? IS NULL OR json_extract(body,'$.delivery.id') IS NOT ?
+               OR json_type(body,'$.delivery.component') IS NULL)
+        ORDER BY rowid DESC""", (task, skip, primary, primary))
+    for row in rows:
+        if primary:
+            state = json.loads(row[2])
+            if (state.get("delivery", {}).get("id") == primary
+                    and dispatch._settled_unsent(db, row[1], state)):
+                continue
+        return row
+    return None
 
 
 def _challenged(db, terms, task, policy, request, state, job, place):
     """A challenge received after the builder pin cannot be retrofitted to the order."""
-    from . import architect, direct, dispatch, quality
+    from . import architect, direct, dispatch, plan_history, quality
 
     attempt = state["attempts"][-1]
     ticket = "ticket_topic" in terms
@@ -36,6 +70,7 @@ def _challenged(db, terms, task, policy, request, state, job, place):
           task, None if ticket else terms["epic"], terms.get("ticket_topic"), terms.get("ticket_topic"),
           attempt["placement_commit"])).fetchone()
     if not (receipt and receipt[0] and receipt[0] == attempt.get("goal_run")
+            and attempt["agent_id"] not in plan_history.excluded(policy)
             and attempt["agent_id"] != policy["advisor"] and attempt.get("consequential_writer")
             and plan.keys() == {"plan"} and quality._text(plan["plan"])
             and hashlib.sha256(plan["plan"].encode()).hexdigest() == policy["plan"]
@@ -186,9 +221,7 @@ def interrupted_audit(db, key, terms, task, pin, goal, authorization):
                and token.get("id") == key and token.get("goal") == name and "review" not in token,
                "existing_order")
     a = state["attempts"][0]
-    row = _latest(db, task)
-    d._require(row and guidance._hash(json.loads(row[2])) == pin["state"], "existing_order")
-    writer = json.loads(row[2])["attempts"][-1]
+    writer = original(db, pin)[1]["attempts"][-1]
     d._require(a["work_key"] == ["AUD", task] and a["writer_epic"] == terms["epic"]
                and a["placement_commit"] == base and a["brief_hash"] == audit["brief_hash"]
                and a.get("accepted_id") and a.get("parent_input") == dict(owner=goal["owner"], id=a["accepted_id"])

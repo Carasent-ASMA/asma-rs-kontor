@@ -944,7 +944,7 @@ actions do not silently switch these choices; `free/kontor` is not another mode.
 ## Sessions navigator
 
 The plugin adds the **Kontor** screen, one sidebar entry, one sidebar view,
-one global Command Center command and an in-session **← Kontor** composer pill
+one global Command Center command and an optional **Kontor** composer pill
 for live agents with a workspace. The screen, sidebar and command are
 navigation affordances; the pill is the in-session return control where the
 composer supports it. The sidebar view puts the same Start or switch body
@@ -965,6 +965,49 @@ and off by default. When on, Paseo's workspace page hides its tab row while a
 chat is open and the Kontor sidebar view is shown; the row returns for a file or
 terminal, and when the sidebar is collapsed or another view is chosen. This
 works in the desktop and web app.
+
+**Show Kontor chip.** In **More → Settings**, turn this on to open **Start or
+switch** from the chat composer. It starts off on each device, including
+upgrades. Off leaves the sidebar, **Open Kontor**, **Back to Kontor** and
+**Start or switch Kontor session…** commands available. This setting is
+independent of Teams and Subagents and needs declarative composer support.
+
+**Show Goal chip.** In **More → Settings**, turn this on to show the Goal
+shortcut in lead chats on this device. It starts off, including on upgrade.
+Chat and ordinary lead work need no Goal with either setting. Hiding the
+shortcut leaves existing Goals, review cards, notifications and managed
+delivery requirements in place. Turn it back on to open the full Goal controls.
+
+**Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
+chats with eligible specialists. Viewing a closed, unarchived lead also shows
+its team without restarting the session. The switch starts off on each device, including after
+an upgrade. It works on mobile, desktop and web with Paseo’s declarative
+composer API. Off stops Teams polling and restores Paseo’s Subagents button
+without changing the separate Hide Subagents preference or the sessions.
+
+**Hide Subagents chip.** In **More → Settings**, turn this on to hide the
+Subagents button beside Teams on this device. It starts off. Turn it off
+to reach Paseo’s archive and detach actions. The desktop app and web browsers
+(including mobile browsers) need declarative composer pills and CSS `:has()`.
+Desktop and browser hiding depends on Paseo’s private web markup. It hides
+only the trigger, for up to 12 seconds per check, when the full foreground
+roster consists of known team members.
+
+On native mobile, Paseo 0.23.0 or later needs a daemon that answers the Kontor
+mobile display probe. The switch starts off. Teams must be visible and
+cover every foreground child, including **Other subagents**. Unknown
+slots, pending permissions, provider helpers and failed checks keep
+Subagents available or restore it. The daemon rechecks membership before
+each renewal. A covered chat checks every five seconds independently
+of the Teams list. Slow checks never overlap. While connected, a lost
+renewal restores the original records within 15 seconds. Working badges
+use the same rotating mark as the sidebar and respect Reduce Motion.
+
+Only this mobile connection receives temporary background flags for those
+foreground chats. The phone may cache them, skip automatic tabs and omit
+those chats from fallback workspace activity until refreshed. This does
+not change stored sessions, parent links, real background work or other
+devices. Switch off before using native archive or detach.
 
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
@@ -1187,7 +1230,7 @@ reconcile any late workspace with the operator before trying another start.
 - **Return entry.** Opening a session uses the host's native workspace
   navigation. Paseo 0.11.4 uses `router.dismissTo` / `POP_TO` to reach the host
   workspace route, so the plugin screen is not kept underneath the session.
-  Return with the **← Kontor** composer pill (for a live agent with a
+  Return with the optional **Kontor** composer pill (for a live agent with a
   workspace), the persistent plugin sidebar entry, the global **Open Kontor**
   Command Center item or, from an opened session's Command Center, **Back to
   Kontor**. The pill opens the same host's Kontor screen; both commands open the chosen server's.
@@ -1541,6 +1584,18 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   does not trigger a request to set one. Add a Goal later when useful or
   when a delivery workflow requires it. Existing ownership, permissions,
   pauses, stops, limits and review requirements still apply.
+- **Goal body word limit.** In a Kontor lead chat, this setting applies to
+  **What must be true at the end?** The default is 10,000 words. Spaces, tabs
+  and line breaks separate words. The short name still allows 48 characters.
+  To change the limit, copy the [example](../../config/examples/orchestration/goals.yml)
+  to the registered project's `config/orchestration/goals.yml`, set
+  `goal_body_word_limit` to a positive whole number and reopen the goal editor.
+  This is the only setting the file accepts. Fleet rechecks the limit on
+  save and approval. Existing goals stay readable. Paragraphs are preserved
+  and the body must fit in 512 KiB of UTF-8 text.
+  Run `kontor-fleet goal limits` to check the setting. Use
+  `kontor-fleet goal propose --result -` to read a long result from standard
+  input. Run limits are unchanged.
 - **Questions.** Type an answer on the question card and tap **Send reply**.
   The lead can include a short recommended answer and reason with
   `goal say --needs "Which device first?" --recommend "Test the phone first because the problem only occurs there."`
@@ -2800,7 +2855,7 @@ Observed on this workstation:
 - The installed `0.11.4` SDK exports `addComposerPill` and `openScreen`. The
   host renders composer pills with their icon and label and keeps the label on
   compact layouts; exact ordering and overflow among built-in controls stay
-  Paseo-owned. The plugin adds one **← Kontor** pill per live agent that has a
+  Paseo-owned. When enabled, the plugin adds one **Kontor** pill per live agent that has a
   workspace and no header button. Workspace-less agents retain the sidebar and
   Command Center paths, so composer-only is not universal one-action coverage.
   Native top-left Back remains outside plugin control.
@@ -2873,6 +2928,9 @@ Record before starting:
 - Two sessions that share the same title but have different native IDs and
   distinct workspace/cwd context. Each row shows its native ID, so the pair is
   distinguishable without relying on the title.
+
+On each device first confirm that the Kontor chip starts off, then enable
+**More → Settings → Show Kontor chip** for the following checks.
 
 Desktop steps:
 
@@ -3942,3 +4000,72 @@ same-session resume flow were removed; an old Resume receipt stays readable as
 history and nothing re-sends it. Provider-history
 existence is unverified unless an authorized operation supplies that evidence;
 no bulk provider launch or permanent-death inference is performed.
+
+## Teams in lead chats
+
+Turn on **More → Settings → Show Teams chip** on this device. Teams then
+appears automatically in lead chats with eligible specialists.
+Within this host, project and lead, one Jira key means one team.
+Matching task labels are normalized and checked against the selected project.
+The host verifies parentage and workspace scope, including attached ticket
+and QA worktrees under the same epic. A title alone never selects a ticket.
+Repeated roles are numbered, with a separate link to each native chat.
+Older foreground sessions are included without starting, registering or
+changing them. Conflicting identities cannot create an association.
+
+Ticket titles come from Jira. Opening Teams warms the title cache for discovered
+tickets. While unavailable the ticket key remains visible. Direct identifies a
+group without a pinned template. No template or successful outcome is inferred
+from a set of roles. Closing a chat does not prove completion.
+The four filters use the current roster. Only an ordinary, current Goal question
+with a specific decision, recommendation and consequences can enter Needs you.
+Choosing an option sends an ordinary reply to the lead. Native permissions and
+Goal controls retain their own authority. No notification or native row is hidden,
+created or redirected by this view.
+
+### Optional placement details
+
+The authenticated lead uses the `team_placement` tool. Its `command` has these actions.
+
+1. Use `list` for the selected Fleet templates. Use `reserve` with a durable
+   unique request, ticket, templateId and native ticket workspace ID. Retry
+   the same request only for the same intent. Each new request has a new run ID,
+   even for the same ticket. The ordered slots and template revision are pinned.
+2. For each reserved slot, send only a readiness prompt on native creation.
+   Keep the subscribed, attached foreground child and ordinary Direct labels.
+   Include `team.placement` with that slot's operation. Use `bind` with request,
+   current revision, slot, operation and returned agentId. Reconcile an uncertain
+   result before creating anything else. Labels alone never create membership.
+3. Use `move` with the destination slot and source request and revision for
+   verified idle reuse before assignment. For replacement or takeover use
+   `detach` on the old identity, then bind the new placement with its fresh
+   operation. Archive, missing observation and unverified takeover leave a gap.
+   Use `retire` to close an entire run. Multiple runs of a ticket share one display group. The underlying
+   identities and decision reply checks stay separate.
+4. Record `progress` only with the exact settled work turn from readback.
+   Idle time provides no evidence of delivery or acceptance. Use `decision`
+   only when human input is indispensable. A stale answer is refused. Check
+   the lead chat and queue after uncertain delivery.
+
+The host stores private transactional rosters and previous revisions under
+`plugin-state/kontor/team-placement-v1` in its Paseo home. The client has
+read access through owner-session RPCs. Reloading the plugin leaves the store
+intact. Older releases ignore it. Preserve the directory during rollback.
+No workflow pack migration is required. Grouping is read-only and never
+backfills a placement ledger or changes native activity or notifications.
+
+### Other subagents and background sessions in Teams
+
+In a lead chat with Teams, open **All** to see **Other subagents** and
+**Background sessions** below the ticket groups. These are direct Paseo
+children of this lead on this host, in the lead project or a verified
+placement workspace. Background sessions never fill a specialist slot or
+count toward completion. Select a row to open the chat. The target is
+checked again before navigation. Internal, archived, conflicting and
+out-of-scope chats stay out of these sections.
+
+The chip counts these extra chats separately. A pending permission remains
+visible even if another specialist is working. Permissions are handled in the
+owning chat. Provider-managed helpers and background tasks such as shells
+remain in Paseo's own controls. The mobile visibility experiment is separate
+from these list changes.

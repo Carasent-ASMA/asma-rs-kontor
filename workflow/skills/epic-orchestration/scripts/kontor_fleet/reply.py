@@ -724,6 +724,12 @@ _COMPARISON = re.compile(_FILTER + r"[ \t]+" + _FILTER
                          + r"(?=[ \t]*(?:>[ \t]*/dev/null[ \t]*)?(?:&&|[;\n]|\Z))")
 
 
+# comm drains both sorted file lists. These read-only pipelines use only
+# literal object IDs. The enclosing shell exit never certifies the review.
+_CHANGED_FILES = r"<\(git diff --name-only [0-9a-f]{40} [0-9a-f]{40} \| sort\)"
+_OVERLAP = re.compile(r"comm -12 " + _CHANGED_FILES + " " + _CHANGED_FILES + r"(?:; echo [A-Za-z0-9_]+)?")
+
+
 # The process scan cannot disprove a queued job. For this exceptional
 # retirement only, hold even ambiguous mentions of service/scheduler tools
 # anywhere in a shell command, including wrappers and embedded scripts.
@@ -898,10 +904,14 @@ def _review_shell(row, provider, *, comparisons=None):
             and error == {"type": "permission.rejected", "message": "Permission denied: shell"}
             and set(detail) == {"type", "command"} and not meta):
         return  # A rejected request never ran.
+    overlap = (comparisons is not None and provider == "opencode" and row["name"] == "shell"
+               and row["status"] == "completed" and error is None and meta.get("status") == "completed"
+               and meta.get("exit") == 0 and not _BACKGROUND.search(detail.get("output") or "")
+               and bool(_OVERLAP.fullmatch(command)))
     scope = dict(closed_comparison=(comparisons is not None and provider == "claude"
                                     and row["name"] == "Bash" and row["status"] == "completed"
                                     and error is None and not _BACKGROUND.search(detail.get("output") or "")))
-    if ("…[truncated " in command or _detached(command, scope=scope)
+    if ("…[truncated " in command or (not overlap and _detached(command, scope=scope))
             or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
                    for obj in (meta, detail))
             or meta.get("status") not in (None, "completed", "running")
@@ -928,7 +938,7 @@ def _review_shell(row, provider, *, comparisons=None):
         if scope.get("comparison"):
             comparisons.append(row["callId"])
             return True
-        return scope.get("retire", False)
+        return overlap or scope.get("retire", False)
     if row["status"] == "failed" and provider == "codex" and _ordinary_exit(code) and code != 0:
         # The native exit field is authoritative. Depending on the adapter,
         # error can be absent, a generic exit message or the command's stderr.
@@ -969,7 +979,29 @@ def _denied_local(row):
             and isinstance(detail.get("filePath"), str) and bool(detail["filePath"].strip()))
 
 
-def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
+def _previous_reviewer(token, target):
+    """Only the session of the assigned predecessor may supply review context."""
+    from . import delivery
+
+    review = token.get("review") or {}
+    if not review.get("predecessor"):
+        return False
+    project = delivery._raw(guidance._sha(token["id"]))["terms"]["project"]
+    with delivery._reader(project, False) as db:
+        row = db.execute("""
+            SELECT d.body FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+            JOIN results r USING(assignment_id) WHERE p.assignment_id=?
+        """, (review["predecessor"],)).fetchone()
+    if not row:
+        return False
+    state = json.loads(row[0])
+    previous, attempt = state["delivery"], state["attempts"][-1]
+    return (previous["id"] == token["id"] and previous["task"] == token["task"]
+            and all(previous["review"][key] == review[key] for key in ("writer", "role", "revision"))
+            and attempt["assignment_id"] == review["predecessor"] and attempt["agent_id"] == target)
+
+
+def _review_activity(rows, provider, *, witnessed=False, comparisons=None, delivery=None):
     """Bind the complete CLI tool trace. The SDK separately checks ordering, exits and shell inventory."""
     activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
     calls = [r for r in activity if r["type"] == "tool_call"]
@@ -1000,6 +1032,15 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
             elif tool and name == "paseo_" + tool:
                 if tool in ("inspect_workspace", "get_agent_status"):
                     kind = "unknown"
+                elif tool == "get_agent_activity":
+                    # A completed history read is synchronous. Its contents
+                    # supply no evidence for the current review.
+                    target = direct._mapping(detail.get("input")).get("agentId")
+                    output = detail.get("output")
+                    if (isinstance(target, str) and target.strip() and isinstance(output, str)
+                            and direct._mapping(json.loads(output)).get("agentId") == target
+                            and _previous_reviewer(delivery or {}, target)):
+                        kind = "unknown"
                 elif tool == "browser_new_tab":
                     match = re.match(r"Created browser tab browserId=([\w-]+) ", detail["output"])
                     if match and match[1] not in tabs:
@@ -1037,13 +1078,20 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
     return continuation.pool_hash(activity), retire_only
 
 
+def clean_pass(end):
+    """The CLI and SDK matched the ordinary PASS, without any retirement-only evidence."""
+    return bool(end.get("review_end_sha256") and end.get("terminal_footer_sha256")
+                and not {"hold", "adverse", "cleanup", "review_notices_sha256",
+                         "review_processes_sha256"}.intersection(end))
+
+
 def review_note(end):
+    if clean_pass(end):
+        return "Both histories match. The original lead can verify the exact PASS without another review."
     if end.get("review_notices_sha256"):
         return "End notices followed the review. Preserve the report and retire without a verdict."
     if end.get("cleanup"):
         return "Review task ended without a verified ordinary result. Preserve the report and retire without a verdict."
-    if end.get("compacted"):
-        return "Review compacted. Preserve the report and retire without a verified verdict."
     if end.get("hold"):
         return "Review ended in HOLD without a witness. Record unconfirmed and inconclusive."
     return _REFUSALS["commit"]
@@ -1062,7 +1110,7 @@ def _end_marker(trace, rows):
 
 
 def review_end(state, attempt, place, title, labels, rows, *, closed=False, notices=None) -> dict:
-    """Identify a finished peer check for retirement only. Never attest its verdict."""
+    """Compare the original peer check with saved history without inventing a live event."""
     watch = state.get("recovery") or {}
     delivery = state.get("delivery") or {}
     review = delivery.get("review") or {}
@@ -1089,7 +1137,8 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False, noti
     if witnessed and not notices:
         raise ReviewRefusal("Reconcile the retained review witness before retirement.")
     comparisons = [] if closed else None
-    trace = None if witnessed else _review_activity(rows, attempt["provider"], comparisons=comparisons)
+    trace = None if witnessed else _review_activity(
+        rows, attempt["provider"], comparisons=comparisons, delivery=delivery)
     return proof(state, attempt, place, title, labels, rows, parent_final=witnessed,
                  end_trace=trace, comparisons=comparisons,
                  closed=closed, notices=notices)
@@ -1115,11 +1164,14 @@ def proof(
     end_trace=None,
     comparisons=None,
     notices=None,
+    retire_plan=False,
+    closed_plan=False,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
     if not recovery:
         raise ValueError("Missing session enrollment.")
+    standalone = not retire_plan and state.get("plan_challenge") and "epic" not in state["plan_challenge"]
     previous = recovery["attempts"]
     active = previous[-1] if previous else attempt
     saved = state.get("reply_proof")
@@ -1169,6 +1221,26 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if standalone:
+        from . import architect
+
+        if closed_plan and saved and "plan_end_turn_sha256" in saved and "standalone_provider_sha256" not in saved:
+            # Unchanged enrolled plan only. The old digest binds every native call
+            # and the full provider history. Reproduce it without reclassifying
+            # completed commands with a newer shell policy.
+            calls = [r for r in rows if r["type"] == "tool_call"]
+            if any(c.get("status") != "completed" or c.get("error") is not None
+                   or c.get("name") == "task_notification" and (c.get("metadata") or {}).get("status") != "completed"
+                   for c in calls):
+                raise ValueError("Require completed calls for the received plan.")
+            operation["receivedPlanEnd"] = guidance._sha(saved["plan_end_turn_sha256"])
+        else:
+            calls = architect.receipt_activity(rows)
+        operation["standalonePlan"] = continuation.pool_hash(calls)
+        # A native projection can omit a provider call entirely. Require
+        # independent provider evidence even for an apparently empty turn.
+        if terminal or saved and "terminal_event_sha256" in saved:
+            operation["planEnd"] = architect.history(state, attempt, place, labels, rows)
     if attempt.get("parent_input") and (state.get("delivery") or {}).get("review"):
         operation["diagnoseReview"] = True
     if reuse := attempt.get("reuse"):
@@ -1218,7 +1290,8 @@ def proof(
             raise ReviewRefusal("Changed review context or checkout. Keep the original order pending.")
         event = review_witness.read(state)
         comparisons = [] if closed and not saved else None
-        trace, retire_only = _review_activity(rows, attempt["provider"], witnessed=True, comparisons=comparisons)
+        trace, retire_only = _review_activity(
+            rows, attempt["provider"], witnessed=True, comparisons=comparisons, delivery=state["delivery"])
         if (trace != event["reviewTrace"] or saved and (
                 saved.get("terminal_event_sha256") != event["event"]
                 or saved.get("review_trace_sha256") != trace)):
@@ -1230,7 +1303,7 @@ def proof(
             operation["compacted"] = True
         if saved is None:
             terminal = event
-    # Peer delivery has no host commitment. Only a live event can establish a verdict.
+    # Peer delivery has no host commitment. Lost events use the separate matching-history path.
     # An advisory plan receipt can separately attest the provider's original end_turn.
     trace = (terminal or {}).get("intermediate")
     if saved is not None and "intermediate_tools_sha256" in saved:
@@ -1265,7 +1338,13 @@ def proof(
 
         if closed or following is not None or window is not None or review_probe or read_result is not None:
             raise ValueError("Require the current idle advisory turn.")
-        operation["planEnd"] = architect.history(state, attempt, place, labels, rows)
+        activity = architect.history(state, attempt, place, labels, rows)
+        if retire_plan:
+            if saved or "epic" in state["plan_challenge"]:
+                raise ValueError("Only an unsealed standalone consultation may retire.")
+            operation["retirePlan"] = activity
+        else:
+            operation["planEnd"] = activity
     elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")
@@ -1306,11 +1385,18 @@ def proof(
             committed=guidance._sha(saved["terminal_commit_sha256"]),
             turn=guidance._sha(saved["turn_readback_sha256"]),
         )
+    if closed_plan:
+        # Replay a previously received plan, never create a new seal or
+        # reinterpret an interrupted turn as a successful completion.
+        if (closed or not standalone or not saved or not parent_final or terminal is not None
+                or saved["assignment_id"] != attempt["assignment_id"] or "planEnd" not in operation):
+            raise ValueError("Require the original standalone plan receipt.")
+        closed = True
     if closed:
         if (
             previous
             or (terminal is not None and "reviewTrace" not in operation)
-            or ("commit" not in operation and end_trace is None and "reviewTrace" not in operation)
+            or (not closed_plan and "commit" not in operation and end_trace is None and "reviewTrace" not in operation)
             or "checkpoint_proof" in state
             or recovery["watch"] != state.get("watch_intent")
             or len(inputs) != 2
@@ -1373,7 +1459,11 @@ def proof(
             source["cleanup"] = True
         if data.get("cleanup") is True:
             source.update(cleanup=True, review_shells_sha256=guidance._sha(data["shells"]))
-    elif "planEnd" in operation:
+    elif retire_plan:
+        if "retirePlan" not in operation or "planEnd" in data:
+            raise ValueError("Missing original retirement evidence.")
+        source = {"retired_plan_sha256": guidance._sha(data.get("retirePlan"))}
+    elif "planEnd" in operation and not terminal and (not saved or "plan_end_turn_sha256" in saved):
         source = {"plan_end_turn_sha256": guidance._sha(data.get("planEnd"))}
     elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
@@ -1415,6 +1505,14 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if standalone:
+        if operation["standalonePlan"] != data.get("standalonePlan"):
+            raise ValueError("The native consultation activity changed.")
+        provider = guidance._sha(data.get("planEnd"))
+        # Reproduce old receipts without changing their sealed bytes.
+        if not saved or "standalone_provider_sha256" in saved:
+            source["standalone_provider_sha256"] = guidance._hash(
+                ["kontor.standalone-provider.v1", data["standalonePlan"], provider])
     if "reviewTrace" in operation:
         if data.get("reviewTrace") != operation["reviewTrace"]:
             raise ReviewRefusal("Review tools differ between the CLI and SDK.")
@@ -1473,7 +1571,7 @@ def proof(
         through=data["seq"],
     )
     observation = dict(bound, return_readback_sha256=guidance._hash(bound))
-    if replay and observation != saved:
+    if (replay or closed_plan) and observation != saved:
         raise ValueError("Saved recheck changed.")
     if "queueResponseFor" in operation:
         digest = guidance._sha(data.get("queueResponseSha256"))

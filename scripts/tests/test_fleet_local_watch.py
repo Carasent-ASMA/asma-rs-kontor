@@ -50,6 +50,126 @@ def test_local_enrollment_requires_stopped_owner_and_never_borrows_a_grant(
     assert job.registration(pin, BINDING) is None
 
 
+def test_local_legacy_alias_grant_survives_upgrade_and_revokes_on_change(
+    tmp_path, monkeypatch
+):
+    from kontor_fleet import guidance
+    from kontor_fleet.project import Project, SelectionError
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal = configure(root / "Work/config", "LOCAL")
+    (normal / "orchestration/tooling.yml").write_text(
+        "direct_delivery:\n"
+        f"  roles: {{{BINDING}: DEV}}\n"
+        "  modes: {codex: auto-review, claude: auto}\n"
+        f"  watch_bindings: [{BINDING}]\n"
+    )
+    alias = normal.with_name("CONFIG")
+    if not alias.exists() or not alias.samefile(normal):
+        pytest.skip("filesystem does not expose case alias")
+    project = Project(alias)
+    pin = project.bind()
+    legacy = {
+        "config_dir": str(alias),
+        "project": project.identity,
+        "source": "local",
+    }
+    project.record.write_text(json.dumps(legacy))
+    project.record.chmod(0o600)
+    old_origin = guidance._hash(legacy)
+    proof = root / "proof"
+    proof.mkdir(mode=0o700)
+    digest, owner = "a" * 64, "b" * 64
+    grant = {
+        "schema": watcher._SCHEMA,
+        "status": "active",
+        "standing_sha256": digest,
+        "owner": owner,
+        "bindings": [BINDING],
+        "generation": "c" * 32,
+        "selector": str(project.selector),
+        "origin": old_origin,
+        "project": project.identity,
+        "native_project": None,
+        "local_snapshot": pin.name,
+    }
+    amendment = proof / "DIRECT-SUPERVISION.json"
+    amendment.write_text(json.dumps(grant, indent=2, sort_keys=True) + "\n")
+    amendment.chmod(0o600)
+    token = hashlib.sha256(amendment.read_bytes()).hexdigest()
+    job = watcher.Watcher(
+        project,
+        lambda: watcher.Standing(proof, digest, owner),
+        schema=watcher._SCHEMA,
+    )
+    assert job.registration(pin, BINDING) == token
+
+    project.bind()
+    upgraded = json.loads(project.record.read_text())
+    assert upgraded["schema_version"] == 1
+    assert upgraded["config_dir"] == str(project.config)
+    assert upgraded["legacy_watch_config_dir"] == str(alias)
+    assert job.registration(pin, BINDING) == token
+
+    legacy_again = {k: v for k, v in upgraded.items() if k != "schema_version"}
+    project.record.write_text(json.dumps(legacy_again))
+    project.record.chmod(0o600)
+    with monkeypatch.context() as local:
+        local.setattr(
+            Project,
+            "_finish_publication",
+            lambda *args: (_ for _ in ()).throw(OSError("interrupted")),
+        )
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert job.registration(pin, BINDING) == token
+    assert project.bind() == pin
+    assert job.registration(pin, BINDING) == token
+
+    (normal / "pending.yml").write_text("pending: true\n")
+    assert job.registration(pin, BINDING) is None
+    latest = project.bind()
+    assert latest != pin
+    assert job.registration(latest, BINDING) == token
+    assert job.registration(pin, BINDING) is None
+    assert job.registration(pin, BINDING, retained=True) == token
+    swept = []
+    monkeypatch.setattr(
+        watcher.supervision, "sweep", lambda *args, **kwargs: swept.append(args) or []
+    )
+    assert job.recover(latest, token) == []
+    assert swept and swept[0][0] == latest
+
+    good = json.loads(project.record.read_text())
+    project.record.write_text(json.dumps(dict(good, source="tracked")))
+    project.record.chmod(0o600)
+    assert job.registration(latest, BINDING) is None
+    with pytest.raises(ValueError):
+        job.recover(latest, token)
+
+    project.record.write_text(json.dumps(good))
+    project.record.chmod(0o600)
+    copy = root / "copy/config"
+    shutil.copytree(project.config, copy)
+    project.record.write_text(
+        json.dumps(dict(good, legacy_watch_config_dir=str(copy)))
+    )
+    project.record.chmod(0o600)
+    assert job.registration(latest, BINDING) is None
+    with pytest.raises(ValueError):
+        job.recover(latest, token)
+
+    project.record.write_text(json.dumps(good))
+    project.record.chmod(0o600)
+    (proof / "DISABLED").touch()
+    assert job.registration(latest, BINDING) is None
+    (proof / "DISABLED").unlink()
+    assert job.registration(latest, BINDING) == token
+
+
 def test_local_shared_fleet_must_match_selected_and_original_source(
     installed, tmp_path
 ):
@@ -71,6 +191,158 @@ def test_local_shared_fleet_must_match_selected_and_original_source(
     project.record.write_text(json.dumps(dict(saved, shared_fleet=str(copy))))
     assert job.registration(latest, BINDING) is None
     assert job.registration(old, BINDING, retained=True) is None
+
+
+def test_local_grant_survives_legacy_upgrade_repeat_bind_and_interrupted_publish(
+    installed, tmp_path, monkeypatch
+):
+    from kontor_fleet import guidance
+    from kontor_fleet.project import Project, SelectionError
+
+    job, pin = local_job(installed, tmp_path / "project")
+    project = job.tracker
+    record = json.loads(project.record.read_text())
+    record.pop("schema_version")
+    project.record.write_text(json.dumps(record))
+    project.record.chmod(0o600)
+    assert project.local_watch_origin(pin, retained=False)
+    token = authorize((job, pin))
+    assert job.read_grant()[0]["origin"] == guidance._hash(record)
+    assert job.registration(pin, BINDING) == token
+
+    assert project.bind() == pin
+    assert json.loads(project.record.read_text())["schema_version"] == 1
+    assert job.registration(pin, BINDING) == token
+    assert project.bind() == pin
+    assert job.registration(pin, BINDING) == token
+
+    upgraded = json.loads(project.record.read_text())
+    upgraded.pop("schema_version")
+    project.record.write_text(json.dumps(upgraded))
+    project.record.chmod(0o600)
+    with monkeypatch.context() as local:
+        local.setattr(
+            Project,
+            "_finish_publication",
+            lambda *args: (_ for _ in ()).throw(OSError("interrupted")),
+        )
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    pending = json.loads(project.record.read_text())
+    assert "pending_snapshot" in pending
+    assert job.registration(pin, BINDING) == token
+    assert project.bind() == pin
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert job.registration(pin, BINDING) == token
+
+    changed = json.loads(project.record.read_text())
+    project.record.write_text(json.dumps(dict(changed, source="tracked")))
+    project.record.chmod(0o600)
+    assert job.registration(pin, BINDING) is None
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+@pytest.mark.parametrize("bind_alias", [False, True])
+def test_local_watch_snapshot_paths_and_state_root_aliases_use_physical_identity(
+    tmp_path, monkeypatch, variant, bind_alias
+):
+    from test_fleet_registration import _state_alias
+    from kontor_fleet.project import Project
+
+    root = tmp_path.resolve()
+    normal, alias_root = _state_alias(root, variant)
+    bind_root = alias_root if bind_alias else normal
+    other_root = normal if bind_alias else alias_root
+    monkeypatch.setenv("XDG_STATE_HOME", str(bind_root))
+    config = configure(root / "Work/config", "LOCAL")
+    (config / "orchestration/tooling.yml").write_text(
+        "direct_delivery:\n"
+        f"  roles: {{{BINDING}: DEV}}\n"
+        "  modes: {codex: auto-review, claude: auto}\n"
+        f"  watch_bindings: [{BINDING}]\n"
+    )
+    project = Project(config)
+    pin = project.bind()
+    other_pin = other_root / pin.relative_to(bind_root)
+    if not other_pin.exists() or not other_pin.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    assert other_pin != pin
+    origin = project.local_watch_origin(pin, retained=False)
+    proof = root / "proof"
+    proof.mkdir(mode=0o700)
+    digest, owner = "a" * 64, "b" * 64
+    grant = {
+        "schema": watcher._SCHEMA,
+        "status": "active",
+        "standing_sha256": digest,
+        "owner": owner,
+        "bindings": [BINDING],
+        "generation": "c" * 32,
+        "selector": str(project.selector),
+        "origin": origin,
+        "project": project.identity,
+        "native_project": None,
+        "local_snapshot": pin.name,
+    }
+    amendment = proof / "DIRECT-SUPERVISION.json"
+    amendment.write_text(json.dumps(grant, indent=2, sort_keys=True) + "\n")
+    amendment.chmod(0o600)
+    token = hashlib.sha256(amendment.read_bytes()).hexdigest()
+    job = watcher.Watcher(
+        project,
+        lambda: watcher.Standing(proof, digest, owner),
+        schema=watcher._SCHEMA,
+    )
+    record_before = project.record.read_bytes()
+    selector_before = project.selector.read_bytes()
+    amendment_before = amendment.read_bytes()
+    assert job.registration(pin, BINDING) == token
+    assert job.registration(other_pin, BINDING) == token
+    assert job.registration(other_pin, BINDING, retained=True) == token
+    swept = []
+    monkeypatch.setattr(
+        watcher.supervision,
+        "sweep",
+        lambda *args, **kwargs: swept.append(args) or [],
+    )
+    assert job.recover(other_pin, token) == []
+    assert swept and swept[-1][0].samefile(pin) and swept[-1][0] != pin
+    assert job.recover(pin, token) == []
+    assert project.record.read_bytes() == record_before
+    assert project.selector.read_bytes() == selector_before
+    assert amendment.read_bytes() == amendment_before
+
+
+def test_local_grant_origin_ignores_publication_metadata_and_aliases(
+    installed, tmp_path
+):
+    job, pin = local_job(installed, tmp_path / "project")
+    project = job.tracker
+    token = authorize((job, pin))
+    original = project.record.read_bytes()
+    value = json.loads(original)
+    value["extra_metadata"] = "ignored"
+    project.record.write_text(json.dumps(value))
+    project.record.chmod(0o600)
+    assert job.registration(pin, BINDING) == token
+
+    value = json.loads(original)
+    value["schema_version"] = 1
+    value["pending_snapshot"] = pin.name
+    project.record.write_text(json.dumps(value))
+    project.record.chmod(0o600)
+    assert job.registration(pin, BINDING) == token
+
+    alias = project.config.with_name("CONFIG")
+    if alias.exists() and alias.samefile(project.config):
+        value = json.loads(original)
+        value["config_dir"] = str(alias)
+        project.record.write_text(json.dumps(value))
+        project.record.chmod(0o600)
+        assert job.registration(pin, BINDING) == token
+    else:
+        project.record.write_bytes(original)
+        project.record.chmod(0o600)
 
 
 @pytest.mark.parametrize(
@@ -262,6 +534,74 @@ def test_approved_lead_stays_watched_after_a_fleet_change(lead):
             assert register(first, role) is None
 
 
+def test_live_leadership_check_uses_physical_identity_for_aliased_pin(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    roster = json.dumps(
+        {"value": {"seats": [{"role_slot_id": "owner", "role": {"role_code": "DEV"}}]}}
+    ).encode()
+    roster_hash = hashlib.sha256(roster).hexdigest()
+    binding = f"leadership/{roster_hash}/owner"
+    config = configure(root / "Work/config", "LEAD")
+    fleet = config / "orchestration/fleet.yml"
+    policy = yaml.safe_load(fleet.read_bytes())
+    chain = next(iter(policy["bindings"].values()))
+    policy["bindings"] = {binding: chain}
+    fleet.write_text(yaml.safe_dump(policy))
+    (config / "orchestration/tooling.yml").write_text(yaml.safe_dump({
+        "direct_delivery": {
+            "recovery_scope": "fleet",
+            "activation_realm": "demo",
+            "slot_roles": {"owner": "DEV"},
+            "modes": {"codex": "auto-review", "claude": "auto"},
+        }
+    }))
+    project = Project(config)
+    pin = project.bind()
+    realm = state / "kontor/demo"
+    (realm / "core-team-history").mkdir(parents=True, mode=0o700)
+    (realm / f"core-team-history/{roster_hash}.json").write_bytes(roster)
+    activation = realm / "fleet-activation.json"
+    activation.write_text(json.dumps({
+        "schema_version": 2,
+        "policy_hash": hashlib.sha256(fleet.read_bytes()).hexdigest(),
+        "core_team_revision_hash": roster_hash,
+    }))
+    proof = root / "proof"
+    proof.mkdir(mode=0o700)
+    digest, owner = "a" * 64, "b" * 64
+    job = watcher.Watcher(
+        project,
+        lambda: watcher.Standing(proof, digest, owner),
+        schema=watcher._SCHEMA,
+    )
+    grant = dict(
+        job._source(pin, retained=False),
+        schema=watcher._SCHEMA,
+        status="active",
+        standing_sha256=digest,
+        owner=owner,
+        bindings=[binding],
+        generation="c" * 32,
+        local_snapshot=pin.name,
+    )
+    amendment = proof / "DIRECT-SUPERVISION.json"
+    amendment.write_text(json.dumps(grant, indent=2, sort_keys=True) + "\n")
+    amendment.chmod(0o600)
+    token = hashlib.sha256(amendment.read_bytes()).hexdigest()
+    alias = pin.parent.with_name("HISTORY") / pin.name
+    if alias == pin or not alias.exists() or not alias.samefile(pin):
+        pytest.skip("filesystem does not expose the case alias")
+    assert job.registration(pin, binding) == token
+    assert job.registration(alias, binding) == token
+    activation.write_text("{}")
+    assert job.registration(alias, binding) is None
+
+
 def test_lead_needs_the_active_roster_and_the_approved_scope(lead):
     token = lead.authorize()
     register, first = lead.job.registration, lead.pin
@@ -400,7 +740,7 @@ def test_running_work_may_change_its_account_after_a_release(released):
     ("permission", "cannot supervise this assignment"),
     ("unsent", "original assignment, owner and pin"),
     ("assignment", "original assignment, owner and pin"),
-    ("foreign", "No such file"),
+    ("foreign", "Missing saved snapshot"),
     ("fleet", None),
 ])
 def test_an_older_snapshot_gives_running_work_no_new_right(released, installed, change, reason):

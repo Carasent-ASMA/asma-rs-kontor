@@ -638,23 +638,30 @@ python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" render "$PROJECT"
 KONTOR_CONFIG_DIR="$CONFIG" python3 -B "$PACK/scripts/pack.py" check "$PROJECT"
 ```
 
-Local `kontor` commands also accept the private folder registered on this
+Local `kontor` commands and the workflow program (`kontor-fleet` /
+`python -m kontor_fleet`) also accept the private folder registered on this
 computer with `kontor fleet bind --config-dir "$CONFIG"` when neither the flag
-nor the variable names one. One registered folder is taken; with several, the
-command takes the one whose workspace contains the current folder. With none it
-names `kontor fleet bind`. `kontord`, the pack tool and the plugin keep their
-explicit selection rules.
+nor the variable names one. The bind writes a versioned `source.json` record
+under the machine state root; repeating the same bind is safe, while a changed
+binding needs explicit `--rebind`. In a terminal with no selected or registered
+folder, `kontor fleet bind` asks once for the folder. One registered folder is
+taken; with several, the command takes the one whose workspace contains the
+current folder, and otherwise names the choices. With none it names
+`kontor fleet bind`. `kontor config resolve` prints the same verified selection
+as versioned JSON for non-Rust consumers. `kontord`, the pack tool and the
+plugin keep their explicit selection rules.
 
 The rules are:
 
-- `--config-dir` wins over `KONTOR_CONFIG_DIR`, and for local `kontor` commands
-  both win over the registered private folder.
+- `--config-dir` wins over `KONTOR_CONFIG_DIR`, and for local `kontor` and
+  workflow-program commands both win over the registered private folder.
 - Resolve a relative input once against the setup invocation's working
   directory. Record the absolute selection (§7.2) and pass it to later
   commands and services.
 - There is no fallback to the current directory, an unregistered repository, a
-  realm, an ASMA path or an old file. A missing selection, missing folder,
-  missing referenced file or invalid YAML is refused by name.
+  realm, an ASMA path, an old ASMA pointer file or another project. A missing
+  selection, missing folder, missing referenced file, changed or linked folder
+  or invalid YAML is refused by name.
 - The same selected YAML source serves Paseo-direct and Kontor-governed work.
   Setting up the direct option does not require `kontord`.
 - The Kontor Paseo plugin reads its session prompts from the same folder, in

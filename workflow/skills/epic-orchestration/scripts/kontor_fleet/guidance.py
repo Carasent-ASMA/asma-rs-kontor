@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import uuid
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from . import direct
@@ -81,9 +81,16 @@ def _text(value: object) -> str:
 
 def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, dict]:
     try:
-        root = config_dir.resolve(strict=True)
+        try:
+            root = config_dir.resolve(strict=True)
+        except OSError as error:
+            raise direct._error_with_path(error, config_dir)
         path = direct._reference(root, "orchestration/orchestration.yml")
-        data = direct._mapping(direct.load_settings(path.read_bytes()))
+        try:
+            raw = path.read_bytes()
+        except OSError as error:
+            raise direct._error_with_path(error, path)
+        data = direct.load_entry(raw)
         project = direct._mapping(data.get("project"))
         roots = direct._mapping(project.get("resource_roots"))
         if data.get("schema_version") != 1 or not roots:
@@ -96,14 +103,19 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
         )
         settings = {}
         if include_settings:
+            tooling_path = root / "orchestration/tooling.yml"
             try:
-                (root / "orchestration/tooling.yml").lstat()
+                tooling_path.lstat()
             except FileNotFoundError:
                 return identity, settings
+            except OSError as error:
+                raise direct._error_with_path(error, tooling_path)
             path = direct._reference(root, "orchestration/tooling.yml")
-            tooling = direct._mapping(
-                direct.load_settings(path.read_bytes())
-            )
+            try:
+                raw = path.read_bytes()
+            except OSError as error:
+                raise direct._error_with_path(error, path)
+            tooling = direct._mapping(direct.load_settings(raw))
             # Keep existing empty-settings pins. Never hide a type error such
             # as 2.0 in place of 2 from the native evaluator.
             settings = dict(direct._mapping(tooling.get("guidance", {})))
@@ -111,7 +123,9 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
                 if type(settings.get(key)) is type(default) and settings[key] == default:
                     del settings[key]
         return identity, settings
-    except (OSError, TypeError, ValueError, direct.yaml.YAMLError):
+    except FileNotFoundError:
+        raise GuidanceError("Cannot verify the selected guidance configuration.") from None
+    except (TypeError, ValueError, direct.yaml.YAMLError):
         raise GuidanceError("Cannot verify the selected guidance configuration.") from None
 
 
@@ -264,7 +278,12 @@ def policy_content(config_dir, expected):
             return None
         data = direct._reference(config_dir, ref).read_bytes()
         if hashlib.sha256(data).hexdigest() == expected:
-            return _hash(direct._mapping(direct.load_settings(data)))
+            policy = direct._mapping(direct.load_settings(data))
+            direct.team_descriptions(policy)
+            # Raw bytes stay pinned. Only the correction's executable policy comparison
+            # ignores advisory text, just as it ignores comments and mapping order.
+            policy.pop("team_descriptions", None)
+            return _hash(policy)
     except (OSError, ValueError, TypeError, direct.yaml.YAMLError):
         return None
     return None
@@ -384,15 +403,22 @@ def retained_work(config_dir, assignment, routes):
     return found
 
 
-_REVIEW_COMMANDS = (
+_FOREGROUND_COMMANDS = (
     "\n\nRun checks in the foreground and wait for each command to finish. "
     "Avoid background jobs, detached processes and process substitution. "
     "For a comparison, write each result to a separate file in your temporary "
     "directory first, then run diff -q left.txt right.txt there."
 )
 
+_REVIEW_COMMANDS = _FOREGROUND_COMMANDS + (
+    " Focus on the requested outcome, affected callers and unresolved findings. "
+    "For each blocker, name the violated requirement or credible failure, evidence and material impact. "
+    "Keep speculative improvements advisory. Reuse valid evidence for unchanged behavior. "
+    "Keep required checks and report missing required evidence as HOLD."
+)
 
-def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False) -> dict:
+
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False, reassessments=None) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
     goal, brief = fields.pop("goal_id"), fields.pop("brief")
@@ -510,6 +536,9 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         # Keep the original brief hash. The full sent prompt, including
         # the receiver check, is independently pinned by the evaluator.
         order = brief
+        if reassessments:
+            from . import successor
+            order += "\n\n" + successor.report(reassessments)
         if intake:
             order += (f"\n\nBefore work, run python -I -B -m kontor_fleet accept --goal={goal} "
                       "using the trusted project interpreter and assigned config. Start only on "
@@ -521,6 +550,8 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         review = fields["role"] in ("QA", "AUD")
         orders = [order] if not review or pin else []
         if review:
+            if pin:
+                orders.append(order + _FOREGROUND_COMMANDS)
             orders.append(order + _REVIEW_COMMANDS)
         for candidate in orders:
             body = _evaluate(dict(request, brief=candidate))
@@ -592,11 +623,11 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
 
 
 def _review_owner() -> str | None:
-    """Only the original live lead may acknowledge a review without a verdict."""
+    """Identify the live lead for reviews recovered from matching histories."""
     return os.environ.get("PASEO_AGENT_ID")
 
 
-def _verify_supervised_result(db, fields, payload, *, replay=False):
+def _verify_supervised_result(db, fields, payload, *, replay=False, observed_rejection=None):
     """A supervised worker may never attest to its own work under an alias."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return
@@ -622,19 +653,30 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         # An uncertain send cannot become evidence for a successor.
         if (_never_sent(state) and fields["outcome"] == "failed"
                 and fields["assignment_id"] == attempt.get("assignment_id")):
+            if challenge and "epic" not in challenge and not replay:
+                from . import plan_history
+
+                order, = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (fields["assignment_id"],)).fetchone()
+                plan_history._pins(db, order, state)
+                if not plan_history.work_free(db, order, state) or fields["executor"] != attempt.get("agent_id"):
+                    raise GuidanceError("Require a proven refusal, stop or unissued work input for every attempt.")
             return
         raise GuidanceError("Reconcile supervised delivery before recording a result.")
     verifier = fields["verifier"]
     owner = (attempt.get("parent_input") or {}).get("owner")
     if challenge and fields["outcome"] == "verified":
         raise GuidanceError("For an architect report acknowledge receipt only. No verified verdict is available.")
+    if (challenge and "epic" not in challenge and not replay and "original_evidence_hash" not in fields
+            and (fields["outcome"] != "intervention" or payload.get("kind") != "retire-plan-v1")):
+        raise GuidanceError("Preserve the consultation until independently retired or acknowledged.")
     if review:
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.
         if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
                 or payload.get("verdict") not in (
                     "pass", "reject", "hold", "unreadable", "unconfirmed", "unconfirmed_reject")
-                or (payload["verdict"] in ("unconfirmed", "unconfirmed_reject")
+                or ((payload["verdict"] in ("unconfirmed", "unconfirmed_reject")
+                     or ("review_end" in state and payload["verdict"] == "pass"))
                     and (not owner or verifier != owner or owner != _review_owner()))
                 # An adverse observation releases custody only. It cannot earn
                 # credit, count as a worker failure or permit a repeat review.
@@ -651,8 +693,12 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         elif payload["verdict"] != "reject":
             raise GuidanceError("Only a counterexample can reassess a review.")
         owner = review["builder"]
+    mechanical = (review and observed_rejection and observed_rejection == _hash(state)
+                  and not os.environ.get("PASEO_AGENT_ID") and payload["verdict"] == "reject"
+                  and fields["outcome"] == "verified" and verifier == "kontor/observed-rejection@1"
+                  and "original_evidence_hash" not in fields and state.get("reply_proof"))
     if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
-            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
+            or not mechanical and not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
             or verifier in (owner, correction.get("prior_owner"), correction.get("original_agent_id"))):
         raise GuidanceError("Require the assigned worker and an independent native verifier. "
                             "For an existing owner-recorded failure use confirm-failure-v1.")
@@ -699,6 +745,8 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
             )
         except sqlite3.IntegrityError:
             raise GuidanceError("Evidence already recorded for a reassessment.") from None
+    from . import handoff
+    handoff.reassessed(db, fields)
     goal = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (identity,)).fetchone()
     return {
         "assignment_id": identity,
@@ -996,7 +1044,7 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
         return dict(assignment_id=identity, recovered=prior is None, recorded=False)
 
 
-def record(config_dir: Path, result: Path) -> dict:
+def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
     """Settle once or append an adverse reassessment. Exact retries are no-ops."""
     from . import legacy
 
@@ -1036,6 +1084,11 @@ def record(config_dir: Path, result: Path) -> dict:
     # Only a new positive confirmation requires live identity. A later caller
     # can still obtain a readback of an identical settled result.
     initial = None
+    retirement = payload.get("kind") == "retire-plan-v1"
+    if retirement:
+        from . import plan_retirement
+
+        retirement_witness = plan_retirement.witness(config_dir, project, fields, payload)
     if outcome == "received":
         from . import architect
         if "original_evidence_hash" in fields:
@@ -1045,6 +1098,18 @@ def record(config_dir: Path, result: Path) -> dict:
         from . import team
 
         initial = team.witness(config_dir, project, identity)
+    prepared = None
+    if (outcome in ("verified", "failed") and "original_evidence_hash" not in fields
+            and "revision" in payload):
+        from . import integration
+
+        # A failure may still deliver authentic generated files. Resolve their
+        # actual inputs outside the write lock, never from the result payload.
+        try:
+            prepared = integration.prepare_result(project, identity, payload)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            if outcome != "failed":
+                raise
     live_verifier = delegated = None
     if (outcome == "verified" and "confirmation_review" in payload
             and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
@@ -1078,7 +1143,10 @@ def record(config_dir: Path, result: Path) -> dict:
             if previous is None:
                 architect.acknowledge(db, witness)
         else:
-            _verify_supervised_result(db, fields, payload, replay=previous is not None)
+            _verify_supervised_result(db, fields, payload, replay=previous is not None,
+                                      observed_rejection=observed_rejection)
+        if retirement and previous is None:
+            plan_retirement.retain(db, fields, digest, payload, retirement_witness)
         inconclusive_marker = None
         if previous is None:
             # A continuation may have reached the worker before its reply
@@ -1098,7 +1166,17 @@ def record(config_dir: Path, result: Path) -> dict:
                     from . import lifecycle, team
 
                     team.require_initial(db, state, fields, payload, initial, project=project)
-                    lifecycle.writer_result(state, payload)
+                    lifecycle.writer_result(state, payload, db=db, prepared=prepared)
+                elif outcome == "failed" and prepared and state.get("phase") == "accepted":
+                    from . import lifecycle
+
+                    # Recheck custody and the exact pair in this transaction.
+                    # Losing that proof must never suppress a negative receipt.
+                    with suppress(OSError, ValueError, RuntimeError, KeyError, TypeError):
+                        lifecycle.writer_result(state, payload, db=db, prepared=prepared)
+                if outcome == "verified" and (state.get("delivery") or {}).get("lifecycle"):
+                    from . import handoff
+                    handoff.retain(db, goal, state, fields, payload)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)

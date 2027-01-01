@@ -33,7 +33,7 @@ describe("the subagent counts this server's own Kontor sends", () => {
     const list = vi.fn<List>(async (id) => id === "s-1" ? statuses("running", "completed", "running", "failed", "canceled") : statuses("completed"));
     const client = local(list), open = vi.fn(() => client as never);
     const answer = await serve(open)({ hostId: "host-a", sessionIds: ["s-1", "s-2", "s-1"] });
-    expect(answer).toEqual({ sessions: [{ id: "s-1", working: 2 }, { id: "s-2", working: 0 }] });
+    expect(answer).toEqual({ sessions: [{ id: "s-1", empty: false, working: 2 }, { id: "s-2", empty: false, working: 0 }] });
     expect(readSessionSubagents.output.parse(answer)).toEqual(answer);
     expect(JSON.stringify(answer)).not.toContain("Private title");
     expect(list).toHaveBeenCalledTimes(2);
@@ -41,14 +41,22 @@ describe("the subagent counts this server's own Kontor sends", () => {
     expect(client.close).toHaveBeenCalledTimes(1);
   });
 
+  it("distinguishes an empty provider list from finished helpers and old readers", async () => {
+    const none = await serve(() => local(async () => statuses()) as never)({ hostId: "host-a", sessionIds: ["s"] });
+    expect(none).toEqual({ sessions: [{ id: "s", working: 0, empty: true }] });
+    expect(readSessionSubagents.output.parse({ sessions: [{ id: "s", working: 0 }] })!.sessions[0]!.empty).toBeUndefined();
+  });
+
   it("leaves out a session whose read fails or reports an error, never 0", async () => {
     const list: List = async (id) => { if (id === "gone") throw new Error("Agent not found"); return id === "error" ? { subagents: [], error: "No history" } : statuses("running"); };
-    expect(await serve(() => local(list) as never)({ hostId: "host-a", sessionIds: ["gone", "error", "ok"] })).toEqual({ sessions: [{ id: "ok", working: 1 }] });
+    expect(await serve(() => local(list) as never)({ hostId: "host-a", sessionIds: ["gone", "error", "ok"] })).toEqual({ sessions: [{ id: "ok", empty: false, working: 1 }] });
   });
 
   it("answers null for another server and without a connection of its own", async () => {
     const list = vi.fn<List>(async () => statuses("running")), input = { hostId: "host-a", sessionIds: ["s-1"] };
-    expect(await serve(() => local(list) as never)({ ...input, hostId: "host-b" })).toBeNull();
+    const open = vi.fn(() => local(list) as never);
+    expect(await serve(open)({ ...input, hostId: "host-b" })).toBeNull();
+    expect(open).not.toHaveBeenCalled();
     expect(await serve(() => null)(input)).toBeNull();
     expect(await serve(() => local(list, { connect: async () => { throw new Error("refused"); } }) as never)(input)).toBeNull();
     expect(await serve(() => local(list, { serverId: "host-b" }) as never)(input)).toBeNull();

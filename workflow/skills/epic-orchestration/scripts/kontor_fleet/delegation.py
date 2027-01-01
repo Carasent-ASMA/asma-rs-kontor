@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def _require(ok):
         raise ValueError("No matching active, authorized parent assignment.")
 
 
-def _read(db, project, goal, child):
+def _read(db, project, goal, child, *, reconcile=False):
     _require(db is not None)
     state = confirmation._state(db, goal)
     _require(
@@ -76,7 +77,8 @@ def _read(db, project, goal, child):
     delivery._time(terms["deadline"] or delivery._NO_DEADLINE)
     delivery._time(min(attempt["placement_expiry"], attempt["send_expiry"]))
     delivery.check(state)
-    _require(delivery.now() < token["lease_until"])
+    if not reconcile:
+        _require(delivery.now() < token["lease_until"])
     if attempt["work_key"][0] == "AUD" and not token.get("review"):
         _require(not delivery._enrolled(db, project, terms["epic"], terms["task"])[0])
     if target := token.get("verification_of"):
@@ -93,8 +95,8 @@ def _read(db, project, goal, child):
     return state, request, balance
 
 
-def _native(attempt, recovery, place):
-    proof = continuation._native(attempt, {"step": "receive"})
+def _native(attempt, recovery, place, *, step="receive"):
+    proof = continuation._native(attempt, {"step": step})
     _require(
         proof.get("session") == guidance._sha(recovery["session"])
         and proof.get("prompt") == guidance._sha(attempt["prompt_hash"])
@@ -104,6 +106,36 @@ def _native(attempt, recovery, place):
             proof.get(k) == attempt[k] for k in ("provider", "model", "mode", "effort")
         )
     )
+
+
+def renew(project, goal, state, request, verify):
+    """Reconcile a running original input. No replacement, continuation or extra spend."""
+    from . import lead_goal
+
+    token = state["delivery"]
+    attempt = state["attempts"][-1]
+    _require(not os.environ.get("PASEO_AGENT_ID") and token["lease_until"] <= delivery.now()
+             and not token.get("verification_of") and "reply_proof" not in state)
+    pin = Path(request["config"])
+    role = attempt["work_key"][0]
+    place = dispatch._resolved_place(
+        Path(request["placement"]), dispatch._policy(pin, request["binding"], role, live=False),
+        project=project, role=role, observed=state,
+    )
+    _native(attempt, state["recovery"], dispatch._writer_session(place), step="reconcile")
+    _require(supervision.parent_identity(request["parent"]) == request["parent_proof"])
+    verify()
+    with guidance._history(project, wait=False) as db:
+        current, watch, _ = _read(db, project, goal, attempt["agent_id"], reconcile=True)
+        _require(current == state and watch == request)
+        lead_goal.gate(db, current, request)
+        _require(current == state)
+        delivery.reserve(db, project, goal, current, "sending")
+        _require(current["delivery"]["effect"] == token["effect"])
+        current["revision"] += 1
+        _require(db.execute("UPDATE dispatch SET body=?,revision=? WHERE goal=? AND revision=?",
+                            (json.dumps(current, sort_keys=True), current["revision"], goal, state["revision"])).rowcount == 1)
+    return current
 
 
 def accept(pin: Path, goal: str, watcher) -> dict:
@@ -164,6 +196,11 @@ def accept(pin: Path, goal: str, watcher) -> dict:
     with delivery._snapshot(project) as db:
         fresh, current, remaining = _read(db, project, goal, child)
         _require(state == fresh and current == request)
+        # Reconciling a prior send cannot authorize a worker to start
+        # after its branch or dependency was invalidated.
+        token = fresh.get("delivery", {})
+        if "follows" in token or ("checkout" in token and fresh.get("correction_proof")):
+            delivery.fence(db, project, fresh)
         if target:
             _require(
                 _target(db, target, place, request["parent"], child, request)
@@ -180,6 +217,12 @@ def accept(pin: Path, goal: str, watcher) -> dict:
     token = state["delivery"]
     if before := (token.get("review") or {}).get("predecessor"):
         extra["predecessor"] = before
+    if component := token.get("component"):
+        extra["component"] = component
+    if link := token.get("follows"):
+        extra.update(predecessor=link["assignment"], base=link["base"])
+    if seal := (token.get("review") or {}).get("combination"):
+        extra["combination"] = seal
     return dict(
         status="accepted",
         goal_id=goal,

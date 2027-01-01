@@ -1,4 +1,4 @@
-"""A finished peer audit without a live witness is never an approval."""
+"""One independently checked report can survive a lost completion event."""
 
 import json
 import sqlite3
@@ -128,7 +128,7 @@ class ReviewEnd(unittest.TestCase):
             self.state, self.attempt, self.place, self.title, self.labels, self.rows
         )
 
-    def test_completed_search_cannot_approve(self):
+    def test_completed_search_preserves_exact_report(self):
         end = self.read()
         self.assertEqual(end["message_id"], "return")
         self.assertNotIn("terminal_event_sha256", end)
@@ -143,7 +143,6 @@ class ReviewEnd(unittest.TestCase):
         lifecycle.verify_reply(self.state, self.attempt, payload)
         for change in (
             dict(answer="Different\nPASS"),
-            dict(verdict="pass"),
             dict(verdict="reject"),
             dict(verdict="hold"),
         ):
@@ -392,7 +391,10 @@ class ReviewEnd(unittest.TestCase):
                 self.state, self.attempt, self.place, self.title, self.labels, rows
             )
 
-        self.assertIn("review_end_sha256", read("loading", "completed"))
+        self.state["review_end"] = read("loading", "completed")
+        lifecycle.verify_reply(self.state, self.attempt, dict(
+            role="AUD", revision=self.place["commit"], verdict="pass", answer="Report\nPASS"
+        ))
         with self.assertRaises(ValueError):
             read(
                 "loading", "completed", cli=lambda rows: rows[5].update(status="failed")
@@ -417,7 +419,7 @@ class ReviewEnd(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read("loading", "completed", change=change)
 
-    def test_no_failed_commands_still_requires_a_new_verdict(self):
+    def test_clean_pass_uses_matching_histories(self):
         native.NativeReply.write(self, success(), native.answer("PASS"))
         rows = [
             dispatch._parent_input(r, PARENT) if reply.peer(r) else r
@@ -429,6 +431,25 @@ class ReviewEnd(unittest.TestCase):
         self.assertIn("review_end_sha256", end)
         self.assertNotIn("terminal_commit_sha256", end)
         self.assertNotIn("terminal_event_sha256", end)
+
+        self.state["review_end"] = end
+        evidence = dict(verdict="pass", answer="PASS", role="AUD", revision=self.place["commit"])
+        lifecycle.verify_reply(self.state, self.attempt, evidence)
+        self.assertIn("PASS", reply.review_note(end))
+        self.assertEqual(
+            recovery_events._incident(self.state, dict(status="active"), None, "review_unconfirmed"),
+            ("verification", None),
+        )
+        for key in ("cleanup", "hold", "adverse", "review_notices_sha256"):
+            marked = dict(end)
+            del marked["return_readback_sha256"]
+            marked[key] = True
+            marked["return_readback_sha256"] = guidance._hash(marked)
+            with self.subTest(key=key), patch.dict(self.state, review_end=marked), self.assertRaises(ValueError):
+                lifecycle.verify_reply(self.state, self.attempt, evidence)
+        for change in (dict(role="QA"), dict(revision="other"), dict(answer="Changed\nPASS")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                lifecycle.verify_reply(self.state, self.attempt, dict(evidence, **change))
 
     def test_only_bound_reviewer_and_unchanged_checkout(self):
         for change in (
@@ -454,6 +475,13 @@ class ReviewEnd(unittest.TestCase):
                 self.read()
 
     def test_one_inconclusive_review_allows_one_successor(self):
+        self.check_successor("PASS", "inconclusive")
+
+    def test_unsettled_writer_gets_independent_confirmation_after_adverse_end(self):
+        self.state["delivery"]["review"].update(role="QA", initial=True, writer="a" * 64)
+        self.check_successor("REJECT", "intervention")
+
+    def check_successor(self, verdict, outcome):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.executescript("""
@@ -466,7 +494,7 @@ class ReviewEnd(unittest.TestCase):
         goal = lifecycle.child_id(identity, review)
         self.state["delivery"]["goal"] = self.labels["operation"] = goal
         self.a["seat"]["labels"]["operation"] = goal
-        self.state["review_end"] = self.read()
+        self.state["review_end"] = self.read("Report\n" + verdict)
         db.execute("insert into dispatch values (?,?)", (goal, json.dumps(self.state)))
         original = self.attempt["assignment_id"]
         db.execute("insert into pins values (?,?)", (original, goal))
@@ -475,9 +503,15 @@ class ReviewEnd(unittest.TestCase):
             return lifecycle._next(db, identity, review)
 
         self.assertEqual(next_review(), review)
-        db.execute("insert into results values (?,?)", (original, "inconclusive"))
+        db.execute("insert into results values (?,?)", (original, outcome))
         successor = dict(review, predecessor=original)
         self.assertEqual(next_review(), successor)
+        if outcome == "intervention":
+            self.assertIn("reproduce", lifecycle.notice(db, successor))
+            self.assertEqual(db.execute("select outcome from results").fetchall(), [(outcome,)])
+            db.execute("update results set outcome='inconclusive'")
+            self.assertEqual(next_review(), review)
+            db.execute("update results set outcome='intervention'")
         child = lifecycle.child_id(identity, successor)
         self.assertNotEqual(child, goal)
         db.execute(
@@ -494,6 +528,16 @@ class ReviewEnd(unittest.TestCase):
             ),
         )
         self.assertEqual(next_review(), successor)
+        if outcome == "intervention":
+            # A later review may have no answer to pass on, or itself be inconclusive.
+            second = "e" * 64
+            db.execute("insert into pins values (?,?)", (second, child))
+            for status in ("failed", "inconclusive"):
+                db.execute("insert into results values (?,?)", (second, status))
+                note = lifecycle.notice(db, dict(review, predecessor=second))
+                self.assertIn(original, note)
+                self.assertIn("reproduce", note)
+                db.execute("delete from results where assignment_id=?", (second,))
         db.execute(
             "update dispatch set body=? where goal=?",
             (
@@ -513,7 +557,7 @@ class ReviewEnd(unittest.TestCase):
         db.execute("update results set outcome='verified'")
         self.assertEqual(next_review(), review)
 
-    def test_ledger_refuses_success_or_a_different_owner(self):
+    def test_original_lead_can_verify_one_pass(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         end = self.read()
@@ -556,10 +600,13 @@ class ReviewEnd(unittest.TestCase):
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 guidance._verify_supervised_result(db, {**fields, **change}, evidence)
+        verified = dict(fields, outcome="verified")
+        passed = dict(evidence, verdict="pass")
+        guidance._verify_supervised_result(db, verified, passed)
+        with patch.object(guidance, "_review_owner", return_value=WORK), self.assertRaises(ValueError):
+            guidance._verify_supervised_result(db, verified, passed)
         with self.assertRaises(ValueError):
-            guidance._verify_supervised_result(
-                db, dict(fields, outcome="verified"), dict(evidence, verdict="pass")
-            )
+            guidance._verify_supervised_result(db, dict(verified, verifier=WORK), passed)
 
     def test_owner_records_once_before_independent_successor(self):
         self.record_end(False)
@@ -584,10 +631,15 @@ class ReviewEnd(unittest.TestCase):
     def test_lost_hold_remains_inconclusive_before_a_new_independent_check(self):
         self.record_end(False, hold=True)
 
-    def record_end(self, adverse, *, hold=False):
+    def test_one_clean_report_settles_without_another_order(self):
+        self.record_end(False, verify=True)
+
+    def record_end(self, adverse, *, hold=False, verify=False):
         answer = "Report\nREJECT" if adverse else "Report\nHOLD" if hold else "Report\nPASS"
         verdict = "unconfirmed_reject" if adverse else "unconfirmed"
         outcome = "intervention" if adverse else "inconclusive"
+        if verify:
+            verdict, outcome = "pass", "verified"
         identity = "f" * 64
         review = self.state["delivery"]["review"]
         review.update(
@@ -605,7 +657,7 @@ class ReviewEnd(unittest.TestCase):
             recovery_events._incident(
                 self.state, dict(status="active"), None, "review_unconfirmed"
             ),
-            ("review_adverse" if adverse else "review_unconfirmed", None),
+            ("review_adverse" if adverse else "review_unconfirmed" if hold else "verification", None),
         )
         self.enterContext(patch.object(guidance, "_review_owner", return_value=PARENT))
         self.enterContext(patch.object(guidance, "_config", return_value=("test", {})))
@@ -619,6 +671,12 @@ class ReviewEnd(unittest.TestCase):
                 return_value=("writer", "digest", "builder", "time", "slot"),
             )
         )
+        # This synthetic writer is enrolled on a single-component task.
+        def read(requested, *, envelope):
+            self.assertEqual((requested, envelope), (identity, True))
+            return {"lifecycle": {"components": {}}}
+
+        self.enterContext(patch.object(lifecycle.d, "_read", read))
         original = self.attempt["assignment_id"]
         with guidance._history("test") as db:
             db.execute(
@@ -674,6 +732,14 @@ class ReviewEnd(unittest.TestCase):
         self.assertTrue(guidance.record(self.cli, request)["recorded"])
         self.assertFalse(guidance.record(self.cli, request)["recorded"])
         with guidance._history("test") as db:
+            if verify:
+                from kontor_fleet import lead_goal
+
+                self.assertIsNone(lead_goal._unproven(db, self.state, {original: path}))
+                self.assertEqual(lifecycle._next(db, identity, review), review)
+                self.assertEqual(db.execute("select outcome from results").fetchall(), [("verified",)])
+                self.assertFalse((self.cli / "requests").exists())
+                return
             successor = dict(review, predecessor=original)
             if adverse:
                 self.assertEqual(lifecycle._next(db, identity, review), review)

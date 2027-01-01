@@ -251,7 +251,11 @@ Resolve missing proof with the builder before handoff. Give each reviewer
 the original criteria, target, exact revision, prior open findings and
 permitted evidence. Keep sealed reviews independent.
 
-**Task QA and audit.** Independently verify claims and add your own cases.
+**Task QA and audit.** Scale checks to the actual change within the selected
+policy. For routine changes use focused tests. For feature changes add
+affected integration paths. For high-risk effects include failure and
+recovery cases. Keep mandatory checks. Treat preferences and speculative
+improvements as advisory. Independently verify claims and add your own cases.
 Check the change, affected callers and contracts, unresolved findings,
 credible regressions and relevant integration. Reuse prior evidence only
 for the scope it still proves. Trace changed inputs, including the base,
@@ -378,6 +382,32 @@ QA or audit. A changed session, missing native history or unresolved
 activity keeps the order on hold. Preserve the evidence and reconcile
 the existing order without sending another prompt or replacing the advisor.
 
+For a standalone consultation, a live completion and a recovered
+completion use the same activity checks. Every tool must match the
+original native timeline and provider history, with a completed foreground
+result. The supported projections are Bash, Read, Grep, Glob, WebFetch
+and WebSearch. Preserve every consultation's complete provider history,
+including turns with no visible native tools. A provider-only call or
+unsupported result metadata keeps the order on hold. An unknown, stopped,
+delegated, detached or failed call cannot earn a receipt. Reconcile missing
+evidence on the original order.
+
+New standalone reply proofs bind the checked activity in
+`standalone_provider_sha256`. The acknowledgment request is unchanged.
+Before enrolling with a pre-upgrade receipt, Fleet rechecks the original
+session without reissuing the work or changing the receipt. Restore that
+evidence if missing. A withdrawn watch alone does not invalidate the
+retained proof.
+
+For an already enrolled standalone plan, the original advisor chat can
+remain closed during initial QA registration and identical replay. Repeat
+the original plan with only the frozen initial QA checkout added. Preserve
+the reviewer routes, exclusions, authority and all earlier dispositions.
+Fleet must read the original native turn and provider history and reproduce
+the exact saved proof. Interrupted or archived chats, additional inputs
+and missing evidence stay held. Closure cannot establish the first
+receipt or grant verification credit.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private
@@ -436,6 +466,108 @@ QA, audit and correction requirements. Before adopting the format
 update all readers together. To roll back before first use, restore
 the previous catalog pin and matching readers. After enrollment keep
 a compatible reader until settlement. Never rewrite existing records.
+
+#### A revised standalone plan before first enrollment
+
+Preserve each assignment, placement, original policy and host pin, checkout,
+watch evidence, native history and exact report. Keep receipt and disposition
+files private. The original lead still owns the orders. An acknowledged
+report can be superseded only by a separate, later challenge for the current
+plan. Keep the same approved Goal, result, parent, grant, project, ticket,
+topic and baseline. Use a different verified consultation checkout and
+advisor for the selected challenge, distinct from every earlier report.
+Earlier orders are obligations only. Their number or mutual independence
+cannot provide approval. Never renew an enrolled standalone plan this way.
+
+Before ordering that challenge, account for every earlier consultation.
+
+- For a sealed, eligible report use the original receipt procedure above.
+  For an expired seal, adverse reassessment, missing authority, unexplained
+  activity or conflicting evidence, keep the hold. Expiry grants nothing.
+- For a pending launch or send, repeat the original dispatch with its
+  existing assignment and placement. Recover the original worker and
+  message. A confirmed connection stop can retry under the same order.
+  An absent worker or uncertain send stays reserved. Do not start a
+  replacement order or infer failure from silence.
+- When abandoning an order proven never sent, use the ordinary failed
+  result with the original assignment and executor. Every earlier attempt
+  must have a confirmed refusal or stop. The last may also have dispatch's
+  explicit unissued marker after a pre-send interruption. That keeps its
+  run charge. A pending launch alone never qualifies.
+- For an accepted unsealed turn, first reconcile the same watched order.
+  Only a direct independent checker can record the narrow intervention
+  below. An earlier generic failure or intervention cannot be upgraded.
+
+For an intervention the checker must independently inspect the original
+registered assignment, native and provider histories, all commands and
+effects. This procedure supports only complete foreground `ls` listings
+with literal paths, including a failed missing-path lookup. It requires
+both original inputs, the provider's final stop, matching tool calls and
+results, no background work, unchanged checkout and the original report.
+Other commands and incomplete or disputed histories stay held. Preserve
+every reservation, watch and charge until the normal readers reconcile it.
+
+Use the standard result request and evidence file above with the original
+assignment, advisor as executor, independent checker as verifier and
+`outcome=intervention`. Replace the evidence object with
+
+```json
+{
+  "kind": "retire-plan-v1",
+  "effects": "foreground-listings-only",
+  "result_sha256": "SHA-256 of the complete final UTF-8 report",
+  "calls_sha256": "canonical digest of all tool call items after the work input"
+}
+```
+
+Canonical digests use SHA-256 of UTF-8 JSON with sorted keys, ASCII
+escaping, no whitespace separators and no non-finite numbers. Before
+recording, the checker must issue a standalone assistant message containing
+only `RETIRE-PLAN-V1 ` followed by the canonical digest of
+`[assignment_id, executor, verifier, evidence]`. Record with the standard
+`result` command from that same direct native session while this is its
+latest assistant message. Keep that session separate from the lead,
+advisors and builder. A changed decision needs reconciliation. The
+intervention is never a receipt or delivery, QA, audit or release evidence.
+
+For two or more consultations, add `predecessors` to the selected task's
+quality request. Key it by each earlier final assignment ID. Use
+`{"unsent": true}` only for proven unsent orders. For each report supply
+its exact text and a decision for the whole report and each challenge field.
+For additional fields include their names too. For an array of objections
+use one key per entry, starting with `objections[0]`. Each decision must
+be `addressed` or `declined` with a reason. Leave disputes on hold.
+
+```json
+{
+  "predecessors": {
+    "original assignment ID": {
+      "report": "complete original final message including the Plan challenge line",
+      "resolved": {
+        "report": {"decision": "addressed", "reason": "Revised the compatibility plan."},
+        "expected": {"decision": "addressed", "reason": "Added acceptance cases."},
+        "compatibility": {"decision": "addressed", "reason": "Keep legacy client tests."},
+        "edgeCases": {"decision": "addressed", "reason": "Test cancellation during retry."},
+        "integration": {"decision": "addressed", "reason": "Exercise the original caller."}
+      }
+    }
+  }
+}
+```
+
+Only the latest challenge can enroll. Its first assignment pin must already
+include all previous settlements. A late result requires a fresh challenge
+within the original authority and limits. Repeat an interrupted enrollment
+with identical inputs. Keep the private responses for independent review.
+The record retains commitments, never the report text. Prior advice gives
+no permission to build, publish, merge or release.
+
+Qualify the workflow pack, selected catalog, CLI, Goal publisher, watcher,
+worker intake, recovery, archive and completion readers together before use.
+Verify exact revision and instruction pins on each host. Before first use
+restore the matching prior pins and readers to roll back. After a new record
+exists, stop new work, preserve histories and retain compatible readers for
+reconciliation. Never delete a witness or rewrite a record to downgrade.
 
 In the builder brief include one line `Challenged plan: {"plan":"exact task plan text"}`.
 The plan and advisor must match the approved delivery. In a correction brief
@@ -535,6 +667,171 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it. Use `--now` for progress only when no watch needs to stay active. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Recover missing receipts from the original orders with their owners. Correct rejected work and obtain fresh independent checks. Only the operator may decide whether to close despite an unresolved earlier verdict. Manual closure without `--check` stops outstanding orders. It proves no check and satisfies no release gate. |
 
+#### Continuing integration on one ticket
+
+Keep the original Goal open. Before enrolling components, upgrade every
+reader of that Goal, including the installed Fleet CLI, plugin runtime
+and running watchers. Install the project's trusted catalog integration
+in the same interpreter. An older reader refuses the new lifecycle field
+for the whole Goal. If a release needs rollback after enrollment, keep a
+compatible reader for this history. Never strip fields, replace the
+ledger or edit an earlier order to make an old reader accept it.
+
+Prepare the registered managed worktrees using the project workflow.
+Check each origin, branch, tracked upstream and native workspace. Add
+`components` to the existing `goal plan --order` document. Keep the
+original task exactly as approved, including its original baseline. For
+example, replace the paths, IDs and full commit placeholders below.
+
+```json
+{
+  "components": {
+    "KEY-101": {
+      "module": {
+        "cwd": "/managed/module", "workspace_id": "original-workspace",
+        "baseline": "ORIGINAL_MODULE_SHA", "result": "Deliver the module"
+      },
+      "cli": {
+        "cwd": "/managed/catalog", "workspace_id": "catalog-workspace",
+        "baseline": "CATALOG_BASE_SHA", "result": "Regenerate and verify the CLI"
+      }
+    }
+  }
+}
+```
+
+The installed project reader checks repository ownership and declares
+dependencies. A path or matching commit alone grants no access. The
+original placement stays in `TSW • KEY-101`. Select the catalog workspace
+`TSW • KEY-101 • cli` with `"component": "cli"` in its writer placement.
+Use the original team binding and ordinary supervised dispatch for both.
+Require a clean, committed result from each builder. Use `cycle` with that
+builder's own receipt for each independent QA and audit. The catalog
+review names the module assignment, evidence, revision and generated
+output digest. Regenerate the approved pin and all managed outputs from
+that module revision before submitting the catalog result.
+
+When an integration needs a new writer after a verified result, use a
+fresh assignment ID and add this field to its ordinary placement.
+
+```json
+{
+  "follows": {
+    "writer": "/evidence/latest-writer.json",
+    "checks": ["/evidence/qa.json", "/evidence/audit.json"],
+    "base": "EXACT_TRACKED_UPSTREAM_SHA"
+  }
+}
+```
+
+Use the predecessor's exact revision as the placement commit. Integrate
+the named base and retain both histories. A new upstream tip before
+reservation needs another preflight. After reservation, retry or resume
+the same assignment with its original base, even after a fast-forward.
+Reconcile a rewritten branch or an uncertain send before continuing.
+
+For a squash, use the published SHA as both the placement commit and
+the base. It must still be on the tracked branch. Verify that its tree
+matches the reviewed revision or that its change from its sole parent
+matches the reviewed change from the common base exactly. This permits
+unrelated files to change before and after the squash. Obtain fresh
+builder, QA and audit evidence at the published SHA.
+
+When the module changes, regenerate the catalog against the latest
+settled module. Keep the old reservation, dependency revisions and
+results. If the old catalog was settled but became stale before both
+checks passed, supply every verified check in the list above. Leave
+the list empty if none was verified. A settled inconclusive observation
+remains in history and earns no credit. Resolve outstanding checks first.
+If the host received a check but its acknowledgement was lost, reconcile
+the original order against its issued pair. A new send still requires
+current inputs. A rejection always requires a correction. Keep the
+original placement, rejection history and deadline. A later render
+must pass fresh independent checks for the exact new combination.
+
+If a catalog build fails before it records the module revision, retain
+the original reservation. Recovery requires a verified module writer
+and a matching input digest from the trusted renderer. Never infer a
+past input from today’s checkout. Reconcile an issued order under its
+original terms even if the input later fails review. A fresh send,
+including a correction, requires inputs that still pass review.
+If an input is rejected, settle its replacement before resuming the
+dependent correction. The original reservation stays in history. The
+new result must prove what was actually built. A finding against an
+older revision in the same repository must reach the next writer and
+both independent reviewers. Recover the exact evidence named in the
+assignment and verify the correction on a new revision.
+
+A verified review receipt proves the reviewer answered. Fleet retains
+the verdict even for older epic tasks outside quality reporting. If an
+earlier reader retained no verdict, keep dependent sends on hold. Recover
+the original review files. Use the checked successor procedure above for
+a new integration after confirmed passes, or correct a rejected revision.
+Never infer approval from receipt alone.
+
+If a new adverse report invalidates a linked writer’s starting revision
+before the first commit, stop and independently confirm that failure.
+Record the failed assignment with exactly two evidence fields. Use
+`revision` for the unchanged placement commit and `reassessment` for
+the SHA-256 of the new adverse receipt on the same component’s history.
+Only this confirmed failure permits a correction at the starting commit.
+Use the original correction procedure, integrate the reserved base and
+verify the new commit independently. Never invent a failure to move on.
+
+Recheck the upstream and dependencies when the worker accepts work.
+An interrupted continuation first reconciles the existing attempt.
+Recheck unresolved writer conflicts before charging. If the final check
+or client confirms that no continuation went out, keep the original
+debit and reason. Reuse the debit only for that same interrupted work.
+Recheck all limits on the next attempt. An uncertain send still requires
+reconciliation. Never count it as a refusal.
+For missing render evidence, use only complete sets of authenticated
+inputs recorded before failure. Matching generated files can establish
+what the failed build used. They confer no approval.
+Previously stopped tickets stay outside the completed result.
+
+At merge supply the actual repository and source to the publication
+check. A linked worktree of the same repository is sufficient for merge.
+At installation supply the exact authorized source checkout and approved
+destination. Set `KONTOR_RELEASE_CHECKS` to a JSON array of both sets of
+receipt paths for the supported merge or install command. For a manual
+check use the same evidence and target. For example,
+
+```sh
+kontor-fleet goal release-check --task KEY-101 --revision "$CLI_SHA" \
+  --repository "$CLI_OWNER_REPO" --source "$CLI_WORKTREE" \
+  --check "$MODULE_QA" --check "$MODULE_AUDIT" \
+  --check "$CLI_QA" --check "$CLI_AUDIT"
+```
+
+Use a clean linked checkout on a named branch for supervised writers.
+Keep the same registered worktree through review. When the operator
+changes the wanted result or approves a continuing Goal, submit the
+unchanged component plan again and order fresh checks. Keep the original
+component outcomes and receipts. Keep the original lead and grant for
+an existing correction chain. A new lead cannot inherit that authority
+by replaying the component list. After verified completion or a stop,
+a new Goal can add another ticket without restoring the old component
+checkouts. Stopped work remains unproven. The retired ticket grants no
+publication rights or credit to the new Goal.
+
+Install the new Fleet reader with the project CLI wheel first. Only
+then activate the new Rust merge command. Hold managed merges throughout
+the switch. For rollback, restore the Rust command before restoring the
+old wheel. If any linked work already exists, retain compatible readers
+until that work is reconciled.
+
+Integrate the module before publishing the catalog. Refresh the tracked
+mainline and regenerate both mirrors and the pin from the actual merged
+module. Preserve the tracked project section in AGENTS.md. The preview pin alone
+cannot authorize catalog publication. Recheck the merged module and its
+catalog combination if either commit changes.
+
+Keep both pairs of receipts for `goal finish`. A dependency or generated
+output change reopens the combination. Unrelated upstream changes alone
+do not invalidate checks on an unchanged revision. The lead, builder,
+QA reviewer and auditor must be distinct for each publication.
+
 **A question with a recommendation**
 
 For an ordinary question, include a recommended reply when you can
@@ -566,7 +863,10 @@ an inconclusive check independently. Keep the original result in the ledger.
 The publication check covers one planned ticket, its exact revision and the
 required audits. A different unfinished builder still matters for whole-goal
 completion. An order in `started_before` is not permission to publish. For
-an eligible earlier builder use `initial_qa` as described below. For settled
+an eligible earlier builder use `initial_qa` as described below. If the
+operator resumed a linked single-ticket order under this Goal, use the
+ordinary release check for that assignment or its recorded correction.
+The original team, task, checkout, limits and required checks still apply. For settled
 work with no eligible plan, keep its evidence intact and integrate it through
 a separately authorized planned ticket with its own builder, independent
 checks and release permission. Do not rename the old change to bypass checks.
@@ -626,6 +926,47 @@ requested outcome conflicts with a mandatory gate, explain the conflict
 and suggest an achievable result within the gate. Never treat a suggestion
 or a chat reply as approval.
 
+Use `kontor fleet show --teams` to compare the selected project's watched
+team bindings and model order. Treat `team_descriptions` as optional advice.
+Choose the team that fits the evidence, risk and capacity. No explanation
+or exception is needed to depart from a description. Check availability,
+activation where configured, the standing watch grant, role eligibility
+and independent reviewers before dispatch. An empty list supplies no team.
+
+Choose the writer binding separately for each ticket. Different tickets in
+one Goal can run on different teams. Keep one owner for each ticket across
+restarts. A standard task needs an eligible writer and independent QA.
+When the mandate, risk or project requires audit, include the ticket in
+`"required_audits": ["KEY-101"]` in the plan and use a team with a separate
+AUD slot. QA and audit must verify the same builder and revision. An empty
+list on extension keeps earlier requirements. Complex work and prior
+writers keep their existing checks.
+
+If a standard fix reveals a new audit requirement and the team has no AUD
+slot, wait for its writer to settle. Before review, the original lead can
+resubmit just that ticket to `goal plan`. Keep all task fields except the
+writer binding, select an eligible team with QA and AUD, include
+`required_audits` and add this field to the same private order.
+
+```json
+{
+  "audit_transfers": {
+    "KEY-101": {
+      "assignment": "latest-settled-assignment-digest",
+      "writer_receipt": "/absolute/path/to/the/verified-writer-receipt",
+      "reason": "The fix changes permissions."
+    }
+  }
+}
+```
+
+Keep the checkout and verified revision intact. Open orders, unresolved
+effects and existing reviews of that revision block this transfer.
+Resending the same decision preserves the original history and charges.
+A second transfer is refused. Upgrade all readers before using mixed
+rosters (`kontor/lifecycle@2`), audit requirements or transfers. Keep
+compatible readers on recovery and leave older records unchanged.
+
 Use [review cycles](#review-cycles) for each new task.
 The order for `plan` is a private JSON file. Take each `binding` from the
 selected team and each `baseline` from the exact clean commit.
@@ -649,7 +990,7 @@ selected team and each `baseline` from the exact clean commit.
 ```
 
 Kontor adds the project, lead, watch permission and approval itself. It
-also selects one watched QA and one AUD binding of the writer's team.
+also selects the watched QA and available AUD bindings from each writer's team.
 Add `routes` keyed by reviewer role when the approved work limits them,
 `excluded_vendors` for other contributors, and `initial_qa` keyed by task
 with `cwd` and `workspace_id` when QA must pass before the writer settles.
@@ -662,7 +1003,7 @@ role, workspace, path and baseline. Include `quality` and `initial_qa` for
 that task. Use a separate registered worktree at the builder’s exact clean
 commit for `initial_qa`. This also works when adding tasks to an existing
 plan. Only the original lead can order the check. The builder keeps its
-reservation and earlier deadline. The plan allows no new build on that task.
+reservation and earlier deadline. Use the original failure receipt for any correction on that task.
 
 A one-time audit may have recorded an intervention before this repair.
 Use the same Goal and lead. Fleet checks that the old audit is retired,
@@ -679,6 +1020,10 @@ Keep the exact challenged plan line, Tickets desk topic, task, placement,
 policy and original watch. Include the original challenge in `quality`,
 use `ticket_topic` and supply `initial_qa` for the one task. Register the
 separate review checkout as `ASW • KEY-101 • INITIAL QA • Topic`.
+For a closed advisor on an unchanged enrolled plan, repeat registration
+with the original challenge and add only the initial QA checkout. Fleet
+can reuse an older received turn if its full command and provider history
+still matches the original seal. This cannot acknowledge a new consultation.
 Keep the builder’s reservation and earlier deadline. Prepare the check
 with the original assignment ID.
 
@@ -697,7 +1042,10 @@ obtain the challenge and enroll the plan before dispatch.
 Run the initial check below with the original assignment ID. After a sealed
 QA pass, record the builder result, then order a separate independent AUD
 check with the builder receipt. Both checks must pass. Keep all other gates.
-For further building under this plan use a new ticket.
+If the initial check rejects the change, record the failure and use the
+normal correction path on that assignment. Keep the failure receipt and
+original limits. Recheck the corrected revision with QA and AUD. Do not
+start a second builder order outside that correction history.
 
 An old failed result stays in history. One read-only audit can check it under
 the goal. Add the returned `delivery_id` to the placement file and
@@ -1100,16 +1448,32 @@ alone proves nothing. A promoted process deliberately terminated by a
 matching cleanup command can support retirement only. This requires
 the original background call, a recorded SIGTERM or exit 143 and the
 later successful cleanup targeting that command. A retained witness
-preserves the restriction even after the runtime record disappears. A context compaction must start and complete in
-the same turn. Keep the witness when this happens. A compacted review
-can only be retired without certifying the result. A passive read cannot create that observation. Use the
+preserves the restriction even after the runtime record disappears. Context compaction does not invalidate a review
+when both histories cover the whole turn, including matching start and
+completion markers. Missing, interrupted or contradictory activity stays
+on hold. A passive read cannot create that observation. Use the
 existing authorized watch or reattach as the original lead. This also
 works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
 
-Only the original lead can record this case. Preserve the complete report
-ending in `PASS` or `HOLD` and the exact assignment, role and revision. Use verdict
-`unconfirmed` with outcome `inconclusive`. Keep every finding and hold.
+A completed OpenCode read of an earlier Paseo activity report is a lookup.
+The requested and returned session must both match the recorded predecessor
+for the same task, writer, role and revision. The report cannot supply
+the current verdict. A closed review may retire without approval after
+a foreground comparison of sorted file lists from two literal Git ranges.
+For an unloaded recursive search, Fleet checks the original cleanup request
+and absence of both the shell and its process group. A surviving pipeline
+keeps that review pending. Continue independent tasks in the meantime.
+
+One independent review is enough. If the live completion event was lost
+and Fleet confirms both histories match a clean `PASS`, the original lead
+can record verdict `pass` with outcome `verified`. Keep the exact answer,
+assignment, role and unchanged revision. Reconcile earlier findings and
+leave previous results intact. Do not order another review for a lost event.
+
+For a retirement-only observation or `HOLD`, only the original lead can
+record the complete report with verdict `unconfirmed` and outcome
+`inconclusive`. Keep every finding and hold.
 Recheck the same revision with a new independent cycle that reconciles
 the predecessor. Never resubmit the old order or use the observation
 as approval.
@@ -1120,10 +1484,12 @@ reviewer, role and revision. Only the original lead may record verdict
 evidence and the integration hold. If the writer was already reassessed,
 new review admission remains blocked by `writer_unsettled`. Use the
 original registered watch or reattach to that exact accepted review.
-Only its adverse observation can be retained on this path. It cannot
-start, resume or replace work. This settles custody without certifying
-a verdict, charging a new failure or opening a same-revision retry. Confirm
-the defect separately and reconcile the writer result as described above.
+This records the observation without certifying a verdict or charging a
+failure. If the writer still awaits initial QA, run the normal cycle with
+`--pending-writer` on that revision. The new independent reviewer must
+read the report, reproduce the findings and explain any disagreement.
+Use the new evidence to settle the writer. Never reuse the earlier answer
+as a verdict. For an already settled writer, confirm the defect separately.
 A correction still needs its own authority, original worker, remaining
 budget and deadline. Require fresh independent checks on the corrected
 revision. When a native answer lacks a receipt or histories conflict, the
@@ -1943,8 +2309,7 @@ entries, staged, unstaged or untracked changes. The verified QA option allows
 no descendant commit; ordinary writer progress keeps its existing rules.
 
 For an ordinary supervised read-only audit, use a separate verified bundle.
-The `AUD` role uses `evidence-audit` on the selected team's `audit` or
-`inspector` slot. Supply contributor exclusions and preserve the approved
+Use `evidence-audit` on the selected team's configured `AUD` slot. Supply contributor exclusions and preserve the approved
 reviewer separation. Check the watch grant, account, effective model, effort,
 permissions and access to frozen inputs before releasing work. The directive
 instructs the auditor to work read-only. It grants no permissions and cannot

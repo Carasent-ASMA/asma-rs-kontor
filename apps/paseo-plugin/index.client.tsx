@@ -1,3 +1,5 @@
+import { nativePills, hasPillItems, webPills } from "./client/hide-subagents";
+import { contributeTeams } from "./client/team-control";
 import { createElement, useEffect } from "react";
 import type {
   PluginClientContext,
@@ -7,7 +9,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { useHosts } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { contributeReturnControl } from "./client/return-control";
+import { contributeKontorChip } from "./client/kontor-chip";
 import { contributePromotionCommand } from "./client/promotion-command";
 import { registerTopicOffer } from "./client/topic-offer";
 import { registerLimitNote } from "./client/limit-switch";
@@ -92,7 +94,7 @@ function SessionsSidebarItem({
 
 export default function contribute(client: PluginClientContext): () => void {
   const summaryAttachments = registerSummaryAttachments(client);
-  const SummaryScreen = (props: PluginScreenProps) => createElement(SummaryAttachmentAvailability.Provider, { value: summaryAttachments.available }, createElement(KontorScreen, props));
+  const SummaryScreen = (props: PluginScreenProps) => createElement(SummaryAttachmentAvailability.Provider, { value: summaryAttachments.available }, createElement(KontorScreen, { ...props, teamPills: hasPillItems(client), webPills: webPills(client), mobileClient: nativePills(client) ? client : undefined }));
   contributePromotionCommand(client);
   const cleanups = [
     registerTopicOffer(client, SESSIONS_SCREEN_ID),
@@ -169,7 +171,7 @@ export default function contribute(client: PluginClientContext): () => void {
     const key = handOffOpen(ownServerId, { kind: "session", agentId });
     return openKontor(input => client.openScreen(input), SESSIONS_SCREEN_ID, key, ownServerId);
   });
-  const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
+  const stopReturnControl = contributeKontorChip(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
   // Paseo lists every offered id and lets a plugin see and move only a choice of an id it offers. So the old ids are
@@ -215,6 +217,7 @@ export default function contribute(client: PluginClientContext): () => void {
       readPagesUntilJoined(null);
       // The composer pills follow this server's session list. Paseo may never draw this installation's own row or screen.
       startHostDirectory(serverId);
+      cleanups.push(contributeTeams(client, serverId));
     },
     () => { if (!stopped) retry = setTimeout(join, JOIN_RETRY_MS); });
   // Without plugin calls this app cannot say which server this Kontor belongs to; its sidebar then works alone.

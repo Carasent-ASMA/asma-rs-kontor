@@ -11,10 +11,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path, PureWindowsPath
 from typing import cast
 
@@ -119,6 +120,10 @@ def _index(value: object, key: str) -> dict[str, Document]:
 class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     """Reject conflicting mapping entries before selecting any route."""
 
+    def __init__(self, stream, *, entry=False):
+        super().__init__(stream)
+        self.entry = entry
+
     def construct_mapping(
         self, node: yaml.nodes.MappingNode, deep: bool = False
     ) -> dict[object, object]:
@@ -136,15 +141,49 @@ class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
             keys.add(key)
         return super().construct_mapping(node, deep=deep)
 
+    def resolve(self, kind, value, implicit):
+        """Apply YAML core scalar typing only to the project entry."""
+        tag = super().resolve(kind, value, implicit)
+        if self.entry and kind is yaml.ScalarNode and implicit[0]:
+            if re.fullmatch(r"[+-]?0[0-9]+", value):
+                return "tag:yaml.org,2002:str"
+            if re.fullmatch(r"[+-]?0o[0-7]+", value):
+                return "tag:yaml.org,2002:int"
+            if re.fullmatch(r"[+-]?(?:[0-9]+(?:[.][0-9]*)?[eE][+-]?[0-9]+|[.][0-9]+(?:[eE][+-]?[0-9]+)?)", value):
+                return "tag:yaml.org,2002:float"
+            if (tag == "tag:yaml.org,2002:timestamp"
+                    or (tag == "tag:yaml.org,2002:bool" and value.lower() not in {"true", "false"})
+                    or (tag in {"tag:yaml.org,2002:int", "tag:yaml.org,2002:float"}
+                        and ("_" in value or ":" in value))):
+                return "tag:yaml.org,2002:str"
+        return tag
+
+
+def load_entry(data: bytes) -> dict:
+    """Keep policy and tooling YAML on their existing loaders."""
+    try:
+        return _mapping(copy.deepcopy(_parsed(data, entry=True)))
+    except yaml.YAMLError:
+        raise DirectRouteError("Invalid YAML configuration.") from None
+
 
 @lru_cache(maxsize=32)
-def _parsed(data: bytes) -> object:
-    return yaml.load(data, Loader=_UniqueKeyLoader)
+def _parsed(data: bytes, *, entry: bool = False) -> object:
+    return yaml.load(data, Loader=partial(_UniqueKeyLoader, entry=entry))
 
 
 def load_settings(data: bytes) -> object:
     """Read YAML once per exact text; one command asks for the same files often."""
     return copy.deepcopy(_parsed(data))
+
+
+def _error_with_path(error: OSError, path: Path) -> OSError:
+    """Keep the OS error class and errno, and name the path that failed."""
+    if error.filename is not None:
+        return error
+    if error.errno is not None and error.strerror is not None:
+        return type(error)(error.errno, error.strerror, str(path))
+    return type(error)(f"{error}: {path}")
 
 
 def _reference(root: Path, value: object) -> Path:
@@ -160,8 +199,18 @@ def _reference(root: Path, value: object) -> Path:
         or relative.suffix not in {".yml", ".yaml"}
     ):
         raise DirectRouteError("Expected a project-relative YAML reference.")
-    resolved = (root / relative).resolve(strict=True)
-    if not resolved.is_relative_to(root) or not resolved.is_file():
+    target = root / relative
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError as error:
+        raise _error_with_path(error, target)
+    if not resolved.is_relative_to(root):
+        raise DirectRouteError("Expected a contained project YAML file.")
+    try:
+        info = resolved.stat()
+    except OSError as error:
+        raise _error_with_path(error, resolved)
+    if not stat.S_ISREG(info.st_mode):
         raise DirectRouteError("Expected a contained project YAML file.")
     return resolved
 
@@ -316,6 +365,74 @@ def _delivery(root: Path) -> Document:
         roles.setdefault(key, slots.get(slot, slot.upper()))
         _name(roles[key])
     return dict(settings, roles=roles, **{key: bindings for key in keys})
+
+
+def team_descriptions(policy: Document) -> Document:
+    """Validate annotations against the authored bindings, never the other way around."""
+    descriptions = _mapping(policy.get("team_descriptions", {}))
+    if not descriptions:
+        return descriptions
+    teams = {key.split("/")[1] for key in _mapping(policy.get("bindings"))
+             if key.startswith("team/") and _single(key)}
+    for team, text in descriptions.items():
+        if (team not in teams or not isinstance(text, str) or not text.strip()
+                or len(text) > 240 or not text.isprintable() or "@" in text
+                or text.startswith(("/", "~")) or "\\" in text):
+            raise DirectRouteError("Expected one short description for an existing team.")
+    return descriptions
+
+
+def team_choices(pin: Path) -> Document:
+    """Show the selected binding, role and model order. No launch or grant is implied."""
+    from .edit import _steps
+
+    settings = _delivery(pin)
+    check_team_activation(pin, settings)
+    policy = _mapping(load_settings(_fleet_bytes(pin)))
+    descriptions = team_descriptions(policy)
+    roles = _mapping(settings.get("roles"))
+    chains = _mapping(policy.get("chains"))
+    models = _mapping(policy.get("models"))
+    watched = settings.get("watch_bindings", [])
+    if not isinstance(watched, list):
+        raise DirectRouteError("Invalid team watch selection.")
+    teams, orders = {}, {}
+    for key, value in _mapping(policy.get("bindings")).items():
+        if not key.startswith("team/") or not _single(key) or key not in watched:
+            continue
+        _, team, slot = key.split("/")
+        _name(team)
+        _name(slot)
+        name = _name(value)
+        if name not in orders:
+            try:
+                orders[name] = _steps(name, chains.get(name), models)
+            except ValueError:
+                raise DirectRouteError("Invalid team model chain.") from None
+        row = teams.setdefault(team, dict(bindings={}))
+        if team in descriptions:
+            row["description"] = descriptions[team]
+        row["bindings"][key] = dict(role=_name(roles.get(key)), chain=name)
+    return dict(teams=teams, chains=orders, proposal_only=True, native_actuation_authorized=False)
+
+
+def check_team_activation(root: Path, settings: Document) -> None:
+    """A project that requires local activation must have activated these exact bytes."""
+    if "activation_realm" not in settings:
+        return
+    try:
+        realm = _name(settings["activation_realm"])
+        base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        if not base.is_absolute():
+            raise DirectRouteError("Invalid state root.")
+        record = base / "kontor" / realm / "fleet-activation.json"
+        activation = _mapping(json.loads(record.read_bytes(), object_pairs_hook=_unique))
+        if (activation.get("schema_version") == 2
+                and activation.get("policy_hash") == hashlib.sha256(_fleet_bytes(root)).hexdigest()):
+            return
+    except (OSError, ValueError, yaml.YAMLError):
+        pass
+    raise DirectRouteError("Verify activation of the selected team policy.")
 
 
 def _leadership_root(root: Path, binding: str, digest: str) -> Path:

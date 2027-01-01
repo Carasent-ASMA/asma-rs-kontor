@@ -36,7 +36,7 @@ export function contributeReturnControl(
   client: PluginClientContext,
   screenId: string,
   summaryAttachmentAvailable = false,
-): () => void {
+): (reason?: "hidden") => void {
   const pills = new Map<string, RegisteredPill>();
   let stopped = false;
   // One body for every pill. This installation's client opens screens on its own host, the pill's host.
@@ -58,9 +58,11 @@ export function contributeReturnControl(
   }
 
   function removeAll(): void {
+    const errors: unknown[] = [];
     for (const agentId of [...pills.keys()]) {
-      removePill(agentId);
+      try { removePill(agentId); } catch (error) { errors.push(error); }
     }
+    if (errors.length) throw errors[0];
   }
 
   function registerAgent(entry: DirectoryEntry, state: DirectoryState): void {
@@ -126,10 +128,11 @@ export function contributeReturnControl(
 
   const releaseDirectory = bindHostDirectory(apply);
 
-  return () => {
+  return (reason) => {
+    if (stopped) return;
     stopped = true;
-    // First, so a throwing removal cannot leave a request for a later screen to open.
-    withdrawHandOff();
+    // Leaving chat can be part of opening Kontor. Only plugin teardown cancels navigation.
+    if (reason !== "hidden") withdrawHandOff();
     releaseDirectory();
     removeAll();
   };

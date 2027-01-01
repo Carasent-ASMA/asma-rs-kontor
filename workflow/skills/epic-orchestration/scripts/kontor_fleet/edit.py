@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import json
 import os
 import re
 import shutil
@@ -21,7 +20,15 @@ from pathlib import Path
 
 from . import apply, direct, guidance, replica, tracking
 from .apply import ApplyError, _FLEET, _HOST, _put, _require, _sha
-from .project import Project, SelectionError, _fleet, _read_local, _regular, _yaml
+from .project import (
+    Project,
+    SelectionError,
+    _fleet,
+    _read_local,
+    _regular,
+    _same_folder,
+    _yaml,
+)
 
 _CHAIN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]{0,47}(?:@[a-z0-9-]+)?$")
@@ -552,6 +559,10 @@ def _check(config: Path, payload: object) -> tuple[dict, dict]:
     if not isinstance(payload, dict):
         raise ApplyError("Expected a fleet draft.")
     project = Project(config, create_state=False)
+    try:
+        project.check_pending()
+    except (ValueError, OSError) as reason:
+        raise ApplyError(apply._reason(reason)) from None
     fleet_path = _fleet(project.config)
     fleet_relative = fleet_path.relative_to(project.config)
     old_bytes = _regular(fleet_path)
@@ -569,6 +580,7 @@ def _check(config: Path, payload: object) -> tuple[dict, dict]:
     new_text = rewrite(old_text, old_doc, chains, bindings)
     base_files = apply._load(project.config)
     base_local = _read_local(project.config, None)
+    _service(project.config)
     with _checked_plan(project.config, fleet_relative, new_text) as plan:
         if plan.nothing and chains == old_doc["chains"] and bindings == old_doc["bindings"]:
             result = {"status": "unchanged"}
@@ -642,6 +654,19 @@ def read(config: Path) -> dict:
         return {"status": "held", "operation": "edit", "reason": "Stopped."}
 
 
+def _service(config: Path) -> apply.Service:
+    host = _yaml(_regular(config / _HOST))
+    labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
+    service = apply.Service.read(guidance._text(labels.get("daemon")))
+    if service.registered:
+        _require(_same_folder(service.folder, config),
+                 "The service reads another project's configuration folder.")
+    else:
+        _require(not _same_folder(service.folder, config),
+                 "The service must keep its own copy of the fleet.")
+    return service
+
+
 def _read(config: Path) -> dict:
     project = Project(config, create_state=False)
     profile = project._profile()
@@ -650,9 +675,7 @@ def _read(config: Path) -> dict:
     fleet_path = _fleet(project.config)
     data = _regular(fleet_path)
     policy = _yaml(data)
-    host = _yaml(_regular(project.config / _HOST))
-    labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
-    service = apply.Service.read(guidance._text(labels.get("daemon")))
+    service = _service(project.config)
     realm = service.realm()
     try:
         _, active = apply._target(service, realm).current()
@@ -725,6 +748,7 @@ def command(config: Path, payload: object, *, approval: str | None = None) -> di
                     if (apply._load(project.config) != info["base_files"]
                             or _read_local(project.config, None) != info["base_local"]):
                         raise ApplyError("The files changed after the check. Run it again.")
+                    project.recover_pending(_locked=True)
                     written = False
                     try:
                         written = True

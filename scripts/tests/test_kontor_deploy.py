@@ -1585,5 +1585,63 @@ class ReplaceTest(WorldTest):
         self.assertEqual(len(polls), 2)
 
 
+class RegisteredReleaseTest(GuardedReleaseTest):
+    def setUp(self):
+        super().setUp()
+        self.config = self.world.home / "config"
+        self.config.mkdir(exist_ok=True)
+        self.args = self.args[:-2]
+        self.loaded = self.args.copy()
+        doc = plistlib.loads(self.path.read_bytes())
+        doc["ProgramArguments"] = self.args
+        self.path.write_bytes(plistlib.dumps(doc))
+        self.pins = (deploy.digest(self.path), *self.pins[1:])
+        self.status = dict(ok=True, selection=dict(origin="registered", config_dir=str(self.config)),
+                           components=dict(service=dict(installed=True, matches_registered=True,
+                                                        configured_config_dir=None, stale=[], problems=[])))
+        self.reads = 0
+
+    def answer(self, argv):
+        if argv == [str(self.world.bin / "kontor"), "config", "status"]:
+            self.reads += 1
+            return done(0, json.dumps(self.status))
+        return super().answer(argv)
+
+    def job(self):
+        return deploy.resolve_job(PRODUCTION_LABEL, REAL_GUI_DOMAIN, self.path, "ASMA-9992",
+                                  self.host, "replace", self.pins, self.config)
+
+    def test_registered_default_and_recheck(self):
+        self.release(self.job())
+        self.assertEqual(self.reads, 2)
+        self.assertTrue(self.running)
+        self.assertEqual(self.loaded, self.args)
+
+    def test_changed_registration_before_stop(self):
+        job = self.job()
+        self.status["selection"]["config_dir"] = str(self.world.home)
+        with self.assertRaises(deploy.Refused):
+            self.release(job)
+        self.assertFalse(self.recorder.launchctl())
+
+    def test_ambiguous_registration(self):
+        for section, field, value in [
+            ("selection", "origin", "environment"), ("selection", "config_dir", "/another"),
+            ("service", "configured_config_dir", str(self.config)),
+            ("service", "stale", ["old"]), ("service", "matches_registered", False),
+            ("service", "problems", ["missing"]), ("service", "installed", False),
+        ]:
+            with self.subTest(field=field):
+                data = self.status["selection"] if section == "selection" else self.status["components"]["service"]
+                original = data[field]
+                data[field] = value
+                with self.assertRaises(deploy.Refused):
+                    self.job()
+                data[field] = original
+        with self.assertRaises(deploy.Refused):
+            super().job()
+        self.assertFalse(self.recorder.launchctl())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@
 //! the folder and hand the terminal over. There is no second implementation.
 
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal as _};
 use std::path::Path;
 use std::process::Command;
 
@@ -157,6 +157,11 @@ const COMMANDS: &[CommandSpec] = &[
                 "BRANCH",
                 "Approved branch for a repository binding",
             ),
+            flag(
+                "rebind",
+                "rebind",
+                "Explicitly replace an existing binding for the same project",
+            ),
             CONFIG_DIR,
         ],
     },
@@ -174,6 +179,11 @@ const COMMANDS: &[CommandSpec] = &[
         about: "Report the effective project configuration and policy hash.",
         options: &[
             flag("sync", "sync", "Fetch and reconcile replicas"),
+            flag(
+                "teams",
+                "teams",
+                "Inspect the selected team bindings and model order",
+            ),
             value("pin", "pin", "DIGEST", "Inspect a historical snapshot"),
             hint(
                 value("worktree", "worktree", "PATH", "Check a config override"),
@@ -574,20 +584,41 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
         return ExitClass::Local;
     };
     let flag = command.get_one::<String>("config_dir").map(Path::new);
-    let selected = if spec.name == "bind" {
-        crate::selection::selected_bind_config_dir(flag)
+    let folder = if spec.name == "bind" {
+        match crate::selection::selected_config_dir(flag) {
+            Ok(folder) => Some(folder),
+            Err(problem)
+                if problem == crate::selection::UNREGISTERED
+                    && std::io::stdin().is_terminal()
+                    && std::io::stderr().is_terminal() =>
+            {
+                // Let the workflow program prompt once for the initial folder.
+                None
+            }
+            Err(problem) => {
+                let problem = if problem == crate::selection::UNREGISTERED {
+                    "no project config folder to bind: run `kontor fleet bind --config-dir <path>`"
+                        .to_owned()
+                } else {
+                    problem
+                };
+                output::note(problem);
+                return ExitClass::Local;
+            }
+        }
     } else {
-        crate::selection::selected_config_dir(flag)
-    };
-    let folder = match selected {
-        Ok(folder) => folder,
-        Err(problem) => {
-            output::note(problem);
-            return ExitClass::Local;
+        match crate::selection::selected_config_dir(flag) {
+            Ok(folder) => Some(folder),
+            Err(problem) => {
+                output::note(problem);
+                return ExitClass::Local;
+            }
         }
     };
     let mut program = Command::new(PROGRAM);
-    program.arg(format!("--config-dir={}", folder.display()));
+    if let Some(folder) = folder {
+        program.arg(format!("--config-dir={}", folder.display()));
+    }
     program.arg(spec.name);
     for option in spec.options {
         if option.id == "config_dir" {

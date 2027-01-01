@@ -1,4 +1,6 @@
 import { buildKontorSessionTree } from "./kontor-session-tree";
+import { ROLE_ORDER, TASK_JIRA_LABELS } from "../shared/ticket-roles";
+export { ROLE_ORDER, TASK_JIRA_LABELS };
 import {
   hasSessionAttention,
   isSessionRunning,
@@ -215,7 +217,7 @@ export const ROLE_ROOT_KEY = "roles";
 export const NO_ROLE = "No role";
 export const NO_ROLE_KEY = `${ROLE_ROOT_KEY}/no-role`;
 /** Display order only; it implies no handoff, sequence or completion. */
-export const ROLE_ORDER: readonly string[] = ["LSA", "TPM", "SA", "SWE", "QA", "AUD", "UAT", "SEC", "REV A", "REV B", "JUDGE"];
+
 
 function clean(value: string | null | undefined): string | null {
   if (typeof value !== "string") {
@@ -336,7 +338,7 @@ function mappedValue(
 /** Label keys whose value names a session's epic. */
 export const EPIC_LABELS = ["epic", "jira.epic", "origin.epic", "asma.epic"] as const;
 /** Label keys whose exact value may name a task's Jira key. */
-export const TASK_JIRA_LABELS = ["jira.issue", "task", "asma.task"] as const;
+
 /** Label key whose exact value may name a task's Kontor ticket. */
 export const TASK_TICKET_LABEL = "kontor.ticket";
 

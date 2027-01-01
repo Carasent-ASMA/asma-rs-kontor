@@ -38,6 +38,7 @@ fn short_help_lists_only_human_commands_and_names_the_full_list() {
     for command in [
         "acp",
         "acpupr",
+        "config",
         "confluence",
         "fleet",
         "git",
