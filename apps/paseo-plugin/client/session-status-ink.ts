@@ -1,6 +1,6 @@
 import type { Colors } from "./page-controls";
 import type { OrganizationState } from "./session-organization";
-import type { StatusFilter } from "./session-view";
+import { QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 
 export const KONTOR_BLUE_LIGHT = "#245bba";
 export const KONTOR_BLUE_DARK = "#9cbfff";
@@ -98,4 +98,12 @@ export const nativeFocus = (focused?: boolean): boolean => !!focused && !("docum
 /** Selection keeps its border; status icons share readable ink on all row/control surfaces. */
 export function sessionStatusInk(status: StatusFilter, colors: Colors): string {
   return readableInk(statusColor(status, colors), colors);
+}
+
+/**
+ * A session group's icon colour follows the group itself, not its place in the sortable order:
+ * the original quick groups keep their status ink and the other groups stay foreground.
+ */
+export function groupStatusInk(status: StatusFilter, colors: Colors): string {
+  return QUICK_STATUS_FILTERS.includes(status) ? sessionStatusInk(status, colors) : colors.foreground;
 }

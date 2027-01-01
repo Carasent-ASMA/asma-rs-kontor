@@ -673,7 +673,7 @@ try {
     await page.screenshot({ path: join(values.output, `${label}-toolbar-switcher.png`) });
     await page.getByTestId("kontor-switch-more").click();
     const panel = page.getByTestId("kontor-switch-more-panel");
-    assert.deepEqual(await panel.getByRole("group", { name: "All states", exact: true }).evaluate(group => [...group.querySelectorAll('[role="button"]')].map(node => node.dataset.testid.slice(19))), NINE, `${label}: More lists all nine`);
+    assert.deepEqual(await panel.getByRole("group", { name: "Session groups", exact: true }).evaluate(group => [...group.querySelectorAll('[role="button"]')].map(node => node.dataset.testid.slice(19))), [...NINE, "archived", "current", "background", "initializing", "closed", "earlier_error", "provider_blocked"], `${label}: Filter lists all sixteen groups`);
     await page.screenshot({ path: join(values.output, `${label}-toolbar-more.png`) });
     await page.getByTestId("kontor-switch-more-favorites").click();
     await panel.waitFor({ state: "detached" });

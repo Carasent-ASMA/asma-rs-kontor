@@ -247,6 +247,14 @@ sessions when the installation identity differs. Local commands stay hidden.
 After the build, run `EVIDENCE_DIR=/tmp/kontor-project-check node scripts/project-switch.browser.mjs`
 for the desktop, narrow drawer and host selection cases.
 
+## Reorder session groups
+
+Open `http://127.0.0.1:58142/?embed=1&scenario=integrated-review&sidebar=kontor` after
+building and starting the preview as above (the editing server uses
+`http://127.0.0.1:58141/?embed=1&scenario=integrated-review&sidebar=kontor`).
+Open Filter in the sidebar to reorder session groups; the saved order stays in this
+browser's storage across reload.
+
 ## Browser verification
 
 Use an installed Playwright-compatible module and Chromium executable. The
