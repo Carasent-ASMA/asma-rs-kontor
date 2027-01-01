@@ -69,8 +69,8 @@ def _identity(root: Path) -> str:
     return guidance._config(root, include_settings=True)[0]
 
 
-def _read_local(root: Path, shared: Path | None) -> dict[Path, bytes]:
-    """Only configuration documents belong in history. Host mapping stays local."""
+def _read_local(root: Path, shared: Path | None, *, retained: bool = False) -> dict[Path, bytes]:
+    """Host mapping and the live goal editor preference stay outside new snapshots."""
     _folder(root)
     data = {}
     fleet = _fleet(root).relative_to(root)
@@ -79,6 +79,8 @@ def _read_local(root: Path, shared: Path | None) -> dict[Path, bytes]:
         if entry.is_symlink():
             raise SelectionError("Linked configuration entry.")
         if entry.is_dir() or entry.suffix not in {".yaml", ".yml"} or name == Path("host.yml"):
+            continue
+        if not retained and name != fleet and name == Path("orchestration/goals.yml"):
             continue
         data[name] = _regular(shared if shared is not None and name == fleet else entry)
     return data
@@ -357,7 +359,7 @@ class Project:
         elif profile["source"] == "local":
             pin = self.history / digest
             _private(self.history)
-            if _digest(_read_local(pin, None)) != digest or _identity(pin) != self.identity:
+            if _digest(_read_local(pin, None, retained=True)) != digest or _identity(pin) != self.identity:
                 raise SelectionError("Modified configuration history.")
         else:
             raise SelectionError("Unknown configuration source.")

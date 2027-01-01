@@ -87,6 +87,31 @@ def test_separate_projects_and_selective_sharing(projects, tmp_path):
     assert not shared.exists()
 
 
+def test_local_goal_preference_preserves_watch_origin(projects):
+    a, _ = projects
+    project = Project(a)
+    pin = project.bind()
+    origin = project.local_watch_origin(pin, retained=False)
+    settings = a / "orchestration/goals.yml"
+    for words in (10000, 15000):
+        settings.write_text(f"result_max_words: {words}\n")
+        assert project.local_watch_origin(pin, retained=False) == origin
+        assert project.current() == pin
+        assert not (pin / "orchestration/goals.yml").exists()
+    settings.unlink()
+    settings.symlink_to(_fleet(a))
+    with pytest.raises(SelectionError, match="Linked configuration"):
+        project.current()
+    settings.unlink()
+    _fleet(a).write_bytes(_fleet(a).read_bytes() + b"\n# changed policy\n")
+    with pytest.raises(SelectionError, match="not the selected snapshot"):
+        project.local_watch_origin(pin, retained=False)
+    assert project.current() != pin
+    (pin / "orchestration/goals.yml").write_text("result_max_words: 2\n")
+    with pytest.raises(SelectionError, match="Modified configuration history"):
+        project.retained(pin.name)
+
+
 def test_shared_policy_follows_one_edit_in_both_projects(projects, tmp_path):
     x, y = map(Project, projects)
     shared = tmp_path / "fleet.yml"

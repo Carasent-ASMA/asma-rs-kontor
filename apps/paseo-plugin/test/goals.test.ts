@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeGoals } from "../server/goals";
-import type { EditOutcome } from "../server/fleet";
+import { runEditCommand, type EditOutcome } from "../server/fleet";
 import { goalReply, type Goal } from "../shared/goal";
 
 const LEAD = "538b2b51-e681-4f12-a1ae-1ed3644518ca", WORKER = "638b2b51-e681-4f12-a1ae-1ed3644518cb";
@@ -43,10 +43,28 @@ function setup(existing?: string) {
   const replyToLead = (input: object, extra: object = {}) => handlers.get(goalReply.name)!(input, {
     paseo, account: { service: false }, origin: { sessionId: "owner", transport: "local_ipc" }, ...extra,
   }) as Promise<{ sent: boolean; message: string | null }>;
-  return { root, agents, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, replyToLead, send, queue, pass: (ms: number) => { clock += ms; },
+  return { limits: () => handlers.get("goals.limits")!({}, {}), root, agents, lead, workers, sent, cards, paseo, write, order, runEdit, goals, events, follow, replyToLead, send, queue, pass: (ms: number) => { clock += ms; },
     answer: (next: typeof reply) => { reply = next; }, tap: (input: object) => handlers.get("goals.tap")!({ agentId: LEAD, ...input }, { paseo }) as Promise<{ goal: Goal | null; saved: boolean; message: string | null }>,
     timeline, turn: (part: "before" | "after", turnId?: string) => hooks[`agent.turn.${part}`]!({ agent: { id: LEAD }, turnId }, { paseo }), args: () => runEdit.mock.calls.map((call) => call[1]) };
 }
+
+it("reads the configured goal word limit without changing a goal", async () => {
+  const f = setup();
+  f.answer({ status: "ready", resultMaxWords: 12000 });
+  expect(await f.limits()).toEqual({ resultMaxWords: 12000 });
+  expect(f.args()).toEqual([["goal", "limits"]]);
+  f.answer({ status: "held", reason: "goal_invalid" });
+  expect(await f.limits()).toEqual({ resultMaxWords: null });
+});
+
+it("carries long goal responses without widening other Fleet commands", async () => {
+  const body = "mål 🚀 ".repeat(40000);
+  expect((await runEditCommand("cat", [], body)).failure).toBe("size");
+  const f = setup();
+  const script = join(f.root, "echo-draft");
+  writeFileSync(script, "#!/bin/sh\ncat\n", { mode: 0o700 });
+  expect((await runEditCommand(script, ["goal", "act"], body)).stdout).toBe(body);
+});
 
 describe("inline goal replies", () => {
   const question = { status: "needs" as const, now: "Which roles?", version: 17 };
