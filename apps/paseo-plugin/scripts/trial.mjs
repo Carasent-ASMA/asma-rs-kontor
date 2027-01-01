@@ -90,6 +90,18 @@ export function checkScriptTrial(env, { paseoHome, configDir }) {
     if (configDir) insideTrial(root, configDir, "--config-dir");
     if (env.KONTOR_CONFIG_DIR?.trim()) insideTrial(root, env.KONTOR_CONFIG_DIR.trim(), "KONTOR_CONFIG_DIR");
     if (env.HOME?.trim()) insideTrial(root, env.HOME, "HOME");
+    for (const name of [
+      "XDG_CONFIG_HOME",
+      "XDG_STATE_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "PASEO_HOME",
+      "KONTOR_PLUGIN_PASEO_HOME",
+      "KONTOR_PLUGIN_STATE_ROOT",
+    ]) {
+      const value = env[name]?.trim();
+      if (value) insideTrial(root, value, name);
+    }
     if (!env.TMPDIR?.trim()) throw new Error("TMPDIR must name a folder inside KONTOR_TRIAL_ROOT.");
     insideTrial(root, env.TMPDIR.trim(), "TMPDIR");
   } catch (error) {

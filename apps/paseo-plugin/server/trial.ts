@@ -102,6 +102,19 @@ export function checkTrialPaths(env: NodeJS.ProcessEnv, paths: { home: string; s
   if (paths.paseoHome) insideTrial(root, paths.paseoHome, "PASEO_HOME");
   insideTrial(root, paths.worktrees, "Paseo worktrees root");
   if (paths.configDir?.trim()) insideTrial(root, paths.configDir.trim(), "KONTOR_CONFIG_DIR");
+  for (const name of [
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "PASEO_HOME",
+    "KONTOR_PLUGIN_PASEO_HOME",
+    "KONTOR_PLUGIN_STATE_ROOT",
+    "KONTOR_CONFIG_DIR",
+  ]) {
+    const value = env[name]?.trim();
+    if (value) insideTrial(root, value, name);
+  }
   const tmp = env.TMPDIR?.trim();
   if (!tmp) throw new Error("Trial mode refused: TMPDIR must name a folder inside KONTOR_TRIAL_ROOT.");
   insideTrial(root, tmp, "TMPDIR");
