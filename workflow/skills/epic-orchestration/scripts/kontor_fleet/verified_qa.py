@@ -1257,7 +1257,9 @@ def writer_checkout(
                     # The catalog renderer checks the workflow prefix only.
                     # Preserve the reviewed project section byte for byte.
                     marker = b"<!-- template-part: project -->"
-                    prior = expected.get(path)
+                    # The tracked project text can change concurrently with
+                    # the generated workflow prefix. Preserve both changes.
+                    prior = (upstream if integrated_base else expected).get(path)
                     if prior is None or prior[0] != "100644":
                         raise _InstructionDrift("Instruction history drift in target checkout: AGENTS.md")
                     before = git("cat-file", "blob", prior[2]).split(marker)

@@ -387,15 +387,26 @@ def writer_result(state, payload, *, db=None, prepared=None):
                 for ancestor in (base, token["follows"]["commit"]):
                     reconciliation._git(root, "merge-base", "--is-ancestor", ancestor, revision)
             outputs = {}
-            if integration.current(record, task, component).get("dependencies"):
+            settled = dict(revision=revision)
+            part = integration.current(record, task, component)
+            if part.get("dependencies"):
                 d._require(prepared, "combination_changed")
                 seal, outputs = prepared
                 d._require(guidance._hash(outputs) == seal["generated"], "combination_changed")
                 integration.combination(db, token["id"], record, task, component,
                                         revision, prepared=seal)
-                if base:
-                    d._require(token["follows"]["inputs"] == seal["inputs"], "combination_changed")
+                settled["combination"] = seal
             _writer_checkout(root, revision, state, base=base, outputs=outputs)
+            if part and db is not None:
+                # The reservation describes the start. The settlement describes
+                # the exact independently rendered inputs the writer delivered.
+                # Keep both, atomically with the existing verified receipt.
+                before = state["revision"]
+                saved = dict(state, delivery=dict(token, settled=settled), revision=before + 1)
+                d._require(db.execute("""
+                    UPDATE dispatch SET revision=?, body=? WHERE goal=? AND revision=?""",
+                    (before + 1, json.dumps(saved, sort_keys=True),
+                     token["goal"], before)).rowcount == 1, "writer_unsettled")
         except (OSError, ValueError, KeyError) as error:
             raise guidance.GuidanceError("Verify the exact clean writer revision before settlement.") from error
 
@@ -423,6 +434,30 @@ def _confirmation(db, identity, record, verification):
     return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
 
 
+def _review_pair(db, record, identity, task, review, prepared, keep):
+    """An accepted check can still report the pair it actually received."""
+    from . import integration, successor
+
+    row = keep and db.execute("""
+        SELECT body FROM dispatch WHERE goal=? AND json_extract(body,'$.phase')='accepted'
+    """, (keep,)).fetchone()
+    if row:
+        token = json.loads(row[0])["delivery"]
+        issued = token["review"]
+        d._require(token["id"] == identity and token["task"] == task
+                   and keep == child_id(identity, issued)
+                   and all(issued.get(k) == value for k, value in review.items()),
+                   "checkpoint_mismatch")
+        seal = issued["combination"]
+        successor._validate_history(db, record, token, seal["inputs"])
+        return seal
+    # New and unsent checks require today's exact settled writers.
+    seal, _ = integration.combination(
+        db, identity, record, task, review.get("component"), review["revision"],
+        prepared=prepared)
+    return seal
+
+
 def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None, component=None):
     from . import integration
     options = {} if reassessed is None else {"reassessed": reassessed}
@@ -446,8 +481,12 @@ def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None
     if component:
         review["component"] = component
     if integration.current(record, task, component).get("dependencies"):
-        review["combination"], _ = integration.combination(
-            db, identity, record, task, component, commit)
+        prepared = token.get("settled", {}).get("combination")
+        if prepared and prepared["result"] != integration.plan(record, task)["result"]:
+            # A renewed result needs a new check under the current Goal.
+            prepared = dict(prepared, result=integration.plan(record, task)["result"])
+        review["combination"] = _review_pair(
+            db, record, identity, task, review, prepared, keep)
     if "revision" not in payload:
         review["verification"] = facts["verification"]
     return _next(db, identity, review, keep=keep)
@@ -676,8 +715,7 @@ def fence(db, identity, task, goal, review):
     if integration.current(record, task, component).get("dependencies"):
         # The anchor was prepared by the verified reader, never from the placement.
         d._require(review.get("combination"), "combination_changed")
-        integration.combination(db, identity, record, task, component, review["revision"],
-                                prepared=review["combination"])
+        _review_pair(db, record, identity, task, review, review["combination"], goal)
     d._require(agent == review["builder"] and slot == review["slot"]
                and (assignment, digest, ceiling) == (review["writer"], review["evidence"], review["ceiling"])
                and child_id(identity, review) == goal, "checkpoint_mismatch")

@@ -221,6 +221,31 @@ class Components(unittest.TestCase):
             self.assertEqual(args.publication_repository, "example/module")
             self.assertIsNone(getattr(args, "repository", None))
             self.assertEqual(args.source, Path("."))
+    def test_completed_component_history(self):
+        """A proven, retired task cannot require its old worktrees forever."""
+        from kontor_fleet import integration
+
+        self.enterContext(patch.object(delivery, "now", WALL_CLOCK))
+        c, h = self.c, self.h
+        module = self.build()
+        self.prepare_parallel()
+        self.start_component("cli")
+        rev = h.git_at(h.cwd, "rev-parse", "HEAD")
+        self.render(rev)
+        companion = self.settle("companion", self.cli)
+        checks = module["checks"] + companion["checks"]
+        h.git_at(h.cwd, "update-ref", "refs/remotes/origin/main", rev)
+        self.assertEqual(c.finish(*checks)["status"], "done")
+        h.git_at(h.workspace, "worktree", "remove", str(self.cli))
+        c.begin(name="Later work", result="Verify a separate ticket.")
+        order = dict(c.order, tasks=c.second_task())
+        new = c.plan(order)
+        self.assertEqual(new.get("status"), "active", new)
+        record = delivery._read(new["delivery_id"], envelope=True)
+        with self.assertRaises(ValueError):
+            integration.current(record, TASK, None)
+        self.assertNotEqual(c.finish(*checks)["status"], "done")
+        self.assertEqual(c.plan(order), new)
 
     def test_plugin_publication(self):
         """The plugin lives below the top of the approved checkout."""
@@ -258,9 +283,26 @@ class Components(unittest.TestCase):
 
         root = self.h.cwd
         before = integration.checkout(root)
-        dev, inode = delivery._checkout_key(root)
-        with patch.object(delivery, "_checkout_key", return_value=(dev + 1, inode)):
+        original = type(root).stat
+        changed = set()
+
+        def remounted(path, **kwargs):
+            info = original(path, **kwargs)
+            if path not in (root, root / ".git", type(root)(before["git_dir"])):
+                return info
+            changed.add(path)
+
+            class Remounted:
+                st_dev = info.st_dev + 1
+
+                def __getattr__(self, name):
+                    return getattr(info, name)
+
+            return Remounted()
+
+        with patch.object(type(root), "stat", remounted):
             self.assertEqual(integration.checkout(root), before)
+        self.assertEqual(len(changed), 3)
         sibling = root.with_name("saved")
         root.rename(sibling)
         try:
@@ -523,21 +565,40 @@ class Components(unittest.TestCase):
         self.h.world.process_requests()
         return self.h.state(goal)["attempts"][-1]["agent_id"]
 
-    def test_renderer_does_not_own_writer_lock(self):
-        """Renderer work cannot exclude a concurrent reservation."""
+    def committing_adapter(self, config, checkouts, revisions=None):
+        """A concurrent reservation can actually commit during rendering."""
         from contextlib import closing
         import sqlite3
 
-        def probe(config, checkouts, revisions=None):
-            if revisions and "cli" in revisions:
-                file = guidance._state_file(self.h.project, create=False)
-                with closing(sqlite3.connect(file, timeout=0)) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.rollback()
-            return self.adapter(config, checkouts, revisions)
+        if revisions and "cli" in revisions:
+            file = guidance._state_file(self.h.project, create=False)
+            with closing(sqlite3.connect(file, timeout=0)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("CREATE TABLE IF NOT EXISTS concurrent_progress (event TEXT)")
+                conn.execute("INSERT INTO concurrent_progress VALUES ('committed')")
+                conn.commit()
+        return self.adapter(config, checkouts, revisions)
 
+    def test_publication_allows_concurrent_commit(self):
+        """A fresh publication render must not starve another writer."""
+        module = self.build()
+        self.prepare_parallel()
+        self.start_component("cli")
+        rev = self.h.git_at(self.h.cwd, "rev-parse", "HEAD")
+        self.render(rev)
+        companion = self.settle("companion", self.cli)
+        checks = module["checks"] + companion["checks"]
+        self.h.git_at(self.h.cwd, "update-ref", "refs/remotes/origin/main", rev)
+        with patch("kontor_fleet.integration.adapter", self.committing_adapter):
+            self.assertEqual(self.publish("cli", checks)["status"], "verified")
+            self.assertEqual(self.c.finish(*checks)["status"], "done")
+        with delivery._snapshot(self.h.project) as db:
+            self.assertGreaterEqual(db.execute("SELECT count(*) FROM concurrent_progress").fetchone()[0], 2)
+
+    def test_renderer_does_not_own_writer_lock(self):
+        """Renderer work cannot exclude a concurrent reservation."""
         self.build()
-        with patch("kontor_fleet.integration.adapter", probe), \
+        with patch("kontor_fleet.integration.adapter", self.committing_adapter), \
                 patch("kontor_fleet.integration.project_config", return_value=self.h.root):
             self.assertEqual(self.c.plan(self.order)["status"], "active")
             files = self.files("companion", "cli")
@@ -566,6 +627,80 @@ class Components(unittest.TestCase):
         changed, outputs = header("rendered", "hand edit")
         with self.assertRaisesRegex(ValueError, "Instruction history drift"):
             verified_qa.writer_checkout(root, changed, baseline=updated, generated=outputs)
+
+    def test_integrated_project_instructions(self):
+        """A regenerated prefix must retain the tracked project changes."""
+        from kontor_fleet import verified_qa
+
+        root, git = self.cli, self.h.git_at
+
+        def header(prefix, suffix):
+            (root / "AGENTS.md").write_text(prefix + "<!-- template-part: project -->" + suffix)
+            git(root, "add", "AGENTS.md")
+            git(root, "commit", "-qm", "Change instructions")
+            rev = git(root, "rev-parse", "HEAD")
+            return rev, {"AGENTS.md": git(root, "rev-parse", rev + ":AGENTS.md")}
+
+        base, _ = header("previous", "old")
+        upstream, _ = header("previous", "new")
+        updated, outputs = header("rendered", "new")
+        with self.subTest(project="integrated"):
+            verified_qa.writer_checkout(root, updated, baseline=base,
+                                        integrated_base=upstream, generated=outputs)
+        git(root, "reset", "--keep", upstream)
+        reverted, outputs = header("rendered", "old")
+        with self.subTest(project="reverted"), self.assertRaisesRegex(
+                ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(root, reverted, baseline=base,
+                                        integrated_base=upstream, generated=outputs)
+
+    def test_published_pair(self):
+        """A reviewed squash between mainline moves can pin the catalog."""
+        self.enterContext(patch.object(delivery, "now", WALL_CLOCK))
+        proof = self.build()
+        h = self.h
+        previous = h.git_at(h.cwd, "rev-parse", "HEAD")
+        self.advance("before")
+        h.git_at(self.src, "merge", "-q", "--squash", previous)
+        h.git_at(self.src, "commit", "-qm", "Published result")
+        base = h.git_at(self.src, "rev-parse", "HEAD")
+        self.advance("after")
+        h.git_at(h.cwd, "reset", "--keep", base)
+        files = self.files("published", follows=dict(proof, base=base))
+        self.assertEqual(h.deliver(*files)["status"], "accepted")
+        with self.assertRaises(ValueError):
+            self.publish("module", proof["checks"])
+        module = self.settle("published", h.cwd)
+        self.prepare_parallel()
+        self.start_component("cli")
+        self.render(base)
+        companion = self.settle("companion", self.cli)
+        checks = module["checks"] + companion["checks"]
+        self.assertEqual(self.publish("cli", checks)["status"], "verified")
+        self.assertEqual(self.c.finish(*checks)["status"], "done")
+
+    def test_final_stop(self):
+        """Pause after the final deadline read but before the transport."""
+        files = self.files("final-stop", follows=dict(self.build(), base=self.advance()))
+        before = self.counts()
+        deadline, send = dispatch._deadline, dispatch.reply.send
+        paused = False
+
+        def pause(place, reason=None):
+            nonlocal paused
+            deadline(place, reason)
+            if not paused and reason == dispatch._CHECKS_EXPIRED:
+                self.c.tap("pause")
+                paused = True
+
+        def at_send(*args):
+            with patch.object(dispatch, "_deadline", pause):
+                return send(*args)
+
+        with patch.object(dispatch.reply, "send", at_send), self.assertRaises(ValueError):
+            self.h.deliver(*files)
+        self.assertTrue(paused)
+        self.assertEqual(self.counts(), (before[0] + 1, before[1] + 1, before[2]))
 
     def test_generated_removals(self):
         """A complete mirror can drop or rename only its own generated files."""

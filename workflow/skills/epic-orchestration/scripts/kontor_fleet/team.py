@@ -316,6 +316,16 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     vendors = previous_vendors.union(excluded_vendors)
     if vendors and ("ticket_topic" not in grown or vendors != previous_vendors):
         extension["excluded_vendors"] = sorted(vendors)
+    # Only proven completion retires component work. The next Goal may
+    # add a different ticket without reopening the old checkouts. Preserve
+    # every plan and its old authorization for explicit re-enrollment.
+    if record["status"] == "completed" and pinned.get("components"):
+        extension["components"] = {
+            name: dict(plan, completed=True)
+            for name, plan in pinned["components"].items()}
+    for name, plan in extension.get("components", {}).items():
+        d._require(not plan.get("completed") or name not in terms["tasks"]
+                   or name in (components or {}), "goal_changed")
     if components is not None:
         from . import integration
         integration.enroll(pin, grown, extension, components, approved_goal)
@@ -350,7 +360,7 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
                     from . import prior_writer
                     prior_writer.recheck(db, grown, extension, name)
                     continue
-                d._require(d._enrolled(db, grown["project"], grown["epic"], name)[0] == identity, "overlapping_goals")
+                d._require(d._enrolled(db, grown["project"], grown["epic"], name, renewing=identity)[0] == identity, "overlapping_goals")
             lifecycle._replace(identity, record, updated)
     return identity
 

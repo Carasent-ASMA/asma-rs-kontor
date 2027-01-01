@@ -31,7 +31,7 @@ class IntegrationRepair:
             with self.assertRaisesRegex(RuntimeError, "reserved"):
                 self.h.deliver(*files)
 
-    def correct_integration(self, adopted=None, *, companion=None):
+    def correct_integration(self, adopted=None, *, companion=None, move=False):
         x, h, c = self.x, self.h, self.c
         start = h.git_at(h.cwd, "rev-parse", "HEAD")
         self.assertNotEqual(h.original_commit, start)
@@ -83,6 +83,14 @@ class IntegrationRepair:
         raw["correction"].pop("remaining_budget")
         raw["correction"].pop("original_expires_at")
         place.write_text(json.dumps(raw))
+        if move:
+            companion = self.move_module(companion)
+            skipped = x.files("skip", "cli", follows=dict(
+                rejected, base=x.plan["cli"]["baseline"]))
+            before = x.counts()
+            with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                h.deliver(*skipped)
+            self.assertEqual(x.counts(), before)
         preview = delivery.preflight(h.root, pair.BIND, job, place)
         self.assertEqual(preview["status"], "ready", preview)
         if companion:
@@ -108,8 +116,12 @@ class IntegrationRepair:
                          h.state("integrate")["delivery"].get("follows"))
         if companion:
             self.assertEqual(state["delivery"]["component"], "cli")
-        with patch.object(h.world, "cwd", h.cwd):
-            rev = h.commit_file("change", "v2")
+        if move:
+            x.render(self.module_head())
+            rev = h.git_at(x.cli, "rev-parse", "HEAD")
+        else:
+            with patch.object(h.world, "cwd", h.cwd):
+                rev = h.commit_file("change", "v2")
         identity = state["attempts"][-1]["assignment_id"]
         proof = dict(scope=[identity, digest, rev], examples="synthetic",
                      reproduction="Inspect the revision", cause="Missing update",
@@ -119,6 +131,9 @@ class IntegrationRepair:
         if companion:
             checks = companion["checks"] + fresh["checks"]
             self.assertEqual(x.publish("cli", checks)["status"], "verified")
+            if move:
+                self.assertEqual(c.finish(*checks)["status"], "done")
+                return
             placement = dispatch._placement(place, role="SWE", project=h.project,
                                              order="repair")
             dispatch._check_verified_qa_resume(placement)
@@ -337,3 +352,190 @@ class Adopted(IntegrationRepair, unittest.TestCase):
         self.assertEqual(self.h.deliver(*self.files)["status"], "accepted")
         a, b, c = self.before
         self.assertEqual(self.x.counts(), (a+2, b+2, c+1))
+
+
+class Refresh(IntegrationRepair, unittest.TestCase):
+    """A dependency can legitimately advance between any two consumer steps."""
+
+    def setUp(self):
+        self.x = x = pair.Components()
+        x.setUp()
+        self.addCleanup(x.doCleanups)
+        self.h, self.c = x.h, x.c
+        self.enterContext(patch.object(delivery, "now", pair.WALL_CLOCK))
+        self.module = x.build()
+        x.prepare_parallel()
+        self.publish_module()
+
+    def module_head(self):
+        return self.h.git_at(self.x.roots["module"], "rev-parse", "HEAD")
+
+    def publish_module(self):
+        self.h.git_at(self.x.src, "merge", "--ff-only", self.module_head())
+        self.h.git_at(self.x.src, "update-ref", "refs/remotes/origin/main",
+                      self.module_head())
+
+    def move_module(self, previous, order="api"):
+        x, h = self.x, self.h
+        with patch.object(h, "cwd", x.roots["module"]):
+            upstream = x.advance(order)
+            files = x.files(order, follows=dict(previous, base=upstream))
+            self.assertEqual(h.deliver(*files)["status"], "accepted")
+            h.git_at(h.cwd, "merge", "-q", "--no-edit", upstream)
+            self.module = x.settle(order, h.cwd)
+            self.publish_module()
+        return self.module
+
+    def original(self, roles=2):
+        x, h = self.x, self.h
+        x.start_component("cli")
+        x.render(self.module_head())
+        if roles == 2:
+            proof = x.settle("companion", x.cli)
+        else:
+            worker = h.state("companion")["attempts"][-1]["agent_id"]
+            h.finish(worker, "Ready for checks")
+            rev = h.git_at(x.cli, "rev-parse", "HEAD")
+            h.record("companion", outcome="verified", executor=worker,
+                     evidence={"revision": rev})
+            h.world.close_worker(worker)
+            h.world.write()
+            suite = self.c.suite
+            suite.receipt = h.root / "companion.evidence.json"
+            suite.commit, suite.writer, self.c.case.worker = rev, "companion", worker
+            with patch.object(h, "cwd", x.cli):
+                checks = [str(self.c.checked("QA"))] if roles else []
+            proof = dict(writer=str(suite.receipt), checks=checks)
+        return dict(proof, base=x.plan["cli"]["baseline"])
+
+    def complete(self):
+        x = self.x
+        x.render(self.module_head())
+        fresh = x.settle("integrate", x.cli)
+        delivered = self.h.state("integrate")["delivery"]["settled"]["combination"]
+        self.assertEqual(delivered["inputs"]["module"]["revision"], self.module_head())
+        for check in fresh["checks"]:
+            order = json.loads(Path(check).read_text())["evidence"]["order"]
+            self.assertEqual(self.h.state(order)["delivery"]["review"]["combination"],
+                             delivered)
+        checks = self.module["checks"] + fresh["checks"]
+        with self.assertRaises(ValueError):
+            x.publish("cli", checks[:-1])
+        self.assertEqual(x.publish("cli", checks)["status"], "verified")
+        self.assertEqual(self.c.finish(*checks)["status"], "done")
+
+    def test_rejected_original(self):
+        self.files = self.x.files("integrate", "cli")
+        with patch.object(self.h, "cwd", self.x.cli):
+            self.correct_integration(companion=self.module, move=True)
+
+    def test_rejected_successor(self):
+        previous = self.original()
+        # The rejected successor must itself change the generated mirror.
+        self.move_module(self.module, "first")
+        self.files = self.x.files("integrate", "cli", follows=previous)
+        with patch.object(self.h, "cwd", self.x.cli):
+            self.correct_integration(companion=self.module, move=True)
+
+    def partial(self, roles):
+        proof = self.original(roles)
+        files = self.x.files("integrate", "cli", follows=proof)
+        before = self.x.counts()
+        with self.assertRaises(ValueError):
+            self.h.deliver(*files)
+        self.assertEqual(self.x.counts(), before)
+        self.move_module(self.module)
+        before = self.x.counts()
+        if roles:
+            missing = self.x.files("omit", "cli", follows=dict(proof, checks=[]))
+            with self.assertRaisesRegex(ValueError, "check_unproven"):
+                self.h.deliver(*missing)
+        else:
+            # Checkout mutation alone is never a newer settled dependency.
+            head = self.module_head()
+            self.h.commit_file("change", "unassigned")
+            with self.assertRaisesRegex(ValueError, "combination_changed"):
+                self.h.deliver(*files)
+            self.h.git_at(self.h.cwd, "reset", "--keep", head)
+        self.assertEqual(before, self.x.counts())
+        self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+        self.complete()
+
+    def test_one_review(self):
+        self.partial(1)
+
+    def test_no_reviews(self):
+        self.partial(0)
+
+    def test_moves_after_acceptance(self):
+        files = self.x.files("integrate", "cli", follows=self.original())
+        self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+        self.move_module(self.module)
+        self.complete()
+
+    def replay(self, lost):
+        x, h = self.x, self.h
+        files = x.files("integrate", "cli", follows=self.original())
+        before = x.counts()
+        if lost:
+            send = dispatch.reply.send
+
+            def dropped(*args):
+                send(*args)
+                h.world.process_requests()
+                raise RuntimeError("lost reply")
+
+            with patch.object(dispatch.reply, "send", dropped):
+                with self.assertRaisesRegex(RuntimeError, "lost reply"):
+                    h.deliver(*files)
+        else:
+            self.interrupt(files)
+        prior = h.state("integrate")["delivery"]
+        self.move_module(self.module)
+        self.c.case.now += 301
+        for _ in range(2):
+            self.assertEqual(h.deliver(*files)["status"], "accepted")
+        current = h.state("integrate")["delivery"]
+        for field in ("follows", "effect"):
+            self.assertEqual(prior[field], current[field])
+        self.assertEqual(x.counts(), tuple(n + 4 for n in before))
+        self.complete()
+
+    def test_moves_after_reservation(self):
+        self.replay(False)
+
+    def test_moves_after_lost_reply(self):
+        self.replay(True)
+
+    def test_review_in_flight(self):
+        """A reserved check can report its old pair, never approve the new pair."""
+        x, h, suite = self.x, self.h, self.c.suite
+        proof = self.original(0)
+
+        def advance():
+            root = x.roots["module"]
+            base = x.advance("api")
+            with patch.object(h, "cwd", root):
+                files = x.files("api", follows=dict(self.module, base=base))
+            self.assertEqual(h.deliver(*files)["status"], "accepted")
+            h.git_at(root, "merge", "-q", "--no-edit", base)
+            worker = h.state("api")["attempts"][-1]["agent_id"]
+            h.world.process_requests()
+            h.finish(worker, "Ready for checks")
+            h.record("api", outcome="verified", executor=worker,
+                     evidence={"revision": self.module_head()})
+            h.world.close_worker(worker)
+            h.world.write()
+
+        with patch.object(h, "cwd", x.cli):
+            proof["checks"].append(str(self.c.checked("QA", during=advance)))
+        suite.receipt = h.root / "api.evidence.json"
+        suite.commit, suite.writer = self.module_head(), "api"
+        self.c.case.worker = h.state("api")["attempts"][-1]["agent_id"]
+        self.module = dict(checks=[str(self.c.checked(role)) for role in ("QA", "AUD")])
+        self.publish_module()
+        before = x.counts()
+        files = x.files("integrate", "cli", follows=proof)
+        self.assertEqual(h.deliver(*files)["status"], "accepted")
+        self.assertEqual(x.counts(), tuple(n + 1 for n in before))
+        self.complete()
