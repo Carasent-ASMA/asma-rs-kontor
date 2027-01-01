@@ -12,14 +12,16 @@ export const subagentDisplay = defineSettings({
   schema: z.object({ hide: z.boolean().default(false) }).strict(),
 });
 
-// The SDK floor predates declarative pills. Only a renderer with a DOM and this
-// per-tab API can place a marker inside the right composer's own track.
+// The SDK floor predates declarative pills. The per-tab API also works on
+// mobile, where the optional CSS for the native trigger is unavailable.
 export type Tab = { host: { id: string }; workspaceId: string; agentId: string };
 type Pills = { addComposerPillItem(item: { id: string; title: string; Component: ComponentType<Tab> }): () => void };
-export function webPills(client: PluginClientContext): client is PluginClientContext & Pills {
+export function hasPillItems(client: PluginClientContext): client is PluginClientContext & Pills {
+  return typeof (client as Partial<Pills>).addComposerPillItem === "function";
+}
+export function webPills(client: PluginClientContext) {
   const web = globalThis as { document?: unknown; CSS?: { supports?(value: string): boolean } };
-  return !!web.document && !!web.CSS?.supports?.("selector(:has(~ div > style))") &&
-    typeof (client as Partial<Pills>).addComposerPillItem === "function";
+  return !!web.document && !!web.CSS?.supports?.("selector(:has(~ div > style))") && hasPillItems(client);
 }
 
 // Paseo 0.23.2 private DOM. A style element in the same row is its own marker.

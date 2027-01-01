@@ -21,6 +21,7 @@ import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
 import { TopicOfferSettingsCard } from "./topic-offer-settings";
 import { FleetPage } from "./fleet-page";
+import { ShowTeamsCard } from "./show-teams";
 import { HideSubagentsCard } from "./hide-subagents";
 import { HideChatTabsCard } from "./hide-chat-tabs";
 import { useReadSources } from "./use-read-sources";
@@ -83,7 +84,7 @@ export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId"
   if (route.tab === "Overview" || route.tab === "Search" || route.tab === "Delivery" || route.tab === "Decisions" || route.tab === "AI teams & sessions") return sources.map((source) => source.id);
   return [];
 }
-type ScreenProps = PluginScreenProps & { webPills?: boolean };
+type ScreenProps = PluginScreenProps & { teamPills?: boolean; webPills?: boolean };
 export function KontorScreen(props: ScreenProps) {
   // Remount all host-local hooks on a host switch; routes remain host-scoped.
   return <HostScreen key={props.host.id} {...props} />;
@@ -438,6 +439,7 @@ function HostScreen(props: ScreenProps) {
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
+    showTeams={<ShowTeamsCard colors={colors} supported={!!props.teamPills} />}
     hideSubagents={<HideSubagentsCard colors={colors} supported={!!props.webPills} />}
     hideChatTabs={<HideChatTabsCard colors={colors} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}

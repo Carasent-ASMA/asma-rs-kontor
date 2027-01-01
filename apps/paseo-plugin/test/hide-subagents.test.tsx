@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TeamSnapshot } from "../shared/team-runs";
 import { HideSubagentsCard, SubagentDisplay, covered, subagentDisplay, webPills, hideRule, type Tab } from "../client/hide-subagents";
+import { ShowTeamsCard, teamsDisplay } from "../client/show-teams";
 import { Action } from "../client/page-controls";
 import { readSessionSubagents } from "../shared/session-subagents";
 
@@ -171,23 +172,33 @@ it("scopes the marker to the matched tab and removes it with the Teams controlle
   const stop = contributeTeams(host as unknown as PluginClientContext, "host");
   try {
     const display = addComposerPillItem.mock.calls[0]![0].Component;
+    mock.settings = { status: "ready", values: { show: true } };
     const tab = { host: { id: "host" }, agentId: "lead", workspaceId: "desk" };
-    expect(display(tab)).toBeNull();
+    const draw = (current = tab) => mock.harness.render(() => display(current));
+    expect(draw()).toBeNull();
     const state = { ...emptyDirectoryState(false), status: "ready" as const,
       entries: [sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } })] };
     notify(state);
     await vi.advanceTimersByTimeAsync(1);
-    expect(display(tab)).toMatchObject({ type: SubagentDisplay });
-    expect(display({ ...tab, workspaceId: "other" })).toBeNull();
-    expect(display({ ...tab, agentId: "other" })).toBeNull();
-    expect(display({ ...tab, host: { id: "other" } })).toBeNull();
+    expect(draw()).toMatchObject({ type: SubagentDisplay });
+    mock.settings = { status: "ready", values: { show: false, hide: true } };
+    expect(draw()).toBeNull();
+    mock.settings = { status: "ready", values: { show: true } };
+    draw();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(draw()).toMatchObject({ type: SubagentDisplay });
+    expect(draw({ ...tab, workspaceId: "other" })).toBeNull();
+    expect(draw({ ...tab, agentId: "other" })).toBeNull();
+    expect(draw({ ...tab, host: { id: "other" } })).toBeNull();
+    draw();
+    await vi.advanceTimersByTimeAsync(1);
     notify({ ...state, status: "stale" });
-    expect(display(tab)).toBeNull();
+    expect(draw()).toBeNull();
   } finally { stop(); }
   expect(stopItem).toHaveBeenCalledOnce();
 });
 
-it("still contributes Teams when the optional web registration fails", async () => {
+it("leaves the native control alone when the settings contribution cannot mount", async () => {
   vi.stubGlobal("CSS", { supports: () => true });
   vi.stubGlobal("document", {});
   const addComposerPill = vi.fn(() => ({ remove: vi.fn() }));
@@ -199,7 +210,7 @@ it("still contributes Teams when the optional web registration fails", async () 
     notify({ ...emptyDirectoryState(false), status: "ready",
       entries: [sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } })] });
     await vi.advanceTimersByTimeAsync(1);
-    expect(addComposerPill).toHaveBeenCalledOnce();
+    expect(addComposerPill).not.toHaveBeenCalled();
   } finally { stop(); }
 });
 
@@ -224,4 +235,30 @@ it("rejects even an otherwise valid provider answer arriving past the deadline",
   late(empty);
   await vi.advanceTimersByTimeAsync(1);
   expect(render(data)).toBeNull();
+});
+
+it("saves Show Teams independently on this device, including without a browser", () => {
+  vi.stubGlobal("document", undefined);
+  expect(teamsDisplay).toMatchObject({ scope: "device", id: "show-teams-chip" });
+  expect(teamsDisplay.schema.parse({})).toEqual({ show: false });
+  const showCard = (supported = true) => actions(ShowTeamsCard({ colors: {} as never, supported }));
+  expect(showCard(false)).toEqual([]);
+  for (const show of [false, true]) {
+    const state = { ...ready(false), values: { show } };
+    mock.settings = state;
+    const options = showCard();
+    expect(options[Number(show)]?.selected).toBe(true);
+    const toggle = options[Number(!show)]!;
+    expect(toggle.accessibilityLabel).toBe("Show Teams chip: " + (show ? "Off" : "On"));
+    (toggle.onPress as () => void)();
+    expect(state.save).toHaveBeenCalledExactlyOnceWith({ show: !show }, "rev");
+  }
+  for (const state of [{ status: "loading" }, { status: "error" }, { ...ready(false), saving: true }]) {
+    mock.settings = state;
+    expect(showCard().map(a => a.disabled)).toEqual([true, true]);
+  }
+  const reset = vi.fn();
+  mock.settings = { status: "invalid", reset };
+  (showCard()[2]!.onPress as () => void)();
+  expect(reset).toHaveBeenCalledOnce();
 });

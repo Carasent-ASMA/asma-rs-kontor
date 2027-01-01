@@ -966,6 +966,12 @@ chat is open and the Kontor sidebar view is shown; the row returns for a file or
 terminal, and when the sidebar is collapsed or another view is chosen. This
 works in the desktop and web app.
 
+**Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
+chats with eligible specialists. It starts off on each device, including after
+an upgrade. It works on mobile, desktop and web with Paseo’s declarative
+composer API. Off stops Teams polling and restores Paseo’s Subagents button
+without changing the separate Hide Subagents preference or the sessions.
+
 **Hide Subagents chip.** In **More → Settings**, turn this on to hide the
 Subagents button beside Teams on this device. It starts off. Turn it off
 to reach Paseo’s archive and detach actions. The desktop app and web browsers
@@ -3971,8 +3977,9 @@ no bulk provider launch or permanent-death inference is performed.
 
 ## Teams in lead chats
 
-The Teams composer pill appears automatically in a lead chat with eligible
-specialists. Within this host, project and lead, one Jira key means one team.
+Turn on **More → Settings → Show Teams chip** on this device. Teams then
+appears automatically in lead chats with eligible specialists.
+Within this host, project and lead, one Jira key means one team.
 Matching task labels are normalized and checked against the selected project.
 The host verifies parentage and workspace scope, including attached ticket
 and QA worktrees under the same epic. A title alone never selects a ticket.
