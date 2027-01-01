@@ -22,6 +22,7 @@ from kontor_fleet.__main__ import main  # noqa: E402
 from kontor_fleet.project import Project  # noqa: E402
 from test_fleet_project import (  # noqa: E402
     _local_state,
+    _os_error_at,
     _pending_world,
     _remove_local_pin,
     assert_private_local_pin,
@@ -1913,3 +1914,130 @@ def test_pending_pin_lstat_cli_keeps_real_error_without_advice(
     else:
         assert code_seen == 1 and "move it aside" in err
         assert _local_state(world.state) == before
+
+
+@pytest.mark.parametrize("state", ["published", "pending"])
+@pytest.mark.parametrize(
+    "call, relative",
+    [
+        ("stat", None),
+        ("stat", "orchestration/fleet.yml"),
+        ("lstat", "orchestration/tooling.yml"),
+        ("scandir", "orchestration/extra"),
+    ],
+    ids=["stat-snapshot", "stat-fleet", "lstat-optional-tooling", "scandir-nested"],
+)
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_cli_snapshot_inspection_errors_preserve_path_and_selection(
+    tmp_path, monkeypatch, capsys, state, call, relative, code
+):
+    if state == "published":
+        root = tmp_path.resolve()
+        state_root = root / "state"
+        state_root.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_root))
+        config = configure(root / "config", "ONE")
+        extra = config / "orchestration/extra"
+        extra.mkdir(parents=True)
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        project = Project(config)
+        pin = project.bind()
+    else:
+        world = _pending_world(tmp_path, monkeypatch, "first-bind", nested=True)
+        project, pin = world.project, world.pin
+    target = pin / relative if relative else pin
+    record_before = project.record.read_bytes()
+    selector_before = (
+        project.selector.read_bytes() if os.path.lexists(project.selector) else None
+    )
+    history_before = sorted(path.name for path in project.history.iterdir())
+    with _os_error_at(monkeypatch, call, target, code) as hits:
+        for args in (
+            ("--config-dir", str(project.config), "show"),
+            ("--config-dir", str(project.config), "show", "--sync"),
+        ):
+            code_seen, out, err = invoke(monkeypatch, capsys, *args)
+            assert code_seen == 1 and json.loads(out)["status"] == "held"
+            assert os.strerror(code) in err
+            assert str(target) in err
+            assert "move it aside" not in err
+            assert "Invalid configuration history" not in err
+            assert project.record.read_bytes() == record_before
+            assert (
+                project.selector.read_bytes()
+                if os.path.lexists(project.selector)
+                else None
+            ) == selector_before
+            assert sorted(path.name for path in project.history.iterdir()) == history_before
+        assert hits
+    code_seen, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(project.config), "show", "--sync"
+    )
+    assert code_seen == 0, (out, err)
+    assert json.loads(out)["snapshot"] == pin.name
+    assert project.selected() == pin
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+
+
+@pytest.mark.parametrize("op", ["bind", "sync"])
+def test_cli_unreadable_nested_configuration_refuses_incomplete_publication(
+    tmp_path, monkeypatch, capsys, op
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    extra = config / "orchestration/extra"
+    if op == "bind":
+        extra.mkdir()
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        first = None
+    else:
+        first = project.bind()
+        record_before = project.record.read_bytes()
+        selector_before = project.selector.read_bytes()
+        history_before = sorted(path.name for path in project.history.iterdir())
+        extra.mkdir()
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+    extra.chmod(0o000)
+    try:
+        args = (
+            ("--config-dir", str(config), "bind")
+            if op == "bind"
+            else ("--config-dir", str(config), "show", "--sync")
+        )
+        code_seen, out, err = invoke(monkeypatch, capsys, *args)
+    finally:
+        extra.chmod(0o700)
+    assert code_seen == 1 and json.loads(out)["status"] == "held"
+    assert os.strerror(errno.EACCES) in err
+    assert str(extra) in err
+    assert "move it aside" not in err
+    assert "Invalid configuration history" not in err
+    if op == "bind":
+        assert not project.record.exists()
+        assert not os.path.lexists(project.selector)
+        assert not any(path.is_file() for path in state.rglob("*"))
+    else:
+        assert project.record.read_bytes() == record_before
+        assert project.selector.read_bytes() == selector_before
+        assert sorted(path.name for path in project.history.iterdir()) == history_before
+        assert project.selected() == first
+    if op == "bind":
+        code_seen, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(config), "bind"
+        )
+    else:
+        code_seen, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(config), "show", "--sync"
+        )
+    assert code_seen == 0, (out, err)
+    shown = json.loads(out)
+    pin = Path(shown["config_dir"])
+    if op == "sync":
+        assert pin != first
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert project.selected() == pin
+    assert "pending_snapshot" not in json.loads(project.record.read_text())

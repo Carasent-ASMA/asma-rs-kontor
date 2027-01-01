@@ -224,11 +224,24 @@ present unsafe, modified, damaged (missing file, empty folder, extra file,
 nested link or non-directory path), linked or mismatched pending snapshot is
 preserved and refused with its path and move-aside advice without chmod,
 replacement or deletion; only after moving it aside does absent-path recovery
-apply. Permission, I/O or other unreadable errors on `history/` or a snapshot
-keep the real operating-system error with no move-aside advice, staging,
-replacement, record write or service effect; missing, linked, non-private or
-non-directory `history/` keeps its own refusal. Plain `show`, `--pin`/retained
-reads, explicit snapshot overrides, edit page reads and other projects never
+apply. Permission, I/O or other unreadable errors on `history/`, a snapshot or any
+local configuration path keep the real operating-system error with the failing
+path and no move-aside advice, staging, replacement, record write, service
+effect, draft edit or failed-edits state. Local project and snapshot
+enumeration is complete before publication: every `.yaml`/`.yml` document under
+the folder is traversed explicitly, excluding only root-level `host.yml` and
+non-YAML files; only a proven absent optional `orchestration/tooling.yml` is
+treated as absent settings. Stat, lstat, directory-enumeration and read faults
+on a present path propagate rather than becoming an empty/partial snapshot,
+modified damage or missing settings; failed scans preserve the last selection,
+record, pins, service and draft and retry once readable. Pending recovery
+checks complete local enumeration before publishing its selector or record.
+Failure of a selector or record write while `apply` or `edit` prechecks pending
+recovery reports the underlying error without claiming activation; partial
+publication warnings are preserved only for real service effects already
+attempted. Missing, linked, non-private or non-directory `history/` keeps its
+own refusal. Plain `show`, `--pin`/retained reads, explicit snapshot overrides,
+edit page reads and other projects never
 repair or write state. `apply` and `edit` check pending publication under the
 existing selection locks before service activation, restart or draft edits:
 missing pending plus changed inputs refuses with zero activation, restart or
@@ -475,7 +488,11 @@ directories:
   under umasks 022/002/000 with read-only, pin, override and changed-source
   controls, and CLI propagation of transient or repeated pending-pin lstat
   EIO/EACCES faults for healthy or empty existing directories without
-  move-aside advice, staging, replacement or state changes.
+  move-aside advice, staging, replacement or state changes. It also covers
+  injected stat snapshot/fleet.yml, lstat optional tooling.yml and nested
+  scandir EIO/EACCES faults for pending and published selections, real
+  unreadable nested-folder refusal for `bind` and `show --sync` with retry,
+  and preservation of selection, record and pins.
 - `scripts/tests/test_fleet_project.py` covers local bind, edit refresh,
   unchanged reads, retries and isolated fake-service apply at umask 022/002/000
   with private snapshot directories and no process-umask change, strict
@@ -491,7 +508,12 @@ directories:
   bind/sync with intact/missing/edited states, intact pending then changed
   input completion, invalid/linked/unsafe/mismatched and changed-source holds,
   missing pending exact-restoration requirement, plain-read/other-project
-  isolation and unrelated history faults.
+  isolation and unrelated history faults. It also covers complete local
+  enumeration with intentionally excluded `host.yml`/non-YAML files and absent
+  optional tooling, real unreadable nested-folder refusal for first bind,
+  edited sync, pending recovery and retained reads with preserved state and
+  retry, and injected stat/lstat/scandir faults with failing-path errors for
+  pending and published snapshots.
 - `scripts/tests/test_fleet_apply.py` covers the service own-copy guard across
   service/project alias positions and true separate copies, service-folder link
   refusal, older `host.yml` job alias refusal for service and project hosts,
@@ -501,14 +523,24 @@ directories:
   umasks, missing pending plus changed inputs refused with zero activation,
   restart, edits or failed-edits state (including execute recheck and
   no-change paths), pending-pin lstat EIO/EACCES/EPERM errors preserved before
-  effects, and intact pending plus edited inputs finishing pending
-  publication before publishing the new snapshot.
+  effects, intact pending plus edited inputs finishing pending
+  publication before publishing the new snapshot, unreadable nested local
+  configuration preserving service/draft/state with retry, and selector/record
+  precheck publication failures reporting the underlying error without
+  claiming activation.
 - `scripts/tests/test_fleet_edit.py` covers edit missing pending plus changed
   inputs held before draft writes or effects, pending-pin lstat
   EIO/EACCES/EPERM errors preserved without edits, under-lock pending recheck
   before writing the draft, missing unchanged pending recovery before apply,
-  read-only edit views not repairing pending state, and existing normal
-  edit/apply/rollback behavior.
+  unreadable nested local configuration failing before the private copy or
+  draft write with preserved state and retry, selector/record precheck
+  publication failures reporting the underlying error without claiming
+  activation, read-only edit views not repairing pending state, and existing
+  normal edit/apply/rollback behavior.
+- `scripts/tests/test_fleet_direct.py` covers `_reference` preserving stat
+  EIO/EACCES errors with the failing path; `scripts/tests/test_fleet_guidance.py`
+  covers preserving optional tooling lstat I/O errors while genuinely absent
+  tooling settings remain allowed.
 - `scripts/tests/test_fleet_tracking.py` covers tracked selector directory
   flush diagnostics and repeat reflush plus physical `_git_origin` snapshot
   comparisons. `scripts/tests/test_fleet_tracked_recovery.py` covers rebuilding

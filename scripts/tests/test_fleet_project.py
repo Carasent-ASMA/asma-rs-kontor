@@ -125,6 +125,22 @@ def _local_invoke(monkeypatch, capsys, *argv):
     return code, captured.out, captured.err
 
 
+@contextlib.contextmanager
+def _os_error_at(monkeypatch, call, target, code):
+    real = getattr(os, call)
+    hits = []
+
+    def failing(path, *args, **kwargs):
+        if not isinstance(path, int) and os.fspath(path) == str(target):
+            hits.append(str(path))
+            raise OSError(code, os.strerror(code), str(target))
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, call, failing)
+        yield hits
+
+
 @pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
 def test_local_bind_edit_reads_and_retry_create_private_snapshots_under_umask(
     tmp_path, monkeypatch, capsys, mask
@@ -399,13 +415,17 @@ def _remove_local_pin(pin):
     shutil.rmtree(pin)
 
 
-def _pending_world(tmp_path, monkeypatch, kind, profile="healthy"):
+def _pending_world(tmp_path, monkeypatch, kind, profile="healthy", nested=False):
     """Build an interrupted local publication with a chosen pending state."""
     root = tmp_path.resolve()
     state = root / "state"
     state.mkdir(mode=0o700)
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
     config = configure(root / "config", "ONE")
+    if nested:
+        extra = config / "orchestration/extra"
+        extra.mkdir(parents=True)
+        (extra / "goals.yml").write_text("schema_version: 1\n")
     project = Project(config)
     shared = None
     old = None
@@ -761,6 +781,259 @@ def test_unreadable_snapshot_content_keeps_real_error_without_advice(
     assert "move it aside" not in text
     assert "Invalid configuration history" not in text
     assert _local_state(project.state) == before
+
+
+@pytest.mark.parametrize(
+    "state", ["published", "pending"]
+)
+@pytest.mark.parametrize(
+    "call, relative",
+    [
+        ("stat", None),
+        ("stat", "orchestration/fleet.yml"),
+        ("lstat", "orchestration/tooling.yml"),
+        ("scandir", "orchestration/extra"),
+    ],
+    ids=["stat-snapshot", "stat-fleet", "lstat-optional-tooling", "scandir-nested"],
+)
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_snapshot_inspection_errors_propagate_with_path_without_advice(
+    tmp_path, monkeypatch, state, call, relative, code
+):
+    if state == "published":
+        root = tmp_path.resolve()
+        state_root = root / "state"
+        state_root.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_root))
+        config = configure(root / "config", "ONE")
+        extra = config / "orchestration/extra"
+        extra.mkdir(parents=True)
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        project = Project(config)
+        pin = project.bind()
+        assert project.selected() == pin
+    else:
+        world = _pending_world(tmp_path, monkeypatch, "first-bind", nested=True)
+        project, pin = world.project, world.pin
+        assert "pending_snapshot" in json.loads(project.record.read_text())
+    target = pin / relative if relative else pin
+    before_state = _local_state(project.state)
+    record_before = project.record.read_bytes()
+    selector_before = (
+        project.selector.read_bytes() if os.path.lexists(project.selector) else None
+    )
+    history_before = sorted(path.name for path in project.history.iterdir())
+    with _os_error_at(monkeypatch, call, target, code) as hits:
+        for action in (
+            project.selected,
+            lambda: project.retained(pin.name),
+            lambda: project.current(force=True),
+        ):
+            with pytest.raises(OSError) as raised:
+                action()
+            assert raised.value.errno == code
+            text = str(raised.value)
+            assert str(target) in text
+            assert "move it aside" not in text
+            assert "Invalid configuration history" not in text
+            assert "configuration history preserved at" not in text.lower()
+            assert project.record.read_bytes() == record_before
+            assert (
+                project.selector.read_bytes()
+                if os.path.lexists(project.selector)
+                else None
+            ) == selector_before
+            assert sorted(path.name for path in project.history.iterdir()) == history_before
+        assert hits
+    assert _local_state(project.state) == before_state
+    if state == "published":
+        assert project.selected() == pin and project.retained(pin.name) == pin
+        assert project.current(force=True) == pin
+        assert _local_state(project.state) == before_state
+    else:
+        assert project.current(force=True) == pin
+        assert "pending_snapshot" not in json.loads(project.record.read_text())
+        assert project.selected() == pin and project.retained(pin.name) == pin
+        assert project.selector.read_text() == f"{pin}\n"
+        assert_private_local_pin(pin)
+
+
+@pytest.mark.parametrize("stage", ["first-bind", "edited-sync"])
+def test_unreadable_local_subfolder_blocks_publication_and_retries(
+    tmp_path, monkeypatch, stage
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    extra = config / "orchestration/extra"
+    if stage == "first-bind":
+        extra.mkdir()
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        extra.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError) as raised:
+                project.bind()
+        finally:
+            extra.chmod(0o700)
+        assert raised.value.errno == errno.EACCES
+        text = str(raised.value)
+        assert str(extra) in text
+        assert "move it aside" not in text
+        assert not project.record.exists()
+        assert not os.path.lexists(project.selector)
+        assert not project.history.exists()
+        assert not any(path.is_file() for path in state.rglob("*"))
+        pin = project.bind()
+    else:
+        first = project.bind()
+        first_tree = _local_state(first)
+        state_before = _local_state(state)
+        extra.mkdir()
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        extra.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError) as raised:
+                project.current(force=True)
+        finally:
+            extra.chmod(0o700)
+        assert raised.value.errno == errno.EACCES
+        text = str(raised.value)
+        assert str(extra) in text
+        assert "move it aside" not in text
+        assert _local_state(state) == state_before
+        assert project.selected() == first and project.retained(first.name) == first
+        assert _local_state(first) == first_tree
+        pin = project.current(force=True)
+        assert pin != first
+        assert project.retained(first.name) == first
+        assert _local_state(first) == first_tree
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert project.selected() == pin
+    assert project.selector.read_text() == f"{pin}\n"
+    assert project.retained(pin.name) == pin
+    assert_private_local_pin(pin)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+
+
+@pytest.mark.parametrize("pin_state", ["intact", "absent"])
+def test_unreadable_local_enumeration_blocks_pending_recovery_and_retries(
+    tmp_path, monkeypatch, pin_state
+):
+    world = _pending_world(tmp_path, monkeypatch, "enrolled-rebind", nested=True)
+    assert world.old is not None
+    old = world.old
+    old_tree = _local_state(old)
+    pending_tree = _local_state(world.pin)
+    aside_tree = None
+    if pin_state == "absent":
+        world.pin.rename(world.aside)
+        aside_tree = _local_state(world.aside)
+    record_before = world.project.record.read_bytes()
+    selector_before = world.project.selector.read_bytes()
+    history_before = sorted(path.name for path in world.project.history.iterdir())
+    extra = world.config / "orchestration/extra"
+    assert extra.is_dir()
+    extra.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError) as raised:
+            world.project.current(force=True)
+        assert raised.value.errno == errno.EACCES
+        text = str(raised.value)
+        assert str(extra) in text
+        assert "move it aside" not in text
+        assert world.project.record.read_bytes() == record_before
+        assert world.project.selector.read_bytes() == selector_before
+        assert sorted(path.name for path in world.project.history.iterdir()) == history_before
+        assert _local_state(old) == old_tree
+        if pin_state == "intact":
+            assert _local_state(world.pin) == pending_tree
+        else:
+            assert not os.path.lexists(world.pin)
+            assert _local_state(world.aside) == aside_tree
+        assert "pending_snapshot" in json.loads(world.project.record.read_text())
+    finally:
+        extra.chmod(0o700)
+    result = world.project.current(force=True)
+    assert result == world.pin
+    assert "pending_snapshot" not in json.loads(world.project.record.read_text())
+    assert world.project.selected() == world.pin
+    assert world.project.selector.read_text() == f"{world.pin}\n"
+    assert world.project.retained(world.digest) == world.pin
+    assert (world.pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert_private_local_pin(world.pin)
+    assert world.project.retained(old.name) == old
+    assert _local_state(old) == old_tree
+    if aside_tree is not None:
+        assert _local_state(world.aside) == aside_tree
+
+
+def test_unreadable_snapshot_enumeration_blocks_retained_and_selected_reads(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    extra = config / "orchestration/extra"
+    extra.mkdir(parents=True)
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    project = Project(config)
+    pin = project.bind()
+    before_state = _local_state(project.state)
+    record_before = project.record.read_bytes()
+    selector_before = project.selector.read_bytes()
+    pinned = pin / "orchestration/extra"
+    pinned.chmod(0o000)
+    try:
+        for action in (lambda: project.retained(pin.name), project.selected):
+            with pytest.raises(PermissionError) as raised:
+                action()
+            assert raised.value.errno == errno.EACCES
+            text = str(raised.value)
+            assert str(pinned) in text
+            assert "move it aside" not in text
+            assert "configuration history preserved at" not in text.lower()
+            assert project.record.read_bytes() == record_before
+            assert project.selector.read_bytes() == selector_before
+    finally:
+        pinned.chmod(0o700)
+    assert project.retained(pin.name) == pin
+    assert project.selected() == pin
+    assert _local_state(project.state) == before_state
+
+
+def test_local_enumeration_excludes_host_and_non_yaml_and_allows_absent_tooling(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    (config / "host.yml").write_text("routes: {}\n")
+    (config / "notes.txt").write_text("not configuration\n")
+    extra = config / "orchestration/extra"
+    extra.mkdir(parents=True)
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    project = Project(config)
+    pin = project.bind()
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert not (pin / "host.yml").exists()
+    assert not (pin / "notes.txt").exists()
+    (config / "host.yml").write_text("routes: {changed: true}\n")
+    (config / "notes.txt").write_text("changed but still excluded\n")
+    assert project.current(force=True) == pin
+    tooling = config / "orchestration/tooling.yml"
+    assert not tooling.exists()
+    tooling.write_text("guidance: {minimum: minimal}\n")
+    changed = project.current(force=True)
+    assert changed != pin and (changed / "orchestration/tooling.yml").exists()
+    tooling.unlink()
+    assert project.current(force=True) == pin
 
 
 @pytest.mark.parametrize(

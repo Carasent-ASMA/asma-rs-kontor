@@ -507,6 +507,136 @@ def test_apply_intact_pending_then_changed_finishes_pending_and_applies(
     assert project.selected() != pending_pin
 
 
+@pytest.mark.parametrize("what", ["selected", "source.json"])
+@pytest.mark.parametrize("pin_state", ["intact", "absent"])
+def test_apply_precheck_pending_publication_failure_never_claims_active(
+    kontor, monkeypatch, what, pin_state
+):
+    project = kontor.project
+    kontor.edit()
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = kontor.config.parent / f"left-apply-precheck-{pin_state}"
+    aside_tree = None
+    if pin_state == "absent":
+        pin.rename(aside)
+        aside_tree = _local_state(aside)
+    draft_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    events_before = list(kontor.events)
+    real_replace = os.replace
+    hits = []
+    target = project.state / what
+
+    def fail_replace(source, destination, *args, **kwargs):
+        if not hits and Path(destination) == target:
+            hits.append(1)
+            raise OSError(errno.ENOSPC, "No space left on device", str(target))
+        return real_replace(source, destination, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", fail_replace)
+        with pytest.raises(apply.ApplyError) as raised:
+            change(kontor)
+    assert hits
+    text = str(raised.value)
+    assert "No space left on device" in text
+    assert str(target) in text
+    assert "new configuration is active" not in text
+    assert "selector update did not complete" not in text
+    assert "Repeat the binding command" not in text
+    assert kontor.events == events_before
+    assert _local_state(kontor.config) == draft_before
+    assert _local_state(kontor.folder) == service_before
+    assert not (project.state / "failed-edits").exists()
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert pin.is_dir() and not pin.is_symlink()
+    if aside_tree is not None:
+        assert _local_state(aside) == aside_tree
+    result, _ = change(kontor)
+    assert result["status"] == "applied"
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert kontor.runs(kontor.fleet.read_bytes())
+    if aside_tree is not None:
+        assert _local_state(aside) == aside_tree
+
+
+def test_apply_unreadable_nested_configuration_preserves_state_and_retries(kontor):
+    project = kontor.project
+    kontor.edit()
+    extra = kontor.config / "orchestration/extra"
+    extra.mkdir()
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    draft_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    events_before = list(kontor.events)
+    extra.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError) as raised:
+            change(kontor)
+    finally:
+        extra.chmod(0o700)
+    assert raised.value.errno == errno.EACCES
+    text = str(raised.value)
+    assert str(extra) in text
+    assert "move it aside" not in text
+    assert kontor.events == events_before
+    assert _local_state(kontor.config) == draft_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert not (project.state / "failed-edits").exists()
+    result, _ = change(kontor)
+    assert result["status"] == "applied"
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert kontor.runs(kontor.fleet.read_bytes())
+    pin = project.selected()
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+
+
+def test_apply_pending_unreadable_nested_configuration_preserves_state(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    kontor.edit()
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    extra = kontor.config / "orchestration/extra"
+    extra.mkdir()
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    draft_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    events_before = list(kontor.events)
+    extra.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError) as raised:
+            change(kontor)
+    finally:
+        extra.chmod(0o700)
+    assert raised.value.errno == errno.EACCES
+    text = str(raised.value)
+    assert str(extra) in text
+    assert "move it aside" not in text
+    assert kontor.events == events_before
+    assert _local_state(kontor.config) == draft_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert not (project.state / "failed-edits").exists()
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    result, _ = change(kontor)
+    assert result["status"] == "applied"
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    pin = project.selected()
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert kontor.runs(kontor.fleet.read_bytes())
+
+
 @contextlib.contextmanager
 def signals_as_stops():
     """Treat SIGINT and SIGTERM as stops that raise KeyboardInterrupt."""

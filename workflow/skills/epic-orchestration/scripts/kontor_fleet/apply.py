@@ -928,7 +928,7 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
 
 
 def _reason(error: BaseException) -> str:
-    """Return a short refusal reason without host values, paths or secrets."""
+    """Return a short refusal reason without host values or secrets."""
     if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
                           guidance.GuidanceError)):
         return str(error)
@@ -938,7 +938,10 @@ def _reason(error: BaseException) -> str:
             return text
         return "The operation was refused."
     if isinstance(error, OSError):
-        return error.strerror or "The operating system refused the operation."
+        text = error.strerror or "The operating system refused the operation."
+        if error.filename is not None:
+            return f"{text}: {error.filename}"
+        return text
     if isinstance(error, sqlite3.Error):
         return "The local record could not be read or written."
     if isinstance(error, direct.yaml.YAMLError):

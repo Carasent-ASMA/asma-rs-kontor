@@ -151,6 +151,19 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot before publishing new edited inputs. Documentation covers
   moved-folder holds, exact byte restoration, genuine dead ends without an
   abandon command, diagnostics, retries and preservation limits (ASMA-9860).
+- Local project and snapshot reads now enumerate every YAML document under the
+  folder explicitly, excluding only root-level `host.yml` and non-YAML files,
+  and propagate stat, lstat, directory-enumeration and read errors with the
+  failing path instead of describing them as modified damage, an empty
+  snapshot or missing optional settings. A genuinely absent optional
+  `orchestration/tooling.yml` remains allowed; a present unreadable one fails.
+  Incomplete enumeration never publishes a partial snapshot or authorizes
+  move-aside advice: first bind, edited sync, pending recovery, retained reads,
+  apply and edit preserve the last selection, record, pins, service copy and
+  draft, report the error and retry once readable. Apply and edit pending
+  recovery prechecks report selector or record write failures without claiming
+  the new configuration is active, while post-effect partial-publication
+  warnings remain truthful (ASMA-9860).
 
 ## [0.4.1] - 2026-12-27
 

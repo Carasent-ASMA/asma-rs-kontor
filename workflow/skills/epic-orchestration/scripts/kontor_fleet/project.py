@@ -42,7 +42,19 @@ class TrackedOnly(Unregistered):
 
 
 def _folder(path: Path) -> Path:
-    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+    if not path.is_absolute():
+        raise SelectionError("Expected an existing absolute directory without links.")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as error:
+        raise direct._error_with_path(error, path)
+    if resolved != path:
+        raise SelectionError("Expected an existing absolute directory without links.")
+    try:
+        info = path.stat()
+    except OSError as error:
+        raise direct._error_with_path(error, path)
+    if not stat.S_ISDIR(info.st_mode):
         raise SelectionError("Expected an existing absolute directory without links.")
     return path
 
@@ -104,6 +116,8 @@ def _lstat_optional(path: Path) -> os.stat_result | None:
         return path.lstat()
     except FileNotFoundError:
         return None
+    except OSError as error:
+        raise direct._error_with_path(error, path)
 
 
 def _committed_record(path: Path, expected: dict) -> bool:
@@ -147,11 +161,28 @@ def _recovery(records: list[Path]) -> str:
 
 
 def _regular(path: Path) -> bytes:
-    if path.resolve(strict=True) != path or path.stat().st_size > 4 * 1024 * 1024:
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as error:
+        raise direct._error_with_path(error, path)
+    if resolved != path:
         raise SelectionError("Invalid configuration input.")
-    if not stat.S_ISREG(path.lstat().st_mode):
+    try:
+        info = path.stat()
+    except OSError as error:
+        raise direct._error_with_path(error, path)
+    if info.st_size > 4 * 1024 * 1024:
+        raise SelectionError("Invalid configuration input.")
+    try:
+        lstat_info = path.lstat()
+    except OSError as error:
+        raise direct._error_with_path(error, path)
+    if not stat.S_ISREG(lstat_info.st_mode):
         raise SelectionError("Expected a regular configuration file.")
-    return path.read_bytes()
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise direct._error_with_path(error, path)
 
 
 def _yaml(data: bytes) -> dict:
@@ -184,13 +215,32 @@ def _read_local(root: Path, shared: Path | None) -> dict[Path, bytes]:
     _folder(root)
     data = {}
     fleet = _fleet(root).relative_to(root)
-    for entry in root.rglob("*"):
-        name = entry.relative_to(root)
-        if entry.is_symlink():
-            raise SelectionError("Linked configuration entry.")
-        if entry.is_dir() or entry.suffix not in {".yaml", ".yml"} or name == Path("host.yml"):
-            continue
-        data[name] = _regular(shared if shared is not None and name == fleet else entry)
+
+    def walk(folder: Path, prefix: Path) -> None:
+        try:
+            with os.scandir(folder) as entries:
+                names = sorted(entry.name for entry in entries)
+        except OSError as error:
+            raise direct._error_with_path(error, folder)
+        for entry_name in names:
+            path = folder / entry_name
+            name = prefix / entry_name
+            try:
+                info = path.lstat()
+            except OSError as error:
+                raise direct._error_with_path(error, path)
+            if stat.S_ISLNK(info.st_mode):
+                raise SelectionError("Linked configuration entry.")
+            if stat.S_ISDIR(info.st_mode):
+                walk(path, name)
+            elif name.suffix not in {".yaml", ".yml"} or name == Path("host.yml"):
+                continue
+            else:
+                data[name] = _regular(
+                    shared if shared is not None and name == fleet else path
+                )
+
+    walk(root, Path())
     return data
 
 
@@ -903,11 +953,15 @@ class Project:
         with lock:
             if self._profile() != source:
                 raise SelectionError("Binding changed during selection.")
-            committed = self._complete_pending(source, from_bind=False)
+            committed = self._complete_pending(source, from_bind=False, precheck=True)
             return committed
 
-    def _complete_pending(self, source: dict, *, from_bind: bool) -> Path:
+    def _complete_pending(
+        self, source: dict, *, from_bind: bool, precheck: bool = False
+    ) -> Path:
         """Recover and publish one verified pending selection."""
+        shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
+        _read_local(self.config, shared)
         committed = self._pending_pin(source)
         try:
             self._finish_publication(source, committed)
@@ -916,6 +970,8 @@ class Project:
                 raise SelectionError(_ACTIVE_BIND) from exc
             raise
         except (OSError, ValueError) as exc:
+            if precheck:
+                raise
             raise SelectionError(
                 _ACTIVE_BIND if from_bind else _ACTIVE_SELECTION
             ) from exc
@@ -929,6 +985,8 @@ class Project:
             raise SelectionError(
                 f"Project history is missing at {self.history}."
             ) from None
+        except OSError as error:
+            raise direct._error_with_path(error, self.history)
         if stat.S_ISLNK(info.st_mode):
             raise SelectionError(
                 f"Linked configuration history preserved at {self.history}. "
@@ -945,6 +1003,8 @@ class Project:
             raise SelectionError(
                 f"Project history is missing at {self.history}."
             ) from None
+        except OSError as error:
+            raise direct._error_with_path(error, self.history)
         if resolved != self.history:
             raise SelectionError(
                 f"Linked configuration history preserved at {self.history}. "
@@ -1085,6 +1145,8 @@ class Project:
                     "or show --sync to rebuild a missing pending snapshot; plain reads and "
                     "earlier snapshots do not repair."
                 ) from None
+            except OSError as error:
+                raise direct._error_with_path(error, pin)
             if stat.S_ISLNK(saved.st_mode):
                 raise SelectionError(
                     f"Linked configuration history preserved at {pin}. "
@@ -1142,6 +1204,8 @@ class Project:
                     "earlier snapshots do not repair."
                 ) from None
             raise
+        except OSError as error:
+            raise direct._error_with_path(error, pin)
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise SelectionError(
                 f"Unsafe saved snapshot preserved at {pin}. "

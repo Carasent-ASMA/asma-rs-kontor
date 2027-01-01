@@ -191,15 +191,28 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   move-aside snapshot. Permission, I/O or other unreadable errors on
   `history/` or a snapshot keep the real operating-system error with no
   move-aside advice, no staging, replacement, record write or service effect;
-  they never authorize rebuilding. Before service activation, restart or
-  folder edits, `apply` and `edit` check pending local publication under the
-  existing locks: missing pending plus changed inputs refuses with zero
-  activation, restart or edits even when a later rollback could restore
-  matching bytes; an intact pending snapshot with edited inputs finishes that
-  pending publication first and then publishes the new edited snapshot;
-  missing unchanged inputs rebuild before effects. A no-change `apply` finishes
-  the same verified pending publication but refuses missing changed inputs
-  without effects. If the folder moved while a publication is pending,
+  they never authorize rebuilding. Local configuration and snapshot
+  enumeration is complete before any publication: every `.yaml` and `.yml`
+  document under the folder is listed and read explicitly, while root-level
+  `host.yml` and non-YAML files are intentionally excluded. Only a proven
+  absent optional `orchestration/tooling.yml` is treated as absent settings;
+  stat, lstat, directory enumeration or read failures on any present path
+  propagate the real operating-system error with the failing path. A failed
+  scan is never treated as an empty or incomplete snapshot, keeps the last
+  selection, record, pins, service copy and draft unchanged, reports the error,
+  and retries once the path is readable. Pending recovery verifies complete
+  local enumeration before publishing its selector or record too. Before
+  service activation or restart, `apply` and `edit` check pending local
+  publication under the existing locks: missing pending plus changed inputs
+  refuses with zero activation, restart or edits even when a later rollback
+  could restore matching bytes; an intact pending snapshot with edited inputs
+  finishes that pending publication first and then publishes the new edited
+  snapshot; missing unchanged inputs rebuild before effects. Selector or
+  record failure while `apply` or `edit` checks pending recovery reports the
+  underlying error without claiming the new configuration is active; a
+  partial-publication warning is kept only when it describes real effects
+  already attempted. A no-change `apply` finishes the same verified pending
+  publication but refuses missing changed inputs without effects. If the folder moved while a publication is pending,
   `bind --rebind` at the new path holds, `show --sync` at the new path only
   reports the folder and does not finish the pending publication, and the
   supported recovery is to move the folder back to its registered path
@@ -284,7 +297,12 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   cannot be read because of permission, I/O or other operating-system
   errors, or `history/` is missing, linked or non-private, do not move
   anything aside: keep the real error and its own refusal; these faults never
-  authorize rebuilding, chmod, replacement or record changes. If an
+  authorize rebuilding, chmod, replacement or record changes. This includes
+  incomplete local enumeration: a project folder or snapshot with any present
+  unreadable sub-folder or YAML document is not an empty or partial snapshot,
+  and first bind, edited sync, pending recovery, retained reads and `apply`/
+  `edit` preserve the last selection, source record, pins, service and draft
+  while reporting the failing path until a retry succeeds. If an
   interrupted local publication saved `pending_snapshot`, restore the exact
   intended configuration bytes, including the recorded shared fleet, and
   retry the same matching binding command or `show --sync`; do not change
@@ -303,10 +321,14 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   finish the pending publication before rebinding to the new path;
   `show --sync` from the moved path only reports that folder and leaves the
   publication pending. `apply` and `edit` recover a verified pending
-  publication before service activation, restart or draft edits; missing
-  changed inputs refuse with no effects even if rollback could restore
-  matching bytes, while intact pending plus edited inputs finishes the
-  pending publication first and then publishes the new edited snapshot. If no
+  publication before service activation, restart or draft edits only after
+  complete readable local enumeration; missing changed inputs refuse with no
+  effects even if rollback could restore matching bytes, while intact pending
+  plus edited inputs finishes the pending publication first and then publishes
+  the new edited snapshot. If pending recovery's selector or record write
+  fails during that precheck, report the underlying error and do not claim
+  activation; keep partial-publication warnings truthful when a real service
+  effect was attempted. If no
   exact copy or verified backup of the saved pending snapshot and matching
   configuration or shared fleet remains, this is a genuine dead end: preserve
   the record, selector, history, settings and moved-aside data, and use no

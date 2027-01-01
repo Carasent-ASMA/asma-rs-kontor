@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -176,6 +177,15 @@ def load_settings(data: bytes) -> object:
     return copy.deepcopy(_parsed(data))
 
 
+def _error_with_path(error: OSError, path: Path) -> OSError:
+    """Keep the OS error class and errno, and name the path that failed."""
+    if error.filename is not None:
+        return error
+    if error.errno is not None and error.strerror is not None:
+        return type(error)(error.errno, error.strerror, str(path))
+    return type(error)(f"{error}: {path}")
+
+
 def _reference(root: Path, value: object) -> Path:
     """Resolve existing YAML files relative to the explicitly selected folder."""
     if not isinstance(value, str) or not value.strip():
@@ -189,8 +199,18 @@ def _reference(root: Path, value: object) -> Path:
         or relative.suffix not in {".yml", ".yaml"}
     ):
         raise DirectRouteError("Expected a project-relative YAML reference.")
-    resolved = (root / relative).resolve(strict=True)
-    if not resolved.is_relative_to(root) or not resolved.is_file():
+    target = root / relative
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError as error:
+        raise _error_with_path(error, target)
+    if not resolved.is_relative_to(root):
+        raise DirectRouteError("Expected a contained project YAML file.")
+    try:
+        info = resolved.stat()
+    except OSError as error:
+        raise _error_with_path(error, resolved)
+    if not stat.S_ISREG(info.st_mode):
         raise DirectRouteError("Expected a contained project YAML file.")
     return resolved
 

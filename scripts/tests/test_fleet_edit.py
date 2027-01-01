@@ -1103,6 +1103,184 @@ def test_edit_pending_lstat_fault_keeps_error_without_edits(
     assert pin.is_dir() and not pin.is_symlink()
 
 
+@pytest.mark.parametrize("what", ["selected", "source.json"])
+@pytest.mark.parametrize("pin_state", ["intact", "absent"])
+def test_edit_precheck_pending_publication_failure_never_claims_active(
+    kontor, monkeypatch, what, pin_state
+):
+    project = kontor.project
+    kontor.fleet.write_bytes(kontor.original + b"\n# pending edit\n")
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = kontor.config.parent / f"left-edit-precheck-{pin_state}"
+    aside_tree = None
+    if pin_state == "absent":
+        pin.rename(aside)
+        aside_tree = _local_state(aside)
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    check = edit.command(kontor.config, payload)
+    assert check["status"] == "approval_required"
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    events_before = list(kontor.events)
+    puts = []
+    original_put = edit._put
+
+    def observe_put(path, data, *args, **kwargs):
+        puts.append(path)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", observe_put)
+    real_replace = os.replace
+    hits = []
+    target = project.state / what
+
+    def fail_replace(source, destination, *args, **kwargs):
+        if not hits and Path(destination) == target:
+            hits.append(1)
+            raise OSError(errno.ENOSPC, "No space left on device", str(target))
+        return real_replace(source, destination, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", fail_replace)
+        result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert hits
+    assert result["status"] == "held"
+    reason = result["reason"]
+    assert "No space left on device" in reason
+    assert str(target) in reason
+    assert "new configuration is active" not in reason
+    assert "selector update did not complete" not in reason
+    assert "Repeat the binding command" not in reason
+    assert puts == []
+    assert kontor.events == events_before
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert pin.is_dir() and not pin.is_symlink()
+    if aside_tree is not None:
+        assert _local_state(aside) == aside_tree
+    retry = edit.command(kontor.config, payload, approval=check["approval"])
+    assert retry["status"] == "applied"
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert kontor.runs(kontor.fleet.read_bytes())
+    if aside_tree is not None:
+        assert _local_state(aside) == aside_tree
+
+
+def test_edit_unreadable_nested_configuration_holds_without_effects_and_retries(
+    kontor, monkeypatch
+):
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    extra = kontor.config / "orchestration/extra"
+    extra.mkdir()
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(kontor.project.state)
+    puts = []
+    original_put = edit._put
+
+    def observe_put(path, data, *args, **kwargs):
+        puts.append(path)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", observe_put)
+    copies = []
+    original_copy = edit.shutil.copytree
+
+    def observe_copy(*args, **kwargs):
+        copies.append(args)
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(edit.shutil, "copytree", observe_copy)
+    extra.chmod(0o000)
+    try:
+        result = edit.command(kontor.config, payload)
+    finally:
+        extra.chmod(0o700)
+    assert result["status"] == "held"
+    reason = result["reason"]
+    assert os.strerror(errno.EACCES) in reason
+    assert str(extra) in reason
+    assert "move it aside" not in reason
+    assert puts == [] and copies == []
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.project.state) == state_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(kontor.config) == config_before
+    check = edit.command(kontor.config, payload)
+    assert check["status"] == "approval_required"
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert result["status"] == "applied"
+    pin = kontor.project.selected()
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert kontor.runs(kontor.fleet.read_bytes())
+
+
+def test_edit_pending_unreadable_nested_configuration_preserves_state(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    kontor.fleet.write_bytes(kontor.original + b"\n# pending edit\n")
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    extra = kontor.config / "orchestration/extra"
+    extra.mkdir()
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    check = edit.command(kontor.config, payload)
+    assert check["status"] == "approval_required"
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    puts = []
+    original_put = edit._put
+
+    def observe_put(path, data, *args, **kwargs):
+        puts.append(path)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", observe_put)
+    extra.chmod(0o000)
+    try:
+        result = edit.command(kontor.config, payload, approval=check["approval"])
+    finally:
+        extra.chmod(0o700)
+    assert result["status"] == "held"
+    assert os.strerror(errno.EACCES) in result["reason"]
+    assert str(extra) in result["reason"]
+    assert "move it aside" not in result["reason"]
+    assert puts == []
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    check = edit.command(kontor.config, payload)
+    assert check["status"] == "approval_required"
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert result["status"] == "applied"
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    pin = project.selected()
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert kontor.runs(kontor.fleet.read_bytes())
+
+
 def test_edit_rechecks_pending_before_writing_draft_under_locks(kontor, monkeypatch):
     project = kontor.project
     payload = draft(
