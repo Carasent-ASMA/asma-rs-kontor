@@ -29,7 +29,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import delivery as d, guidance, lifecycle, worker_resume
+from . import delivery as d, direct, guidance, lifecycle, worker_resume
 
 SCHEMA = "kontor/lead-goal@1"
 DRAFT = ("name", "result", "merge", "release", "limit")
@@ -49,6 +49,9 @@ RESTORE = ("Kontor may have just restarted. It answers again after the next mess
            "any device. Repeat the same command in two minutes. If it still fails after that, run on this Mac: paseo plugin reload kontor. "
            "Then write one message in any chat.")
 _LEAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_GOAL_FILE = re.compile(rf"{_LEAD.pattern}(?:-{_LEAD.pattern})?\.json")
+_PROPOSAL_FILE = re.compile(r"order-[0-9]+-[0-9a-f]+\.json")
+RESULT_BYTES = 512 * 1024
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Characters that a screen does not show. The operator must see everything that a tap approves.
 _HIDDEN = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164"
@@ -89,12 +92,22 @@ def folder(*, create=False):
     return path
 
 
+def _file_limit(path, value=None):
+    # Leave room for two JSON-escaped results and history. Only propose orders carry results.
+    if _GOAL_FILE.fullmatch(path.name) or (_PROPOSAL_FILE.fullmatch(path.name) and
+                                           (value is None or value.get("step") == "propose")):
+        return 4 * 1024 * 1024
+    return 128 * 1024
+
+
 def _load(path):
     try:
-        path.lstat()
+        size = path.lstat().st_size
     except FileNotFoundError:
         return None
-    return guidance._json(path, private=True)[0]
+    value = guidance._json(path, _file_limit(path), private=True)[0]
+    d._require(size <= _file_limit(path, value), "goal_invalid")
+    return value
 
 
 def _peek(path):
@@ -107,7 +120,7 @@ def _peek(path):
 
 def _write(path, value):
     raw = json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False).encode(errors="replace")
-    d._require(len(raw) <= 128 * 1024)
+    d._require(len(raw) <= _file_limit(path, value))
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".", delete=False) as out:
         out.write(raw)
         out.flush()
@@ -137,8 +150,11 @@ def _custody(owner):
         os.close(fd)
 
 
-def _plain(text):
-    return " ".join(_HIDDEN.sub("", unicodedata.normalize("NFC", text)).split())
+def _plain(text, *, paragraphs=False):
+    text = _HIDDEN.sub("", unicodedata.normalize("NFC", text))
+    if paragraphs:
+        return "\n".join(text.replace("\x1f", " ").splitlines()).strip()
+    return " ".join(text.split())
 
 
 def _line(value, most, least=1):
@@ -155,7 +171,41 @@ def _places(value):
     return ", ".join(dict.fromkeys(_PLACES.get(place.lower(), place) for place in places))
 
 
-def _draft(value):
+def result_max_words(supervisor):
+    # The editor follows the registered project. Its selected snapshot is immutable.
+    config = getattr(getattr(supervisor, "standing", None), "config", None)
+    root = (config if isinstance(config, Path) else supervisor._selected()).resolve(strict=True)
+    name = "orchestration/goals.yml"
+    try:
+        (root / name).lstat()
+    except FileNotFoundError:
+        return 10_000
+    try:
+        path = direct._reference(root, name)
+        if path != root / name:
+            raise ValueError("Linked goal configuration.")
+        settings = direct._mapping(direct.load_settings(guidance._read_bytes(path, 16 * 1024)))
+        maximum = settings.get("result_max_words")
+        if settings.keys() == {"result_max_words"} and type(maximum) is int and 0 < maximum <= 2**53 - 1:
+            return maximum
+    except (OSError, ValueError, direct.yaml.YAMLError):
+        pass
+    raise _hold("goal_invalid", "Set result_max_words to a positive integer in orchestration/goals.yml.")
+
+
+def _result(value, supervisor):
+    result = _plain(guidance._text(value), paragraphs=True)
+    if len(result.encode("utf-8")) > RESULT_BYTES:
+        raise _hold("goal_invalid", "Keep the result within 512 KiB of UTF-8 text.")
+    words = result.split()
+    d._require(len(" ".join(words)) >= 10, "goal_invalid")
+    maximum = result_max_words(supervisor)
+    if len(words) > maximum:
+        raise _hold("goal_invalid", f"Shorten the result to at most {maximum} words.")
+    return result
+
+
+def _draft(value, supervisor):
     d._require(isinstance(value, dict) and value.keys() == set(DRAFT), "goal_invalid")
     limit = value["limit"]
     if limit is not None:
@@ -169,7 +219,7 @@ def _draft(value):
                 raise _hold("goal_invalid", "Give an end date in the future.")
     d._require(type(value["merge"]) is bool, "goal_invalid")
     place = THIS_MAC if value["release"] is True else value["release"]
-    return dict(value, name=_line(value["name"], 48, 3), result=_line(value["result"], 600, 10),
+    return dict(value, name=_line(value["name"], 48, 3), result=_result(value["result"], supervisor),
                 release=place is not False and _places(place))
 
 
@@ -182,7 +232,8 @@ def read(owner, root=None):
             if draft["release"] is True:
                 draft["release"] = THIS_MAC
             # Texts from an earlier version, so a tap never approves more than the card shows.
-            draft.update({key: _plain(draft[key]) or draft[key] for key in ("name", "result", "release") if draft[key]})
+            draft.update({key: _plain(draft[key], paragraphs=key == "result") or draft[key]
+                          for key in ("name", "result", "release") if draft[key]})
     return goal
 
 
@@ -236,8 +287,12 @@ def _runs(count):
     return f"{count} agent run" + "s" * (count != 1)
 
 
+def _notice_result(goal):
+    return goal["result"] if len(goal["result"]) <= 4000 else f"Read the full result with `{COMMAND}status` before continuing."
+
+
 def _describe(goal):
-    return (f'"{goal["name"]}". Result: {goal["result"]} The team may {may(goal)}. Limit: {limit_text(goal)}. '
+    return (f'"{goal["name"]}". Result: {_notice_result(goal)} The team may {may(goal)}. Limit: {limit_text(goal)}. '
             f"Check it with `{COMMAND}status`.")
 
 
@@ -456,7 +511,7 @@ def _propose(root, owner, body, supervisor):
         raise _hold("goal_invalid", "A new goal needs --name and --result.")
     # What the lead leaves out stays as it is, so a small change never drops a right or a limit by accident.
     known = dict(merge=False, release=False, limit=None) if fresh else goal["suggested"]["draft"] if goal["suggested"] else goal
-    draft = _draft({key: given.get(key, known.get(key)) for key in DRAFT})
+    draft = _draft({key: given.get(key, known.get(key)) for key in DRAFT}, supervisor)
     if fresh:
         if goal:
             _write(root / f"{owner}-{goal['id']}.json", goal)
@@ -1146,7 +1201,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
     with _custody(owner) as root:
         goal = read(owner, root)
         if action == "save":
-            draft = _draft(draft)
+            draft = _draft(draft, supervisor)
             if goal is None:
                 goal, version = _new(owner, draft, None), 1
                 _begin(goal, supervisor)
@@ -1189,7 +1244,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
             raise _hold("goal_limit", used + " Edit the limit on the goal before continuing.", human=True)
         if action in ("save", "accept"):
             asks = _question(goal)
-            chosen = draft if action == "save" else _draft(goal["suggested"]["draft"])
+            chosen = draft if action == "save" else _draft(goal["suggested"]["draft"], supervisor)
             if goal["mark"] and chosen["result"] != goal["result"]:
                 _result_changed(goal, supervisor)
                 goal.pop("waiting", None)
@@ -1218,6 +1273,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
             _save(root, goal, "You kept the current goal.")
             return _told(root, goal, "The operator kept the current goal. Do not suggest the same change again.")
         if action == "start":
+            _result(goal["result"], supervisor)
             if goal["mark"] is None:
                 _begin(goal, supervisor)
             _set_records(goal, "active")
@@ -1403,7 +1459,7 @@ def remind(owner, supervisor, *, quiet=0, archived=False, received=None, handoff
         if goal["reminded"] >= len(GAPS):
             return dict(status="quiet", goal=_quiet_wait(root, goal), notice=None)
         goal["reminded"] += 1
-        return _told(root, goal, f"The goal is not reached yet: {goal['result']} "
+        return _told(root, goal, f"The goal is not reached yet: {_notice_result(goal)} "
                      "Reconcile prior effects. Try the next authorized approach and verify progress. "
                      "If blocked, pursue the missing input with its owner, arrange a wake or review "
                      "date and continue independent work. Respect stops and limits. "

@@ -85,13 +85,14 @@ def _commands() -> argparse.ArgumentParser:
     goal = commands.add_parser("goal", allow_abbrev=False,
                                help="The visible goal of a lead chat. The operator approves it with one tap in Kontor.")
     steps = goal.add_subparsers(dest="step", required=True)
+    steps.add_parser("limits", help="Show the selected project's word limit for a goal result.")
     find = steps.add_parser("status", help="Lead: show the goal, what it allows and the next step.")
     for name in ("epic", "task"):
         find.add_argument("--" + name, action=_Once, help="Also show which approval covers this task.")
     find.add_argument("--standalone", action="store_true", help="Look up --task on the Tickets desk without an epic.")
     offer = steps.add_parser("propose", help="Lead: suggest a goal or the smallest change needed. The operator decides on the goal card.")
     offer.add_argument("--name", action=_Once, help="A short name, at most 48 characters.")
-    offer.add_argument("--result", action=_Once, help="What must be true at the end.")
+    offer.add_argument("--result", action=_Once, help="What must be true at the end. Use - to read the result from standard input.")
     offer.add_argument("--merge", action=argparse.BooleanOptionalAction, help="The team may also merge.")
     places = offer.add_mutually_exclusive_group()
     places.add_argument("--release", metavar="WHERE", action=_Once,
@@ -556,6 +557,10 @@ def run(args: argparse.Namespace):
             elif args.epic and not lead_goal._KEY.fullmatch(args.epic):
                 raise ValueError("Use a Jira epic key or --standalone with --task.")
         if args.step == "propose":
+            if args.result == "-":
+                args.result = sys.stdin.read(lead_goal.RESULT_BYTES + 1)
+                if len(args.result) > lead_goal.RESULT_BYTES:
+                    raise ValueError("Keep the result within 512 KiB of UTF-8 text.")
             draft = {key: getattr(args, key) for key in ("name", "result", "merge", "release") if getattr(args, key) is not None}
             if args.runs is not None or args.until or args.no_limit:
                 draft["limit"] = None if args.no_limit else dict(until=args.until) if args.until else dict(runs=args.runs)
@@ -585,6 +590,8 @@ def run(args: argparse.Namespace):
         if not setting:
             raise ValueError("Require a registered project and its selected watcher.")
         owner = _watch_owner(machine, *setting)
+        if args.step == "limits":
+            return dict(status="ready", resultMaxWords=lead_goal.result_max_words(owner))
         if args.step == "publication":
             from . import publication
             return publication.check(owner, args.title, args.revision, args.plugin)
