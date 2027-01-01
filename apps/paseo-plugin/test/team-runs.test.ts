@@ -113,6 +113,40 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   const page = (children: object[]) => ({ entries: children.map(agent => ({ agent })), pageInfo: { hasMore: false } });
   Object.assign(paseo.agents, { list: async () => page([child, closed, review, error]) });
   expect((await discover()).allChildrenListed).toBe(true);
+  const manual = { ...extra("OTHER-1", "idle"), workspaceId: "desk", title: "Research notes", pendingPermissions: [{ id: "p" }] };
+  const monitor = { ...extra("DEMO-7", "running"), workspaceId: "desk", title: "Build monitor", background: true };
+  const excluded = [
+    { ...monitor, id: randomUUID(), internal: true }, { ...monitor, id: randomUUID(), archivedAt: "yesterday" },
+    { ...monitor, id: randomUUID(), parentAgentId: randomUUID() },
+    { ...monitor, id: randomUUID(), labels: { ...monitor.labels, "paseo.parent-server-id": "foreign" } },
+  ];
+  Object.assign(paseo.agents, { list: async () => page([child, manual, monitor, ...excluded]) });
+  const related = await discover();
+  expect(related.ungrouped).toEqual([{ agentId: manual.id, workspaceId: "desk", title: "Research notes", state: "permission" }]);
+  expect(related.backgroundSessions).toEqual([{ agentId: monitor.id, workspaceId: "desk", title: "Build monitor", state: "working" }]);
+  expect(related.runs.some(r => r.ticket === "DEMO-7")).toBe(false);
+  expect(related.allChildrenListed).toBe(false);
+  expect(related.mobileCoverage).toBe(false);
+  const display = handlers.get("teams.display")!;
+  const renew = { action: "renew", serverId: "local", lead, workspaceId: "desk", ids: [id, manual.id] };
+  await expect(display({ action: "probe" }, context)).resolves.toEqual({ version: 0, lead: null, ids: [] });
+  await expect(display(renew, { ...context, account: { service: true } })).rejects.toThrow();
+  await expect(display(renew, context)).resolves.toMatchObject({ ids: [] });
+  Object.assign(paseo.agents, { list: async () => page([child, { ...manual, pendingPermissions: [] }, monitor]) });
+  expect((await discover()).mobileCoverage).toBe(true);
+  // One reserved placement is still unconfirmed.
+  await expect(display(renew, context)).resolves.toMatchObject({ ids: [] });
+  const freshLead = randomUUID();
+  agents.set(freshLead, { ...leadAgent, id: freshLead });
+  const attached = (a: typeof manual | typeof monitor | typeof closed) => ({
+    ...a, pendingPermissions: [], labels: { ...a.labels, "paseo.parent-agent-id": freshLead },
+  });
+  Object.assign(paseo.agents, { list: async () => page([attached(closed), attached(manual), attached(monitor)]) });
+  const active = { ...renew, lead: freshLead, ids: [closed.id, manual.id] };
+  await expect(display(active, context)).resolves.toMatchObject({ ids: active.ids });
+  await expect(display({ ...active, ids: [closed.id, monitor.id] }, context)).resolves.toMatchObject({ ids: [] });
+  await expect(display({ ...active, ids: [closed.id, closed.id] }, context)).resolves.toMatchObject({ ids: [] });
+  for (const hidden of excluded) expect(JSON.stringify(related)).not.toContain(hidden.id);
   const unlisted = { ...extra("DEMO-5", "idle"), workspaceId: null };
   Object.assign(paseo.agents, { list: async () => page([child, closed, review, error, unlisted]) });
   const mixed = await discover();

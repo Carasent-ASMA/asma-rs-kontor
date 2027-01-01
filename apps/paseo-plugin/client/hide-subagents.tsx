@@ -1,10 +1,10 @@
-import { createElement, useEffect, useState, type ComponentType } from "react";
+import { createElement, useEffect, useRef, useState, type ComponentType } from "react";
 import { View } from "react-native";
 import { defineSettings, type PluginAgentSnapshot } from "@getpaseo/plugin";
 import { useAgents, useSettings, type PluginClientContext } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { readSessionSubagents } from "../shared/session-subagents";
-import type { TeamSnapshot } from "../shared/team-runs";
+import { mobileMembers, teamDisplay, type TeamSnapshot } from "../shared/team-runs";
 import { Action, Card, Copy, type Colors } from "./page-controls";
 
 export const subagentDisplay = defineSettings({
@@ -69,13 +69,16 @@ export function SubagentDisplay({ snapshot, client }: { snapshot: TeamSnapshot; 
   return eligible && until > Date.now() ? createElement("style", { "data-kontor-teams": "" }, hideRule) : null;
 }
 
-export function HideSubagentsCard({ colors, supported }: { colors: Colors; supported: boolean }) {
+export function HideSubagentsCard({ colors, supported, mobile }: { colors: Colors; supported: boolean; mobile?: boolean }) {
   const state = useSettings(subagentDisplay);
   const note = state.status === "loading" ? "Reading the setting…"
     : state.status !== "ready" ? `The setting could not be read: ${state.error}`
     : state.saveError ? `Not saved: ${state.saveError}` : null;
   return <Card title="Hide Subagents chip" colors={colors}>
-    <Copy colors={colors}>{supported
+    <Copy colors={colors}>{mobile ? supported
+      ? "Hide Subagents when Teams covers this chat. This device may skip automatic tabs and workspace activity for those chats. Switch off for archive and detach."
+      : "This device needs a compatible Paseo connection to hide Subagents."
+      : supported
       ? "Hide Paseo’s Subagents chip when Teams covers the whole chat. Switch off to use Paseo’s archive and detach actions."
       : "Available in the desktop app and web browsers with composer support. Native mobile apps keep the Subagents chip."}</Copy>
     {supported && note ? <Copy colors={colors}>{note}</Copy> : null}
@@ -87,4 +90,63 @@ export function HideSubagentsCard({ colors, supported }: { colors: Colors; suppo
       {state.status === "invalid" ? <Action colors={colors} label="Reset the setting" disabled={state.saving} onPress={() => { void state.reset(); }} /> : null}
     </View> : null}
   </Card>;
+}
+
+export function nativePills(client: PluginClientContext) {
+  return !(globalThis as { document?: unknown }).document && hasPillItems(client);
+}
+
+export function MobileHideCard({ colors, client }: { colors: Colors; client: PluginClientContext }) {
+  const [supported, setSupported] = useState(false);
+  useEffect(() => {
+    let current = true;
+    void client.rpc(teamDisplay, { action: "probe" }).then(reply => {
+      if (current) setSupported(reply.version === 1);
+    }).catch(() => { if (current) setSupported(false); });
+    return () => { current = false; };
+  }, [client]);
+  return <HideSubagentsCard colors={colors} supported={supported} mobile />;
+}
+
+export function MobileSubagentDisplay({ snapshot, client }: { snapshot: TeamSnapshot; client: PluginClientContext }) {
+  const preference = useSettings(subagentDisplay);
+  const { lead, serverId, workspaceId } = snapshot;
+  const ids = mobileMembers(snapshot);
+  // A renewed projection already looks like a background child on this phone.
+  const child = (a: PluginAgentSnapshot) => a.parentAgent?.hostId === serverId && a.parentAgent.id === lead &&
+    (!a.background || ids.includes(a.id));
+  const children = useAgents({ where: child });
+  const pending = useAgents({ where: a => child(a) && (a.attentionReason === "permission" ||
+    ("pendingPermissions" in a && Array.isArray(a.pendingPermissions) && a.pendingPermissions.length > 0)) });
+  const eligible = preference.status === "ready" && preference.values.hide && !pending.length && ids.length > 0 &&
+    ids.length === children.length && ids.every(id => children.some(c => c.id === id && c.hostId === serverId));
+  const requested = useRef(false);
+  useEffect(() => {
+    if (!eligible) return;
+    return () => {
+      if (requested.current) void client.rpc(teamDisplay, { action: "clear", lead }).catch(() => {});
+      requested.current = false;
+    };
+  }, [client, lead, eligible]);
+  useEffect(() => {
+    if (!eligible) return;
+    let current = true;
+    const deadline = Date.now() + 6000;
+    const clear = () => {
+      if (!current || !requested.current) return;
+      requested.current = false;
+      void client.rpc(teamDisplay, { action: "clear", lead }).catch(() => {});
+    };
+    void (async () => {
+      const capability = await client.rpc(teamDisplay, { action: "probe" });
+      if (!current || capability.version !== 1) return clear();
+      const result = await client.rpc(readSessionSubagents, { hostId: serverId, sessionIds: [lead] });
+      const row = result?.sessions.length === 1 ? result.sessions[0] : null;
+      if (!current || row?.id !== lead || !row.empty || row.working !== 0 || Date.now() >= deadline) return clear();
+      requested.current = true;
+      await client.rpc(teamDisplay, { action: "renew", serverId, workspaceId, lead, ids });
+    })().catch(clear);
+    return () => { current = false; };
+  }, [client, eligible, snapshot]);
+  return null;
 }

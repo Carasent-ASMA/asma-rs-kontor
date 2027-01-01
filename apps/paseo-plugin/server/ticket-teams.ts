@@ -25,7 +25,7 @@ export async function directChildren(api: PaseoApi, lead: string) {
   const seen = new Set<string>();
   let cursor: string | undefined;
   for (;;) {
-    const result = await api.agents.list({ filter: { labels: { "paseo.parent-agent-id": lead }, includeArchived: false },
+    const result = await api.agents.list({ filter: { labels: { "paseo.parent-agent-id": lead }, includeArchived: false, includeBackground: true },
       page: { limit: 200, ...(cursor ? { cursor } : {}) } });
     for (const { agent } of result.entries) children.set(agent.id, agent);
     if (!result.pageInfo.hasMore) return children;

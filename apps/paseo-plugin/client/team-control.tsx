@@ -1,6 +1,6 @@
 import { useSettings } from "@getpaseo/plugin/client";
 import { teamsDisplay } from "./show-teams";
-import { SubagentDisplay, hasPillItems, webPills, type Tab } from "./hide-subagents";
+import { MobileSubagentDisplay, nativePills, SubagentDisplay, hasPillItems, webPills, type Tab } from "./hide-subagents";
 import { TASK_JIRA_LABELS } from "../shared/ticket-roles";
 import { useEffect, useSyncExternalStore } from "react";
 import { Text } from "react-native";
@@ -24,7 +24,10 @@ export function destination(snapshot: TeamSnapshot, id: string) {
     const slot = r.slots.find(s => s.agentId === id);
     if (slot) return JSON.stringify([r.id, r.revision, slot.id, id]);
   }
-  return snapshot.ungrouped.some(s => s.agentId === id) ? id : null;
+  const background = snapshot.backgroundSessions?.find(s => s.agentId === id);
+  if (background) return JSON.stringify(["background", background.workspaceId, id]);
+  const other = snapshot.ungrouped.find(s => s.agentId === id);
+  return other ? JSON.stringify(["other", other.workspaceId, id]) : null;
 }
 
 export function contributeTeams(client: PluginClientContext, serverId: string) {
@@ -122,6 +125,13 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
         const before = snapshot && destination(snapshot, id);
         const current = await refresh(item);
         if (!before || !current || before !== destination(current, id)) return "Placement changed. Check the latest roster.";
+        // Background chats are absent from the ordinary directory. Only open an
+        // exact, freshly revalidated direct child, never an arbitrary typed ID.
+        if (current.backgroundSessions?.some(row => row.agentId === id && row.workspaceId)) {
+          if (!navigation) return "Session navigation is unavailable.";
+          try { navigation.openAgent({ agentId: id, serverId }); return null; }
+          catch { return "Could not open this background session."; }
+        }
         const result = openSessionById({ entries, id, serverId, navigation });
         return result.ok ? null : result.message;
       }}
@@ -138,7 +148,10 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
   function Display(tab: Tab) {
     const enabled = useTeamsEnabled(tab.host.id);
     const snapshot = useSyncExternalStore(subscribe, () => items.get(tab.agentId)?.snapshot ?? null);
-    return enabled && snapshot && webPills(client) && tab.workspaceId === snapshot.workspaceId
+    if (!enabled || !snapshot || tab.workspaceId !== snapshot.workspaceId) return null;
+    if (snapshot.mobileCoverage && nativePills(client))
+      return <MobileSubagentDisplay key={tab.agentId} snapshot={snapshot} client={client} />;
+    return webPills(client)
       ? <SubagentDisplay key={tab.agentId} snapshot={snapshot} client={client} /> : null;
   }
   let stopDisplay: (() => void) | undefined;

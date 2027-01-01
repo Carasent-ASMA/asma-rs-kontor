@@ -121,7 +121,7 @@ it("discovers a lead through label-only children without registration and clears
   } finally { stop(); vi.useRealTimers(); }
 });
 
-function controller() {
+function controller(navigation?: { openAgent: (input: object) => void }) {
   let screen!: (props: object) => { props: { children?: string; snapshot?: TeamSnapshot; onOpen(id: string): Promise<unknown> } };
   const addScreen = (entry: { Component: typeof screen }) => { screen = entry.Component; return () => {}; };
   const lead = sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } });
@@ -131,7 +131,7 @@ function controller() {
   const rpc = vi.fn(async (contract: { name: string }): Promise<unknown> => contract.name === teamIndex.name ? ["lead"] : answer);
   const stop = contributeTeams({ addComposerPillItem, addScreen, addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
   notify({ ...emptyDirectoryState(false), status: "ready", entries: [lead] });
-  const showScreen = () => ui.hooks.render(() => screen({ host: { id: "host" }, theme: { colors: {} },
+  const showScreen = () => ui.hooks.render(() => screen({ navigation, host: { id: "host" }, theme: { colors: {} },
     params: { serverId: "host", lead: "lead", workspaceId: "desk" } }).props);
   return { remove, update, addComposerPill, openScreen, showScreen, stop, rpc, answer };
 }
@@ -275,5 +275,35 @@ it("keeps an open Teams screen live without its composer and revokes it on Off",
     c.showScreen();
     await vi.advanceTimersByTimeAsync(1);
     expect(c.showScreen().snapshot?.lead).toBe("lead");
+  } finally { c.stop(); }
+});
+
+it("keeps permission and failure counts visible while another specialist works", async () => {
+  const { teamChip } = await import("../client/teams-view");
+  const snapshot = { runs: [{ slots: [{state:"working"}, {state:"permission"}, {state:"blocked"}] }],
+    ungrouped: [{agentId: "other", title: "Notes"}], backgroundSessions: [{agentId:"bg", title:"Monitor", state:"permission"}] } as unknown as TeamSnapshot;
+  expect(teamChip(snapshot)).toBe("Teams 1 · 2 permissions · 1 blocked · 1 working · 2 other");
+  expect(destination(snapshot, "bg")).not.toBeNull();
+  expect(destination(snapshot, "bg")).not.toEqual(destination({ ...snapshot, backgroundSessions: [], ungrouped: snapshot.backgroundSessions! }, "bg"));
+  expect(destination(snapshot, "bg")).not.toEqual(destination({ ...snapshot, backgroundSessions: [{agentId:"bg", title:"Monitor", workspaceId:"moved"}] }, "bg"));
+});
+
+it("opens only the same background child on the refreshed host and workspace", async () => {
+  vi.useFakeTimers();
+  const openAgent = vi.fn();
+  const c = controller({ openAgent });
+  try {
+    const monitor = { agentId: "monitor", workspaceId: "desk", title: "Build monitor", state: "working" };
+    Object.assign(c.answer, { backgroundSessions: [monitor] });
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    const view = c.showScreen();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await view.onOpen("monitor")).toBeNull();
+    expect(openAgent).toHaveBeenCalledExactlyOnceWith({ serverId: "host", agentId: "monitor" });
+    c.rpc.mockResolvedValueOnce({ ...c.answer, backgroundSessions: [{ ...monitor, workspaceId: "other" }] });
+    expect(await view.onOpen("monitor")).toMatch(/Placement changed/);
+    expect(await view.onOpen("foreign")).toMatch(/Placement changed/);
+    expect(openAgent).toHaveBeenCalledOnce();
   } finally { c.stop(); }
 });

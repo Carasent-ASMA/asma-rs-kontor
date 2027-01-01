@@ -33,9 +33,10 @@ describe("Teams in a lead chat", () => {
     expect(answered.runs.slice(1)).toEqual(source.runs.slice(1));
   });
   it("exercises incomplete membership and distinct runs with the same ticket", () => {
-    const { runs, ungrouped } = snapshotSchema.parse(teamSnapshot("partial"));
+    const { runs, ungrouped, backgroundSessions } = snapshotSchema.parse(teamSnapshot("partial"));
     expect(runs[0]!.slots.filter(slot => slot.agentId)).toHaveLength(3);
     expect(ungrouped).toHaveLength(1);
+    expect(backgroundSessions).toMatchObject([{ agentId: "build-monitor", state: "working" }]);
     const repeated = snapshotSchema.parse(teamSnapshot("long")).runs.filter(run => run.ticket === "DEMO-9938");
     expect(new Set(repeated.map(run => run.id)).size).toBe(2);
     expect(repeated[1]!.slots.filter(slot => slot.role === "QA")).toHaveLength(2);
