@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { bandLabel, bands, evidenceTime, hourly, threads, timeline, type Band, type Thread } from "./mission-data";
 import { Action, CONTROL_HEIGHT, Copy, type Colors } from "./page-controls";
@@ -30,7 +30,6 @@ type Props = {
   unknown: boolean;
   wide: boolean;
   narrow: boolean;
-  priority?: ReactNode;
   evidence?: MissionEvidence;
 };
 const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -49,7 +48,7 @@ function age(end: number | null, time?: number) {
   return " · " + (minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h");
 }
 
-export function MissionControl({ priority, evidence, entries, directory, colors, onOpen, unknown, wide, initial = initialMission, onView }: Props) {
+export function MissionControl({ evidence, entries, directory, colors, onOpen, unknown, wide, initial = initialMission, onView }: Props) {
   const [view, setView] = useState(initial);
   const { filter, open, limit, seen, eventLimit } = view;
   const update = (patch: Partial<MissionView>) => {
@@ -84,8 +83,8 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
   const changes = events.filter(e => seen === null || e.at > seen);
   const panel = { backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1, borderRadius: 12, padding: 12, gap: 8 };
   const heading = { color: colors.foreground, fontSize: 15, fontWeight: "600" as const };
-  if (unknown) return <>{priority}<Copy colors={colors}>Session labels unavailable for this scope.</Copy></>;
-  if (!all.length) return <>{priority}<Copy colors={colors}>{complete ? "No current chats." : "Waiting for a complete session inventory."}</Copy></>;
+  if (unknown) return <Copy colors={colors}>Session labels unavailable for this scope.</Copy>;
+  if (!all.length) return <Copy colors={colors}>{complete ? "No current chats." : "Waiting for a complete session inventory."}</Copy>;
   return <View style={{ gap: 12 }}>
     <Copy small muted colors={colors}>{count(all.length)} {title.toLowerCase()} · {end == null ? "Time unknown" : "latest evidence " + new Date(end).toLocaleDateString() + " · " + clock(end) + " local"}{complete ? "" : " · partial"}</Copy>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -98,7 +97,6 @@ export function MissionControl({ priority, evidence, entries, directory, colors,
         <Copy colors={colors} small muted>{key}</Copy>
       </Pressable>)}
     </View>
-    {priority}
     <View style={{ flexDirection: wide ? "row" : "column", alignItems: "stretch", gap: 12 }}>
       <View style={{ ...panel, ...(wide ? { flex: 3 } : {}) }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>

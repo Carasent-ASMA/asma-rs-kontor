@@ -2155,14 +2155,16 @@ ASMA-8548 component without editing its owned files: nodes start visible; native
 dependency navigation, centre-selected and the wave-list alternate are available.
 Graph controls: − / + zoom, 100% Reset, Fit graph, and Fit as wave list. Pinch is not implemented; device, keyboard, text-scale and runtime qualification remains open.
 
-**Mission Control** opens first. Its priority card shows live waiting first
+**Mission Control** opens first. After the title and scope, its priority card
+comes before the meta line and counts; it shows live waiting first
 (a pending permission, then a goal question, then other input) with a direct
 open action, and keeps recorded open decisions beside it with owner, deadline
 or **Deadline unknown**, source read time and a safe HTTPS link or **Review
-decisions** fallback. **Waiting on other chats** sits above the chat and event
-panels and links the waiting chat and, when it is in this scope, the lead it
-waits on. Chat rows show the title, goal status such as **Goal · Paused by
-you**, role/task/epic and the signal: **Needs you**; **At risk** only for an
+decisions** fallback. **Waiting on other chats** sits with the priority card
+above the meta line, chat and event panels and links the waiting chat and, when
+it is in this scope, the lead it waits on. Chat rows show the title, goal status
+such as **Goal · Paused by you**, role/task/epic and the signal: **Needs you**;
+**At risk** only for an
 error or blocked provider; **Turn finished** for a successfully finished
 unread turn; **Attention** for other native attention; **Running** for a native
 turn, starting session or reported running background work; and **Quiet**.

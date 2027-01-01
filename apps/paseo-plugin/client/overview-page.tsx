@@ -222,10 +222,11 @@ export function OverviewPage(props: Props) {
   const jiraLabel = observed.length ? `Jira captured ${observed.map(shortDates).join(" / ")}` : "Jira not connected";
   const catalogCue = catalogDisclosureCue(props.catalog, props.directory);
   return <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ width: "100%", maxWidth: 1360, alignSelf: "center", gap: 14 }}>
-    {/* One title, the scope and one meta line; exact counts and the read time stay in Sources and coverage. */}
+    {/* One title and scope first, then the urgent card before meta and counts; exact counts and read time stay in Sources and coverage. */}
     <View style={{ gap: props.compact ? 3 : 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 25 : 30, fontWeight: "700" }}>{portfolioOpen ? "Portfolio" : "Mission Control"}</Text>
       <Copy colors={colors} small muted>{props.contextLabel ?? "All projects"}</Copy>
+      {!portfolioOpen && (priority || waits) ? <View style={{ gap: 10 }}>{priority}{waits}</View> : null}
       <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     </View>
     {portfolioOpen ? <>
@@ -260,7 +261,7 @@ export function OverviewPage(props: Props) {
       </View>
       {shown.length > limit ? <Action label="Show more epics" colors={colors} onPress={() => setExtraRows(n => n + 12)} /> : null}
     </> : <>
-      <MissionControl narrow={width > 0 && width < 310} priority={<>{priority}{waits}</>} evidence={props.missionEvidence} initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
+      <MissionControl narrow={width > 0 && width < 310} evidence={props.missionEvidence} initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
       <View style={{ gap: 4, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, backgroundColor: colors.surface1 }}>
         <Copy colors={colors}>{keeper ? "Keeper · " + keeper.pending + " pending · " + keeper.refused + " refused" : "Keeper · Unknown"}</Copy>
         <Copy small muted colors={colors}>{keeper ? "As of " + keeper.asOf : "No Keeper reading for this scope"}</Copy>

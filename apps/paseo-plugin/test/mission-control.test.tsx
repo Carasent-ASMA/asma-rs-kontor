@@ -54,7 +54,6 @@ function walk(node: ReactNode, out: El[] = [], strings: string[] = []): { out: E
     walk((element.type as (props: unknown) => ReactNode)(element.props), out, strings);
   } else {
     walk(element.props.children as ReactNode, out, strings);
-    if (element.props.priority !== undefined) walk(element.props.priority as ReactNode, out, strings);
   }
   return { out, strings };
 }
@@ -229,7 +228,7 @@ describe("Mission Control live evidence", () => {
     expect(onOpen).toHaveBeenLastCalledWith(waiter);
     press(rendered, "Open ASMA-2 for ASMA-1 · lead");
     expect(onOpen).toHaveBeenLastCalledWith(paused);
-    expect(rendered.out.find((element) => element.props.testID === "goal-waits")).toBeDefined();
+    expect(rendered.out.filter((element) => element.props.testID === "goal-waits")).toHaveLength(1);
   });
 
   it("treats running background work as Running in the rendered rows", () => {
@@ -346,6 +345,19 @@ describe("Mission Control priority and Portfolio reports", () => {
     const body = text(rendered);
     for (const expected of ["Permission requested", "Blocked agent", "1 more waiting in Inbox", "Operator", "Old captured question", "Review both routes", "Deadline unknown", "Source read"]) expect(body).toContain(expected);
     expect(rendered.out.find((node) => node.props.accessibilityLabel === "Source read 2026-10-01T00:00:00Z")).toBeDefined();
+    expect(rendered.out.filter((node) => node.props.testID === "mission-priority")).toHaveLength(1);
+    const at = (predicate: (node: El) => boolean) => rendered.out.findIndex(predicate);
+    const titleIndex = at((node) => node.props.accessibilityRole === "header" && node.props.children === "Mission Control");
+    const scopeIndex = at((node) => node.props.children === "All projects");
+    const priorityIndex = at((node) => node.props.testID === "mission-priority");
+    const metaIndex = at((node) => node.props.testID === "overview-meta");
+    const tileIndex = at((node) => String(node.props.accessibilityLabel).startsWith("Needs you · "));
+    expect(titleIndex).toBeGreaterThan(-1);
+    expect(scopeIndex).toBeGreaterThan(-1);
+    expect(titleIndex).toBeLessThan(scopeIndex);
+    expect(scopeIndex).toBeLessThan(priorityIndex);
+    expect(priorityIndex).toBeLessThan(metaIndex);
+    expect(metaIndex).toBeLessThan(tileIndex);
     const permissionIndex = rendered.out.findIndex((node) => node.props.accessibilityLabel === "Open session waiting for input: Blocked agent");
     const decisionIndex = rendered.out.findIndex((node) => node.props.accessibilityLabel === "Open decision source: Old captured question");
     expect(permissionIndex).toBeGreaterThan(-1);
@@ -356,6 +368,67 @@ describe("Mission Control priority and Portfolio reports", () => {
     expect(onExternalLink).toHaveBeenCalledWith("https://example.org/request");
     press(rendered, "1 more");
     expect(onTab).toHaveBeenCalledWith("Decisions");
+  });
+
+  it("keeps the priority card once before meta and counts through populated, empty and unknown paths", () => {
+    const permission = sessionEntry("perm", { title: "Blocked agent", pendingPermissionCount: 1, attentionReason: "permission", updatedAt: "2026-12-31T07:50:00Z" });
+    const reads = { choices: decisionRead([{ id: "1", title: "Old captured question", owner: "Operator" }]) };
+    const paths = [
+      { name: "populated", entries: [permission] as DirectoryEntry[], extra: {}, message: null as string | null },
+      { name: "empty", entries: [] as DirectoryEntry[], extra: {}, message: "No current chats." },
+      { name: "unknown", entries: [permission] as DirectoryEntry[], extra: { epicScoped: true, scoped: true, directory: dir({ labelsComplete: false }) }, message: "Session labels unavailable for this scope." },
+    ];
+    for (const path of paths) {
+      const rendered = walk(<OverviewPage {...overview(reads, { entries: path.entries, ...path.extra })} />);
+      expect(rendered.out.filter((node) => node.props.testID === "mission-priority"), path.name).toHaveLength(1);
+      expect(rendered.out.filter((node) => node.props.testID === "goal-waits"), path.name).toHaveLength(0);
+      const at = (predicate: (node: El) => boolean) => rendered.out.findIndex(predicate);
+      const titleIndex = at((node) => node.props.accessibilityRole === "header" && node.props.children === "Mission Control");
+      const scopeIndex = at((node) => node.props.children === "All projects");
+      const priorityIndex = at((node) => node.props.testID === "mission-priority");
+      const metaIndex = at((node) => node.props.testID === "overview-meta");
+      const tileIndex = at((node) => String(node.props.accessibilityLabel).startsWith("Needs you · "));
+      expect(titleIndex, path.name).toBeGreaterThan(-1);
+      expect(scopeIndex, path.name).toBeGreaterThan(-1);
+      expect(priorityIndex, path.name).toBeGreaterThan(-1);
+      expect(metaIndex, path.name).toBeGreaterThan(-1);
+      expect(titleIndex, path.name).toBeLessThan(scopeIndex);
+      expect(scopeIndex, path.name).toBeLessThan(priorityIndex);
+      expect(priorityIndex, path.name).toBeLessThan(metaIndex);
+      if (path.name === "populated") {
+        expect(tileIndex, path.name).toBeGreaterThan(metaIndex);
+        expect(text(rendered)).toContain("Blocked agent");
+      } else {
+        expect(tileIndex, path.name).toBe(-1);
+        expect(text(rendered)).toContain(path.message!);
+      }
+      expect(text(rendered)).toContain("Old captured question");
+      if (path.name === "unknown") expect(text(rendered)).not.toContain("Blocked agent");
+    }
+  });
+
+  it("ranks a pending permission before a goal question before another input request", () => {
+    const permission = sessionEntry("perm", { title: "Blocked agent", pendingPermissionCount: 1, attentionReason: "permission", updatedAt: "2026-12-31T07:50:00Z" });
+    const asked = goal(sessionEntry("ask", { title: "Asked chat", updatedAt: "2026-12-31T07:55:00Z" }),
+      { label: "Goal · Needs answer", question: true, proposal: false });
+    const other = sessionEntry("other", { title: "Other request", needsInput: true, updatedAt: "2026-12-31T07:56:00Z" });
+    const firstPriority = (entries: DirectoryEntry[]) => {
+      const rendered = walk(<OverviewPage {...overview({}, { entries })} />);
+      expect(rendered.out.filter((node) => node.props.testID === "mission-priority")).toHaveLength(1);
+      const control = rendered.out.find((node) => node.props.accessibilityRole === "button" && /^Open session waiting for input: /.test(String(node.props.accessibilityLabel)));
+      return { label: String(control?.props.accessibilityLabel), body: text(rendered) };
+    };
+    const all = firstPriority([other, asked, permission]);
+    expect(all.label).toBe("Open session waiting for input: Blocked agent");
+    expect(all.body).toContain("Permission requested");
+    expect(all.body).toContain("2 more waiting in Inbox");
+    const question = firstPriority([other, asked]);
+    expect(question.label).toBe("Open session waiting for input: Asked chat");
+    expect(question.body).toContain("Goal · Needs answer");
+    expect(question.body).toContain("1 more waiting in Inbox");
+    const request = firstPriority([other]);
+    expect(request.label).toBe("Open session waiting for input: Other request");
+    expect(request.body).toContain("Input requested");
   });
 
   it("falls back to Decisions without opening unsafe decision links", () => {
