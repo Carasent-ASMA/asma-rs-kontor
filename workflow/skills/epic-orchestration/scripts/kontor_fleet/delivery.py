@@ -830,7 +830,8 @@ def _resume_key(state, record):
     action = "switch" if "switch" in record else "resume"
     transport = record[action]
     return guidance._hash([
-        state["delivery"]["terms_hash"], attempt["assignment_id"],
+        # On single-order records the ID itself is the verified hash of the terms.
+        state["delivery"].get("terms_hash", state["delivery"]["id"]), attempt["assignment_id"],
         attempt["agent_id"], state["slot"], action,
         {k: v for k, v in transport.items()
          if k not in ("id", "expiry", "intent", "admission")},

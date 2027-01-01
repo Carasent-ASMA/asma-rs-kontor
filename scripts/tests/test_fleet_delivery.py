@@ -110,6 +110,42 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotEqual(self.h.state("fix")["attempts"][-1]["agent_id"], self.worker)
         self.assertEqual(len(self.h.world.agents), 2)
 
+    def test_single_order_withheld_resume(self):
+        """A legacy order binds its terms by ID and retains one unsent debit."""
+        first = self.start()
+        self.assertNotIn("terms_hash", first["delivery"])
+        self.h.world.fail_turn(self.worker, "[System Error] Connection reset by peer\n\ncode: unknown")
+        requests = len(self.h.world.requests())
+
+        def client_refusal(*args, reserve):
+            reserve()()
+            return {"withheld": True}
+
+        def final_refusal(*args, reserve):
+            with patch.object(d, "_release_guarded", side_effect=ValueError("Work changed.")):
+                reserve()
+            self.fail("Unexpected permission to send")
+
+        effects = []
+        for count, (refuse, cause) in enumerate(
+            [(client_refusal, "client_withheld"), (final_refusal, "final_check")], 1
+        ):
+            with patch.object(d.continuation, "native_resume", refuse):
+                self.sweep()
+            state = self.h.state(self.root)
+            self.assertEqual(state["phase"], "accepted")
+            self.assertEqual(state["recovery"]["attempts"], [])
+            held = state["recovery"]["withheld_debit"]
+            self.assertEqual((held["cause"], held["refusals"]), (cause, count))
+            self.assertEqual((self.charges(), len(self.h.world.requests())), (2, requests))
+            effects.append(held["effect"])
+
+        self.sweep()
+        sent = self.h.state(self.root)
+        self.assertNotIn("withheld_debit", sent["recovery"])
+        self.assertEqual(effects, [sent["delivery"]["effect"]] * 2)
+        self.assertEqual((self.charges(), len(self.h.world.requests())), (2, requests + 1))
+
     def test_sleep_and_transport_recovery_under_same_intent(self):
         state = self.start()
         self.now += 600

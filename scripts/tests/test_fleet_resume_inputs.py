@@ -61,13 +61,20 @@ class ResumeInputs(unittest.TestCase):
         orders, charges, sends, requests = self.before
         expected = (orders, charges + 1, sends, requests)
         observed, debits = [], []
-        with patch.object(dispatch.continuation, "native_resume", withhold):
-            for _ in range(2):
+
+        def final_refusal(*args, reserve):
+            with patch.object(dispatch, "_release_guarded", side_effect=ValueError("Work changed.")):
+                reserve()
+            self.fail("Unexpected permission to send")
+
+        for refuse, cause in ((final_refusal, "final_check"), (withhold, "client_withheld")):
+            with patch.object(dispatch.continuation, "native_resume", refuse):
                 self.sweep()
                 state = self.h.state("integrate")
                 self.assertEqual(state["phase"], "accepted")
                 self.assertEqual(state["recovery"]["attempts"], [])
                 held = state["recovery"]["withheld_debit"]
+                self.assertEqual(held["cause"], cause)
                 debits.append(held["effect"])
                 self.assertEqual(state["delivery"]["effect"], held["effect"])
                 observed.append(self.counts())
