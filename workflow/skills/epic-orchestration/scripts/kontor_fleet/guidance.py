@@ -1125,7 +1125,7 @@ def record(config_dir: Path, result: Path) -> dict:
                     from . import lifecycle, team
 
                     team.require_initial(db, state, fields, payload, initial, project=project)
-                    lifecycle.writer_result(state, payload)
+                    lifecycle.writer_result(state, payload, db=db)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)

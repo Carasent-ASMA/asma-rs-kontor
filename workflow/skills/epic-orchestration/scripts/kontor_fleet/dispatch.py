@@ -401,6 +401,11 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
             intents.append(_correction_normalize(raw.pop(key)))
     if len(intents) == 2 and intents[0] != intents[1]:
         raise guidance.GuidanceError("Conflicting correction intent fields.")
+    if "follows" in raw:
+        from . import successor
+        delivery._require(project and role in ("SWE", "DEV") and not intents,
+                          "checkpoint_mismatch")
+        raw["follows"] = successor.normalize(raw["follows"])
     if project and role in ("SWE", "DEV", "QA", "AUD") and "task" in raw:
         delivery.inherit(project, raw, intents[0] if intents else None, role=role, observed=observed, inspection=inspection, order=order)
     if "delivery_id" in raw and "expires_at" not in raw:
@@ -445,6 +450,11 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
                 if "verification_of" in fields:
                     guidance._sha(fields["verification_of"])
                     base = [item | {"verification_of"} for item in base]
+    for field in ("component", "follows"):
+        if field in fields:
+            delivery._require("delivery_id" in fields and not ticket.issubset(fields),
+                              "outside_goal")
+            base = [item | {field} for item in base]
     if "failure_receipt" in fields and role == "QA" and not intents and "delivery_id" not in fields:
         base = [item | {"failure_receipt"} for item in base]
     if set(fields) not in [set(variant) for variant in base]:
@@ -2524,6 +2534,13 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
             job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
             if job:
                 state = direct._mapping(json.loads(job[0], object_pairs_hook=direct._unique))
+                if work == key and slot and state.get("slot") != slot:
+                    from . import integration
+                    attempt = state["attempts"][-1]
+                    if (attempt.get("assignment_id") == identity
+                            and attempt.get("prompt_hash") == prompt
+                            and integration.distinct(task, slot, state)):
+                        continue
                 if outcome is None and _unused_refusal(state, identity, prompt):
                     continue
                 unused = _settled_unsent(db, goal, state)
@@ -2617,6 +2634,9 @@ def _slot_orders(db, slot, current, role, task):
         if _settled_unsent(db, goal, row):
             continue
         if row.get("slot") != slot:
+            from . import integration
+            if integration.distinct(task, slot, row):
+                continue
             prior_role, _ = row["attempts"][-1]["work_key"]
             if prior_role in _writer_roles(role):
                 attempt = row["attempts"][-1]
@@ -3281,6 +3301,8 @@ def _workspace(place: dict) -> None:
     if topic and not ticket:
         require(project == "ESW • " + place["epic"], "Use the original epic project.")
     space = ("ASW • " if "lsa_bundle" in place else "TSW • ") + place["task"]
+    if "component" in place:
+        space += " • " + place["component"]
     if "pending_writer" in place:
         space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
@@ -3838,7 +3860,13 @@ def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
                 ),
                 _WORKER_FRESH,
             )
-            return
+            if verified_only and "operation" not in seat["labels"]:
+                original = prior.get("correction", {})
+                require(original.get("native") and original["labels"] == seat["labels"]
+                        and prior["assignment_id"] == state.get("delivery", {}).get(
+                            "follows", {}).get("assignment"), _WORKER_FRESH)
+                return True
+            return False
         raise DispatchError(_WORKER_FRESH)
 
 
@@ -4094,7 +4122,7 @@ def _inspect(
     elif correction:
         labels = correction["labels"]
     info = None
-    if correction and correction.get("explicit"):
+    if correction and (correction.get("explicit") or correction.get("native")):
         expected_id = attempt.get("agent_id", correction.get("agent_id"))
         require(
             isinstance(expected_id, str) and bool(expected_id),
@@ -5925,6 +5953,8 @@ def _correction_receipt(receipt: dict) -> dict:
 def _check_pending(db, goal, slot, state):
     _check_reservation(db, goal, slot, state)
     token = state.get("delivery", {})
+    if "follows" in token or "checkout" in token:
+        delivery.fence(db, delivery._read(token["id"])["project"], state)
     if review := token.get("review"):
         delivery.lifecycle.fence(db, token["id"], token["task"], goal, review)
     proof = state.get("correction_proof")
@@ -7131,7 +7161,7 @@ def _dispatch(
                 raise
 
         if (
-            attempt_value.get("correction", {}).get("explicit")
+            (attempt_value.get("correction", {}).get("explicit") or retained_readiness)
             and attempt_value.get("correction_retry")
         ):
             present = True
@@ -7164,14 +7194,15 @@ def _dispatch(
                             identity == initial_identity,
                             "Checkout or branch changed. Preserve work.",
                         )
-                    _explicit_worker_check(
-                        place,
-                        attempt_value,
-                        owner,
-                        route=route_value,
-                        project=project,
-                        order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
-                    )
+                    if explicit_correction:
+                        _explicit_worker_check(
+                            place,
+                            attempt_value,
+                            owner,
+                            route=route_value,
+                            project=project,
+                            order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
+                        )
                     return False
                 if probe == "capacity":
                     raise DispatchError(
@@ -7226,6 +7257,7 @@ def _dispatch(
     explicit_proof = None
     correction_worker = None
     correction_nonce = None
+    retained_readiness = None
     correction_retry = False
     skip_correction = False
     restarted = False
@@ -7270,6 +7302,11 @@ def _dispatch(
             previous_attempt = attempts[-1]
             previous_correction = previous_attempt.get("correction") or {}
             correction_worker = previous_attempt.get("agent_id")
+            # A supervised integration reusing a seat already reserved its
+            # readiness ID and debit. It is not a rejected assignment.
+            if not explicit_correction and "checkout" in state.get("delivery", {}):
+                correction_nonce = previous_attempt["nonce"]
+                retained_readiness = previous_correction["message_id"]
             if explicit_correction:
                 require(
                     state.get("correction_intent_id") == intent["id"],
@@ -7663,10 +7700,8 @@ def _dispatch(
                                                         attempts=[prospective]))
                 if allow_correction:
                     try:
-                        if role == "SWE":
-                            _settled(project, state, seat, pin, owner, goal, verified_only=True)
-                        else:
-                            _settled(project, state, seat, pin, owner, goal)
+                        native_reuse = _settled(project, state, seat, pin, owner, goal,
+                                                verified_only=role == "SWE")
                     except DispatchError as error:
                         if (
                             role in ("QA", "AUD") and seat.get("status") == "idle"
@@ -7713,10 +7748,14 @@ def _dispatch(
                                 correction=dict(
                                     labels=direct._mapping(seat.get("labels")),
                                     title=_sha(current["Name"]),
-                                    message_id=str(uuid.uuid4()),
+                                    message_id=retained_readiness or str(uuid.uuid4()),
                                 ),
                                 agent_id=seat["id"],
                             )
+                            if native_reuse:
+                                attempt["correction"]["native"] = True
+                            if retained_readiness:
+                                attempt["correction_retry"] = True
                         elif seat.get("status") == "closed" and not correction_retry:
                             seat = None
                         else:

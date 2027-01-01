@@ -533,19 +533,31 @@ fn a_lead_cannot_merge_on_an_unconfirmed_or_different_head() {
         false,
         "reviewed",
     );
-    for (status, revision, code) in [
-        ("held", &sha, 1),
-        ("verified", &"b".repeat(40), 1),
-        ("verified", &sha, 0),
+    for (status, revision, repository, code) in [
+        ("held", &sha, Some("example/one"), 1),
+        ("verified", &"b".repeat(40), Some("example/one"), 1),
+        ("verified", &sha, Some("example/other"), 1),
+        ("verified", &sha, None, 1),
+        ("unmanaged", &sha, Some("example/other"), 1),
+        ("verified", &sha, Some("example/one"), 0),
     ] {
         view_ok(&fixture, &gh, good.clone());
         gh.set_command("pr merge", json!([{"exit":0}]));
-        let response = json!({"revision":revision,"status":status,"destination":null});
-        std::fs::write(&script, format!("#!/bin/sh\n[ -d \"$KONTOR_CONFIG_DIR\" ] || exit 2\n[ \"$*\" = 'goal publication --title EXM-60 Merge me --revision {sha}' ] || exit 2\necho '{response}'\n")).unwrap();
+        let response =
+            json!({"revision":revision,"status":status,"destination":null,"repository":repository});
+        let record = gh.bin.join("publication.args");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ -d \"$KONTOR_CONFIG_DIR\" ] || exit 2\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\necho '{response}'\n"
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = gh
             .command(&fixture, &module)
             .env("PASEO_AGENT_ID", "lead")
+            .env("ARGS_FILE", &record)
             .args(["git", "merge-pr", "--repo", "shared/one", "--config-dir"])
             .arg(&fixture.config)
             .arg("--project-root")
@@ -553,6 +565,28 @@ fn a_lead_cannot_merge_on_an_unconfirmed_or_different_head() {
             .args(["--pr", "60"])
             .output()
             .unwrap();
+        let request = std::fs::read_to_string(&record).unwrap();
+        let args: Vec<_> = request.lines().collect();
+        assert_eq!(
+            &args[..9],
+            &[
+                "goal",
+                "publication",
+                "--title",
+                "EXM-60 Merge me",
+                "--revision",
+                &sha,
+                "--repository",
+                "example/one",
+                "--source",
+            ]
+        );
+        assert_eq!(args.len(), 10);
+        assert_eq!(
+            std::fs::canonicalize(args[9]).unwrap(),
+            module.canonicalize().unwrap()
+        );
+        std::fs::remove_file(&record).unwrap();
         assert_eq!(output.status.code(), Some(code), "{}", combined(&output));
         assert_eq!(merge_calls(&gh).len(), usize::from(code == 0));
     }

@@ -28,12 +28,15 @@ def follows(db, pin, proof):
     return failed and [pin["assignment"], order, failed[0]] in (proof or {}).get("lineage", [])
 
 
-def _latest(db, task):
+def _latest(db, task, *, primary=None, skip=None):
     return db.execute("""
         SELECT rowid,goal,body FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]')=?
-        ORDER BY rowid DESC LIMIT 1""", (task,)).fetchone()
+          AND goal IS NOT ?
+          AND (? IS NULL OR json_extract(body,'$.delivery.id') IS NOT ?
+               OR json_type(body,'$.delivery.component') IS NULL)
+        ORDER BY rowid DESC LIMIT 1""", (task, skip, primary, primary)).fetchone()
 
 
 def _challenged(db, terms, task, policy, request, state, job, place):

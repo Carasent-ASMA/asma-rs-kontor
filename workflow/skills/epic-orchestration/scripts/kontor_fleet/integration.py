@@ -1,0 +1,405 @@
+"""Bind component work to managed Git repositories in the existing Goal.
+
+Only an installed project adapter may describe the approved inventory or
+attest to a generated tree. No command or import comes from a worktree.
+"""
+
+from __future__ import annotations
+
+from importlib import metadata
+import json
+from pathlib import Path
+import re
+
+from . import delivery as d, guidance, lifecycle, reconciliation, verified_qa
+
+
+def git(root: Path, *args: str) -> str:
+    """Read only local objects and references."""
+    return reconciliation._git(root, *args).decode().strip()
+
+
+def project_config(pin: Path) -> Path:
+    """Use the original registration even for a retained snapshot."""
+    from .project import Project
+
+    project = Project.snapshot_owner(pin) or Project(pin, create_state=False)
+    project._profile()
+    d._require(project.config == pin or project.retained(pin.name) == pin,
+               "goal_changed")
+    return project.config
+
+
+def adapter(config: Path, checkouts: dict, revisions=None) -> dict:
+    """Select the trusted integration supplied by the installed project CLI."""
+    entries = metadata.entry_points(
+        group="kontor_fleet.integration", name="catalog")
+    if len(entries) != 1:
+        raise d.Hold("component_reader_required",
+                     "Install the matching project and workflow readers.")
+    return next(iter(entries)).load()(config, checkouts, revisions)
+
+
+def checkout(root: Path) -> dict:
+    """Distinguish linked worktrees, including a replacement at a saved path."""
+    d._require(root.is_absolute() and root.resolve(strict=True) == root
+               and (root / ".git").is_file(), "checkout_changed")
+    paths = git(root, "rev-parse", "--path-format=absolute",
+                "--show-toplevel", "--git-common-dir",
+                "--absolute-git-dir", "--abbrev-ref", "HEAD").splitlines()
+    top, common, admin, branch = paths
+    d._require(top == str(root) and branch != "HEAD"
+               and Path(admin).parent == Path(common) / "worktrees",
+               "checkout_changed")
+    # Keep the remote private even if a legacy reader allowed credentials.
+    remote = (git(root, "remote", "get-url", "--all", "origin")
+              if "origin" in git(root, "remote").splitlines() else None)
+    return dict(common=common, branch=branch, git_dir=admin,
+                remote=guidance._hash(remote),
+                directory=list(d._checkout_key(root)))
+
+
+def slug(origin: str) -> str:
+    """Convert a remote to the repository key used by merge callers."""
+    name = origin.removesuffix(".git")
+    match = re.fullmatch(
+        r"(?:git@[^:]+:|(?:https|ssh)://(?:git@)?[^/@]+/)"
+        r"([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)", name)
+    d._require(match, "repository_mismatch")
+    return match[1]
+
+
+def origin(root: Path) -> str:
+    """Refuse ambiguous or rewritten remotes."""
+    url = git(root, "config", "--local", "--get-all", "remote.origin.url")
+    d._require(url and "\n" not in url and
+               git(root, "remote", "get-url", "--all", "origin") == url,
+               "repository_mismatch")
+    slug(url)
+    return url
+
+
+def _check_ref(root: Path, entry: dict) -> None:
+    """Require the registered branch and the adapter's tracked mainline."""
+    upstream = entry["upstream"]
+    d._require(upstream.startswith("refs/remotes/origin/") and
+               git(root, "check-ref-format", "--normalize", upstream)
+               == upstream, "pinned_refs_mismatch")
+    try:
+        git(root, "rev-parse", "--verify", upstream + "^{commit}")
+    except ValueError as error:
+        raise d.Hold("pinned_refs_mismatch",
+                     "Refresh the project's tracked integration branch.") from error
+    d._require(origin(root) == entry["origin"]
+               and checkout(root) == entry["checkout"], "checkout_changed")
+
+
+def _inventory(config: Path, parts: dict, revisions=None) -> dict:
+    """Read repository and output facts without trusting plan-supplied paths."""
+    paths = {key: part["cwd"] for key, part in parts.items()}
+    try:
+        report = adapter(config, paths, revisions)
+        d._require(report["repositories"].keys() == parts.keys(),
+                   "repository_mismatch")
+        return report
+    except d.Hold:
+        raise
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        if revisions:
+            raise d.Hold("combination_changed",
+                         "Regenerate the pinned outputs and recheck the "
+                         "exact component revisions.") from error
+        raise d.Hold("task_placement_invalid",
+                     "Prepare the registered project worktrees and tracked "
+                     "references before planning the components.") from error
+
+
+def enroll(pin: Path, terms: dict, extension: dict, plans: dict,
+           goal: dict) -> None:
+    """Append a component plan without replacing any earlier task or hash."""
+    from . import lead_goal
+
+    d._require(goal and isinstance(plans, dict) and extension["authorization"] ==
+               lead_goal._authorization(goal) and goal["owner"] ==
+               terms["owner"] and plans and plans.keys() <= terms["tasks"].keys()
+               and "ticket_topic" not in terms, "outside_goal")
+    config = project_config(pin)
+    existing = dict(extension.get("components", {}))
+    for task, requested in plans.items():
+        d._require(isinstance(requested, dict) and len(requested) > 1,
+                   "goal_invalid")
+        for key, item in requested.items():
+            d._require(isinstance(key, str)
+                       and re.fullmatch("[a-z][a-z0-9-]{0,47}", key)
+                       and isinstance(item, dict)
+                       and item.keys() == {"cwd", "workspace_id",
+                                          "baseline", "result"},
+                       "goal_invalid")
+            for text in item.values():
+                guidance._text(text)
+        registered = _inventory(config, requested)["repositories"]
+        parts = {}
+        for key, item in requested.items():
+            root = Path(item["cwd"])
+            entry = registered[key]
+            d._require(entry.keys() == {"common", "origin", "branch",
+                                        "upstream", "dependencies"},
+                       "repository_mismatch")
+            current = checkout(root)
+            d._require(all(current[k] == entry[k] for k in ("branch", "common"))
+                       and re.fullmatch("[0-9a-f]{40}", item["baseline"]),
+                       "repository_mismatch")
+            part = dict(item, **entry, checkout=current)
+            _check_ref(root, part)
+            git(root, "merge-base", "--is-ancestor", part["baseline"], "HEAD")
+            parts[key] = part
+        plan = dict(parts=parts, config=str(config), pin=str(pin),
+                    owner=terms["owner"], authorization=extension["authorization"],
+                    result=guidance._hash(goal["result"]))
+        d._require(existing.setdefault(task, plan) == plan, "task_fixed")
+        for name, part in parts.items():
+            if part["cwd"] == terms["tasks"][task]["cwd"]:
+                continue
+            for other in [*terms["tasks"].values(),
+                          *extension.get("initial_qa", {}).values()]:
+                d._require(d._checkout_key(other["cwd"]) !=
+                           tuple(part["checkout"]["directory"]),
+                           "checkout_owner_changed")
+    extension["components"] = existing
+    validate(terms, extension)
+
+
+def validate(terms: dict, extension: dict) -> None:
+    """Validate all reader-side structure before a placement is projected."""
+    tasks = terms["tasks"]
+    names = {item["workspace_id"] for item in tasks.values()}
+    roots = {item["cwd"] for item in tasks.values()}
+    for item in extension.get("initial_qa", {}).values():
+        names.add(item["workspace_id"])
+        roots.add(item["cwd"])
+    directories = set()
+    for task, plan in extension.get("components", {}).items():
+        parts = plan["parts"]
+        d._require(plan["owner"] == terms["owner"]
+                   and plan["authorization"] == extension["authorization"]
+                   and guidance._sha(plan["result"])
+                   and len(parts) > 1 and task in tasks, "goal_changed")
+        originals = []
+        repos = set()
+        for key, item in parts.items():
+            if item["workspace_id"] == tasks[task]["workspace_id"]:
+                d._require(all(item[k] == tasks[task][k] for k in
+                               ("cwd", "baseline")), "task_fixed")
+                originals.append(key)
+            else:
+                d._require(item["workspace_id"] not in names
+                           and item["cwd"] not in roots,
+                           "checkout_owner_changed")
+                names.add(item["workspace_id"])
+                roots.add(item["cwd"])
+            directory = tuple(item["checkout"]["directory"])
+            d._require(item["common"] not in repos
+                       and directory not in directories
+                       and item["checkout"]["common"] == item["common"]
+                       and isinstance(item["dependencies"], list)
+                       and set(item["dependencies"]) <= parts.keys(),
+                       "repository_mismatch")
+            repos.add(item["common"])
+            directories.add(directory)
+        d._require(len(originals) == 1, "task_fixed")
+        remaining = set(parts)
+        while remaining:
+            ready = {k for k in remaining
+                     if set(parts[k]["dependencies"]) <= parts.keys() - remaining}
+            d._require(ready, "goal_invalid")
+            remaining -= ready
+
+
+def plan(record: dict, task: str) -> dict:
+    """Look up only this ticket's authorized components."""
+    return record.get("lifecycle", {}).get("components", {}).get(task, {})
+
+
+def key(record: dict, task: str, component: str | None) -> str | None:
+    """Orders predating enrollment always belong to the original component."""
+    parts = plan(record, task).get("parts", {})
+    if component is None:
+        return next((k for k, part in parts.items()
+                     if part["cwd"] == record["terms"]["tasks"][task]["cwd"]),
+                    None)
+    d._require(component in parts, "outside_goal")
+    return component
+
+
+def distinct(task: str, slot: str | None, state: dict) -> bool:
+    """Separate writer histories only for two enrolled component slots."""
+    token = state.get("delivery") or {}
+    if not slot or slot == state.get("slot") or token.get("task") != task:
+        return False
+    record = d._read(token["id"], expected=token.get("terms_hash"), envelope=True)
+    parts = plan(record, task).get("parts", {})
+    if not parts:
+        return False
+    slots = {name: guidance._hash([record["terms"]["project_id"],
+                                   item["workspace_id"]])
+             for name, item in parts.items()}
+    previous = key(record, task, token.get("component"))
+    return slots[previous] == state.get("slot") and slot in slots.values()
+
+
+def source(record: dict, task: str, component: str | None) -> dict:
+    """Inherit role, binding and limits from the original assignment."""
+    task_terms = record["terms"]["tasks"][task]
+    name = key(record, task, component)
+    if not name:
+        return task_terms
+    part = plan(record, task)["parts"][name]
+    return dict(task_terms, **{k: part[k] for k in
+                              ("cwd", "workspace_id", "baseline")})
+
+
+def component_of(db, record: dict, task: str, receipt) -> str | None:
+    """A writer receipt selects its own component, never one named by a caller."""
+    if not plan(record, task):
+        return None
+    document, _ = guidance._json(Path(receipt), guidance._MAX_EVIDENCE_BYTES)
+    token = writer_token(db, document["assignment_id"])
+    prior = record["lifecycle"].get("prior_writers", {}).get(task, {})
+    d._require(token.get("task") == task or
+               prior.get("assignment") == document["assignment_id"],
+               "checkpoint_mismatch")
+    return token.get("component")
+
+
+def writer_token(db, assignment: str) -> dict:
+    """Read a dispatch through the existing assignment ledger."""
+    row = db.execute("""
+        SELECT body FROM dispatch JOIN pins ON goal_id=goal
+        WHERE assignment_id=?""", (guidance._sha(assignment),)).fetchone()
+    d._require(row, "writer_unsettled")
+    state = json.loads(row[0])
+    d._require(state["attempts"][-1]["assignment_id"] == assignment,
+               "checkpoint_mismatch")
+    return state.get("delivery", {})
+
+
+def current(record: dict, task: str, component: str | None) -> dict:
+    """Recheck catalog ownership and materialized worktree identity."""
+    contract = plan(record, task)
+    if not contract:
+        return {}
+    part = contract["parts"][key(record, task, component)]
+    _check_ref(Path(part["cwd"]), part)
+    return part
+
+
+def inputs(db, identity: str, record: dict, task: str, part: dict) -> dict:
+    """Bind each input revision to its own latest settled builder."""
+    dependencies = {}
+    pending = list(part.get("dependencies", []))
+    while pending:
+        dep = pending.pop()
+        if dep in dependencies:
+            continue
+        entry = current(record, task, dep)
+        root = Path(entry["cwd"])
+        head = git(root, "rev-parse", "HEAD")
+        verified_qa.checkout(root, head)
+        writer, evidence, *_ = lifecycle._writer(
+            db, identity, task, component=(
+                None if dep == key(record, task, None) else dep))
+        dependencies[dep] = dict(writer=writer, evidence=evidence,
+                                 revision=head)
+        pending.extend(entry["dependencies"])
+    return dependencies
+
+
+def combination(db, identity: str, record: dict, task: str, component,
+                revision: str) -> tuple[dict, dict]:
+    """Seal the exact reviewed input set, including generated output hashes."""
+    contract = plan(record, task)
+    parts = contract["parts"]
+    name = key(record, task, component)
+    part = current(record, task, component)
+    dependencies = inputs(db, identity, record, task, part)
+    revisions = {dep: item["revision"] for dep, item in dependencies.items()}
+    revisions[name] = revision
+    config = project_config(Path(contract["pin"]))
+    d._require(str(config) == contract["config"], "goal_changed")
+    report = _inventory(config, parts, revisions)
+    for k, observed in report["repositories"].items():
+        d._require(all(observed[field] == parts[k][field] for field in
+                       ("origin", "branch", "common", "upstream",
+                        "dependencies")), "repository_mismatch")
+    outputs = report["outputs"].get(name, {})
+    d._require(not dependencies or outputs, "combination_changed")
+    return dict(component=name, repository=part["origin"],
+                result=contract["result"], inputs=dependencies,
+                generated=guidance._hash(outputs)), outputs
+
+
+def publication_target(record: dict, task: str, repository: str | None,
+                       source_root, destination) -> str | None:
+    """Match actual merge repository or install checkout to its approval."""
+    contract = plan(record, task)
+    primary = key(record, task, None)
+    name = None
+    if contract:
+        if destination and source_root and not repository:
+            repository = slug(origin(Path(source_root)))
+        d._require(repository and source_root, "repository_required")
+        names = [k for k, part in contract["parts"].items()
+                 if slug(part["origin"]) == repository]
+        d._require(len(names) == 1, "repository_mismatch")
+        name = names[0] if names[0] != primary else None
+    if source_root or repository:
+        d._require(source_root, "repository_required")
+        root = Path(source_root).resolve(strict=True)
+        authorized = lifecycle._workspace(record, task, name)
+        d._require(git(root, "rev-parse", "--show-toplevel") == str(root)
+                   and lifecycle._repository(root) ==
+                   lifecycle._repository(authorized)
+                   and (not destination or root == authorized),
+                   "repository_mismatch")
+        if repository:
+            d._require(slug(origin(root)) == repository,
+                       "repository_mismatch")
+    return name
+
+
+def verify(db, record: dict, goal: dict, identity: str, task: str,
+           component, writer: str, reviews: dict, given: dict) -> None:
+    """Prove both the individual decisions and the exact dependent pair."""
+    from . import successor
+
+    token = writer_token(db, writer)
+    contract = plan(record, task)
+    root = lifecycle._workspace(record, task, component)
+    if "checkout" in token and root.exists():
+        d._require(checkout(root) == token["checkout"], "checkout_changed")
+    if not contract and "follows" not in token:
+        return
+    if contract:
+        if not token:
+            prior = record["lifecycle"]["prior_writers"][task]
+            d._require(prior["assignment"] == writer and not component,
+                       "checkpoint_mismatch")
+            token = dict(id=identity, task=task)
+        d._require(contract["result"] == guidance._hash(goal["result"]),
+                   "goal_changed")
+        current(record, task, component)
+    successor.ancestors(db, token)
+    revision = git(root, "rev-parse", "HEAD")
+    verified_qa.checkout(root, revision)
+    d._require(reviews.keys() == {"QA", "AUD"}, "check_unproven")
+    qa = reviews["QA"][1]["delivery"]["review"]
+    successor.checks(db, token, writer, qa["builder"], goal["owner"],
+                     revision, given)
+    if contract:
+        part = contract["parts"][key(record, task, component)]
+        if part["dependencies"]:
+            seal, _ = combination(db, identity, record, task,
+                                  component, revision)
+            for _, state in reviews.values():
+                d._require(state["delivery"]["review"].get("combination")
+                           == seal, "combination_changed")

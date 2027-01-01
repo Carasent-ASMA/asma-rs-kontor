@@ -1,0 +1,565 @@
+"""One approved ticket can deliver a reviewed module and its generated CLI."""
+
+import json
+import unittest
+from unittest.mock import patch
+
+import test_fleet_lead_goal as direct
+import test_fleet_supervised_corrections as host
+from kontor_fleet import delivery, dispatch, guidance, lead_goal, lifecycle
+
+
+TASK = "SYN-2"
+BIND = host.BINDING_SWE
+
+
+class Components(unittest.TestCase):
+    """Exercise the real dispatcher, Git, native double and result reader."""
+
+    def setUp(self) -> None:
+        self.c = c = direct.LeadGoal()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        self.h = h = c.h
+        self.src = h.root / "source-repo"
+        self.cli = h.root / "companion"
+        h.git_at(h.workspace, "worktree", "add", "-qb", "companion",
+                 str(self.cli))
+        self.roots = {"module": h.cwd, "cli": self.cli}
+        self.origins = {}
+        for key, root in self.roots.items():
+            url = f"git@example.org:example/{key}.git"
+            h.git_at(root, "remote", "add", "origin", url)
+            h.git_at(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+            h.git_at(root, "branch", "--set-upstream-to=origin/main")
+            self.origins[key] = dict(
+                common=lifecycle._repository(root), origin=url,
+                branch=h.git_at(root, "branch", "--show-current"),
+                upstream="refs/remotes/origin/main",
+                dependencies=[] if key == "module" else ["module"],
+            )
+        native = h.world.paseo
+
+        def list_both(args):
+            result = native(args)
+            if args[:2] == ["workspace", "ls"]:
+                row, = json.loads(result.stdout)
+                cli = dict(row, name="TSW • SYN-2 • cli",
+                           workspaceId="w-cli", cwd=str(self.cli))
+                result.stdout = json.dumps([row, cli])
+            return result
+
+        self.enterContext(patch.object(h.world, "paseo", list_both))
+        c.begin(merge=True, release="this Mac", result=(
+            "Build and integrate the module, regenerate the CLI and "
+            "verify the exact pair before release."))
+        self.plan = {key: dict(
+            cwd=str(root), workspace_id="w" if key == "module" else "w-cli",
+            baseline=h.git_at(root, "rev-parse", "HEAD"),
+            result=f"Verify the {key} component",
+        ) for key, root in self.roots.items()}
+        self.order = dict(c.order, components={TASK: self.plan})
+
+    def adapter(self, config, checkouts, revisions=None):
+        """Model a separately installed project reader, never run Git code."""
+        self.assertEqual(checkouts, {k: str(v) for k, v in self.roots.items()})
+        outputs = {}
+        if revisions and "cli" in revisions:
+            ref = revisions["cli"]
+            pin = self.h.git_at(self.cli, "show", ref + ":pin")
+            if pin != revisions["module"]:
+                raise ValueError("stale pin")
+            path = ".agents/skills/check/SKILL.md"
+            rendered = self.h.git_at(self.cli, "show", ref + ":" + path)
+            if rendered != "generated " + pin:
+                raise ValueError("stale output")
+            outputs["cli"] = {
+                path: self.h.git_at(self.cli, "rev-parse", ref + ":" + path)}
+        return dict(repositories=self.origins, outputs=outputs)
+
+    def enroll(self):
+        """Start an ordinary builder using the planner's original task."""
+        c = self.c
+        self.assertEqual(c.plan()["status"], "active")
+        c.case.start()
+        return c.case.root
+
+    def settle(self, order, root, *, reject=False):
+        """Obtain both distinct terminal answers and their sealed receipts."""
+        h, c = self.h, self.c
+        worker = h.state(order)["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        h.finish(worker, "Ready for checks")
+        rev = h.git_at(root, "rev-parse", "HEAD")
+        h.record(order, outcome="verified", executor=worker,
+                 evidence={"revision": rev})
+        h.world.close_worker(worker)
+        h.world.write()
+        suite = c.suite
+        suite.receipt = h.root / (order + ".evidence.json")
+        suite.commit, suite.writer, c.case.worker = rev, order, worker
+        with patch.object(h, "cwd", root):
+            qa = c.checked("QA", "reject" if reject else "pass")
+            qa_id = c.reviewed[0]
+            aud = c.checked("AUD")
+            self.assertEqual(len({c.lead, worker, qa_id, c.reviewed[0]}), 4)
+        return dict(writer=str(suite.receipt), checks=[str(qa), str(aud)])
+
+    def build(self, *, reject=False):
+        """Settle the initial module revision with the active enrollment."""
+        order = self.enroll()
+        self.h.commit_file("change", "v1")
+        return self.settle(order, self.h.cwd, reject=reject)
+
+    def advance(self, name="dependency"):
+        """Advance the tracked integration input without moving the writer."""
+        h = self.h
+        (self.src / name).write_text("upstream " + name)
+        h.git_at(self.src, "add", "--", name)
+        h.git_at(self.src, "commit", "-qm", "New base")
+        h.git_at(self.src, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return h.git_at(self.src, "rev-parse", "HEAD")
+
+    def files(self, goal, key="module", *, follows=None):
+        """Generate a fresh linked placement using existing SWE instructions."""
+        h, root = self.h, self.roots[key]
+        rev = h.git_at(root, "rev-parse", "HEAD")
+        bundle = h.root / ("swe-" + goal)
+        digest, directive = host.write_swe_bundle(
+            bundle, cwd=root, commit=rev, workspace=h.workspace,
+            workspace_commit=h.workspace_commit)
+        job = h.write_assignment(
+            goal, "SWE", "implementation", "consequential",
+            "SWE • SYN-2 • Integrate the approved revision\n" + directive)
+        place = h.write_placement(goal, commit=rev, bundle=bundle,
+                                  digest=digest, expires=self.c.case.hard)
+        raw = json.loads(place.read_text())
+        if key != "module":
+            raw.update(cwd=str(root), component=key, workspace_id="w-cli")
+        if follows:
+            raw["follows"] = follows
+        place.write_text(json.dumps(raw))
+        return job, place
+
+    def test_checked_successor(self):
+        """Two integrated revisions keep the original Goal, orders and cost."""
+        proof = self.build()
+        first = self.h.state(self.c.case.root)["delivery"]["id"]
+        for index in range(2):
+            base = self.advance("AGENTS.md" if not index else "next")
+            name = "integrate-" + str(index)
+            files = self.files(name, follows=dict(proof, base=base))
+            before = self.c.case.charges()
+            preview = delivery.preflight(self.h.root, BIND, *files)
+            self.assertEqual(preview["status"], "ready", preview)
+            for _ in range(2):
+                self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+            state = self.h.state(name)
+            self.assertEqual(state["delivery"]["id"], first)
+            # An accepted order does not prove it integrated the named input.
+            with self.assertRaises(guidance.GuidanceError):
+                lifecycle.writer_result(state, {"revision":
+                    self.h.git_at(self.h.cwd, "rev-parse", "HEAD")})
+            self.assertNotIn("correction_proof", state)
+            self.assertEqual(self.c.case.charges(), before + 1)
+            self.h.git_at(self.h.cwd, "merge", "-q", "--no-edit", base)
+            proof = self.settle(name, self.h.cwd)
+            self.assertEqual(self.c.case.charges(), before + 3)
+            self.assertEqual(self.publish("module", proof["checks"])["status"],
+                             "verified")
+
+    def publish(self, key, checks):
+        root = self.roots[key]
+        rev = self.h.git_at(root, "rev-parse", "HEAD")
+        return lead_goal.release_check(self.c.watch, TASK, rev, checks,
+                                       source=root, repository="example/"+key)
+
+    def test_pair(self):
+        """A second managed repo keeps its own builder, checks and pin."""
+        module = self.build()
+        with patch("kontor_fleet.integration.adapter", self.adapter), \
+                patch("kontor_fleet.integration.project_config",
+                      return_value=self.h.root):
+            plan = self.c.plan(self.order)
+            self.assertEqual(plan["status"], "active", plan)
+            self.assertEqual(self.c.plan(self.order), plan)
+            self.assertNotEqual(self.c.finish(*module["checks"])["status"],
+                                "done")
+            files = self.files("companion", "cli")
+            self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+            rev = self.h.git_at(self.h.cwd, "rev-parse", "HEAD")
+            self.render(rev)
+            companion = self.settle("companion", self.cli)
+            checks = module["checks"] + companion["checks"]
+            with self.assertRaises(ValueError):
+                self.publish("cli", checks[:-1])
+            with self.assertRaisesRegex(ValueError, "repository_mismatch"):
+                lead_goal.release_check(
+                    self.c.watch, TASK, rev, checks, source=self.cli,
+                    repository="example/module")
+            approved = lead_goal.release_check(
+                self.c.watch, TASK, rev, checks, source=self.src,
+                repository="example/module")
+            self.assertEqual(approved["repository"], "example/module")
+            with self.assertRaisesRegex(ValueError, "repository_mismatch"):
+                lead_goal.release_check(
+                    self.c.watch, TASK, rev, checks, lead_goal.THIS_MAC,
+                    source=self.src, repository="example/module")
+            self.assertEqual(self.publish("module", checks)["status"],
+                             "verified")
+            self.assertEqual(self.publish("cli", checks)["status"], "verified")
+            before = self.counts()
+            for i in range(5):
+                self.advance("unrelated-" + str(i))
+                self.assertEqual(self.publish("cli", checks)["status"],
+                                 "verified")
+            self.assertEqual(before, self.counts())
+            # Integrate a real dependency change. The first companion now
+            # points at the previous revision and its pair proof must expire.
+            base = self.advance("api")
+            files = self.files("api", follows=dict(module, base=base))
+            self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+            self.h.git_at(self.h.cwd, "merge", "-q", "--no-edit", base)
+            module = self.settle("api", self.h.cwd)
+            stale = module["checks"] + companion["checks"]
+            with self.assertRaisesRegex(ValueError, "combination_changed"):
+                self.publish("cli", stale)
+            self.assertNotEqual(self.c.finish(*stale)["status"], "done")
+            cli_base = self.plan["cli"]["baseline"]
+            files = self.files("refresh", "cli",
+                               follows=dict(companion, base=cli_base))
+            self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+            self.render(self.h.git_at(self.h.cwd, "rev-parse", "HEAD"))
+            companion = self.settle("refresh", self.cli)
+            checks = module["checks"] + companion["checks"]
+            self.assertEqual(self.publish("cli", checks)["status"], "verified")
+            self.assertEqual(self.c.finish(*checks)["status"], "done")
+
+    def render(self, rev):
+        """Create the exact generated mirror of this dependency."""
+        output = self.cli / ".agents/skills/check/SKILL.md"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text("generated " + rev)
+        (self.cli / "pin").write_text(rev)
+        self.h.git_at(self.cli, "add", "--", "pin", str(output))
+        self.h.git_at(self.cli, "commit", "-qm", "SYN-2 Regenerate")
+
+    def test_squash(self):
+        """Identical trees on different commits still need fresh reviews."""
+        proof = self.build()
+        h = self.h
+        previous = h.git_at(h.cwd, "rev-parse", "HEAD")
+        h.git_at(self.src, "merge", "-q", "--squash", previous)
+        h.git_at(self.src, "commit", "-qm", "Published result")
+        base = h.git_at(self.src, "rev-parse", "HEAD")
+        h.git_at(self.src, "update-ref", "refs/remotes/origin/main", base)
+        h.git_at(h.cwd, "reset", "--keep", base)
+        self.assertNotEqual(previous, base)
+        files = self.files("squash", follows=dict(proof, base=base))
+        self.assertEqual(h.deliver(*files)["status"], "accepted")
+        with self.assertRaises(ValueError):
+            self.publish("module", proof["checks"])
+        fresh = self.settle("squash", h.cwd)
+        with self.assertRaises(ValueError):
+            self.publish("module", proof["checks"])
+        self.assertEqual(self.publish("module", fresh["checks"])["status"],
+                         "verified")
+
+    def counts(self):
+        """Read durable reservations, debits and actual native sends."""
+        with delivery._snapshot(self.h.project) as db:
+            orders = db.execute("SELECT count(*) FROM dispatch").fetchone()[0]
+        sends = sum(m["kind"] == "order"
+                    for a in self.h.world.agents.values()
+                    for m in a["messages"])
+        return orders, self.c.case.charges(), sends
+
+    def test_rejected_qa(self):
+        """A sealed negative verdict is a completed review, never approval."""
+        proof = self.build(reject=True)
+        files = self.files("refused", follows=dict(proof, base=self.advance()))
+        before = self.counts()
+        self.assertEqual(delivery.preflight(
+            self.h.root, BIND, *files)["reason"], "check_unproven")
+        with self.assertRaises(ValueError):
+            self.h.deliver(*files)
+        self.assertEqual(before, self.counts())
+
+    def test_crash_and_competitor(self):
+        """Recover the reserved effect, then recover its lost reply."""
+        proof = dict(self.build(), base=self.advance())
+        files = self.files("integrate", follows=proof)
+        rival = self.files("competing", follows=proof)
+        for request in (files, rival):
+            self.assertEqual(delivery.preflight(
+                self.h.root, BIND, *request)["status"], "ready")
+        before = self.counts()
+        save = dispatch._save
+
+        def interrupted(project, goal, state, phase, **kwargs):
+            save(project, goal, state, phase, **kwargs)
+            if phase == "placing" and kwargs.get("pins"):
+                raise RuntimeError("stopped at reservation")
+
+        with patch.object(dispatch, "_save", interrupted):
+            with self.assertRaisesRegex(RuntimeError, "reservation"):
+                self.h.deliver(*files)
+        self.assertEqual(self.counts(), (before[0]+1, before[1]+1, before[2]))
+        state = self.h.state("integrate")
+        saved = files[1].read_bytes()
+        changed = json.loads(saved)
+        changed["follows"]["checks"].reverse()
+        files[1].write_text(json.dumps(changed))
+        with self.assertRaises(ValueError):
+            self.h.deliver(*files)
+        files[1].write_bytes(saved)
+        self.c.case.now += 301
+        with self.assertRaises(ValueError):
+            self.h.deliver(*rival)
+        send = dispatch.reply.send
+
+        def lost(*args):
+            send(*args)
+            self.h.world.process_requests()
+            raise RuntimeError("lost reply")
+
+        with patch.object(dispatch.reply, "send", lost):
+            with self.assertRaisesRegex(RuntimeError, "lost reply"):
+                self.h.deliver(*files)
+        self.c.case.now += 301
+        for _ in range(2):
+            self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+        seen = self.h.state("integrate")
+        self.assertEqual(state["delivery"]["effect"], seen["delivery"]["effect"])
+        self.assertEqual(self.counts(), tuple(n+1 for n in before))
+        self.assertNotIn("correction_proof", seen)
+
+    def test_late_reassessment(self):
+        """Serialize an adverse finding at the last send gate."""
+        proof = dict(self.build(), base=self.advance())
+        files = self.files("integrate", follows=proof)
+        before = self.counts()
+        send = dispatch.reply.send
+
+        def change(*args):
+            self.h.reassess(self.c.case.root)
+            return send(*args)
+
+        with patch.object(dispatch.reply, "send", change):
+            with self.assertRaises(ValueError):
+                self.h.deliver(*files)
+        self.assertEqual(self.counts(), (before[0]+1, before[1]+1, before[2]))
+        with self.assertRaises(ValueError):
+            self.h.deliver(*files)
+        self.assertEqual(self.counts(), (before[0]+1, before[1]+1, before[2]))
+
+    def test_reservation_race(self):
+        """A newly moved input cannot consume a reservation or debit."""
+        proof = dict(self.build(), base=self.advance())
+        files = self.files("integrate", follows=proof)
+        self.assertEqual(delivery.preflight(
+            self.h.root, BIND, *files)["status"], "ready")
+        before = self.counts()
+        save = dispatch._save
+        moves = []
+
+        def moved(project, goal, state, phase, **kwargs):
+            if phase == "placing" and kwargs.get("pins"):
+                moves.append(self.advance("moved"))
+            return save(project, goal, state, phase, **kwargs)
+
+        with patch.object(dispatch, "_save", moved):
+            with self.assertRaisesRegex(ValueError, "pinned_refs_mismatch"):
+                self.h.deliver(*files)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(delivery.preflight(
+            self.h.root, BIND, *files)["reason"], "pinned_refs_mismatch")
+
+    def test_pause_at_send(self):
+        """A paused mandate preserves spend and suppresses the pending send."""
+        proof = dict(self.build(), base=self.advance())
+        files = self.files("integrate", follows=proof)
+        before = self.counts()
+        send = dispatch.reply.send
+        def pause(*args):
+            self.c.tap("pause")
+            return send(*args)
+
+        with patch.object(dispatch.reply, "send", pause):
+            with self.assertRaises(ValueError):
+                self.h.deliver(*files)
+        self.c.case.now += 301
+        with self.assertRaises(ValueError):
+            self.h.deliver(*files)
+        self.assertEqual(self.counts(), (before[0]+1, before[1]+1, before[2]))
+        self.c.tap("resume")
+        self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+        self.assertEqual(self.counts(), tuple(n+1 for n in before))
+
+    def prepare_parallel(self):
+        """Register both worktrees before the first builder is placed."""
+        self.enterContext(patch("kontor_fleet.integration.adapter", self.adapter))
+        self.enterContext(patch("kontor_fleet.integration.project_config",
+                                return_value=self.h.root))
+        planned = self.c.plan(self.order)
+        self.assertEqual(planned["status"], "active", planned)
+
+    def start_component(self, key):
+        """Dispatch a registered placement to the native double."""
+        if key == "module":
+            files = self.c.case.job, self.c.case.place
+            goal = self.c.case.root
+        else:
+            files = self.files("companion", key)
+            goal = "companion"
+        self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+        self.h.world.process_requests()
+        return self.h.state(goal)["attempts"][-1]["agent_id"]
+
+    def test_guarded_inputs(self):
+        """Only attested generated files and exact upstream files may change."""
+        from kontor_fleet import verified_qa
+
+        h = self.h
+        original = h.git_at(h.cwd, "rev-parse", "HEAD")
+        h.commit_file("work", "content")
+        base = self.advance("AGENTS.md")
+        h.git_at(h.cwd, "merge", "-q", "--no-edit", base)
+        revision = h.git_at(h.cwd, "rev-parse", "HEAD")
+        verified_qa.writer_checkout(h.cwd, revision, baseline=original,
+                                    integrated_base=base)
+        bad = h.commit_file("AGENTS.md", "hand edited")
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(h.cwd, bad, baseline=original,
+                                        integrated_base=base)
+        self.render(revision)
+        cli = h.git_at(self.cli, "rev-parse", "HEAD")
+        path = ".agents/skills/check/SKILL.md"
+        outputs = {path: h.git_at(self.cli, "rev-parse", cli + ":" + path)}
+        before = self.plan["cli"]["baseline"]
+        verified_qa.writer_checkout(self.cli, cli, baseline=before,
+                                    generated=outputs)
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(self.cli, cli, baseline=before,
+                                        generated={path: "0"*40})
+
+    def test_unauthorized_plan(self):
+        """Unregistered worktrees and rewritten tasks remain outside the Goal."""
+        self.assertEqual(self.c.plan()["status"], "active")
+        files = self.files("unapproved", "cli")
+        self.assertNotEqual(delivery.preflight(
+            self.h.root, BIND, *files)["status"], "ready")
+        changed = dict(self.c.order["tasks"][TASK], cwd=str(self.cli))
+        denied = self.c.plan(dict(self.c.order, tasks={TASK: changed}))
+        self.assertEqual(denied.get("reason"), "task_fixed", denied)
+        with patch("kontor_fleet.integration.project_config",
+                   return_value=self.h.root), patch(
+                       "kontor_fleet.integration.adapter",
+                       side_effect=ValueError("unregistered")):
+            denied = self.c.plan(self.order)
+        self.assertEqual(denied.get("reason"), "task_placement_invalid", denied)
+
+    def test_component_scopes(self):
+        """No second root at one target, no deadlock across targets."""
+        self.prepare_parallel()
+        module = self.start_component("module")
+        cli = self.start_component("cli")
+        self.assertNotEqual(module, cli)
+        before = self.counts()
+        for key in self.roots:
+            files = self.files("duplicate-" + key, key)
+            with self.assertRaises(ValueError):
+                self.h.deliver(*files)
+        self.assertEqual(self.counts(), before)
+
+    def test_same_sha(self):
+        """A copied commit, remote and branch do not convey custody."""
+        proof = self.build()
+        h = self.h
+        rev = h.git_at(h.cwd, "rev-parse", "HEAD")
+        foreign = h.root / "foreign"
+        h.git_at(h.root, "clone", "--quiet", "--no-local", str(h.cwd),
+                 str(foreign))
+        h.git_at(foreign, "remote", "set-url", "origin",
+                 self.origins["module"]["origin"])
+        self.assertEqual(h.git_at(foreign, "rev-parse", "HEAD"), rev)
+        self.assertNotEqual(lifecycle._repository(foreign),
+                            lifecycle._repository(h.cwd))
+        with self.assertRaises(ValueError):
+            lead_goal.release_check(self.c.watch, TASK, rev, proof["checks"],
+                                    source=foreign, repository="example/module")
+        parked = h.root / "parked"
+        h.git_at(self.src, "worktree", "move", str(h.cwd), str(parked))
+        h.git_at(foreign, "branch", "-m", "foreign")
+        h.git_at(foreign, "worktree", "add", "-qb", "task", str(h.cwd), rev)
+        with self.assertRaises(ValueError):
+            self.publish("module", proof["checks"])
+        with self.assertRaises(ValueError):
+            self.c.suite.propose("QA")
+
+
+class Legacy(unittest.TestCase):
+    """A real repaired checkpoint may require later integration."""
+
+    def test_checkpoint_success(self):
+        from types import SimpleNamespace
+
+        import test_fleet_checkpoint_recovery as recovery
+        import test_fleet_goal as goals
+        import test_fleet_lifecycle as cycles
+
+        case = recovery.CheckpointRecovery()
+        suite = cycles.LifecycleTests()
+        suite.wait = dispatch.reply.wait
+        with patch.object(host, "TOOLING", host.TOOLING.replace(
+                "check: QA", "check: QA, audit: AUD")), patch.object(
+                host, "POLICY", host.POLICY.replace(
+                    "rules:", f"  {cycles.AUD}: check\nrules:")):
+            case.setUp()
+        self.addCleanup(case.doCleanups)
+        h = case.host
+        h.git_at(h.cwd, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        h.git_at(h.cwd, "update-ref", "refs/remotes/origin/main", "HEAD")
+        h.git_at(h.cwd, "branch", "--set-upstream-to=origin/main")
+        goal = goals.delegate(case.grant(), case.place, deadline=None)
+        self.assertEqual(case.preview()["status"], "ready")
+        self.assertEqual(h.deliver(case.job, case.place)["status"], "accepted")
+        worker = h.state("fresh")["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        suite.h, suite.goal = h, goal
+        suite.case = SimpleNamespace(worker=worker, hard=h.original_deadline)
+        suite.settle("fresh", "repaired")
+        suite.terms = json.loads(goal.read_text())["terms"]
+        suite.extension = dict(
+            schema="kontor/lifecycle@1", terms_hash=guidance._hash(suite.terms),
+            authorization="b"*64, reviewers={
+                "AUD": dict(binding=cycles.AUD, routes=[]),
+                "QA": dict(binding=cycles.QA, routes=[])})
+        suite.adopt()
+        checks = []
+        for role in ("QA", "AUD"):
+            order = suite.propose(role)["assignment"]["goal_id"]
+            suite.verify(role, "pass")
+            checks.append(str(h.root / (order + ".evidence.json")))
+        fixture = Components()
+        fixture.h, fixture.c = h, suite
+        fixture.src = h.root / "source-repo"
+        fixture.roots = {"module": h.cwd}
+        proof = dict(writer=str(suite.receipt), checks=checks,
+                     base=fixture.advance())
+        missing = fixture.files("ordinary")
+        self.assertEqual(delivery.preflight(
+            h.root, BIND, *missing)["reason"], "checkpoint_required")
+        files = fixture.files("integrate", follows=proof)
+        preview = delivery.preflight(h.root, BIND, *files)
+        self.assertEqual(preview["status"], "ready", preview)
+        self.assertEqual(h.deliver(*files)["status"], "accepted")
+        state = h.state("integrate")
+        self.assertEqual(state["delivery"]["id"], goal.stem)
+        self.assertNotIn("correction_proof", state)
+        with delivery._snapshot(h.project) as db:
+            history = db.execute(
+                "SELECT outcome FROM results ORDER BY sequence").fetchall()
+            self.assertEqual([row[0] for row in history],
+                             ["failed", "verified", "verified", "verified"])
