@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -20,6 +21,8 @@ from kontor_fleet import direct, dispatch, guidance, tracking, watcher  # noqa: 
 from kontor_fleet.__main__ import main  # noqa: E402
 from kontor_fleet.project import Project  # noqa: E402
 from test_fleet_project import (  # noqa: E402
+    _local_state,
+    _pending_world,
     _remove_local_pin,
     assert_private_local_pin,
     configure,
@@ -1857,3 +1860,56 @@ def test_pending_missing_changed_source_commands_hold_without_writes(
     assert json.loads(out)["snapshot"] == digest
     assert_private_local_pin(pin)
     assert "pending_snapshot" not in json.loads(machine.record.read_text())
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("profile", ["healthy", "empty"])
+@pytest.mark.parametrize("op", ["bind", "sync"])
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_pending_pin_lstat_cli_keeps_real_error_without_advice(
+    tmp_path, monkeypatch, capsys, kind, profile, op, code, persistent
+):
+    world = _pending_world(tmp_path, monkeypatch, kind, profile)
+    before = _local_state(world.state)
+    if op == "sync":
+        args = ("--config-dir", str(world.config), "show", "--sync")
+    elif world.shared is not None:
+        args = (
+            "--config-dir",
+            str(world.config),
+            "bind",
+            "--shared-fleet",
+            str(world.shared),
+            "--rebind",
+        )
+    else:
+        args = ("--config-dir", str(world.config), "bind")
+    hits = []
+    real_lstat = Path.lstat
+
+    def fail_lstat(self):
+        if self == world.pin:
+            hits.append(1)
+            if persistent or len(hits) == 1:
+                raise OSError(code, os.strerror(code), str(self))
+        return real_lstat(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "lstat", fail_lstat)
+        for _ in range(2 if persistent else 1):
+            code_seen, out, err = invoke(monkeypatch, capsys, *args)
+            assert code_seen == 1 and json.loads(out)["status"] == "held"
+            assert os.strerror(code) in err
+            assert "move it aside" not in err
+            assert "Invalid configuration history" not in err
+            assert _local_state(world.state) == before
+    assert hits
+    code_seen, out, err = invoke(monkeypatch, capsys, *args)
+    if profile == "healthy":
+        assert code_seen == 0, (out, err)
+        assert "pending_snapshot" not in json.loads(world.project.record.read_text())
+        assert_private_local_pin(world.pin)
+    else:
+        assert code_seen == 1 and "move it aside" in err
+        assert _local_state(world.state) == before

@@ -10,12 +10,15 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "workflow/skills/epic-orchestration/scripts"))
+from kontor_fleet import project as project_module  # noqa: E402
 from kontor_fleet.project import Project, SelectionError, _fleet  # noqa: E402
 from kontor_fleet.__main__ import main  # noqa: E402
 
@@ -104,8 +107,8 @@ def assert_private_local_pin(pin: Path) -> None:
 def _local_state(root: Path) -> dict:
     rows = {}
     for path in sorted(root.rglob("*")):
-        info = path.lstat()
-        if path.is_symlink():
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
             kind, body = "link", os.readlink(path)
         elif stat.S_ISDIR(info.st_mode):
             kind, body = "dir", None
@@ -394,6 +397,511 @@ def _remove_local_pin(pin):
     for entry in [pin, *pin.rglob("*")]:
         entry.chmod(0o700 if entry.is_dir() else 0o600)
     shutil.rmtree(pin)
+
+
+def _pending_world(tmp_path, monkeypatch, kind, profile="healthy"):
+    """Build an interrupted local publication with a chosen pending state."""
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    shared = None
+    old = None
+    if kind == "enrolled-rebind":
+        old = project.bind()
+        shared = root / "shared.yml"
+        shared.write_bytes(
+            (config / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n"
+        )
+        _interrupt_local_publication(project, monkeypatch, shared=shared, rebind=True)
+
+        def retry():
+            return project.bind(shared=shared, rebind=True)
+
+        changed = shared
+    else:
+        _interrupt_local_publication(project, monkeypatch)
+
+        def retry():
+            return project.bind()
+
+        changed = config / "orchestration/fleet.yml"
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = root / "kept-intact-copy"
+    if profile == "empty":
+        pin.rename(aside)
+        pin.mkdir(mode=0o700)
+    elif profile == "edited":
+        changed.write_bytes(changed.read_bytes() + b"\n# edited after interruption\n")
+    return SimpleNamespace(
+        root=root,
+        state=state,
+        config=config,
+        project=project,
+        shared=shared,
+        old=old,
+        record=record,
+        digest=digest,
+        pin=pin,
+        aside=aside,
+        retry=retry,
+        changed=changed,
+    )
+
+
+def _observers(monkeypatch, world):
+    """Record staging and replacement attempts aimed at the pending pin."""
+    staging = []
+    attempts = []
+    real_temp = tempfile.TemporaryDirectory
+    real_rename = Path.rename
+
+    def observe_temp(*args, **kwargs):
+        if kwargs.get("dir") == world.project.history:
+            staging.append(True)
+        return real_temp(*args, **kwargs)
+
+    def observe_rename(path, target):
+        if target == world.pin:
+            attempts.append(True)
+        return real_rename(path, target)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", observe_temp)
+    monkeypatch.setattr(Path, "rename", observe_rename)
+    return staging, attempts
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("profile", ["healthy", "empty", "edited"])
+@pytest.mark.parametrize("op", ["bind", "sync"])
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES, errno.EPERM])
+@pytest.mark.parametrize("duration", ["once", "persistent"])
+def test_pending_pin_lstat_faults_never_replace_or_stage(
+    tmp_path, monkeypatch, kind, profile, op, code, duration
+):
+    world = _pending_world(tmp_path, monkeypatch, kind, profile)
+    before = _local_state(world.state)
+    aside_before = _local_state(world.aside) if os.path.lexists(world.aside) else None
+    original_inode = world.pin.lstat().st_ino
+    original_mode = stat.S_IMODE(world.pin.lstat().st_mode)
+    hits = []
+    real_lstat = Path.lstat
+
+    def fail_lstat(self):
+        if self == world.pin:
+            hits.append(1)
+            if duration == "persistent" or len(hits) == 1:
+                raise OSError(code, os.strerror(code), str(self))
+        return real_lstat(self)
+
+    def action():
+        return world.retry() if op == "bind" else world.project.current(force=True)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "lstat", fail_lstat)
+        staging, attempts = _observers(patched, world)
+        for _ in range(2 if duration == "persistent" else 1):
+            with pytest.raises(OSError) as raised:
+                action()
+            assert raised.value.errno == code
+            text = str(raised.value)
+            assert "move it aside" not in text
+            assert "Invalid configuration history" not in text
+            assert _local_state(world.state) == before
+            assert staging == [] and attempts == []
+            if aside_before is not None:
+                assert _local_state(world.aside) == aside_before
+    assert len(hits) >= (2 if duration == "persistent" else 1)
+    assert world.pin.lstat().st_ino == original_inode
+    assert stat.S_IMODE(world.pin.lstat().st_mode) == original_mode
+    if profile == "empty":
+        with pytest.raises(SelectionError) as refused:
+            action()
+        text = str(refused.value)
+        assert str(world.pin) in text and "move it aside" in text
+        assert "configuration history preserved at" in text
+        assert _local_state(world.state) == before
+        empty_backup = world.root / "left-empty-dir"
+        world.pin.rename(empty_backup)
+        result = action()
+        assert result == world.pin
+        assert_private_local_pin(world.pin)
+        assert not list(empty_backup.iterdir())
+        assert stat.S_IMODE(empty_backup.lstat().st_mode) == 0o700
+    else:
+        result = action()
+        if profile == "edited":
+            assert result != world.pin
+            assert world.project.retained(world.digest) == world.pin
+            assert_private_local_pin(world.pin)
+        else:
+            assert result == world.pin
+        assert_private_local_pin(result)
+    record = json.loads(world.project.record.read_text())
+    assert "pending_snapshot" not in record
+    assert world.project.selected() == result
+    assert world.project.selector.read_text() == f"{result}\n"
+    if world.old is not None:
+        assert world.project.retained(world.old.name) == world.old
+        assert_private_local_pin(world.old)
+    if aside_before is not None:
+        assert _local_state(world.aside) == aside_before
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("op", ["bind", "sync"])
+@pytest.mark.parametrize(
+    "cause", ["missing", "linked", "unsafe-mode", "lstat-eio", "lstat-eacces"]
+)
+def test_pending_unverified_history_holds_without_creating_or_advice(
+    tmp_path, monkeypatch, kind, op, cause
+):
+    world = _pending_world(tmp_path, monkeypatch, kind)
+    history = world.project.history
+    kept = world.root / "history-kept"
+    kept_before = None
+    code = errno.EIO if cause == "lstat-eio" else errno.EACCES
+    if cause == "missing":
+        history.rename(kept)
+        kept_before = _local_state(kept)
+    elif cause == "linked":
+        history.rename(kept)
+        kept_before = _local_state(kept)
+        history.symlink_to(kept, target_is_directory=True)
+    elif cause == "unsafe-mode":
+        history.chmod(0o775)
+    before = _local_state(world.state)
+
+    def action():
+        return world.retry() if op == "bind" else world.project.current(force=True)
+
+    with monkeypatch.context() as patched:
+        staging, attempts = _observers(patched, world)
+        if cause.startswith("lstat-"):
+            real = Path.lstat
+
+            def fail_lstat(self):
+                if self == history:
+                    raise OSError(code, os.strerror(code), str(self))
+                return real(self)
+
+            patched.setattr(Path, "lstat", fail_lstat)
+        for _ in range(2 if cause.startswith("lstat-") else 1):
+            if cause.startswith("lstat-"):
+                with pytest.raises(OSError) as raised:
+                    action()
+                assert raised.value.errno == code
+                text = str(raised.value)
+            else:
+                with pytest.raises(SelectionError) as raised:
+                    action()
+                text = str(raised.value)
+                if cause == "missing":
+                    assert "Project history is missing at" in text
+                    assert str(history) in text
+                elif cause == "linked":
+                    assert "Linked configuration history preserved at" in text
+                else:
+                    assert "Expected private project state." in text
+            assert "move it aside" not in text
+            assert _local_state(world.state) == before
+            assert staging == [] and attempts == []
+        if kept_before is not None:
+            assert _local_state(kept) == kept_before
+    if cause == "missing":
+        kept.rename(history)
+    elif cause == "linked":
+        history.unlink()
+        kept.rename(history)
+    elif cause == "unsafe-mode":
+        history.chmod(0o700)
+    assert action() == world.pin
+    assert_private_local_pin(world.pin)
+    assert "pending_snapshot" not in json.loads(world.project.record.read_text())
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("op", ["bind", "sync"])
+def test_intact_pending_then_changed_input_finishes_then_publishes_new(
+    tmp_path, monkeypatch, kind, op
+):
+    world = _pending_world(tmp_path, monkeypatch, kind)
+    old_tree = _local_state(world.pin)
+    old_mode = stat.S_IMODE(world.pin.lstat().st_mode)
+    world.changed.write_bytes(world.changed.read_bytes() + b"\n# later edit\n")
+    result = world.retry() if op == "bind" else world.project.current(force=True)
+    assert result != world.pin
+    assert world.project.retained(world.digest) == world.pin
+    assert _local_state(world.pin) == old_tree
+    assert stat.S_IMODE(world.pin.lstat().st_mode) == old_mode
+    assert_private_local_pin(world.pin)
+    assert_private_local_pin(result)
+    assert "pending_snapshot" not in json.loads(world.project.record.read_text())
+    assert world.project.selected() == result
+    assert world.project.selector.read_text() == f"{result}\n"
+    if world.old is not None:
+        assert world.project.retained(world.old.name) == world.old
+        assert_private_local_pin(world.old)
+
+
+@pytest.mark.parametrize("appears", ["empty-dir", "full-dir", "file", "link"])
+def test_pending_snapshot_appearing_during_repair_is_refused(
+    tmp_path, monkeypatch, appears
+):
+    world = _pending_world(tmp_path, monkeypatch, "first-bind")
+    world.pin.rename(world.aside)
+    aside_tree = _local_state(world.aside)
+    record_before = world.project.record.read_bytes()
+    real_identity = project_module._identity
+    fired = []
+
+    def identity_with_appearance(root):
+        value = real_identity(root)
+        if (
+            not fired
+            and root.parent.parent == world.project.history
+            and not os.path.lexists(world.pin)
+        ):
+            fired.append(True)
+            if appears == "file":
+                world.pin.write_text("late")
+            elif appears == "link":
+                world.pin.symlink_to(world.aside)
+            else:
+                world.pin.mkdir(mode=0o700)
+                if appears == "full-dir":
+                    (world.pin / "late.yml").write_text("a: 1\n")
+        return value
+
+    with monkeypatch.context() as patched:
+        patched.setattr(project_module, "_identity", identity_with_appearance)
+        with pytest.raises(SelectionError) as raised:
+            world.project.current(force=True)
+    assert fired
+    text = str(raised.value)
+    assert "Saved snapshot appeared during recovery at" in text
+    assert str(world.pin) in text and "move it aside" in text
+    assert world.project.record.read_bytes() == record_before
+    assert not world.project.selector.exists()
+    assert os.path.lexists(world.pin)
+    assert _local_state(world.aside) == aside_tree
+    appeared_backup = world.root / "left-appeared"
+    world.pin.rename(appeared_backup)
+    assert world.project.current(force=True) == world.pin
+    assert_private_local_pin(world.pin)
+    assert os.path.lexists(appeared_backup)
+    assert _local_state(world.aside) == aside_tree
+
+
+def test_pending_snapshot_appearing_before_staging_is_refused(tmp_path, monkeypatch):
+    world = _pending_world(tmp_path, monkeypatch, "first-bind")
+    world.pin.rename(world.aside)
+    aside_tree = _local_state(world.aside)
+    record_before = world.project.record.read_bytes()
+    original = project_module.Project._pending_files
+    fired = []
+
+    def pending_files_then_appear(self, source, pending):
+        result = original(self, source, pending)
+        if self is world.project and not fired:
+            fired.append(True)
+            world.pin.mkdir(mode=0o700)
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(project_module.Project, "_pending_files", pending_files_then_appear)
+        staging, attempts = _observers(patched, world)
+        with pytest.raises(SelectionError) as raised:
+            world.project.current(force=True)
+    assert fired
+    text = str(raised.value)
+    assert "Saved snapshot appeared during recovery at" in text
+    assert str(world.pin) in text and "move it aside" in text
+    assert staging == [] and attempts == []
+    assert world.project.record.read_bytes() == record_before
+    assert not world.project.selector.exists()
+    assert world.pin.is_dir() and not world.pin.is_symlink()
+    assert _local_state(world.aside) == aside_tree
+    appeared_backup = world.root / "left-appeared-before-staging"
+    world.pin.rename(appeared_backup)
+    assert world.project.current(force=True) == world.pin
+    assert_private_local_pin(world.pin)
+    assert os.path.lexists(appeared_backup)
+    assert _local_state(world.aside) == aside_tree
+
+
+def test_unreadable_snapshot_content_keeps_real_error_without_advice(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    project = Project(configure(root / "config", "ONE"))
+    pin = project.bind()
+    before = _local_state(project.state)
+    target = pin / "orchestration/fleet.yml"
+    original = Path.read_bytes
+
+    def fail_target(self):
+        if self == target:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self))
+        return original(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", fail_target)
+        with pytest.raises(PermissionError) as raised:
+            project.selected()
+    assert raised.value.errno == errno.EACCES
+    text = str(raised.value)
+    assert "move it aside" not in text
+    assert "Invalid configuration history" not in text
+    assert _local_state(project.state) == before
+
+
+@pytest.mark.parametrize(
+    "how, expected",
+    [
+        ("regular-file", "Invalid configuration history preserved at"),
+        ("empty-dir", "Modified configuration history preserved at"),
+        ("removed-file", "Modified configuration history preserved at"),
+        ("extra-file", "Modified configuration history preserved at"),
+        ("nested-link", "Modified configuration history preserved at"),
+        ("linked", "Linked configuration history preserved at"),
+        ("dangling-link", "Linked configuration history preserved at"),
+    ],
+)
+def test_pending_present_damage_forms_are_preserved_with_path_and_advice(
+    tmp_path, monkeypatch, how, expected
+):
+    world = _pending_world(tmp_path, monkeypatch, "first-bind")
+    outside = world.root / "outside"
+    target = world.pin / "orchestration/fleet.yml"
+    if how == "regular-file":
+        _remove_local_pin(world.pin)
+        world.pin.write_text("not a folder\n")
+    elif how == "empty-dir":
+        _remove_local_pin(world.pin)
+        world.pin.mkdir(mode=0o700)
+    elif how == "removed-file":
+        target.chmod(0o600)
+        target.unlink()
+    elif how == "extra-file":
+        (world.pin / "extra.yml").write_text("a: 1\n")
+    elif how == "nested-link":
+        nested = world.pin / "orchestration"
+        nested.rename(outside)
+        nested.symlink_to(outside, target_is_directory=True)
+    elif how == "linked":
+        world.pin.rename(outside)
+        world.pin.symlink_to(outside, target_is_directory=True)
+    else:
+        _remove_local_pin(world.pin)
+        world.pin.symlink_to(world.root / "nowhere", target_is_directory=True)
+    outside_before = _local_state(outside) if outside.exists() else None
+    before = _local_state(world.state)
+    record_before = world.project.record.read_bytes()
+    with pytest.raises(SelectionError, match=expected) as raised:
+        world.project.bind()
+    text = str(raised.value)
+    assert str(world.pin) in text and "move it aside" in text
+    assert _local_state(world.state) == before
+    assert world.project.record.read_bytes() == record_before
+    assert not world.project.selector.exists()
+    backup = world.root / "left-damaged"
+    world.pin.rename(backup)
+    assert world.project.current(force=True) == world.pin
+    assert_private_local_pin(world.pin)
+    assert os.path.lexists(backup)
+    if outside_before is not None:
+        assert _local_state(outside) == outside_before
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("state", ["intact", "missing", "missing-edited"])
+@pytest.mark.parametrize("op", ["bind", "sync"])
+def test_matching_bind_and_sync_after_case_only_rename(
+    tmp_path, monkeypatch, kind, state, op
+):
+    world = _pending_world(tmp_path, monkeypatch, kind)
+    renamed = world.root / "CONFIG"
+    world.config.rename(renamed)
+    if not world.config.exists():
+        pytest.skip("filesystem is case sensitive")
+    project = Project(renamed)
+    old_pin = world.old
+    old_tree = _local_state(old_pin) if old_pin is not None else None
+    if state != "intact":
+        world.pin.rename(world.aside)
+    aside_tree = _local_state(world.aside) if state != "intact" else None
+    changed_before = world.changed.read_bytes()
+    if state == "missing-edited":
+        world.changed.write_bytes(changed_before + b"\n# changed after interruption\n")
+    before = _local_state(world.state)
+
+    def action():
+        if op == "bind":
+            if world.shared is not None:
+                return project.bind(shared=world.shared, rebind=True)
+            return project.bind()
+        return project.current(force=True)
+
+    if state == "missing-edited":
+        with pytest.raises(SelectionError) as raised:
+            action()
+        text = str(raised.value)
+        assert "changed" in text and str(world.pin) in text
+        assert _local_state(world.state) == before
+        assert "pending_snapshot" in json.loads(project.record.read_text())
+        world.changed.write_bytes(changed_before)
+    result = action()
+    assert result == world.pin
+    assert_private_local_pin(world.pin)
+    record = json.loads(project.record.read_text())
+    assert "pending_snapshot" not in record
+    assert record["config_dir"] == str(project.config)
+    assert project.selector.read_text() == f"{world.pin}\n"
+    assert project.selected() == world.pin
+    if old_pin is not None:
+        assert project.retained(old_pin.name) == old_pin
+        assert _local_state(old_pin) == old_tree
+        assert_private_local_pin(old_pin)
+    if aside_tree is not None:
+        assert _local_state(world.aside) == aside_tree
+
+
+@pytest.mark.parametrize("tamper", ["pending", "folder"])
+def test_matching_pending_bind_holds_if_raw_record_changes_between_reads(
+    tmp_path, monkeypatch, tamper
+):
+    world = _pending_world(tmp_path, monkeypatch, "first-bind")
+    before = _local_state(world.state)
+    real_read = project_module.registration.read
+    calls = []
+
+    def racing_read(path, **kwargs):
+        value = real_read(path, **kwargs)
+        if path == world.project.record:
+            calls.append(True)
+            if len(calls) == 3:
+                value = dict(value)
+                if tamper == "pending":
+                    value["pending_snapshot"] = "b" * 64
+                else:
+                    value["config_dir"] = str(world.root)
+        return value
+
+    with monkeypatch.context() as patched:
+        patched.setattr(project_module.registration, "read", racing_read)
+        with pytest.raises(SelectionError, match="interrupted pending publication"):
+            world.project.bind()
+    assert len(calls) == 3
+    assert _local_state(world.state) == before
+    assert "pending_snapshot" in json.loads(world.project.record.read_text())
 
 
 @pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])

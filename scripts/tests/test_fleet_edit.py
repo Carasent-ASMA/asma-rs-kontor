@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import hashlib
 import io
 import json
@@ -21,9 +22,11 @@ from test_fleet_apply import (
     DESK_ROLES,
     DESK_SETTINGS,
     Kontor,
+    _interrupt_project_bind,
     add_desk,
     signals_as_stops,
 )
+from test_fleet_project import _local_state, assert_private_local_pin
 from kontor_fleet import apply, direct, edit, tracking, watcher
 from kontor_fleet.apply import ApplyError
 from kontor_fleet.__main__ import main
@@ -984,3 +987,188 @@ def test_round5_edit_reads_kontor_config_dir_and_refuses_a_saved_snapshot(
     assert files(kontor.config) == config_before
     assert files(pin) == snapshot_before
     assert not kontor.events
+
+
+def test_edit_read_does_not_repair_missing_pending(kontor, monkeypatch):
+    project = kontor.project
+    kontor.fleet.write_bytes(kontor.original + b"\n# pending edit\n")
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = kontor.config.parent / "left-read-pending"
+    pin.rename(aside)
+    before = _local_state(project.state)
+    aside_before = _local_state(aside)
+    view = edit.read(kontor.config)
+    assert view["revision"] == hashlib.sha256(kontor.fleet.read_bytes()).hexdigest()
+    assert _local_state(project.state) == before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert not pin.exists()
+    assert _local_state(aside) == aside_before
+
+
+def test_edit_refuses_missing_pending_changed_without_edits_or_effects(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    original = kontor.original
+    kontor.fleet.write_bytes(original + b"\n# pending edit\n")
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = kontor.config.parent / "left-edit-pending"
+    pin.rename(aside)
+    kontor.fleet.write_bytes(original)
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    aside_before = _local_state(aside)
+    puts = []
+    original_put = edit._put
+
+    def observe_put(path, data, *args, **kwargs):
+        puts.append(path)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", observe_put)
+    result = edit.command(kontor.config, payload)
+    assert result["status"] == "held"
+    assert "Pending saved snapshot is missing" in result["reason"]
+    assert "changed" in result["reason"]
+    assert puts == []
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert not pin.exists()
+    assert _local_state(aside) == aside_before
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES, errno.EPERM])
+def test_edit_pending_lstat_fault_keeps_error_without_edits(
+    kontor, monkeypatch, code
+):
+    project = kontor.project
+    kontor.fleet.write_bytes(kontor.fleet.read_bytes() + b"\n# pending edit\n")
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    pin = project.history / record["pending_snapshot"]
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    puts = []
+    original_put = edit._put
+
+    def observe_put(path, data, *args, **kwargs):
+        puts.append(path)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", observe_put)
+    real_lstat = Path.lstat
+
+    def fail_lstat(self):
+        if self == pin:
+            raise OSError(code, os.strerror(code), str(self))
+        return real_lstat(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "lstat", fail_lstat)
+        result = edit.command(kontor.config, payload)
+    assert result["status"] == "held"
+    assert os.strerror(code) in result["reason"]
+    assert "move it aside" not in result["reason"]
+    assert puts == []
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert pin.is_dir() and not pin.is_symlink()
+
+
+def test_edit_rechecks_pending_before_writing_draft_under_locks(kontor, monkeypatch):
+    project = kontor.project
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    check = edit.command(kontor.config, payload)
+    assert check["status"] == "approval_required"
+    original_check = edit._check
+
+    def check_then_strand_pending(config, submitted):
+        result, info = original_check(config, submitted)
+        record = json.loads(project.record.read_text())
+        record["pending_snapshot"] = "a" * 64
+        project.record.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        project.record.chmod(0o600)
+        return result, info
+
+    monkeypatch.setattr(edit, "_check", check_then_strand_pending)
+    puts = []
+    original_put = edit._put
+
+    def observe_put(path, data, *args, **kwargs):
+        puts.append(path)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", observe_put)
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert result["status"] == "held"
+    assert "Pending saved snapshot is missing" in result["reason"]
+    assert "changed" in result["reason"]
+    assert puts == []
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    record = json.loads(project.record.read_text())
+    assert record["pending_snapshot"] == "a" * 64
+
+
+def test_edit_recovers_missing_unchanged_pending_before_apply(kontor, monkeypatch):
+    project = kontor.project
+    original = kontor.original
+    kontor.fleet.write_bytes(original + b"\n# pending edit\n")
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = kontor.config.parent / "left-edit-pending-kept"
+    pin.rename(aside)
+    aside_before = _local_state(aside)
+    payload = draft(
+        kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]])
+    )
+    check = edit.command(kontor.config, payload)
+    assert check["status"] == "approval_required"
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert not pin.exists()
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert result["status"] == "applied"
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert project.retained(digest) == pin
+    assert_private_local_pin(pin)
+    assert _local_state(aside) == aside_before
+    assert kontor.runs(kontor.fleet.read_bytes())
+    assert kontor.events == ["activate"]

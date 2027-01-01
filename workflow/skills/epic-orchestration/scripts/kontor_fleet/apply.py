@@ -670,6 +670,10 @@ def prepare(config: Path) -> Plan:
         profile["source"] == "local" and "shared_fleet" not in profile,
         "This project follows another fleet source. Change the fleet there.",
     )
+    try:
+        project.check_pending()
+    except (ValueError, OSError) as reason:
+        raise ApplyError(_reason(reason)) from None
     files, folder = _load(project.config), _read_local(project.config, None)
     _require(_FLEET in files and _HOST in files and _ENTRY in files,
              "The folder needs fleet.yml, orchestration.yml and host.yml.")
@@ -877,6 +881,10 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             plan.current() and _load(plan.service.folder) == plan.copies,
             "The files changed after the check. Run it again.",
         )
+        try:
+            plan.project.recover_pending(_locked=locked)
+        except (ValueError, OSError) as reason:
+            raise ApplyError(_reason(reason)) from None
         try:
             _, active = _target(plan.service, plan.realm).current()
         except replica._Hold as reason:

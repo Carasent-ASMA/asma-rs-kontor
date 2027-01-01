@@ -98,6 +98,14 @@ def _same_folder(left: Path, right: Path) -> bool:
         return False
 
 
+def _lstat_optional(path: Path) -> os.stat_result | None:
+    """Return lstat metadata, or None only for a proven missing path."""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def _committed_record(path: Path, expected: dict) -> bool:
     try:
         return registration.read(path) == expected
@@ -118,10 +126,13 @@ _ACTIVE_SELECTION = (
     "Run the same command again to finish it."
 )
 _PENDING_BIND = (
-    "An earlier binding still has an interrupted pending publication. Repeat the same "
-    "binding command or run kontor fleet show --sync to finish it before changing the "
-    "binding; the record, selector and earlier snapshots are kept. If its saved "
-    "snapshot is present but unsafe or modified, inspect it and move it aside first."
+    "An earlier binding still has an interrupted pending publication. Finish it before "
+    "changing the binding: restore the registered folder path and exact configuration, "
+    "including any recorded shared fleet, then repeat the matching binding command or "
+    "run kontor fleet show --sync. A folder that moved must be moved back to its "
+    "registered path first; show --sync from the new path does not finish it. The "
+    "record, selector and earlier snapshots are kept. If the saved snapshot is present "
+    "but unsafe, modified or damaged, inspect it and move it aside first."
 )
 
 
@@ -570,6 +581,33 @@ class Project:
             raise OtherConfiguration("This identity belongs to another configuration directory.")
         return value
 
+    def _pending_record_unchanged(
+        self, existing: dict, source: dict, *, replacing_local: bool
+    ) -> bool:
+        """Revalidate a pending record physically; any race or binding change holds."""
+        try:
+            current = self._raw_profile(
+                replacing_local=replacing_local, repair_legacy_note=True
+            )
+            raw = registration.read(self.record)
+        except SelectionError:
+            return False
+        if current != existing or not registration.same_binding(current, source):
+            return False
+        if current.get("config_dir") != str(self.config):
+            return False
+        if current.get("pending_snapshot") != existing.get("pending_snapshot"):
+            return False
+        if not _same_folder(Path(raw["config_dir"]), self.config):
+            return False
+
+        def normalized(value: dict) -> dict:
+            candidate = registration.with_version(value)
+            candidate["config_dir"] = str(self.config)
+            return candidate
+
+        return normalized(raw) == normalized(current)
+
     def tracker(self, *, before_select: Callable[[Path], None] | None = None) -> tracking.Tracker:
         conf = self._profile()
         if conf["source"] != "tracked":
@@ -732,11 +770,9 @@ class Project:
                         raise SelectionError(_PENDING_BIND)
                 else:
                     if "pending_snapshot" in existing:
-                        try:
-                            unchanged = existing == registration.read(self.record)
-                        except SelectionError:
-                            unchanged = False
-                        if unchanged:
+                        if self._pending_record_unchanged(
+                            existing, source, replacing_local=rebind
+                        ):
                             return self.current(
                                 force=True, _locked=True, _from_bind=True
                             )
@@ -827,17 +863,7 @@ class Project:
                 raise SelectionError("Binding changed during selection.")
             committed = None
             if "pending_snapshot" in source:
-                committed = self._pending_pin(source)
-                try:
-                    self._finish_publication(source, committed)
-                except tracking.SelectionPublished as exc:
-                    if _from_bind:
-                        raise SelectionError(_ACTIVE_BIND) from exc
-                    raise
-                except (OSError, ValueError) as exc:
-                    raise SelectionError(
-                        _ACTIVE_BIND if _from_bind else _ACTIVE_SELECTION
-                    ) from exc
+                committed = self._complete_pending(source, from_bind=_from_bind)
                 source = registration.binding(source)
             pin = self._local_pin(source)
             if before_select is not None:
@@ -853,28 +879,104 @@ class Project:
                     raise
             return pin
 
+    def check_pending(self) -> Path | None:
+        """Validate a pending local publication without writing or repairing state."""
+        source = self._profile()
+        if source["source"] != "local" or "pending_snapshot" not in source:
+            return None
+        digest = source["pending_snapshot"]
+        self._existing_history()
+        pin = self.history / digest
+        if _lstat_optional(pin) is not None:
+            return self._retained(digest, source)
+        self._pending_files(source, digest)
+        if self._profile() != source:
+            raise SelectionError("Binding changed during selection.")
+        return None
+
+    def recover_pending(self, *, _locked: bool = False) -> Path | None:
+        """Finish an interrupted local pending publication under the selection lock."""
+        source = self._profile()
+        if source["source"] != "local" or "pending_snapshot" not in source:
+            return None
+        lock = contextlib.nullcontext() if _locked else tracking.selection_lock(self.selector)
+        with lock:
+            if self._profile() != source:
+                raise SelectionError("Binding changed during selection.")
+            committed = self._complete_pending(source, from_bind=False)
+            return committed
+
+    def _complete_pending(self, source: dict, *, from_bind: bool) -> Path:
+        """Recover and publish one verified pending selection."""
+        committed = self._pending_pin(source)
+        try:
+            self._finish_publication(source, committed)
+        except tracking.SelectionPublished as exc:
+            if from_bind:
+                raise SelectionError(_ACTIVE_BIND) from exc
+            raise
+        except (OSError, ValueError) as exc:
+            raise SelectionError(
+                _ACTIVE_BIND if from_bind else _ACTIVE_SELECTION
+            ) from exc
+        return committed
+
     def _existing_history(self) -> None:
         """Require the proven private history folder without creating or healing it."""
-        if self.history.is_symlink():
-            raise SelectionError(
-                f"Linked configuration history preserved at {self.history}. "
-                "Inspect it and move it aside before retrying; registration and "
-                "earlier snapshots are kept."
-            )
         try:
-            _private(self.history)
+            info = self.history.lstat()
         except FileNotFoundError:
             raise SelectionError(
                 f"Project history is missing at {self.history}."
             ) from None
+        if stat.S_ISLNK(info.st_mode):
+            raise SelectionError(
+                f"Linked configuration history preserved at {self.history}. "
+                "Restore the existing private history folder or inspect the link; "
+                "registration and earlier snapshots are kept."
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise SelectionError(
+                f"Project history is not a directory at {self.history}."
+            )
+        try:
+            resolved = self.history.resolve(strict=True)
+        except FileNotFoundError:
+            raise SelectionError(
+                f"Project history is missing at {self.history}."
+            ) from None
+        if resolved != self.history:
+            raise SelectionError(
+                f"Linked configuration history preserved at {self.history}. "
+                "Restore the existing private history folder or inspect the link; "
+                "registration and earlier snapshots are kept."
+            )
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise SelectionError("Expected private project state.")
+
+    def _pending_files(
+        self, source: dict, pending: str
+    ) -> tuple[dict[Path, bytes], Path | None]:
+        shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
+        files = _read_local(self.config, shared)
+        if _digest(files) != pending:
+            raise SelectionError(
+                f"Pending saved snapshot is missing at {self.history / pending} and "
+                "the configuration changed before publication finished. Restore the "
+                "exact configuration that matches the pending snapshot and retry the "
+                "binding command or show --sync; registration, selector and earlier "
+                "snapshots are kept."
+            )
+        return files, shared
 
     def _pending_pin(self, source: dict) -> Path:
         """Recover only a genuinely missing pending digest on a write path under lock."""
         if self._profile() != source:
             raise SelectionError("Binding changed during selection.")
         digest = source["pending_snapshot"]
+        self._existing_history()
         pin = self.history / digest
-        if os.path.lexists(pin):
+        if _lstat_optional(pin) is not None:
             return self._retained(digest, source)
         result = self._local_pin(source, pending=digest)
         if self._profile() != source:
@@ -882,24 +984,27 @@ class Project:
         return result
 
     def _local_pin(self, source: dict, *, pending: str | None = None) -> Path:
-        shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
-        files = _read_local(self.config, shared)
-        digest = _digest(files)
         if pending is not None:
-            if digest != pending:
-                raise SelectionError(
-                    f"Pending saved snapshot is missing at {self.history / pending} and "
-                    "the configuration changed before publication finished. Restore the "
-                    "exact configuration that matches the pending snapshot and retry the "
-                    "binding command or show --sync; registration, selector and earlier "
-                    "snapshots are kept."
-                )
             self._existing_history()
+            files, shared = self._pending_files(source, pending)
+            digest = pending
         else:
+            shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
+            files = _read_local(self.config, shared)
+            digest = _digest(files)
             tracking._private_makedirs(self.history)
             _private(self.history)
         pin = self.history / digest
-        if not os.path.lexists(pin):
+        present = _lstat_optional(pin) is not None
+        if pending is not None and present:
+            raise SelectionError(
+                f"Saved snapshot appeared during recovery at {pin}. "
+                "Inspect it and move it aside before retrying; registration and "
+                "earlier snapshots are kept."
+            )
+        if not present:
+            if pending is not None and self._profile() != source:
+                raise SelectionError("Binding changed during selection.")
             with tempfile.TemporaryDirectory(dir=self.history) as tmp:
                 stage = Path(tmp) / "config"
                 tracking._private_makedirs(stage)
@@ -910,12 +1015,14 @@ class Project:
                     dest.chmod(0o400)
                 if _identity(stage) != self.identity:
                     raise SelectionError("Changed project identity.")
-                if os.path.lexists(pin):
+                if _lstat_optional(pin) is not None:
                     raise SelectionError(
                         f"Saved snapshot appeared during recovery at {pin}. "
                         "Inspect it and move it aside before retrying; registration and "
                         "earlier snapshots are kept."
                     )
+                if pending is not None and self._profile() != source:
+                    raise SelectionError("Binding changed during selection.")
                 stage.rename(pin)
         if self._retained(digest, source) != pin or files != _read_local(self.config, shared):
             raise SelectionError("Selection changed during snapshot.")
@@ -978,12 +1085,6 @@ class Project:
                     "or show --sync to rebuild a missing pending snapshot; plain reads and "
                     "earlier snapshots do not repair."
                 ) from None
-            except OSError:
-                raise SelectionError(
-                    f"Invalid configuration history preserved at {pin}. "
-                    "Inspect it and move it aside before retrying; registration and "
-                    "earlier snapshots are kept."
-                ) from None
             if stat.S_ISLNK(saved.st_mode):
                 raise SelectionError(
                     f"Linked configuration history preserved at {pin}. "
@@ -996,7 +1097,34 @@ class Project:
                     "Inspect it and move it aside before retrying; registration and "
                     "earlier snapshots are kept."
                 )
-            if _digest(_read_local(pin, None)) != digest or _identity(pin) != self.identity:
+            try:
+                snapshot_digest = _digest(_read_local(pin, None))
+                snapshot_identity = _identity(pin)
+            except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                raise SelectionError(
+                    f"Modified configuration history preserved at {pin}. "
+                    "Inspect it and move it aside before retrying; registration and "
+                    "earlier snapshots are kept."
+                ) from None
+            except SelectionError as error:
+                if str(error) == "Linked configuration entry.":
+                    raise SelectionError(
+                        f"Linked configuration history preserved at {pin}. "
+                        "Inspect it and move it aside before retrying; registration and "
+                        "earlier snapshots are kept."
+                    ) from None
+                raise SelectionError(
+                    f"Modified configuration history preserved at {pin}. "
+                    "Inspect it and move it aside before retrying; registration and "
+                    "earlier snapshots are kept."
+                ) from None
+            except (ValueError, KeyError):
+                raise SelectionError(
+                    f"Modified configuration history preserved at {pin}. "
+                    "Inspect it and move it aside before retrying; registration and "
+                    "earlier snapshots are kept."
+                ) from None
+            if snapshot_digest != digest or snapshot_identity != self.identity:
                 raise SelectionError(
                     f"Modified configuration history preserved at {pin}. "
                     "Inspect it and move it aside before retrying; registration and "
@@ -1004,7 +1132,16 @@ class Project:
                 )
         else:
             raise SelectionError("Unknown configuration source.")
-        info = pin.lstat()
+        try:
+            info = pin.lstat()
+        except FileNotFoundError:
+            if profile["source"] == "local":
+                raise SelectionError(
+                    f"Missing saved snapshot at {pin}. Retry the matching binding command "
+                    "or show --sync to rebuild a missing pending snapshot; plain reads and "
+                    "earlier snapshots do not repair."
+                ) from None
+            raise
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise SelectionError(
                 f"Unsafe saved snapshot preserved at {pin}. "

@@ -559,6 +559,10 @@ def _check(config: Path, payload: object) -> tuple[dict, dict]:
     if not isinstance(payload, dict):
         raise ApplyError("Expected a fleet draft.")
     project = Project(config, create_state=False)
+    try:
+        project.check_pending()
+    except (ValueError, OSError) as reason:
+        raise ApplyError(apply._reason(reason)) from None
     fleet_path = _fleet(project.config)
     fleet_relative = fleet_path.relative_to(project.config)
     old_bytes = _regular(fleet_path)
@@ -740,6 +744,7 @@ def command(config: Path, payload: object, *, approval: str | None = None) -> di
                     if (apply._load(project.config) != info["base_files"]
                             or _read_local(project.config, None) != info["base_local"]):
                         raise ApplyError("The files changed after the check. Run it again.")
+                    project.recover_pending(_locked=True)
                     written = False
                     try:
                         written = True

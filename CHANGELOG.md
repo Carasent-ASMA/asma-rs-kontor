@@ -136,6 +136,21 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   legacy-spelling test now exercises a real composed/decomposed pair, and a
   shipped test protects the watcher live-leadership physical comparison
   (ASMA-9860).
+- The local pending-publication follow-up now treats only a proven absent final
+  pending pin as repairable: transient or repeated lstat EIO/EACCES/EPERM and
+  unreadable history or snapshot faults keep the real operating-system error
+  with no move-aside advice, staging, replacement, record change or effects,
+  while damaged present snapshots (unsafe, modified, truncated, missing or
+  extra file, empty folder, regular file, nested or dangling link, mismatched)
+  stay preserved with path and move-aside advice. A matching bind after a
+  case-only folder rename revalidates the raw record's physical folder and
+  binding. Apply and edit check pending recovery under the existing selection
+  locks before activation, restart or draft edits, refusing missing pending
+  with changed inputs and zero effects (including no-change apply), recovering
+  missing unchanged inputs before effects, and finishing an intact pending
+  snapshot before publishing new edited inputs. Documentation covers
+  moved-folder holds, exact byte restoration, genuine dead ends without an
+  abandon command, diagnostics, retries and preservation limits (ASMA-9860).
 
 ## [0.4.1] - 2026-12-27
 

@@ -307,7 +307,19 @@ def test_local_fake_service_apply_recovers_missing_pending_pin_under_umask(
         pin.rename(aside)
         aside_tree = _local_state(aside)
         aside_mode = stat.S_IMODE(aside.lstat().st_mode)
+        activation_state = []
+        original_activate = apply._activate
+
+        def observe_activate(plan, root, policy, entry):
+            activation_state.append((
+                "pending_snapshot" not in json.loads(project.record.read_text()),
+                pin.is_dir() and not pin.is_symlink(),
+            ))
+            return original_activate(plan, root, policy, entry)
+
+        monkeypatch.setattr(apply, "_activate", observe_activate)
         result, _ = change(service)
+        assert activation_state == [(True, True)]
         assert result["status"] == "applied" and result["snapshot"] == digest
         assert service.runs(fleet)
         assert project.selected() == pin
@@ -318,6 +330,181 @@ def test_local_fake_service_apply_recovers_missing_pending_pin_under_umask(
         assert _local_state(aside) == aside_tree
         assert stat.S_IMODE(aside.lstat().st_mode) == aside_mode
         assert sorted(project.history.iterdir()) == sorted([old, pin])
+
+
+def test_apply_missing_pending_changed_refuses_before_service_effects(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    _old, _digest, pin, aside = _strand_service_pending(kontor, monkeypatch)
+    kontor.fleet.write_bytes(kontor.fleet.read_bytes() + b"\n# changed after pending\n")
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    aside_before = _local_state(aside)
+    with pytest.raises(apply.ApplyError) as prepared:
+        apply.prepare(kontor.config)
+    assert "Pending saved snapshot is missing" in str(prepared.value)
+    assert "changed" in str(prepared.value)
+    assert kontor.events == []
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    with pytest.raises(apply.ApplyError) as raised:
+        change(kontor)
+    text = str(raised.value)
+    assert "Pending saved snapshot is missing" in text and "changed" in text
+    assert "previous fleet is back" not in text and "could NOT be restored" not in text
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert not pin.exists()
+    assert _local_state(aside) == aside_before
+
+
+def test_apply_execute_rechecks_missing_pending_before_service_effects(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    record = json.loads(project.record.read_text())
+    record["pending_snapshot"] = "a" * 64
+    project.record.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    project.record.chmod(0o600)
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    events_before = list(kontor.events)
+    with pytest.raises(apply.ApplyError) as raised:
+        apply.execute(plan, plan.approval)
+    text = str(raised.value)
+    assert "Pending saved snapshot is missing" in text and "changed" in text
+    assert kontor.events == events_before
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+
+
+def test_apply_no_change_missing_pending_changed_refuses_without_effects(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    original = kontor.original
+    kontor.edit()
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = kontor.config.parent / "left-no-change-pending"
+    pin.rename(aside)
+    kontor.fleet.write_bytes(original)
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    aside_before = _local_state(aside)
+    with pytest.raises(apply.ApplyError) as prepared:
+        apply.prepare(kontor.config)
+    assert "Pending saved snapshot is missing" in str(prepared.value)
+    assert _local_state(project.state) == state_before
+    with pytest.raises(apply.ApplyError) as raised:
+        change(kontor)
+    text = str(raised.value)
+    assert "Pending saved snapshot is missing" in text and "changed" in text
+    assert kontor.events == []
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert not pin.exists()
+    assert _local_state(aside) == aside_before
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES, errno.EPERM])
+def test_apply_pending_lstat_fault_keeps_error_without_service_effects(
+    kontor, monkeypatch, code
+):
+    project = kontor.project
+    kontor.edit()
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    pin = project.history / record["pending_snapshot"]
+    config_before = _local_state(kontor.config)
+    service_before = _local_state(kontor.folder)
+    state_before = _local_state(project.state)
+    events_before = list(kontor.events)
+    real_lstat = Path.lstat
+
+    def fail_lstat(self):
+        if self == pin:
+            raise OSError(code, os.strerror(code), str(self))
+        return real_lstat(self)
+
+    plan = apply.prepare(kontor.config)
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "lstat", fail_lstat)
+        with pytest.raises(apply.ApplyError) as prepared:
+            apply.prepare(kontor.config)
+        with pytest.raises(apply.ApplyError) as executed:
+            apply.execute(plan, plan.approval)
+    for raised in (prepared.value, executed.value):
+        assert os.strerror(code) in str(raised)
+        assert "move it aside" not in str(raised)
+        assert "Invalid configuration history" not in str(raised)
+    assert kontor.events == events_before
+    assert not (kontor.state / "failed-edits").exists()
+    assert _local_state(kontor.config) == config_before
+    assert _local_state(kontor.folder) == service_before
+    assert _local_state(project.state) == state_before
+    assert "pending_snapshot" in json.loads(project.record.read_text())
+    assert pin.is_dir() and not pin.is_symlink()
+
+
+def test_apply_intact_pending_then_changed_finishes_pending_and_applies(
+    kontor, monkeypatch
+):
+    project = kontor.project
+    old = project.selected()
+    kontor.edit()
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pending_pin = project.history / digest
+    expected_old = _local_state(old)
+    pending_tree = _local_state(pending_pin)
+    changed = kontor.fleet.read_bytes() + b"\n# changed after pending was saved\n"
+    kontor.fleet.write_bytes(changed)
+    activation_state = []
+    original_activate = apply._activate
+
+    def observe_activate(plan, root, policy, entry):
+        activation_state.append((
+            "pending_snapshot" not in json.loads(project.record.read_text()),
+            pending_pin.is_dir() and not pending_pin.is_symlink(),
+        ))
+        return original_activate(plan, root, policy, entry)
+
+    monkeypatch.setattr(apply, "_activate", observe_activate)
+    result, _text = change(kontor)
+    assert activation_state == [(True, True)]
+    assert result["status"] == "applied"
+    assert kontor.runs(changed)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert project.retained(digest) == pending_pin
+    assert _local_state(pending_pin) == pending_tree
+    assert _local_state(old) == expected_old
+    assert project.selected() != pending_pin
 
 
 @contextlib.contextmanager
@@ -345,6 +532,36 @@ def change(kontor, answer=True, **options):
 
     result = apply.command(kontor.config, show=shown.append, ask=ask, **options)
     return result, "\n".join(shown)
+
+
+def _interrupt_project_bind(project, monkeypatch, *, shared=None, rebind=False):
+    real_replace = os.replace
+
+    def fail_selector(source, target, *args, **kwargs):
+        if Path(target).name == "selected":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_replace(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as local:
+        local.setattr(os, "replace", fail_selector)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind(shared=shared, rebind=rebind)
+
+
+def _strand_service_pending(service, monkeypatch):
+    """Create a pending publication for an edited config, then move its pin aside."""
+    project = service.project
+    old = project.selected()
+    service.edit()
+    project.record.unlink()
+    project.selector.unlink()
+    _interrupt_project_bind(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    aside = service.config.parent / "left-service-pending"
+    pin.rename(aside)
+    return old, digest, pin, aside
 
 
 def edit_project(kontor, change):

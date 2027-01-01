@@ -146,37 +146,70 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   rebind, current and apply regardless of the process umask, without changing
   the calling process umask. Existing history checks stay strict with no
   automatic chmod, replacement or deletion. An existing local snapshot folder
-  with unsafe permissions or modified contents is preserved unchanged and
-  refused with its path and move-aside advice; after the owner moves it aside
-  to a new private backup, the next bind or sync rebuilds a clean private copy
-  at the same digest path while keeping the registration record, earlier
-  snapshots, settings and existing supervision origin unchanged. An
+  with unsafe permissions or modified, missing, extra or malformed contents, a
+  nested link, or a snapshot path that is not a directory is preserved
+  unchanged and refused with its path and move-aside advice; after the owner
+  inspects it and moves it aside to a new private backup, the next bind or
+  sync rebuilds a clean private copy at the same digest path while keeping
+  the registration record, earlier snapshots, settings and existing
+  supervision origin unchanged. A linked or dangling snapshot path gets the
+  linked-history refusal with the same path and move-aside advice. An
   interrupted local publication that saved `pending_snapshot` before replacing
   the selector leaves the pending digest in the record and keeps any previous
-  selector intact. When that pending snapshot path is genuinely absent (never
-  present or safely moved aside), an explicit matching bind/rebind retry or
+  selector intact. Only a proven absent final pending pin (`lstat` reports no
+  entry) enters rebuild; a present pin is never staged over, replaced or
+  chmodded. When that pending snapshot path is genuinely absent (never present
+  or safely moved aside), an explicit matching bind/rebind retry or
   `show --sync` rebuilds exactly the saved pending digest under the selector
   lock only when the current local configuration, including the recorded
   shared fleet, still hashes to that same digest and the exact owner,
-  project, binding, private existing `history/` and source files are proven;
-  it then completes the selector and binding publication while preserving
-  `shared_fleet`, earlier pins, the moved-aside backup and the supervision
-  origin. New snapshot directories and files stay private (`0700` folders,
-  `0400` files) at umasks 022, 002 and 000 without changing the process
-  umask. A retry is idempotent and safe after a further failure during
-  snapshot creation, selector replacement or the final record write. If the
-  configuration or requested binding changed so the digest differs, or the
-  record names another binding, every write path holds without writing,
-  selecting a new digest, falling back to the latest or previous pin or
-  changing the record; restore the exact intended configuration and retry
-  the matching command. An existing pending snapshot that is unsafe, modified,
-  truncated, linked, invalid or mismatched is preserved unchanged and refused
-  with its path and move-aside advice without chmod, replacement or deletion;
-  only after the owner moves it aside does absent-path recovery apply. Plain
-  `show`, `--pin` and retained-pin reads, explicit snapshot overrides and
-  other projects never rebuild or write project state. Unrelated faults such
-  as a non-private `history/` folder keep their own refusal and are not
-  described as a move-aside snapshot. An existing release
+  project, binding, the raw record's physical folder spelling, private existing
+  `history/` and source files are proven; it then completes the selector and
+  binding publication while preserving `shared_fleet`, earlier pins, the
+  moved-aside backup and the supervision origin. A case-only folder rename
+  leaves the same registered physical folder, so the matching bind revalidates
+  the raw record's physical folder and binding before finishing the pending
+  publication. New snapshot directories and files stay private (`0700`
+  folders, `0400` files) at umasks 022, 002 and 000 without changing the
+  process umask. A retry is idempotent and safe after a further failure during
+  snapshot creation, selector replacement or the final record write; a
+  snapshot that appears during rebuild is preserved and refused with its path
+  and move-aside advice rather than overwritten. If the configuration or
+  requested binding changed so the digest differs, or the record names
+  another binding, every write path holds without writing, selecting a new
+  digest, falling back to the latest or previous pin or changing the record;
+  restore the exact intended configuration bytes, including the recorded
+  shared fleet, and retry the matching command. Changing settings to make
+  another digest match is not repair. An existing pending snapshot that is
+  unsafe, modified, truncated, linked, invalid or mismatched is preserved
+  unchanged and refused with its path and move-aside advice without chmod,
+  replacement or deletion; only after the owner moves it aside does
+  absent-path recovery apply. Plain `show`, `--pin` and retained-pin reads,
+  explicit snapshot overrides and other projects never rebuild or write
+  project state. Unrelated faults such as a non-private, linked, missing or
+  non-directory `history/` keep their own refusal and are not described as a
+  move-aside snapshot. Permission, I/O or other unreadable errors on
+  `history/` or a snapshot keep the real operating-system error with no
+  move-aside advice, no staging, replacement, record write or service effect;
+  they never authorize rebuilding. Before service activation, restart or
+  folder edits, `apply` and `edit` check pending local publication under the
+  existing locks: missing pending plus changed inputs refuses with zero
+  activation, restart or edits even when a later rollback could restore
+  matching bytes; an intact pending snapshot with edited inputs finishes that
+  pending publication first and then publishes the new edited snapshot;
+  missing unchanged inputs rebuild before effects. A no-change `apply` finishes
+  the same verified pending publication but refuses missing changed inputs
+  without effects. If the folder moved while a publication is pending,
+  `bind --rebind` at the new path holds, `show --sync` at the new path only
+  reports the folder and does not finish the pending publication, and the
+  supported recovery is to move the folder back to its registered path
+  (restoring exact inputs if changed), finish the pending publication with the
+  matching bind or `show --sync`, and then rebind to the new path. If
+  moved-aside or lost data leaves no exact copy or verified backup of the
+  saved pending snapshot plus configuration and shared fleet, this is a
+  genuine dead end: there is no supported command to abandon or delete the
+  pending publication, and records, selector, history and moved-aside data
+  must be preserved rather than hand-edited, deleted or altered. An existing release
   snapshot with unsafe permissions or modified contents is preserved unchanged
   and refused with its preserved path and advice to inspect it and move it
   aside before retrying; no command tightens or rewrites existing release
@@ -242,25 +275,46 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   existing selector, history and backups. If the file or ownership evidence
   is missing, leave those records intact and ask the owner to reconcile them.
   For a local project, check the surviving binding or repeat the intended
-  bind. If a local snapshot folder was modified or has unsafe permissions,
-  preserve it in place and move it aside only after inspection; the moved-aside
-  original remains untouched for rollback and the next bind or sync rebuilds a
-  clean private copy at the same digest path while keeping the registration
-  record, earlier snapshots, settings and existing supervision origin intact.
-  If an interrupted local publication saved `pending_snapshot` and its snapshot
-  was moved aside, restore the exact intended configuration, including the
-  recorded shared fleet, and retry the same matching binding command or
-  `show --sync`; do not change settings to make another digest match. If the
-  pending snapshot is still present but unsafe, modified, linked or
+  bind. If a local snapshot folder was modified or has unsafe permissions or
+  damaged contents or type, preserve it in place and move it aside only after
+  inspection; the moved-aside original remains untouched for rollback and
+  the next bind or sync rebuilds a clean private copy at the same digest path
+  while keeping the registration record, earlier snapshots, settings and
+  existing supervision origin intact. If a healthy snapshot or `history/`
+  cannot be read because of permission, I/O or other operating-system
+  errors, or `history/` is missing, linked or non-private, do not move
+  anything aside: keep the real error and its own refusal; these faults never
+  authorize rebuilding, chmod, replacement or record changes. If an
+  interrupted local publication saved `pending_snapshot`, restore the exact
+  intended configuration bytes, including the recorded shared fleet, and
+  retry the same matching binding command or `show --sync`; do not change
+  settings to make another digest match. Only a proven absent pending
+  snapshot path is rebuilt, and a matching bind accepts a case-only folder
+  rename after revalidating the physical folder and raw record. If the
+  pending snapshot is still present but unsafe, modified, damaged, linked or
   mismatched, inspect and preserve it and move it aside only after inspection
-  before retrying. A retry that fails midway may be repeated safely. Keep the
-  moved-aside copy, previous selector, earlier pins, shared settings and
-  supervision origin for rollback; do not chmod or delete existing snapshot
-  data, trust a changed digest, silently replace damaged content or fall back
-  to an older pin. To roll back a changed local configuration or workflow pack,
-  restore the saved record, selector, local `history/` snapshots (including any
-  moved-aside unsafe original), defaults or other project settings and the
-  existing supervision amendment without overwriting unrelated state. For a followed
+  before retrying. A retry that fails midway or a snapshot that appears during
+  recovery may be repeated safely after inspecting any preserved new path.
+  Keep the moved-aside copy, previous selector, earlier pins, shared settings
+  and supervision origin for rollback; do not chmod or delete existing
+  snapshot data, trust a changed digest, silently replace damaged content or
+  fall back to an older pin. If the folder moved while publication was
+  pending, move it back to its registered path, restore exact inputs and
+  finish the pending publication before rebinding to the new path;
+  `show --sync` from the moved path only reports that folder and leaves the
+  publication pending. `apply` and `edit` recover a verified pending
+  publication before service activation, restart or draft edits; missing
+  changed inputs refuse with no effects even if rollback could restore
+  matching bytes, while intact pending plus edited inputs finishes the
+  pending publication first and then publishes the new edited snapshot. If no
+  exact copy or verified backup of the saved pending snapshot and matching
+  configuration or shared fleet remains, this is a genuine dead end: preserve
+  the record, selector, history, settings and moved-aside data, and use no
+  unsupported edit or deletion to abandon the pending publication. To roll
+  back a changed local configuration or workflow pack, restore the saved
+  record, selector, local `history/` snapshots (including any moved-aside
+  unsafe original), defaults or other project settings and the existing
+  supervision amendment without overwriting unrelated state. For a followed
   release, keep the existing release pin and verify `fleet selection` and the
   task dry-run inside its repository.
   For a tracked project whose final release folder or selector file is
