@@ -419,7 +419,8 @@ def verify_reply(state, attempt, payload):
     terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
     if "review_end" in state and not retiring:
         review = state["delivery"]["review"]
-        if (verdict != "pass" or not reply.clean_pass(proof) or "review_witness" in state
+        if (verdict != "pass" or not reply.clean_pass(proof)
+                or ("review_witness" in state and not proof.get("compacted"))
                 or review["role"] not in OPERATIONS or payload.get("role") != review["role"]
                 or payload.get("revision") != review["revision"]
                 or not _ended(state, attempt, state["delivery"]["goal"])):

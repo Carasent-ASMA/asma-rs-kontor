@@ -1759,7 +1759,7 @@ try {
             !failed.every(f=>f.seqEnd<started.at(-1).seqStart || finalFailure(f))) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
-    // Only a non-verdict may include compaction. Bind both markers to
+    // A complete context compaction preserves the turn. Bind both markers to
     // CLI activity above. Sorting spans alone cannot prove marker order.
     reviewStage='sequence';
     const spans=[];

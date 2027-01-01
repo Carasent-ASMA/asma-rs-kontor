@@ -1104,9 +1104,10 @@ alone proves nothing. A promoted process deliberately terminated by a
 matching cleanup command can support retirement only. This requires
 the original background call, a recorded SIGTERM or exit 143 and the
 later successful cleanup targeting that command. A retained witness
-preserves the restriction even after the runtime record disappears. A context compaction must start and complete in
-the same turn. Keep the witness when this happens. A compacted review
-can only be retired without certifying the result. A passive read cannot create that observation. Use the
+preserves the restriction even after the runtime record disappears. Context compaction does not invalidate a review
+when both histories cover the whole turn, including matching start and
+completion markers. Missing, interrupted or contradictory activity stays
+on hold. A passive read cannot create that observation. Use the
 existing authorized watch or reattach as the original lead. This also
 works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.

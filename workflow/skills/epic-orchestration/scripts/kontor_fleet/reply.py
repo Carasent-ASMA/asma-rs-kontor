@@ -1081,7 +1081,7 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
 def clean_pass(end):
     """The CLI and SDK matched the ordinary PASS, without any retirement-only evidence."""
     return bool(end.get("review_end_sha256") and end.get("terminal_footer_sha256")
-                and not {"hold", "adverse", "cleanup", "compacted", "review_notices_sha256",
+                and not {"hold", "adverse", "cleanup", "review_notices_sha256",
                          "review_processes_sha256"}.intersection(end))
 
 
@@ -1092,8 +1092,6 @@ def review_note(end):
         return "End notices followed the review. Preserve the report and retire without a verdict."
     if end.get("cleanup"):
         return "Review task ended without a verified ordinary result. Preserve the report and retire without a verdict."
-    if end.get("compacted"):
-        return "Review compacted. Preserve the report and retire without a verified verdict."
     if end.get("hold"):
         return "Review ended in HOLD without a witness. Record unconfirmed and inconclusive."
     return _REFUSALS["commit"]
@@ -1421,8 +1419,6 @@ def proof(
         if data.get("reviewEnd") != end_trace:
             raise ValueError("Review activity changed.")
         source = _end_marker(end_trace, rows)
-        if any(row["type"] == "compaction" for row in rows[3:]):
-            source["compacted"] = True
         if retire_only:
             source["cleanup"] = True
         if data.get("cleanup") is True:

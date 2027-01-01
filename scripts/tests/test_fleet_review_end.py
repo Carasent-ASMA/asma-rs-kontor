@@ -391,7 +391,10 @@ class ReviewEnd(unittest.TestCase):
                 self.state, self.attempt, self.place, self.title, self.labels, rows
             )
 
-        self.assertTrue(read("loading", "completed")["compacted"])
+        self.state["review_end"] = read("loading", "completed")
+        lifecycle.verify_reply(self.state, self.attempt, dict(
+            role="AUD", revision=self.place["commit"], verdict="pass", answer="Report\nPASS"
+        ))
         with self.assertRaises(ValueError):
             read(
                 "loading", "completed", cli=lambda rows: rows[5].update(status="failed")
@@ -437,7 +440,7 @@ class ReviewEnd(unittest.TestCase):
             recovery_events._incident(self.state, dict(status="active"), None, "review_unconfirmed"),
             ("verification", None),
         )
-        for key in ("cleanup", "compacted", "hold", "adverse", "review_notices_sha256"):
+        for key in ("cleanup", "hold", "adverse", "review_notices_sha256"):
             marked = dict(end)
             del marked["return_readback_sha256"]
             marked[key] = True
