@@ -176,6 +176,33 @@ it("shows in the review sheet why a tap was refused or whether the lead was told
   expect(page()).toBe("");
 });
 
+it("opens a pending review from the chat footer without enabling the chip", async () => {
+  let Footer: unknown;
+  const stop = contributeGoalControl({ addChatFooterItem: ({ Component }: { Component: unknown }) => { Footer = Component; return () => {}; } } as never);
+  try {
+    await show(CHANGED);
+    await mount(runtime.React.createElement(Footer, { agentId: "lead", theme: { colors: {} } }));
+    await press(review);
+    expect(find("Use new goal")).not.toBeNull();
+    expect(find("Keep current")).not.toBeNull();
+  } finally { stop(); }
+});
+
+it.each([
+  { goalId: "another-goal", version: CHANGED.version },
+  { goalId: CHANGED.id, version: CHANGED.version - 1 },
+])("keeps a stale proposal read-only for $goalId at version $version with the chip off", async ({ goalId, version }) => {
+  let Card: unknown;
+  const stop = contributeGoalControl({ addTimelineRenderer: ({ Component }: { Component: unknown }) => { Card = Component; return () => {}; } } as never);
+  try {
+    await show(CHANGED);
+    await mount(runtime.React.createElement(Card, { agentId: "lead", item: { data: { goalId, version, name: "Old proposal" } }, theme: { colors: {} } }));
+    expect(page()).toBe("Goal suggested: Old proposal.");
+    expect(find("Edit goal")).toBeNull();
+    expect(find("Use new goal")).toBeNull();
+  } finally { stop(); }
+});
+
 it("keeps typed text in the goal card of the chat until it is saved", async () => {
   let Card: unknown;
   contributeGoalControl({ addComposerPill: () => ({}), addTimelineRenderer: ({ Component }: { Component: unknown }) => { Card = Component; return () => {}; } } as never);
@@ -186,7 +213,8 @@ it("keeps typed text in the goal card of the chat until it is saved", async () =
   expect(find("Result").value).toBe(TEXT);
   runtime.tap = async () => { await show({ ...GOAL, version: 6, result: TEXT }); return { saved: true, message: null }; };
   await press("Save");
-  expect(page()).toContain("The chip below shows the current goal");
+  expect(page()).toContain("Goal suggested: Dashboard.");
+  expect(page()).not.toContain("chip below");
 });
 
 it("never carries the question whether to stop over to the next goal", async () => {

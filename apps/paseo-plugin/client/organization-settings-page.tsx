@@ -14,7 +14,7 @@ import type { OrganizationWorkspace } from "./session-organization";
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 const catalogNote = (kontord: string) => `Read-only. Sources are configured on the server; no path, title or renamed ID is inferred. Governed scheduler, gates and team activation: not shown here. ${kontord} Console owns policy and administration.`;
-export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, projects, keyboard, capacity, hideChatTabs, showKontor, showTeams, hideSubagents, limitSwitch, topicOffer, hostMonitor, kontord = kontordSentence(null) }: {
+export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, projects, keyboard, capacity, hideChatTabs, showKontor, showGoal, showTeams, hideSubagents, limitSwitch, topicOffer, hostMonitor, kontord = kontordSentence(null) }: {
   lookup?: LookupProps; initialOffset?: number; onScroll?: (y: number) => void;
   state: OrganizationSettingsState; colors: Colors; entries: readonly DirectoryEntry[];
   sources: readonly ReadSourceSummary[]; sourceError: string | null; refresh: () => void;
@@ -32,6 +32,7 @@ export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, stat
   /** Hide chat tabs, kept per device. */
   hideChatTabs?: ReactNode;
   showKontor?: ReactNode;
+  showGoal?: ReactNode;
   showTeams?: ReactNode;
   hideSubagents?: ReactNode;
   limitSwitch?: ReactNode;
@@ -128,6 +129,7 @@ export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, stat
     {keyboard}
     {hideChatTabs}
     {showKontor}
+    {showGoal}
     {showTeams}
     {hideSubagents}
     {limitSwitch}

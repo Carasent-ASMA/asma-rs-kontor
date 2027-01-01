@@ -16,7 +16,7 @@ export function ShowTeamsCard({ colors, supported }: { colors: Colors; supported
 }
 
 export function ShowChipCard({ colors, supported, name, setting, description }: {
-  colors: Colors; supported: boolean; name: "Teams" | "Kontor"; setting: typeof teamsDisplay; description: string;
+  colors: Colors; supported: boolean; name: "Teams" | "Kontor" | "Goal"; setting: typeof teamsDisplay; description: string;
 }) {
   const state = useSettings(setting);
   const title = `Show ${name} chip`;

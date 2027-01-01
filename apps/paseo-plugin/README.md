@@ -972,6 +972,12 @@ upgrades. Off leaves the sidebar, **Open Kontor**, **Back to Kontor** and
 **Start or switch Kontor session…** commands available. This setting is
 independent of Teams and Subagents and needs declarative composer support.
 
+**Show Goal chip.** In **More → Settings**, turn this on to show the Goal
+shortcut in lead chats on this device. It starts off, including on upgrade.
+Chat and ordinary lead work need no Goal with either setting. Hiding the
+shortcut leaves existing Goals, review cards, notifications and managed
+delivery requirements in place. Turn it back on to open the full Goal controls.
+
 **Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
 chats with eligible specialists. It starts off on each device, including after
 an upgrade. It works on mobile, desktop and web with Paseo’s declarative

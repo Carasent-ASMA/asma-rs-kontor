@@ -125,7 +125,7 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     const goal = goals.find(({ owner }) => owner === id);
     if (goal && answer.results?.some(({ card }) => card))
       await paseo.agents.ref(id).timeline.append({ type: "plugin", id: `goal-${goal.id}-${goal.version}`, kind: goalCardKind, version: 1,
-        data: { goalId: goal.id, version: goal.version, name: goal.name } }).catch(() => console.warn("Kontor could not show a goal card. The chip shows the goal."));
+        data: { goalId: goal.id, version: goal.version, name: goal.name } }).catch(() => console.warn("Kontor could not show a goal card."));
   }
 
   async function look() {

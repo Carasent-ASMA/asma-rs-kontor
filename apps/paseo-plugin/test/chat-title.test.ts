@@ -272,6 +272,7 @@ describe("chat topic naming", () => {
       expect(prompt, name).toContain("A decision on another goal grants this chat no rights.");
       expect(prompt.split(freeForm), name).toHaveLength(2);
       expect(prompt, name).toContain("do explicitly requested lead work, small or large, within existing authority");
+      expect(prompt, name).toContain("Never require a Goal or ask someone to enable the Goal chip for free-form work.");
       expect(prompt, name).toContain("A Goal can be added later");
       expect(prompt, name).toContain("The operator starts the Goal on the card.");
       expect(prompt, name).toContain("before proposing a Goal or starting anyone");

@@ -3,7 +3,7 @@ import { Pressable, Text, View, useWindowDimensions, type ScrollView as NativeSc
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
 import type { Specialist, TeamRun, TeamSnapshot } from "../shared/team-runs";
 import { composerRunningInk, readableInk } from "./session-status-ink";
-import type { Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 
 const filters = { all: "All", needs: "Needs you", working: "Working", done: "Done" };
 type Filter = keyof typeof filters;
@@ -32,7 +32,8 @@ type Props = {
 };
 const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
 const grow = { flex: 1, minWidth: 0 } as const;
-const hit = { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" } as const;
+const touchHeight = Math.max(CONTROL_HEIGHT, 44);
+const hit = { minWidth: 44, minHeight: touchHeight, alignItems: "center", justifyContent: "center" } as const;
 const icons = { done: "CircleCheck", needs: "CircleAlert", working: "LoaderCircle", blocked: "OctagonAlert",
   unknown: "CircleHelp", closed: "CircleStop", idle: "CircleDashed", permission: "LockKeyhole" };
 type State = keyof typeof icons;
@@ -87,7 +88,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     return <View key={r.id} style={{ ...border, paddingHorizontal: 16, paddingVertical: 9, gap: 3,
       backgroundColor: wide && selected === r ? c.surface2 : c.surface1 }}>
       <Pressable testID={"team-" + r.id} accessibilityRole="button" accessibilityLabel={[(r.title || r.ticket), keyLine(r), states[state], r.id].join(", ")}
-        onPress={() => pick(r)} style={{ ...row, minHeight: 46, gap: 10 }}>
+        onPress={() => pick(r)} style={{ ...row, minHeight: Math.max(touchHeight, 46), gap: 10 }}>
         <View style={{ ...hit, minHeight: 34, minWidth: 34, borderRadius: 10, backgroundColor: c.surface2 }}>
           {icon(state === "needs" ? "ShieldCheck" : "Layers", ink(state), 18)}</View>
         <View style={{ ...grow, gap: 5 }}>
@@ -111,7 +112,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
       </View>
       {listed < r.slots.length && txt(listed + " of " + r.slots.length + " listed · " + (r.slots.length - listed) + " unknown", c.foregroundMuted, 13)}
       {r.decision ? <Pressable accessibilityRole="button" testID={"alert-" + r.id} onPress={() => pick(r, true)}
-        style={{ ...row, minHeight: 44, justifyContent: "space-between" }}>
+        style={{ ...row, minHeight: touchHeight, justifyContent: "space-between" }}>
         {txt(r.decision.question, c.statusWarning, 15, true)}{icon("ChevronRight", c.statusWarning)}</Pressable> :
         state === "blocked" && txt(r.slots.find(s => s.state === "blocked" || s.state === "permission")?.detail, c.foregroundMuted, 14)}
     </View>;
@@ -141,7 +142,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
       {d.options.map((option, i) => <Pressable testID={"option-" + i} key={option.label} accessibilityRole="radio" aria-checked={chosen === option.label}
         accessibilityState={{ checked: chosen === option.label }} disabled={busy || uncertain || !!m.draft && !chosen}
         onPress={() => update({ draft: { runId: r.id, key, text: option.label } })}
-        style={{ ...row, alignItems: "flex-start", gap: 10, padding: 14, borderRadius: 13,
+        style={{ ...row, minHeight: touchHeight, alignItems: "flex-start", gap: 10, padding: 14, borderRadius: 13,
           borderWidth: 1, borderColor: chosen === option.label ? c.statusSuccess : c.border, backgroundColor: c.surface2 }}>
         {icon(chosen === option.label ? "CircleDot" : "Circle", chosen === option.label ? c.statusSuccess : c.foregroundMuted, 19)}
         <View style={{ ...grow, gap: 6 }}>{txt(option.label, c.foreground, 16, true)}{txt(option.consequence, c.foregroundMuted, 15)}</View>
@@ -161,7 +162,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     </View>}
     {txt("Specialists", c.foreground, 17, true)}
     {r.slots.map(s => <Pressable key={s.id} accessibilityRole="button" disabled={!s.agentId || busy} testID={"member-" + s.id}
-      onPress={() => s.agentId && open(s.agentId)} style={{ ...row, ...border, paddingBottom: 13, minHeight: 62 }}>
+      onPress={() => s.agentId && open(s.agentId)} style={{ ...row, ...border, paddingBottom: 13, minHeight: Math.max(touchHeight, 62) }}>
       <View style={{ ...grow, gap: 5 }}><View style={{ ...row, justifyContent: "space-between", flexWrap: "wrap" }}>
         {txt(s.caption ? roleLabel(r, s) + " · " + s.caption : s.role.toLowerCase() === s.id ? s.role : s.role + " · " + s.id.replace(/[-_]/g, " "), c.foreground, 16, true)}{badge(roleState(r, s))}</View>
         {txt(s.detail || states[s.state], c.foreground, 14)}{s.model && txt(s.model, c.foregroundMuted, 13)}</View>
@@ -200,7 +201,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
           {m.filter === "all" && !!snapshot.ungrouped.length && <View style={{ padding: 16 }}>
             {txt("Ungrouped", c.foreground, 16, true)}
             {snapshot.ungrouped.map(item => <Pressable key={item.agentId} accessibilityRole="button" onPress={() => open(item.agentId)}
-              style={{ ...row, minHeight: 46 }}>{txt(item.title)}{icon("ChevronRight")}</Pressable>)}
+              style={{ ...row, minHeight: Math.max(touchHeight, 46) }}>{txt(item.title)}{icon("ChevronRight")}</Pressable>)}
           </View>}
         </ScrollView>
       </View>}

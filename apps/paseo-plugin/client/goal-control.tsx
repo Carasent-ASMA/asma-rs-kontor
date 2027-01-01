@@ -8,6 +8,8 @@ import { followGoals, goalOf, subscribeGoals, useGoal, useGoalMap } from "./goal
 import { GoalForm, GoalMark, GoalReviewCard, GoalSurface, GoalView, shownStatus } from "./goal-view";
 import { Action, Copy, type Colors } from "./page-controls";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
+import { goalDisplay } from "./goal-chip";
+import { optionalChip } from "./optional-chip";
 import { bindHostDirectory } from "./use-session-directory";
 
 export const GOAL_CONTROL_ID = "goal";
@@ -193,14 +195,15 @@ export function goalChip(goal: Goal | null, waiting: readonly WaitingGoal[] = []
   const label = goal ? `${goalActionLabel(goal)}${suffix} · ${goal.name}` : "Goal";
   return { label, title: goal ? `Goal: ${label}` : "Set a goal for this chat", icon: ICONS[goal ? shownStatus(goal) : "none"] };
 }
-/** One chip above the message box of every lead chat, the same on phone and desktop. */
-export function contributeGoalControl(client: PluginClientContext, navigate?: OpenLead): () => void {
-  openLead = navigate;
-  const resolve = client.composers?.bind(client);
-  composers = resolve;
+function contributeGoalPills(client: PluginClientContext) {
   const chips = new Map<string, { workspaceId: string; registration: PluginButtonRegistration; shown: ReturnType<typeof goalChip> }>();
   let confirmed = false, stopped = false, entries = new Map<string, DirectoryEntry>();
-  const remove = (id: string) => { const chip = chips.get(id); chips.delete(id); chip?.registration.remove(); };
+  const remove = (id: string) => {
+    const chip = chips.get(id);
+    chips.delete(id);
+    try { chip?.registration.remove(); }
+    catch (error) { console.error("Kontor could not remove a goal chip", error); }
+  };
   function draw() {
     if (stopped) return;
     for (const id of [...chips.keys()]) if (!entries.has(id)) remove(id);
@@ -234,7 +237,22 @@ export function contributeGoalControl(client: PluginClientContext, navigate?: Op
     entries = leads;
     draw();
   });
-  const stopGoals = subscribeGoals(draw), stopFeed = followGoals(client);
+  const stopGoals = subscribeGoals(draw);
+  return () => {
+    stopped = true;
+    stopDirectory();
+    stopGoals();
+    for (const id of [...chips.keys()]) remove(id);
+  };
+}
+
+/** Review cards, replies and status updates must work without the composer shortcut. */
+export function contributeGoalControl(client: PluginClientContext, navigate?: OpenLead): () => void {
+  openLead = navigate;
+  const resolve = client.composers?.bind(client);
+  composers = resolve;
+  const stopPills = optionalChip(client, "Goal", goalDisplay, () => contributeGoalPills(client));
+  const stopFeed = followGoals(client);
   const stopFooter = (client as FooterHost).addChatFooterItem?.({ id: "goal-review", Component: PendingGoal });
   const stopCard = client.addTimelineRenderer?.({ kind: goalCardKind, version: 1, schema: goalCard,
     Component: ({ agentId, item: { data }, theme: { colors } }) => {
@@ -242,7 +260,11 @@ export function contributeGoalControl(client: PluginClientContext, navigate?: Op
       const open = held || (goal?.id === data.goalId && goal.version === data.version && pendingGoal(goal));
       return open ? <View testID="kontor-goal-card" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
         <GoalPanel agentId={agentId} colors={colors} onHold={setHeld} /></View>
-        : <Text testID="kontor-goal-past" style={{ color: colors.foregroundMuted }}>{`Goal suggested: ${data.name}. The chip below shows the current goal.`}</Text>;
+        : <Text testID="kontor-goal-past" style={{ color: colors.foregroundMuted }}>{`Goal suggested: ${data.name}.`}</Text>;
     } });
-  return () => { if (composers === resolve) composers = undefined; if (openLead === navigate) openLead = undefined; stopped = true; stopDirectory(); stopGoals(); stopFeed(); stopFooter?.(); stopCard?.(); for (const id of [...chips.keys()]) remove(id); };
+  return () => {
+    if (composers === resolve) composers = undefined;
+    if (openLead === navigate) openLead = undefined;
+    try { stopPills(); } finally { stopFeed(); stopFooter?.(); stopCard?.(); }
+  };
 }
