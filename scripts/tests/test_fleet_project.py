@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -361,6 +362,512 @@ def test_failed_first_bind_unsafe_local_snapshot_moves_aside_and_rebuilds(
     assert _local_state(aside / pin.name) == unsafe_tree
     assert_private_local_pin(rebuilt)
     assert project.retained(rebuilt.name) == rebuilt
+
+
+def _interrupt_local_publication(project, monkeypatch, *, shared=None, rebind=False):
+    real_replace = os.replace
+
+    def fail_selector(source, target, *args, **kwargs):
+        if Path(target).name == "selected":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_replace(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as local:
+        local.setattr(os, "replace", fail_selector)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind(shared=shared, rebind=rebind)
+
+
+def _damage_local_pin(pin, damage):
+    if damage == "unsafe":
+        pin.chmod(0o775)
+    elif damage in ("modified", "truncated"):
+        target = pin / "orchestration/fleet.yml"
+        target.chmod(0o600)
+        target.write_text("damaged: true\n" if damage == "modified" else "")
+        target.chmod(0o400)
+    else:
+        raise AssertionError(damage)
+
+
+def _remove_local_pin(pin):
+    for entry in [pin, *pin.rglob("*")]:
+        entry.chmod(0o700 if entry.is_dir() else 0o600)
+    shutil.rmtree(pin)
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_interrupted_first_bind_missing_pending_rebuilds_under_umask(
+    tmp_path, monkeypatch, mask
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    _interrupt_local_publication(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    assert_private_local_pin(pin)
+    assert not project.selector.exists()
+    aside = root / "left-pending-first-bind"
+    pin.rename(aside)
+    aside_tree = _local_state(aside)
+    aside_mode = stat.S_IMODE(aside.lstat().st_mode)
+
+    with fixed_umask(mask):
+        rebuilt = project.bind()
+    assert rebuilt == pin
+    assert_private_local_pin(rebuilt)
+    final = json.loads(project.record.read_text())
+    assert "pending_snapshot" not in final
+    assert final == {k: v for k, v in record.items() if k != "pending_snapshot"}
+    assert project.selector.read_text() == f"{pin}\n"
+    assert not project.selector.is_symlink()
+    assert project.selected() == rebuilt
+    assert _local_state(aside) == aside_tree
+    assert stat.S_IMODE(aside.lstat().st_mode) == aside_mode
+    assert sorted(project.history.iterdir()) == [pin]
+
+    before_repeat = _local_state(state)
+    with fixed_umask(mask):
+        assert project.bind() == rebuilt
+    assert _local_state(state) == before_repeat
+
+
+@pytest.mark.parametrize("damage", ["unsafe", "modified", "truncated"])
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_interrupted_first_bind_damaged_pending_preserved_then_rebuilt_after_move_aside(
+    tmp_path, monkeypatch, damage, mask
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    _interrupt_local_publication(project, monkeypatch)
+    record_bytes = project.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = project.history / digest
+    _damage_local_pin(pin, damage)
+    pin_mode = stat.S_IMODE(pin.lstat().st_mode)
+    damaged_tree = _local_state(pin)
+    expected = (
+        "Unsafe saved snapshot preserved at"
+        if damage == "unsafe"
+        else "Modified configuration history preserved at"
+    )
+    with fixed_umask(mask):
+        with pytest.raises(SelectionError, match=expected) as raised:
+            project.bind()
+    assert str(pin) in str(raised.value) and "move it aside" in str(raised.value)
+    assert stat.S_IMODE(pin.lstat().st_mode) == pin_mode
+    assert _local_state(pin) == damaged_tree
+    assert project.record.read_bytes() == record_bytes
+    assert not project.selector.exists()
+    assert sorted(project.history.iterdir()) == [pin]
+
+    aside = root / "left-damaged-pending"
+    pin.rename(aside)
+    aside_tree = _local_state(aside)
+    aside_mode = stat.S_IMODE(aside.lstat().st_mode)
+    with fixed_umask(mask):
+        rebuilt = project.bind()
+    assert rebuilt == pin
+    assert_private_local_pin(rebuilt)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert project.selector.read_text() == f"{pin}\n"
+    assert stat.S_IMODE(aside.lstat().st_mode) == aside_mode
+    assert _local_state(aside) == aside_tree
+    assert sorted(project.history.iterdir()) == [pin]
+
+
+@pytest.mark.parametrize("damage", ["missing", "unsafe", "modified"])
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_interrupted_enrolled_rebind_restores_intended_snapshot_settings_and_origin(
+    tmp_path, monkeypatch, damage, mask
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    old = project.bind()
+    old_tree = _local_state(old)
+    old_mode = stat.S_IMODE(old.lstat().st_mode)
+    old_selector = project.selector.read_bytes()
+    shared = root / "shared.yml"
+    shared.write_bytes((config / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+    shared_before = shared.read_bytes()
+    _interrupt_local_publication(project, monkeypatch, shared=shared, rebind=True)
+    record_bytes = project.record.read_bytes()
+    record = json.loads(record_bytes)
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    assert digest != old.name
+    assert record["shared_fleet"] == str(shared)
+    assert project.selector.read_bytes() == old_selector
+    assert_private_local_pin(pin)
+    intended = {k: v for k, v in record.items() if k != "pending_snapshot"}
+    origin = project.local_watch_origin(pin, retained=False)
+
+    aside = None
+    if damage == "missing":
+        _remove_local_pin(pin)
+    else:
+        _damage_local_pin(pin, damage)
+        damaged_mode = stat.S_IMODE(pin.lstat().st_mode)
+        damaged_tree = _local_state(pin)
+        expected = (
+            "Unsafe saved snapshot preserved at"
+            if damage == "unsafe"
+            else "Modified configuration history preserved at"
+        )
+        with fixed_umask(mask):
+            with pytest.raises(SelectionError, match=expected) as raised:
+                project.bind(shared=shared, rebind=True)
+        assert str(pin) in str(raised.value) and "move it aside" in str(raised.value)
+        assert stat.S_IMODE(pin.lstat().st_mode) == damaged_mode
+        assert _local_state(pin) == damaged_tree
+        assert project.record.read_bytes() == record_bytes
+        assert project.selector.read_bytes() == old_selector
+        assert _local_state(old) == old_tree
+        assert stat.S_IMODE(old.lstat().st_mode) == old_mode
+        aside = root / "left-damaged-rebind"
+        pin.rename(aside)
+        aside_tree = _local_state(aside)
+        aside_mode = stat.S_IMODE(aside.lstat().st_mode)
+
+    with fixed_umask(mask):
+        rebuilt = project.bind(shared=shared, rebind=True)
+    assert rebuilt == pin
+    assert_private_local_pin(rebuilt)
+    assert json.loads(project.record.read_text()) == intended
+    assert project.selector.read_text() == f"{pin}\n"
+    assert shared.read_bytes() == shared_before
+    assert _local_state(old) == old_tree
+    assert stat.S_IMODE(old.lstat().st_mode) == old_mode
+    assert project.retained(old.name) == old
+    if aside is not None:
+        assert stat.S_IMODE(aside.lstat().st_mode) == aside_mode
+        assert _local_state(aside) == aside_tree
+    assert project.local_watch_origin(rebuilt, retained=False) == origin
+    assert sorted(project.history.iterdir()) == sorted([old, pin])
+
+    before_repeat = _local_state(state)
+    with fixed_umask(mask):
+        assert project.bind(shared=shared, rebind=True) == rebuilt
+    assert _local_state(state) == before_repeat
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+def test_missing_pending_changed_source_is_held_until_exact_settings_restore(
+    tmp_path, monkeypatch, kind
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    shared = root / "shared.yml"
+    old = None
+    if kind == "enrolled-rebind":
+        old = project.bind()
+        shared.write_bytes((config / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_local_publication(project, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_local_publication(project, monkeypatch)
+    record_bytes = project.record.read_bytes()
+    record = json.loads(record_bytes)
+    digest = record["pending_snapshot"]
+    pin = project.history / digest
+    old_selector = project.selector.read_bytes() if project.selector.exists() else None
+    _remove_local_pin(pin)
+    if kind == "enrolled-rebind":
+        shared_before = shared.read_bytes()
+        shared.write_bytes(shared_before + b"\n# changed after interruption\n")
+        def retry():
+            return project.bind(shared=shared, rebind=True)
+    else:
+        fleet = config / "orchestration/fleet.yml"
+        fleet_before = fleet.read_bytes()
+        fleet.write_bytes(fleet_before + b"\n# changed after interruption\n")
+        retry = project.bind
+    state_before = _local_state(state)
+    other_shared = root / "other-shared.yml"
+    other_shared.write_bytes((config / "orchestration/fleet.yml").read_bytes())
+    for action in (
+        retry,
+        lambda: project.current(),
+        lambda: project.current(force=True),
+        lambda: project.bind(shared=other_shared, rebind=True)
+        if kind == "first-bind"
+        else project.bind(rebind=True),
+    ):
+        with pytest.raises(SelectionError, match="changed|interrupted|silently replaced"):
+            action()
+        assert _local_state(state) == state_before
+    assert project.record.read_bytes() == record_bytes
+    assert not pin.exists()
+    if old_selector is None:
+        assert not project.selector.exists()
+        with pytest.raises(SelectionError, match="Missing saved snapshot"):
+            project.selected()
+        fleet.write_bytes(fleet_before)
+    else:
+        assert project.selector.read_bytes() == old_selector
+        assert project.retained(old.name) == old
+        with pytest.raises(SelectionError, match="Missing saved snapshot"):
+            project.selected()
+        shared.write_bytes(shared_before)
+    rebuilt = retry()
+    assert rebuilt == pin
+    assert_private_local_pin(rebuilt)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+
+
+def test_missing_pending_plain_reads_and_other_project_do_not_repair(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    first = Project(configure(root / "one/config", "ONE"))
+    second = Project(configure(root / "two/config", "TWO"))
+    second_pin = second.bind()
+    second_before = _local_state(second.state)
+    _interrupt_local_publication(first, monkeypatch)
+    record_bytes = first.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = first.history / digest
+    _remove_local_pin(pin)
+    first_before = _local_state(first.state)
+    for action in (
+        first.selected,
+        lambda: first.retained(digest),
+    ):
+        with pytest.raises((SelectionError, FileNotFoundError)):
+            action()
+        assert _local_state(first.state) == first_before
+    assert second.bind() == second_pin
+    assert second.selected() == second_pin
+    assert second.current() == second_pin
+    assert _local_state(second.state) == second_before
+    assert first.record.read_bytes() == record_bytes
+    assert not pin.exists()
+    assert not first.selector.exists()
+    rebuilt = first.current()
+    assert rebuilt == pin
+    assert_private_local_pin(rebuilt)
+    assert first.selected() == pin
+
+
+@pytest.mark.parametrize(
+    "state_kind", ["invalid", "linked", "linked-dangling", "history-linked", "mismatched"]
+)
+def test_invalid_linked_and_mismatched_pending_snapshots_are_preserved(
+    tmp_path, monkeypatch, state_kind
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    _interrupt_local_publication(project, monkeypatch)
+    record_bytes = project.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = project.history / digest
+    if state_kind == "invalid":
+        value = json.loads(record_bytes)
+        value["pending_snapshot"] = "not-a-snapshot-digest"
+        project.record.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        project.record.chmod(0o600)
+        record_bytes = project.record.read_bytes()
+        before = _local_state(project.state)
+        for action in (
+            project.bind,
+            lambda: project.current(force=True),
+            project.selected,
+        ):
+            with pytest.raises(SelectionError):
+                action()
+            assert _local_state(project.state) == before
+        return
+    copy = root / f"copy-{state_kind}"
+    copy_tree = None
+    if state_kind == "linked":
+        shutil.copytree(pin, copy)
+        copy_tree = _local_state(copy)
+        _remove_local_pin(pin)
+        pin.symlink_to(copy, target_is_directory=True)
+        expected = "Linked configuration history preserved at"
+    elif state_kind == "linked-dangling":
+        _remove_local_pin(pin)
+        pin.symlink_to(root / "absent-snapshot", target_is_directory=True)
+        copy = root / "absent-snapshot"
+        expected = "Linked configuration history preserved at"
+    elif state_kind == "history-linked":
+        outside = root / "outside-history"
+        project.history.rename(outside)
+        project.history.symlink_to(outside, target_is_directory=True)
+        expected = "Linked configuration history preserved at"
+    else:
+        other = Project(configure(root / "other/config", "TWO"))
+        other_pin = other.bind()
+        shutil.copytree(other_pin, copy)
+        copy_tree = _local_state(copy)
+        _remove_local_pin(pin)
+        shutil.copytree(copy, pin)
+        expected = "Modified configuration history preserved at"
+    before_pin = (
+        os.readlink(pin) if pin.is_symlink() else _local_state(pin)
+    )
+    before_state = _local_state(project.state)
+    for action in (
+        project.bind,
+        lambda: project.current(force=True),
+        project.selected,
+    ):
+        with pytest.raises(SelectionError, match=expected) as raised:
+            action()
+        if state_kind == "history-linked":
+            assert str(project.history) in str(raised.value)
+        else:
+            assert str(pin) in str(raised.value)
+        assert _local_state(project.state) == before_state
+    assert project.record.read_bytes() == record_bytes
+    assert (
+        os.readlink(pin) if pin.is_symlink() else _local_state(pin)
+    ) == before_pin
+    if copy_tree is not None and state_kind == "linked":
+        assert _local_state(copy) == copy_tree
+    if state_kind == "mismatched":
+        aside = root / "left-mismatched"
+        pin.rename(aside)
+        aside_tree = _local_state(aside)
+        rebuilt = project.bind()
+        assert rebuilt == pin and project.selected() == pin
+        assert_private_local_pin(rebuilt)
+        assert _local_state(aside) == aside_tree
+
+
+@pytest.mark.parametrize(
+    "stage", ["snapshot-write", "snapshot-rename", "selector-write", "record-write"]
+)
+def test_pending_recovery_further_failure_mid_repair_is_retry_safe(
+    tmp_path, monkeypatch, stage
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    _interrupt_local_publication(project, monkeypatch)
+    record_bytes = project.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = project.history / digest
+    aside = root / "left-before-mid-repair"
+    pin.rename(aside)
+    aside_tree = _local_state(aside)
+    if stage == "snapshot-write":
+        from pathlib import Path as PathType
+
+        real_write = PathType.write_bytes
+        fired = False
+
+        def fail_write(path, data):
+            nonlocal fired
+            if not fired and path.is_relative_to(project.history):
+                fired = True
+                raise OSError(errno.ENOSPC, "injected snapshot file write failure")
+            return real_write(path, data)
+
+        with monkeypatch.context() as local:
+            local.setattr(PathType, "write_bytes", fail_write)
+            with pytest.raises((OSError, SelectionError)):
+                project.bind()
+        assert fired
+        assert not pin.exists()
+        assert list(project.history.iterdir()) == []
+        assert project.record.read_bytes() == record_bytes
+        assert not project.selector.exists()
+    elif stage == "snapshot-rename":
+        real_rename = Path.rename
+        fired = False
+
+        def fail_rename(path, target):
+            nonlocal fired
+            if (
+                not fired
+                and path.name == "config"
+                and path.is_relative_to(project.history)
+            ):
+                fired = True
+                raise OSError(errno.ENOSPC, "injected snapshot rename failure")
+            return real_rename(path, target)
+
+        with monkeypatch.context() as local:
+            local.setattr(Path, "rename", fail_rename)
+            with pytest.raises((OSError, SelectionError)):
+                project.bind()
+        assert fired
+        assert not pin.exists()
+        assert list(project.history.iterdir()) == []
+        assert project.record.read_bytes() == record_bytes
+        assert not project.selector.exists()
+    elif stage == "selector-write":
+        from kontor_fleet import tracking
+
+        with monkeypatch.context() as local:
+            local.setattr(
+                tracking,
+                "write_selection",
+                lambda *args: (_ for _ in ()).throw(OSError("injected selector failure")),
+            )
+            with pytest.raises(SelectionError, match="active.*bind"):
+                project.bind()
+        assert_private_local_pin(pin)
+        assert project.record.read_bytes() == record_bytes
+        assert not project.selector.exists()
+        assert list(project.history.iterdir()) == [pin]
+    else:
+        from kontor_fleet import registration
+
+        real_write = registration.write
+        fired = False
+
+        def fail_final_record(path, value):
+            nonlocal fired
+            if (
+                not fired
+                and "pending_snapshot" not in value
+                and "pending_snapshot" in path.read_text()
+            ):
+                fired = True
+                raise OSError(errno.ENOSPC, "injected final record write failure")
+            return real_write(path, value)
+
+        with monkeypatch.context() as local:
+            local.setattr(registration, "write", fail_final_record)
+            with pytest.raises(SelectionError, match="active.*bind"):
+                project.bind()
+        assert fired
+        assert_private_local_pin(pin)
+        assert project.selector.read_text() == f"{pin}\n"
+        assert project.record.read_bytes() == record_bytes
+    rebuilt = project.bind()
+    assert rebuilt == pin
+    assert_private_local_pin(rebuilt)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+    assert project.selector.read_text() == f"{pin}\n"
+    assert sorted(project.history.iterdir()) == [pin]
+    assert _local_state(aside) == aside_tree
 
 
 @pytest.mark.parametrize("damage", ["history-mode", "modified-content"])

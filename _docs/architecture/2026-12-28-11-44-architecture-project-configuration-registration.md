@@ -198,7 +198,24 @@ interruption before replacement leaves the old selection intact; a directory
 flush failure after replacement reports that the new binding is already active.
 After replacement, readers use `pending_snapshot` until the writer updates the
 selector and removes that field. A repeat bind or sync completes an interrupted
-update under the selection lock. A tracked bind whose record replacement is
+update under the selection lock. If that saved pending snapshot path is
+genuinely absent after an interrupted local publication, a matching explicit
+bind/rebind retry or `show --sync` rebuilds exactly the saved pending digest
+under the selector lock only when the current configuration (including the
+recorded shared fleet) still hashes to that digest and the exact owner,
+project, binding, source and private existing `history/` are proven; it writes
+new snapshot folders and files privately at umasks 022, 002 and 000 without
+changing the process umask, preserves `shared_fleet`, earlier pins, moved-aside
+backups and the supervision origin, and completes selector and record
+publication. A further failure during snapshot creation, selector replacement
+or the final record write leaves the pending record and any completed
+snapshot/selector retry-safe. Changed configuration or a different requested
+binding holds without writing, selecting another digest or falling back to an
+older/latest pin; an existing unsafe, modified, truncated, linked, invalid or
+mismatched pending snapshot is preserved and refused without chmod,
+replacement or deletion. Plain `show`, `--pin`/retained reads, explicit
+snapshot overrides and other projects never repair or write state. A tracked
+bind whose record replacement is
 durable or whose selector publication already advanced reports the new
 configuration active without rolling back that publication; repeating the bind
 completes it. A directory flush failure after selector publication uses the
@@ -339,7 +356,7 @@ identity, symlink refusal and workspace selection as `kontor-config`.
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/registration.py`, `project.py`, `__main__.py` | Install-time `bind`, schema v1 writes/legacy migration, explicit rebind, verified `enrolled()` selection, Python CLI registered resolution and interactive bind | ASMA-9860; tests `test_fleet_registration.py`, `test_fleet_project.py`, `test_fleet_apply.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/tracking.py`, `apply.py`, `defaults.py` | Tracked-branch refresh, service activation/apply and compatible default updates; selected folder and existing pins/grants stay with their owners | ASMA-9563 / ASMA-9782; behavior unchanged; tests `test_fleet_tracking.py`, `test_fleet_apply.py`, `test_fleet_defaults.py` |
 | `workflow/skills/epic-orchestration/scripts/kontor_fleet/dispatch.py` | Launches a worker with an explicit `--env KONTOR_CONFIG_DIR=<pin>` for its own snapshot; never changes the operator registration | Existing dispatch behavior; tests `test_fleet_dispatch.py`, `test_fleet_commands.py` |
-| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. New local history and tracked release directories are private under any umask without changing it. A verified tracked enrollment may rebuild a genuinely absent selector and missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged or unsafe snapshots stay unchanged until moved aside and are rebuilt privately after move-aside; explicit saved-snapshot routing returns the verified owner's retained spelling for the exact digest including older snapshots | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_apply.py`, `test_fleet_registration.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
+| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation. New local history and tracked release directories are private under any umask without changing it. A verified tracked enrollment may rebuild a genuinely absent selector and missing final release folder from Git, preserving selector spelling, record and tracking metadata; damaged or unsafe snapshots stay unchanged until moved aside and are rebuilt privately after move-aside; a genuinely absent local `pending_snapshot` path on an authorized write path is rebuilt only from the exact recorded source ordering digest under the selector lock, holding changed sources and preserving links, damage, backups, settings and origin; explicit saved-snapshot routing returns the verified owner's retained spelling for the exact digest including older snapshots | ASMA-9563 / ASMA-9797 / ASMA-9782 / ASMA-9860; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_apply.py`, `test_fleet_registration.py`, `test_fleet_project_checkpoint.py`, `test_fleet_tracked_recovery.py` |
 | `crates/kontor-cli/src/local/project_init*`, `config/examples/` | Starter files and optional walkthrough; creates no registration, credentials, services or activation | ASMA-9692; unchanged |
 | `scripts/kontor_project.py` | Publication/branch config reader; explicit `--config-dir`, `--config-file` and environment only | Existing public script; no registered fallback; unchanged |
 | `scripts/pack.py` | Workflow pack render/check reader; explicit folder selection only | Existing public pack; no registered fallback; unchanged |
@@ -423,18 +440,27 @@ directories:
   volume spellings for older and current snapshots with unchanged record,
   state and settings, retries and changed settings, `_selection_changed`
   physical comparison, linked, missing, malformed, copy-override,
-  other-project and second-owner controls.
+  other-project and second-owner controls, and explicit retry of matching
+  local bind/rebind and `show --sync` after an interrupted pending publication
+  under umasks 022/002/000 with read-only, pin, override and changed-source
+  controls.
 - `scripts/tests/test_fleet_project.py` covers local bind, edit refresh,
   unchanged reads, retries and isolated fake-service apply at umask 022/002/000
   with private snapshot directories and no process-umask change, strict
   existing-history checks, preserved unsafe and modified snapshots, move-aside
   recovery keeping registration, earlier pins, settings and supervision origin,
-  failed-first-bind recovery and unrelated history faults.
+  failed-first-bind recovery, interrupted first-bind and enrolled-rebind pending
+  publication after the record write with missing or moved-aside repair,
+  repeated retry, mid-repair failure safety, invalid/linked/unsafe/mismatched
+  and changed-source holds, plain-read/other-project isolation and unrelated
+  history faults.
 - `scripts/tests/test_fleet_apply.py` covers the service own-copy guard across
   service/project alias positions and true separate copies, service-folder link
   refusal, older `host.yml` job alias refusal for service and project hosts, and
   isolated fake-service local apply and unchanged reads at umask 022/002/000
-  with private snapshots, all before service effects.
+  with private snapshots, all before service effects, plus fake-service apply
+  recovery of a missing pending local snapshot after the record write at those
+  umasks.
 - `scripts/tests/test_fleet_tracking.py` covers tracked selector directory
   flush diagnostics and repeat reflush plus physical `_git_origin` snapshot
   comparisons. `scripts/tests/test_fleet_tracked_recovery.py` covers rebuilding

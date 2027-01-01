@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from test_fleet_project import (
+    _local_state,
     assert_private_local_pin,
     configure,
     fixed_umask,
@@ -27,7 +28,7 @@ from test_fleet_project import (
 from test_fleet_replica import DOMAIN, REALM, activation, digest, manifest
 from kontor_fleet import apply, direct, watcher
 from kontor_fleet.__main__ import main
-from kontor_fleet.project import Project
+from kontor_fleet.project import Project, SelectionError
 
 LABEL = "example.kontor"
 ROLE = "team/01936f5a-0000-7000-8000-000000000001/verify"
@@ -262,6 +263,61 @@ def test_local_fake_service_apply_and_unchanged_read_under_umask(
         untouched, text = change(service)
         assert untouched == {"status": "unchanged"} and "nothing to apply" in text
         assert service.project.selected() == refreshed
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_local_fake_service_apply_recovers_missing_pending_pin_under_umask(
+    tmp_path, monkeypatch, mask
+):
+    home = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / "xdg"))
+    (home / "xdg").mkdir()
+    with fixed_umask(mask):
+        service = Kontor(home)
+        clock = SimpleNamespace(monotonic=lambda: service.now, sleep=service.sleep)
+        monkeypatch.setattr(apply, "time", clock)
+        monkeypatch.setattr(watcher, "_job_report", service.report)
+        monkeypatch.setattr(direct, "resolve_direct", service.resolve)
+        monkeypatch.setattr(subprocess, "run", service.run)
+        project = service.project
+        old = project.selected()
+        old_tree = _local_state(old)
+        old_mode = stat.S_IMODE(old.lstat().st_mode)
+        fleet = service.edit()
+        project.record.unlink()
+        project.selector.unlink()
+        real_replace = os.replace
+
+        def fail_selector(source, target, *args, **kwargs):
+            if Path(target).name == "selected":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_replace(source, target, *args, **kwargs)
+
+        with monkeypatch.context() as local:
+            local.setattr(os, "replace", fail_selector)
+            with pytest.raises(SelectionError, match="active.*bind"):
+                project.bind()
+        record = json.loads(project.record.read_text())
+        digest = record["pending_snapshot"]
+        pin = project.history / digest
+        assert digest != old.name and "pending_snapshot" in record
+        assert_private_local_pin(pin)
+        aside = home / "left-by-interrupted-apply"
+        pin.rename(aside)
+        aside_tree = _local_state(aside)
+        aside_mode = stat.S_IMODE(aside.lstat().st_mode)
+        result, _ = change(service)
+        assert result["status"] == "applied" and result["snapshot"] == digest
+        assert service.runs(fleet)
+        assert project.selected() == pin
+        assert_private_local_pin(pin)
+        assert "pending_snapshot" not in json.loads(project.record.read_text())
+        assert _local_state(old) == old_tree
+        assert stat.S_IMODE(old.lstat().st_mode) == old_mode
+        assert _local_state(aside) == aside_tree
+        assert stat.S_IMODE(aside.lstat().st_mode) == aside_mode
+        assert sorted(project.history.iterdir()) == sorted([old, pin])
 
 
 @contextlib.contextmanager

@@ -108,7 +108,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   folders stay unchanged with preserved-path move-aside advice, and after the
   owner moves the original aside the next bind or sync rebuilds a private copy
   at the same digest path keeping registration, earlier pins, settings and the
-  existing supervision origin. Explicit `--config-dir` or `KONTOR_CONFIG_DIR`
+  existing supervision origin. An interrupted local publication that persisted
+  `pending_snapshot` before the selector rename now recovers too: when the
+  pending snapshot path is genuinely missing or safely moved aside, a matching
+  explicit bind/rebind retry or `show --sync` rebuilds exactly the intended
+  digest at private modes under umasks 022/002/000 only after proving the
+  exact owner, project, binding, private history and unchanged source digest
+  under the selector lock, preserving shared settings, backups, prior pins and
+  supervision origin and remaining safe through a further failure mid-repair;
+  changed sources or bindings, invalid/linked/unsafe/mismatched snapshots and
+  plain reads, overrides, retained pins and other projects stay held without
+  repair writes, and tracked protections are unchanged. Explicit
+  `--config-dir` or `KONTOR_CONFIG_DIR`
   saved-snapshot routing resolves through the verified owner using equivalent
   state-root spellings and returns the owner's retained path for the exact
   digest including older snapshots, never substituting the latest, while

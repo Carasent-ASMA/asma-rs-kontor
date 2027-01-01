@@ -150,9 +150,33 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   refused with its path and move-aside advice; after the owner moves it aside
   to a new private backup, the next bind or sync rebuilds a clean private copy
   at the same digest path while keeping the registration record, earlier
-  snapshots, settings and existing supervision origin unchanged. Unrelated
-  faults such as a non-private `history/` folder keep their own refusal and
-  are not described as a move-aside snapshot. An existing release
+  snapshots, settings and existing supervision origin unchanged. An
+  interrupted local publication that saved `pending_snapshot` before replacing
+  the selector leaves the pending digest in the record and keeps any previous
+  selector intact. When that pending snapshot path is genuinely absent (never
+  present or safely moved aside), an explicit matching bind/rebind retry or
+  `show --sync` rebuilds exactly the saved pending digest under the selector
+  lock only when the current local configuration, including the recorded
+  shared fleet, still hashes to that same digest and the exact owner,
+  project, binding, private existing `history/` and source files are proven;
+  it then completes the selector and binding publication while preserving
+  `shared_fleet`, earlier pins, the moved-aside backup and the supervision
+  origin. New snapshot directories and files stay private (`0700` folders,
+  `0400` files) at umasks 022, 002 and 000 without changing the process
+  umask. A retry is idempotent and safe after a further failure during
+  snapshot creation, selector replacement or the final record write. If the
+  configuration or requested binding changed so the digest differs, or the
+  record names another binding, every write path holds without writing,
+  selecting a new digest, falling back to the latest or previous pin or
+  changing the record; restore the exact intended configuration and retry
+  the matching command. An existing pending snapshot that is unsafe, modified,
+  truncated, linked, invalid or mismatched is preserved unchanged and refused
+  with its path and move-aside advice without chmod, replacement or deletion;
+  only after the owner moves it aside does absent-path recovery apply. Plain
+  `show`, `--pin` and retained-pin reads, explicit snapshot overrides and
+  other projects never rebuild or write project state. Unrelated faults such
+  as a non-private `history/` folder keep their own refusal and are not
+  described as a move-aside snapshot. An existing release
   snapshot with unsafe permissions or modified contents is preserved unchanged
   and refused with its preserved path and advice to inspect it and move it
   aside before retrying; no command tightens or rewrites existing release
@@ -223,10 +247,20 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   original remains untouched for rollback and the next bind or sync rebuilds a
   clean private copy at the same digest path while keeping the registration
   record, earlier snapshots, settings and existing supervision origin intact.
-  To roll back a changed local configuration or workflow pack, restore the
-  saved record, selector, local `history/` snapshots (including any moved-aside
-  unsafe original), defaults or other project settings and the existing
-  supervision amendment without overwriting unrelated state. For a followed
+  If an interrupted local publication saved `pending_snapshot` and its snapshot
+  was moved aside, restore the exact intended configuration, including the
+  recorded shared fleet, and retry the same matching binding command or
+  `show --sync`; do not change settings to make another digest match. If the
+  pending snapshot is still present but unsafe, modified, linked or
+  mismatched, inspect and preserve it and move it aside only after inspection
+  before retrying. A retry that fails midway may be repeated safely. Keep the
+  moved-aside copy, previous selector, earlier pins, shared settings and
+  supervision origin for rollback; do not chmod or delete existing snapshot
+  data, trust a changed digest, silently replace damaged content or fall back
+  to an older pin. To roll back a changed local configuration or workflow pack,
+  restore the saved record, selector, local `history/` snapshots (including any
+  moved-aside unsafe original), defaults or other project settings and the
+  existing supervision amendment without overwriting unrelated state. For a followed
   release, keep the existing release pin and verify `fleet selection` and the
   task dry-run inside its repository.
   For a tracked project whose final release folder or selector file is

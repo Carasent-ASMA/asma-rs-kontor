@@ -19,7 +19,12 @@ sys.path.insert(0, str(ROOT / "workflow/skills/epic-orchestration/scripts"))
 from kontor_fleet import direct, dispatch, guidance, tracking, watcher  # noqa: E402
 from kontor_fleet.__main__ import main  # noqa: E402
 from kontor_fleet.project import Project  # noqa: E402
-from test_fleet_project import configure  # noqa: E402
+from test_fleet_project import (  # noqa: E402
+    _remove_local_pin,
+    assert_private_local_pin,
+    configure,
+    fixed_umask,
+)
 
 BINDING = "team/example/make"
 
@@ -1658,3 +1663,197 @@ def test_selection_changed_compares_snapshot_paths_physically(
         pytest.skip(f"filesystem does not expose the {variant} alias")
     assert _selection_changed(machine, typed) is False
     assert _selection_changed(machine, pin) is False
+
+
+def _interrupt_pending(project, monkeypatch, *, shared=None, rebind=False):
+    real_replace = os.replace
+
+    def fail_selector(source, target, *args, **kwargs):
+        if Path(target).name == "selected":
+            raise OSError(28, "No space left on device")
+        return real_replace(source, target, *args, **kwargs)
+
+    from kontor_fleet.project import SelectionError
+
+    with monkeypatch.context() as local:
+        local.setattr(os, "replace", fail_selector)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind(shared=shared, rebind=rebind)
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("command", ["bind", "rebind", "sync"])
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_local_pending_missing_rebuilds_on_explicit_commands_under_umask(
+    tmp_path, monkeypatch, capsys, kind, command, mask
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    folder = configure(root / "one/configs", "ONE").resolve()
+    machine = Project(folder)
+    shared = root / "shared.yml"
+    old = None
+    if kind == "enrolled-rebind":
+        old = machine.bind()
+        shared.write_bytes((folder / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_pending(machine, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_pending(machine, monkeypatch)
+    record = json.loads(machine.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = machine.history / digest
+    assert_private_local_pin(pin)
+    old_selector = machine.selector.read_bytes() if machine.selector.exists() else None
+    _remove_local_pin(pin)
+    assert not pin.exists()
+    if kind == "enrolled-rebind":
+        args = {
+            "bind": ("bind", "--shared-fleet", str(shared)),
+            "rebind": ("bind", "--shared-fleet", str(shared), "--rebind"),
+            "sync": ("show", "--sync"),
+        }[command]
+    else:
+        args = {
+            "bind": ("bind",),
+            "rebind": ("bind", "--rebind"),
+            "sync": ("show", "--sync"),
+        }[command]
+    with fixed_umask(mask):
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), *args)
+        assert code == 0, (out, err)
+        shown = json.loads(out)
+        assert shown["config_dir"] == str(pin) and shown["snapshot"] == pin.name
+        assert_private_local_pin(pin)
+        if old is not None:
+            assert machine.retained(old.name) == old
+            assert_private_local_pin(old)
+            if command == "bind":
+                assert old_selector is not None
+    record_after = json.loads(machine.record.read_text())
+    assert "pending_snapshot" not in record_after
+    assert record_after == {k: v for k, v in record.items() if k != "pending_snapshot"}
+    assert machine.selector.read_text() == f"{pin}\n"
+    assert sorted(machine.history.iterdir()) == sorted(
+        [old, pin] if old is not None else [pin]
+    )
+    if old is not None and command != "bind":
+        assert machine.selector.read_bytes() != old_selector
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+def test_pending_missing_read_only_override_and_other_project_stay_unrepaired(
+    tmp_path, monkeypatch, capsys, kind
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    folder = configure(root / "one/configs", "ONE").resolve()
+    write_host(folder)
+    machine = Project(folder)
+    other = Project(configure(root / "two/configs", "TWO").resolve())
+    other_pin = other.bind()
+    other_before = tree(other.state)
+    old = None
+    shared = root / "shared.yml"
+    if kind == "enrolled-rebind":
+        old = machine.bind()
+        shared.write_bytes((folder / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_pending(machine, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_pending(machine, monkeypatch)
+    record_bytes = machine.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = machine.history / digest
+    old_selector = machine.selector.read_bytes() if machine.selector.exists() else None
+    _remove_local_pin(pin)
+    before = tree(machine.state)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), "show")
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "Missing saved snapshot" in err
+    assert tree(machine.state) == before
+    if old is not None:
+        code, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(folder), "show", "--pin", old.name
+        )
+        assert code == 0, (out, err)
+        assert json.loads(out)["snapshot"] == old.name
+        assert machine.retained(old.name) == old
+        assert tree(machine.state) == before
+        for argv in (
+            ("--config-dir", str(old), "show"),
+            ("--config-dir", str(old), "show", "--sync"),
+        ):
+            code, out, err = invoke(monkeypatch, capsys, *argv)
+            assert code == 0, (out, err)
+            shown = json.loads(out)
+            assert shown["source"] == "override"
+            assert shown["config_dir"] == str(old) and shown["snapshot"] is None
+            assert tree(machine.state) == before
+    assert other.bind() == other_pin
+    assert other.selected() == other_pin
+    assert tree(other.state) == other_before
+    assert machine.record.read_bytes() == record_bytes
+    assert not pin.exists()
+    if old_selector is None:
+        assert not machine.selector.exists()
+    else:
+        assert machine.selector.read_bytes() == old_selector
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+def test_pending_missing_changed_source_commands_hold_without_writes(
+    tmp_path, monkeypatch, capsys, kind
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    folder = configure(root / "one/configs", "ONE").resolve()
+    write_host(folder)
+    machine = Project(folder)
+    shared = root / "shared.yml"
+    if kind == "enrolled-rebind":
+        machine.bind()
+        shared.write_bytes((folder / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_pending(machine, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_pending(machine, monkeypatch)
+    record_bytes = machine.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = machine.history / digest
+    _remove_local_pin(pin)
+    if kind == "enrolled-rebind":
+        shared_backup = shared.read_bytes()
+        shared.write_bytes(shared_backup + b"\n# changed\n")
+        attempts = (
+            ("bind", "--shared-fleet", str(shared)),
+            ("bind", "--shared-fleet", str(shared), "--rebind"),
+            ("show", "--sync"),
+        )
+    else:
+        fleet = folder / "orchestration/fleet.yml"
+        fleet_backup = fleet.read_bytes()
+        fleet.write_bytes(fleet_backup + b"\n# changed\n")
+        attempts = (("bind",), ("bind", "--rebind"), ("show", "--sync"))
+    before = tree(machine.state)
+    for argv in attempts:
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), *argv)
+        assert code == 1 and json.loads(out)["status"] == "held"
+        assert "changed" in err or "interrupted" in err
+        assert tree(machine.state) == before
+    assert machine.record.read_bytes() == record_bytes
+    assert not pin.exists()
+    if kind == "enrolled-rebind":
+        shared.write_bytes(shared_backup)
+    else:
+        fleet.write_bytes(fleet_backup)
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(folder), "show", "--sync"
+    )
+    assert code == 0, (out, err)
+    assert json.loads(out)["snapshot"] == digest
+    assert_private_local_pin(pin)
+    assert "pending_snapshot" not in json.loads(machine.record.read_text())
