@@ -1907,7 +1907,8 @@ try {
         if (Array.isArray(parts) && (!parts.length || parts.some(b=>b.type!=="text" ||
             typeof b.text!=="string" || Object.keys(b).some(k=>!["type","text"].includes(k))))) throw Error();
         const text=Array.isArray(parts) ? parts.map(b=>b.text).join("\n") : parts;
-        if (typeof text!=="string" || text.includes("…[truncated ") || /^Exit code [1-9]\d*(?:\r?\n|$)/m.test(text) ||
+        if (typeof text!=="string" || /…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]$/.test(text) ||
+            (c.name==="Bash" && /^Exit code [1-9]\d*(?:\r?\n|$)/.test(text)) ||
             (c.detail.output!==undefined && text!==c.detail.output)) throw Error();
       }
       // Claude can stream a single terminal message as a thinking-only

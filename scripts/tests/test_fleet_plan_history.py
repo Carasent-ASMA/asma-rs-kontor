@@ -306,6 +306,10 @@ class History(unittest.TestCase):
                 h.world.write()
                 self.assertEqual(a.send()["status"], "history_unconfirmed")
                 self.assertNotIn("reply_proof", h.state("consult"))
+        # Successful output can quote Fleet's marker and a failing command from a log.
+        log = 'source: "…[truncated 500 bytes]"\nExit code 1\nnext line'
+        seat["entries"][-2]["item"]["detail"]["output"] = log
+        history[4]["message"]["content"][0]["content"] = log
         h.world.write()
         path.write_text(json.dumps(history))
         accepted = a.send()
@@ -737,7 +741,8 @@ class Receipt(unittest.TestCase):
         detail = dict(type="shell", command="ls dir", output="dir", exitCode=0)
         call = dict(type="tool_call", callId="one", name="Bash", status="completed", error=None, detail=detail)
         architect.receipt_activity([call])
-        for changed in (dict(detail=dict(exitCode=1)), dict(metadata=dict(exit=1)), dict(status="failed"),
+        architect.receipt_activity([dict(call, name="Read", detail=dict(type="read", output="Exit code 1\nlog"))])
+        for changed in (dict(detail=dict(output="prefix…[truncated 2.5 KB]")), dict(detail=dict(exitCode=1)), dict(metadata=dict(exit=1)), dict(status="failed"),
                         dict(detail=dict(signal=9)), dict(detail=dict(output="Exit code 1\nls: missing")),
                         dict(detail=dict(timedOut=True)), dict(error={"message": "failed"})):
             if "detail" in changed:

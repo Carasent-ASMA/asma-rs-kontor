@@ -309,10 +309,11 @@ def receipt_activity(items):
                    and detail.get("status") in (None, "completed")
                    and all(type(detail[k]) is int and detail[k] == 0 for k in
                            ("exit", "exitCode", "exit_code") if k in detail)
-                   and not re.match(r"Exit code [1-9]\d*(?:\r?\n|$)", str(detail.get("output", ""))),
+                   and not (name == "Bash" and re.match(r"Exit code [1-9]\d*(?:\r?\n|$)", str(detail.get("output", "")))),
                    "Resolve conflicting tool evidence before receipt.")
         output = activity.get("output")
-        _check(output is None or isinstance(output, str) and "…[truncated " not in output
+        _check(output is None or isinstance(output, str)
+               and not re.search(r"…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]\Z", output)
                and not reply._BACKGROUND.search(output), "Require complete foreground output.")
         if name == "Bash":
             command = guidance._text(activity.get("command"))
