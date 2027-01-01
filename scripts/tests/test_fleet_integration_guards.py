@@ -98,3 +98,45 @@ class IntegrationGuards(unittest.TestCase):
             altered = True
             with self.assertRaisesRegex(ValueError, "combination_changed"):
                 x.publish("module", checks)
+
+
+class UnsentReview(unittest.TestCase):
+    def test_failed_reservation_does_not_dispute_later_pass(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE dispatch(goal TEXT, body TEXT);
+            CREATE TABLE pins(goal_id TEXT, assignment_id TEXT, prompt_hash TEXT);
+            CREATE TABLE results(assignment_id TEXT, outcome TEXT);
+            CREATE TABLE reassessments(assignment_id TEXT);
+            CREATE TABLE review_measures(assignment_id TEXT, verdict TEXT);
+        """)
+        for name, outcome in (("unused", "failed"), ("qa", "verified"), ("audit", "verified")):
+            body = dict(delivery=dict(review=dict(writer="writer")), phase="accepted")
+            db.execute("INSERT INTO dispatch VALUES (?, ?)", (name, json.dumps(body)))
+            db.execute("INSERT INTO pins VALUES (?, ?, ?)", (name, name, "prompt"))
+            db.execute("INSERT INTO results VALUES (?, ?)", (name, outcome))
+            if outcome == "verified":
+                db.execute("INSERT INTO review_measures VALUES (?, 'pass')", (name,))
+
+        def check(disputed, phase="placing", **changes):
+            attempt = dict(assignment_id="unused", prompt_hash="prompt")
+            attempt.update(changes)
+            state = dict(delivery=dict(review=dict(writer="writer")), phase=phase, attempts=[attempt])
+            db.execute("UPDATE dispatch SET body=? WHERE goal='unused'", (json.dumps(state),))
+            self.assertEqual(successor.disputed_input(db, "writer"), disputed)
+
+        check(True, phase="sending")
+        check(True, accepted_id="issued")
+        check(True, prompt_hash="different")
+        check(True, assignment_id="different")
+        check(False)
+        check(False, phase="capacity")
+        db.execute("UPDATE results SET outcome='intervention' WHERE assignment_id='unused'")
+        check(True)
+        db.execute("UPDATE results SET outcome='failed' WHERE assignment_id='unused'")
+        db.execute("UPDATE review_measures SET verdict='reject' WHERE assignment_id='qa'")
+        check(True)
+        db.execute("UPDATE review_measures SET verdict='pass'")
+        db.execute("INSERT INTO reassessments VALUES ('unused')")
+        check(True)

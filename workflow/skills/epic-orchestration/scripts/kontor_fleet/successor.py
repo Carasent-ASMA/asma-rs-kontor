@@ -133,20 +133,25 @@ def validate_input(db, identity, record, task, dep, writer, evidence, revision):
 
 def disputed_input(db, writer):
     """A review can invalidate an input even while the writer remains verified."""
-    from . import quality
+    from . import dispatch, quality
 
     # A sealed rejection is a verified observation. It is never positive
     # credit. Earlier projects may have no measurement history.
     measured = quality._table(db)
-    for assignment, outcome, revised, adverse in db.execute("""
+    for assignment, outcome, revised, adverse, goal, raw in db.execute("""
         SELECT p.assignment_id, r.outcome, a.assignment_id,
-               json_extract(d.body, '$.review_end.adverse')
+               json_extract(d.body, '$.review_end.adverse'), d.goal, d.body
         FROM dispatch d JOIN pins p ON p.goal_id=d.goal
         LEFT JOIN results r USING(assignment_id)
         LEFT JOIN reassessments a USING(assignment_id)
         WHERE json_extract(d.body, '$.delivery.review.writer')=?""", (writer,)):
-        if revised or adverse or outcome in ("failed", "intervention"):
+        if revised or adverse or outcome == "intervention":
             return True
+        if outcome == "failed":
+            # As in checks(), only the exact proven non-send releases a review.
+            unused = dispatch._settled_unsent(db, goal, json.loads(raw))
+            if not unused or unused["assignment_id"] != assignment:
+                return True
         if outcome == "verified":
             # Verified means the reviewer answered. Old receipts without a
             # retained verdict cannot distinguish a PASS from a REJECT.
