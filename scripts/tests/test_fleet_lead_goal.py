@@ -444,6 +444,88 @@ class LeadGoal(unittest.TestCase):
         self.propose(name="Two\nlines")
         self.assertEqual(self.goal()["name"], "Two lines")
 
+    def test_goal_result_word_limit_and_paragraphs(self):
+        body = "First paragraph.\n\nSecond:\n  " + "målet " * 9996 + "done"
+        self.assertEqual(len(body.split()), 10_000)
+        given = body.replace("\n", "\r\n").replace("First", "Fi\u200brst")
+        saved = self.tap("save", draft=dict(DRAFT, result=given))
+        for notice in (saved["notice"], self.remind(120)["notice"]):
+            self.assertIn("kontor-fleet goal status", notice)
+            self.assertNotIn("First paragraph", notice)
+        self.assertEqual(lead_goal.status(self.watch)["goal"]["result"], body)
+        with self.assertRaisesRegex(ValueError, "10000 words"):
+            self.tap("save", draft=dict(DRAFT, result=body + " extra"))
+        self.assertEqual(self.change(result=body + " extra")["reason"], "goal_invalid")
+        self.assertEqual(self.change(result="a\n" * 2 + "\n" * 20 + "b")["reason"], "goal_invalid")
+        self.assertEqual(self.goal()["result"], body)
+        self.assertIsNone(self.goal()["suggested"])
+
+    def test_goal_result_large_suggestion_and_history(self):
+        body = "😀" * (512 * 1024 // 4)
+        self.tap("save", draft=dict(DRAFT, result=body))
+        for _ in range(60):
+            lead_goal.submit("say", dict(kind="checking", text="😀" * 300))
+        suggested = "a\n\nb" + body[1:]
+        self.assertEqual(self.change(result=suggested)["status"], "change_waiting")
+        self.assertEqual(self.goal()["suggested"]["draft"]["result"], suggested)
+        self.assertEqual(self.change(result=suggested + "x")["reason"], "goal_invalid")
+        with self.assertRaisesRegex(ValueError, "512 KiB"):
+            self.tap("save", draft=dict(DRAFT, result=body + "x"))
+        self.assertEqual(self.goal()["result"], body)
+        self.tap("accept")
+        self.assertEqual(self.goal()["result"], suggested)
+        self.tap("stop")
+        self.assertEqual(self.goal()["status"], "stopped")
+
+    def test_goal_result_selected_limit_and_stdin(self):
+        from kontor_fleet import __main__ as program
+
+        pin = self.h.root / "orchestration/goals.yml"
+        pin.write_text("result_max_words: 1\n")
+        self.watch.standing.config = self.h.root / "registered"
+        config = self.watch.standing.config / "orchestration/goals.yml"
+        config.parent.mkdir(parents=True)
+        body = "First\n\nsecond\u0085third"
+        with patch.object(program, "_target", return_value=(Mock(), True, self.h.root)), \
+                patch.object(program, "enrolled", return_value=self.h.root), \
+                patch.object(program, "watcher_setting", return_value=("label", "schema")), \
+                patch.object(program, "_watch_owner", return_value=self.watch):
+            def run(*args):
+                return program.run(program._commands().parse_args(["goal", *args]))
+
+            self.assertEqual(run("limits"), dict(status="ready", resultMaxWords=10_000))
+            config.write_text("result_max_words: 3\n")
+            self.assertEqual(run("limits"), dict(status="ready", resultMaxWords=3))
+            with patch("sys.stdin", io.StringIO(body)):
+                self.assertEqual(run("propose", "--name", "Test", "--result", "-")["status"], "waiting")
+        self.assertEqual(self.goal()["result"], "First\n\nsecond\nthird")
+        config.write_text("result_max_words: 2\n")
+        with self.assertRaisesRegex(ValueError, "2 words"):
+            self.tap("start")
+        self.assertEqual(self.goal()["status"], "start")
+        config.write_text("result_max_words: 3\n")
+        self.tap("start")
+        self.change(result="Another valid result.")
+        config.write_text("result_max_words: 2\n")
+        with self.assertRaisesRegex(ValueError, "2 words"):
+            self.tap("accept")
+        self.assertEqual(self.goal()["result"], "First\n\nsecond\nthird")
+        self.tap("save", draft=dict(DRAFT, result="Shorter goal."))
+        self.assertEqual(self.goal()["result"], "Shorter goal.")
+        self.assertEqual(pin.read_text(), "result_max_words: 1\n")
+
+    def test_invalid_goal_result_setting_never_grants_a_change(self):
+        config = self.h.root / "orchestration/goals.yml"
+        self.begin()
+        for value in ("0", "-1", "true", "2.5", "'5'", "[]", "[", "2\nresult_max_words: 3"):
+            config.write_text(f"result_max_words: {value}\n")
+            with self.subTest(value=value):
+                self.assertIn("result_max_words", self.change(result="A changed goal.")["action"])
+                with self.assertRaisesRegex(ValueError, "result_max_words"):
+                    self.tap("save", draft=DRAFT)
+        self.tap("stop")
+        self.assertEqual(self.goal()["status"], "stopped")
+
     def test_operator_sets_own_goal(self):
         self.assertIn("set and started", self.tap("save", draft=DRAFT)["notice"])
         self.assertEqual(self.goal()["status"], "working")

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { canReplyToGoal, reportedDependency, goalCardKind, goalSchema, goalReply, goalTap, goalsFeed, type Goal } from "../shared/goal";
+import { canReplyToGoal, reportedDependency, goalCardKind, goalLimits, goalSchema, goalReply, goalTap, goalsFeed, type Goal } from "../shared/goal";
 import { readConfig } from "./config";
 import { createStateRoot } from "./session-create";
 import { isComposerReply } from "./chat-title";
@@ -21,7 +21,7 @@ const ORDER_FILE = /^order-[0-9]+-[0-9a-f]+\.json$/;
 const MISSING = "Kontor could not save this. Check that the kontor-fleet program is up to date, then try again.";
 
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
-type Answer = { acknowledge?: boolean; progress?: boolean; status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
+type Answer = { resultMaxWords?: number; acknowledge?: boolean; progress?: boolean; status?: string; reason?: string; action?: string; goal?: unknown; notice?: string | null; notice_id?: string;
   results?: { step?: string; status?: string; card?: boolean }[] };
 export type GoalDeps = { root?: string; creationRoot?: string; runEdit?: RunEdit; now?: () => number; timers?: boolean };
 
@@ -221,6 +221,11 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     } finally { reminding = false; }
   }
 
+  server.handle(goalLimits, async () => {
+    const answer = await program(["limits"]);
+    const words = answer.resultMaxWords;
+    return { resultMaxWords: answer.status === "ready" && words && Number.isSafeInteger(words) && words > 0 ? words : null };
+  });
   server.handle(goalsFeed, (_, { push, signal, paseo: api }) => {
     paseo = api;
     const send = (next: Goal[]) => void push({ goals: next }).catch(() => {});

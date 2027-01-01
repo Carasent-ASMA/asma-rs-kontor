@@ -15,14 +15,14 @@ const runtime = await vi.hoisted(async () => {
   vi.unstubAllGlobals();
   return { React: renderer("react"), createRoot, JSDOM,
     answer: async (_input: unknown): Promise<{sent: boolean; message: string | null}> => ({sent: true, message: null}),
-    goal: null as Goal | null, listeners: new Set<() => void>(), tap: async (_input: { version?: number; action?: string }): Promise<{ goal?: Goal | null; saved: boolean; message: string | null }> => ({ saved: true, message: null }) };
+    maxWords: 10_000 as number | null, goal: null as Goal | null, listeners: new Set<() => void>(), tap: async (_input: { version?: number; action?: string }): Promise<{ goal?: Goal | null; saved: boolean; message: string | null }> => ({ saved: true, message: null }) };
 });
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
 vi.mock("react/jsx-runtime", () => {
   const jsx = (type: never, { key, ...props }: Record<string, unknown>, id?: string) => runtime.React.createElement(type, { ...props, key: id ?? key });
   return { jsx, jsxs: (type: never, { children, ...props }: { children: ReactNode[] }, id?: string) => runtime.React.createElement(type, { ...props, key: id }, ...children), Fragment: runtime.React.Fragment };
 });
-vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (input: { version?: number; text?: string }) => input.text === undefined ? runtime.tap(input) : runtime.answer(input) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: ({ name }: { name: string }) => name === "goals.limits" ? async () => ({ resultMaxWords: runtime.maxWords }) : (input: { version?: number; text?: string }) => input.text === undefined ? runtime.tap(input) : runtime.answer(input) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => {
   const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, children);
   const TextInput = ({ accessibilityLabel, value, onChangeText }: { accessibilityLabel: string; value: string; onChangeText(text: string): void }) =>
@@ -65,12 +65,32 @@ const moved = () => dom.window.document.getElementById("kontor-goal-moved");
 beforeEach(async () => {
   dom = new runtime.JSDOM("<div id=root></div>");
   vi.stubGlobal("window", dom.window); vi.stubGlobal("document", dom.window.document); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  runtime.goal = GOAL;
+  runtime.maxWords = 10_000; runtime.goal = GOAL;
   root = runtime.createRoot(dom.window.document.getElementById("root"));
   await act(() => root.render(runtime.React.createElement(GoalPanel, { agentId: "lead", colors: {} as never })));
   await press("Edit goal"); await type("Result", TEXT);
 });
 afterEach(async () => { await act(() => root.unmount()); vi.unstubAllGlobals(); });
+
+it("counts words, keeps an oversized paste intact and allows correction", async () => {
+  const full = "🚀 ".repeat(9999) + "done";
+  await type("Result", full + " extra");
+  expect(find("Result").value).toBe(full + " extra");
+  expect(dom.window.document.body.textContent).toContain("10,001 / 10,000 words");
+  expect(find("Save").disabled).toBe(true);
+  await type("Result", full);
+  expect(find("Save").disabled).toBe(false);
+});
+
+it("reads a custom word limit on reopening the form", async () => {
+  await press("Cancel");
+  runtime.maxWords = 2;
+  await press("Edit goal");
+  expect(find("Save").disabled).toBe(true);
+  await type("Result", "Publish dashboard");
+  expect(dom.window.document.body.textContent).toContain("2 / 2 words");
+  expect(find("Save").disabled).toBe(false);
+});
 
 it("uses Paseo inputs so the iOS sheet tracks focus on every Goal field", async () => {
   await press("Cancel");

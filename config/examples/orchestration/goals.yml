@@ -1,0 +1,3 @@
+# Maximum whitespace-separated words in the result of a lead chat goal.
+# Reopen the editor after changing this value. Existing goals remain readable.
+result_max_words: 10000

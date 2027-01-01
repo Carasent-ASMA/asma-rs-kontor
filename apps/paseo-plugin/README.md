@@ -1541,6 +1541,14 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   does not trigger a request to set one. Add a Goal later when useful or
   when a delivery workflow requires it. Existing ownership, permissions,
   pauses, stops, limits and review requirements still apply.
+- **Goal length.** Set `result_max_words: 10000` in the registered project's
+  `config/orchestration/goals.yml`. The file is optional and accepts a positive
+  integer. The default is 10,000 whitespace-separated words. Reopen the editor
+  to refresh its counter. Fleet rechecks the setting on save and approval.
+  Lowering the limit keeps existing goals readable. Results preserve paragraphs
+  and have a separate 512 KiB UTF-8 storage limit. Use `kontor-fleet goal limits`
+  to check the setting and `goal propose --result -` to read a long result from
+  standard input. The short name and run limits are unchanged.
 - **Questions.** Type an answer on the question card and tap **Send reply**.
   The lead can include a short recommended answer and reason with
   `goal say --needs "Which device first?" --recommend "Test the phone first because the problem only occurs there."`

@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, Text, useWindowDimensions, View } from "react-native";
 // Paseo registers input focus with the iOS sheet so it can move above the keyboard.
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
-import { canReplyToGoal, placesFit, placesOf, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
+import { canReplyToGoal, resultFits, placesFit, placesOf, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { goalWord, shownStatus, type Display } from "./goal-status";
 export { goalActionLabel, goalWord, shownStatus } from "./goal-status";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, IconButton, type Colors } from "./page-controls";
@@ -62,24 +62,44 @@ const field = (colors: Colors) => ({ minHeight: CONTROL_HEIGHT, paddingHorizonta
 
 const PLACES: [string, string][] = [["dev", "Dev"], ["stage", "Stage"], ["production", "Production"], ["this Mac", "This Mac"]];
 const EMPTY: GoalDraft = { name: "", result: "", merge: false, release: false, limit: null };
+type LimitReader = (input: Record<string, never>) => Promise<{ resultMaxWords: number | null }>;
 /** With `starts`, saving is also the approval: the person sets the goal instead of answering a suggestion. */
-export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, moved = false, onSave, onCancel }: { goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; moved?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
+export function GoalForm({ readLimits, goal = EMPTY, colors, starts = false, busy = false, moved = false, onSave, onCancel }: { readLimits?: LimitReader; goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; moved?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
   const [name, setName] = useState(goal.name), [result, setResult] = useState(goal.result);
   const [merge, setMerge] = useState(goal.merge), [place, setPlace] = useState(goal.release || "");
   const places = placesOf(place), release = places.join(", ") || false;
   const [kind, setKind] = useState<"none" | "runs" | "until">(!goal.limit ? "none" : "runs" in goal.limit ? "runs" : "until");
   const [runs, setRuns] = useState(goal.limit && "runs" in goal.limit ? String(goal.limit.runs) : "20");
   const [until, setUntil] = useState(() => goal.limit && "until" in goal.limit ? local(new Date(goal.limit.until)) : tomorrow());
-  const problem = name.trim().length < 3 || result.trim().length < 10 ? "Write a short name and one full sentence for the result." : kind === "runs" && !/^[1-9]\d{0,2}$/.test(runs) ? "Write a number from 1 to 999."
+  // Only the standalone prototype has no Fleet connection. Refresh the setting on every edit.
+  const [maxWords, setMaxWords] = useState<number | null | undefined>(readLimits ? undefined : 10_000);
+  useEffect(() => {
+    if (!readLimits) return;
+    let live = true;
+    void readLimits({}).then(({ resultMaxWords }) => { if (live) setMaxWords(resultMaxWords); })
+      .catch(() => { if (live) setMaxWords(null); });
+    return () => { live = false; };
+  }, [readLimits]);
+  const body = result.replace(/\r\n?/g, "\n").trim().normalize("NFC");
+  const parts = body.match(/[^\s\u0085\u001c-\u001f]+/gu) ?? [];
+  const words = parts.length;
+  const problem = maxWords === null ? "Couldn’t read the goal limit. Check orchestration/goals.yml and reopen the editor."
+    : maxWords && words > maxWords ? `Shorten the result by ${words - maxWords} ${words - maxWords === 1 ? "word" : "words"}.`
+    : !resultFits(body) ? "The result exceeds 512 KiB. Shorten it before saving."
+    : name.trim().length < 3 || (words < 10 && Array.from(parts.join(" ").slice(0, 20)).length < 10) ? "Write a short name and a result of at least 10 characters."
+    : kind === "runs" && !/^[1-9]\d{0,2}$/.test(runs) ? "Write a number from 1 to 999."
     : kind === "until" && !utcOf(until) ? "Write a future time like 2026-12-31 18:00."
     : !placesFit(places) ? "Name each place to release with one to three plain words and a comma between places." : "";
-  const save = () => onSave({ name: name.trim(), result: result.trim(), merge, release, limit: kind === "runs" ? { runs: Number(runs) } : kind === "until" ? { until: utcOf(until)! } : null });
+  const save = () => onSave({ name: name.trim(), result: body, merge, release, limit: kind === "runs" ? { runs: Number(runs) } : kind === "until" ? { until: utcOf(until)! } : null });
   const label = (text: string) => <Copy colors={colors} muted small>{text}</Copy>;
   return <View testID="kontor-goal-form" style={{ gap: 12 }}>
     <View style={{ gap: 4 }}>{label("Short name")}
       <TextInput accessibilityLabel="Short name" value={name} onChangeText={setName} maxLength={48} style={field(colors)} /></View>
     <View style={{ gap: 4 }}>{label("What must be true at the end?")}
-      <TextInput accessibilityLabel="Result" value={result} onChangeText={setResult} multiline maxLength={600} style={{ ...field(colors), minHeight: 72, textAlignVertical: "top" }} /></View>
+      <TextInput accessibilityLabel="Result" value={result} onChangeText={setResult} multiline style={{ ...field(colors), minHeight: 100, maxHeight: 200, textAlignVertical: "top" }} />
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "right" }}>
+        {`${words.toLocaleString("en-US")}${maxWords ? " / " + maxWords.toLocaleString("en-US") : ""} words`}
+      </Text></View>
     <Disclosure small colors={colors} label={`Team may: ${may({ merge, release })} · ${kind === "none" ? "No limit" : kind === "runs" ? `At most ${runsText(runs)}` : `Until ${until}`}`}>
       <View style={{ gap: 12 }}>
         <View style={{ gap: 4 }}>{label("The team may build, test and fix. Also allow:")}
@@ -106,7 +126,7 @@ export function GoalForm({ goal = EMPTY, colors, starts = false, busy = false, m
     {!name && !result ? null : problem ? <Text accessibilityLiveRegion="polite" style={{ color: colors.statusDanger, fontSize: 13 }}>{problem}</Text>
       : <Copy colors={colors} muted small>{starts ? "Start is your approval for all of this work." : "The lead gets the new goal at once. Finished work stays."}</Copy>}
     <View style={{ flexDirection: "row", gap: 8 }}>
-      <Action small colors={colors} label={starts ? "Start" : "Save"} icon={starts ? "Play" : "Check"} selected disabled={!!problem || busy} onPress={save} />
+      <Action small colors={colors} label={starts ? "Start" : "Save"} icon={starts ? "Play" : "Check"} selected disabled={!maxWords || !!problem || busy} onPress={save} />
       <Action small colors={colors} label="Cancel" onPress={onCancel} />
     </View>
   </View>;
@@ -168,7 +188,7 @@ export function GoalReviewCard({ goal, colors, children, chat, shortcut }: { goa
   </View>;
 }
 
-export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply, onAnswer, onHold, sheet, message, connections }: { onAnswer?(text: string): Promise<{ sent: boolean; message: string | null }>; onReply?(): Promise<void>; connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onHold?(held: boolean): void; onAction(action: GoalAction): unknown }) {
+export function GoalView({ readLimits, goal, colors, busy = false, onSave, onAction, onReply, onAnswer, onHold, sheet, message, connections }: { readLimits?: LimitReader; onAnswer?(text: string): Promise<{ sent: boolean; message: string | null }>; onReply?(): Promise<void>; connections?: ReactNode; sheet?: boolean; message?: ReactNode; goal: Goal; colors: Colors; busy?: boolean; onSave(draft: GoalDraft): Promise<boolean>; onHold?(held: boolean): void; onAction(action: GoalAction): unknown }) {
   // The goal and version the person started to edit. Their text stays until it is saved or cancelled, also when a new goal follows.
   const shown = `${goal.id} ${goal.version}`, [editing, setEditing] = useState<string | null>(null), [asked, setAsked] = useState<string | null>(null);
   const questionKey = JSON.stringify([goal.owner, goal.id, goal.version, goal.now]);
@@ -176,7 +196,7 @@ export function GoalView({ goal, colors, busy = false, onSave, onAction, onReply
   const [feedback, setFeedback] = useState<{ key: string; sent: boolean; message: string } | null>(null);
   const stopping = asked === goal.id, setStopping = (stop: boolean) => setAsked(stop ? goal.id : null); // A question about one goal never stops the next one.
   useEffect(() => () => onHold?.(false), []); // Closing the sheet also ends the editing.
-  if (editing !== null) return <GoalSurface colors={colors} sheet={sheet}><GoalForm goal={goal} colors={colors} busy={busy} moved={shown !== editing} onCancel={() => { setEditing(null); if (shown === editing) onHold?.(false); }}
+  if (editing !== null) return <GoalSurface colors={colors} sheet={sheet}><GoalForm readLimits={readLimits} goal={goal} colors={colors} busy={busy} moved={shown !== editing} onCancel={() => { setEditing(null); if (shown === editing) onHold?.(false); }}
     onSave={async (draft) => { if (await onSave(draft)) setEditing(null); }} />{message}</GoalSurface>;
   const button = (label: string, action: GoalAction, icon?: string, main = false) =>
     <Action key={action} small colors={colors} label={label} icon={icon} disabled={busy} {...(main ? { selected: true } : {})} onPress={() => { setStopping(false); return onAction(action); }} />;

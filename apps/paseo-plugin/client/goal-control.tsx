@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginButtonContentProps, type PluginButtonIconProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
-import { goalCard, goalCardKind, goalTap, goalReply, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
+import { goalCard, goalCardKind, goalTap, goalLimits, goalReply, type Goal, type GoalAction, type GoalDraft } from "../shared/goal";
 import { hasGoal, goalActionLabel, goalLinks, goalNeedsInput, relatedChat, confirmedLead, waitingOn, type WaitingGoal } from "./goal-status";
 export { hasGoal } from "./goal-status";
 import { followGoals, goalOf, subscribeGoals, useGoal, useGoalMap } from "./goal-store";
@@ -69,7 +69,7 @@ function GoalLinks({ goal, colors, close }: { goal: Goal; colors: Colors; close?
 
 /** The goal of one lead chat with its buttons, in the chip's popover or sheet and in the chat's own card. `onHold`: stay open although the goal changed, because the person writes here or still has to read an answer. */
 export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: { fromList?: boolean; sheet?: boolean; onHold?(held: boolean): void; agentId: string; colors: Colors; close?(): void }) {
-  const goal = useGoal(agentId), tap = useRpc(goalTap), answer = useRpc(goalReply);
+  const goal = useGoal(agentId), tap = useRpc(goalTap), readLimits = useRpc(goalLimits), answer = useRpc(goalReply);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<string | null>(null);
   // The version the person read here. A goal that changed meanwhile needs a second look before a tap approves it.
   const read = useRef<number | undefined>(undefined);
@@ -138,7 +138,7 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: {
   }
   const warning = message ? <Text accessibilityLiveRegion="polite" testID="kontor-goal-message"
     style={{ color: colors.statusWarning, fontSize: 13 }}>{message}</Text> : null;
-  return goal ? <GoalView key={agentId} goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
+  return goal ? <GoalView readLimits={readLimits} key={agentId} goal={goal} colors={colors} busy={busy} sheet={sheet} message={warning}
     onAnswer={goal.owner === agentId ? replyHere : undefined}
     onReply={goal.owner === agentId ? reply : undefined}
     connections={<GoalLinks goal={goal} colors={colors} close={close} />}
@@ -146,7 +146,7 @@ export function GoalPanel({ agentId, colors, close, sheet, onHold, fromList }: {
     : <GoalSurface sheet={sheet} colors={colors}>
       {warning}
       <Copy colors={colors} muted small>This chat has no goal yet. You can keep working without one or add a goal here.</Copy>
-      <GoalForm colors={colors} starts busy={busy} onSave={(draft) => send("save", draft)} onCancel={() => close?.()} />
+      <GoalForm readLimits={readLimits} colors={colors} starts busy={busy} onSave={(draft) => send("save", draft)} onCancel={() => close?.()} />
     </GoalSurface>;
 }
 
