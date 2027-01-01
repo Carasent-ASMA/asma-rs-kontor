@@ -1645,8 +1645,9 @@ try {
     // end marker can only support non-verdict retirement. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
+    const closedPlan=closed && operation.standalonePlan!==undefined;
     if (closed && (prefix || following || later || inputs.length!==2 ||
-        (!operation.reviewEnd && !operation.reviewTrace && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
+        (!closedPlan && !operation.reviewEnd && !operation.reviewTrace && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
         !Array.isArray(queue.items))) throw Error();
     reviewStage='turn';
     const settled=a=>closed ?
@@ -1792,6 +1793,7 @@ try {
           operation.retirePlan!==undefined || operation.planEnd===undefined ||
           [agent,page.agent,head.agent].some(a=>a.backgroundWork?.runningCount!==0 ||
             (a.backgroundWork.count??0)!==0) || pluginHash(tools)!==operation.standalonePlan) throw Error();
+      if (closedPlan) evidence.attentionReason=agent.attentionReason;
       evidence.standalonePlan=operation.standalonePlan;
     }
     if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
@@ -1802,7 +1804,7 @@ try {
           a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0))) throw Error();
       // Require both complete foreground inputs and Claude's own final stop on this session.
       const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
-      if (!parent || reuse || closed || boundary || intermediate || rechecked || commit ||
+      if (!parent || reuse || (closed && !closedPlan) || boundary || intermediate || rechecked || commit ||
           operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
           input.clientMessageId!=null || page.planSource?.length!==rows.length ||
           agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||

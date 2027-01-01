@@ -127,7 +127,9 @@ def plan(terms, requests, previous=None, *, supervisor=None):
             from . import architect
             if standalone:
                 binding[0] = "ticket"
-            answer, assignment = architect.evidence(terms, key, request, digest, supervisor)
+            pinned = enrolled.get(key, {}) if standalone and previous.get("status") == "active" else {}
+            answer, assignment = architect.evidence(terms, key, request, digest, supervisor,
+                                                    enrolled=pinned.get("challenge"))
             need(
                 answer.get("scope") == binding,
                 "Check this plan digest, task and baseline independently.",

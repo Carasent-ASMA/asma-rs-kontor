@@ -311,7 +311,7 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     if vendors:
         extension["excluded_vendors"] = vendors
     lifecycle.validate(grown, extension)
-    legacy = plan_history.recheck_legacy(grown, extension)
+    legacy = plan_history.recheck_legacy(grown, extension, enrolled=record["status"] == "active")
     if (grown, extension, "active") == (old, pinned, record["status"]):
         if "ticket_topic" in grown:
             with guidance._history(grown["project"], wait=False) as db:

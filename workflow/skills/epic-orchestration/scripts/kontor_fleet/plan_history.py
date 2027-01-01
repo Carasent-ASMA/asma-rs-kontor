@@ -309,7 +309,7 @@ def legacy_activity(db, terms):
     return pending
 
 
-def recheck_legacy(terms, extension):
+def recheck_legacy(terms, extension, *, enrolled=False):
     """Read the original sessions outside the write transaction. Never reseal."""
     if "ticket_topic" not in terms:
         return {}
@@ -320,7 +320,7 @@ def recheck_legacy(terms, extension):
             d.check_challenge(db, terms, extension)
     for state in pending.values():
         try:
-            architect._report(state)
+            architect._report(state, enrolled=enrolled)
         except (OSError, ValueError, KeyError, TypeError):
             raise d.Hold("review_preparation", "Reconcile the earlier standalone consultation's original "
                          "session and tool history. Preserve its receipt and reservation.") from None

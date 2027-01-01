@@ -395,6 +395,13 @@ session without reissuing the work or changing the receipt. Restore that
 evidence if missing. A withdrawn watch alone does not invalidate the
 retained proof.
 
+For an already enrolled standalone plan, the original advisor chat can
+remain closed during initial QA registration and identical replay. Fleet must
+still read the original native turn and provider history and reproduce
+the exact saved proof. Interrupted or archived chats, additional inputs
+and missing evidence stay held. Closure cannot establish the first
+receipt or grant verification credit.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private
