@@ -58,7 +58,7 @@ it("reads the configured goal word limit without changing a goal", async () => {
 });
 
 it("carries long goal responses without widening other Fleet commands", async () => {
-  const body = "result ".repeat(50000);
+  const body = "mål 🚀 ".repeat(40000);
   expect((await runEditCommand("cat", [], body)).failure).toBe("size");
   const f = setup();
   const script = join(f.root, "echo-draft");

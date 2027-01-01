@@ -62,6 +62,10 @@ const field = (colors: Colors) => ({ minHeight: CONTROL_HEIGHT, paddingHorizonta
 
 const PLACES: [string, string][] = [["dev", "Dev"], ["stage", "Stage"], ["production", "Production"], ["this Mac", "This Mac"]];
 const EMPTY: GoalDraft = { name: "", result: "", merge: false, release: false, limit: null };
+// Mirror Fleet's _plain(..., paragraphs=True) before counting and submitting.
+const HIDDEN = /[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/gu;
+const resultText = (text: string) => text.normalize("NFC").replace(HIDDEN, "").replace(/\u001f/g, " ")
+  .replace(/\r\n?|[\v\f\u001c-\u001e\u0085\u2028\u2029]/g, "\n").trim();
 type LimitReader = (input: Record<string, never>) => Promise<{ resultMaxWords: number | null }>;
 /** With `starts`, saving is also the approval: the person sets the goal instead of answering a suggestion. */
 export function GoalForm({ readLimits, goal = EMPTY, colors, starts = false, busy = false, moved = false, onSave, onCancel }: { readLimits?: LimitReader; goal?: GoalDraft; colors: Colors; starts?: boolean; busy?: boolean; moved?: boolean; onSave(draft: GoalDraft): unknown; onCancel(): void }) {
@@ -80,8 +84,8 @@ export function GoalForm({ readLimits, goal = EMPTY, colors, starts = false, bus
       .catch(() => { if (live) setMaxWords(null); });
     return () => { live = false; };
   }, [readLimits]);
-  const body = result.replace(/\r\n?/g, "\n").trim().normalize("NFC");
-  const parts = body.match(/[^\s\u0085\u001c-\u001f]+/gu) ?? [];
+  const body = resultText(result);
+  const parts = body.match(/\S+/gu) ?? [];
   const words = parts.length;
   const problem = maxWords === null ? "Couldn’t read the goal limit. Check orchestration/goals.yml and reopen the editor."
     : maxWords && words > maxWords ? `Shorten the result by ${words - maxWords} ${words - maxWords === 1 ? "word" : "words"}.`

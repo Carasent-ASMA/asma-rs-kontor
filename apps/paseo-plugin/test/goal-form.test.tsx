@@ -87,7 +87,9 @@ it("reads a custom word limit on reopening the form", async () => {
   runtime.maxWords = 2;
   await press("Edit goal");
   expect(find("Save").disabled).toBe(true);
-  await type("Result", "Publish dashboard");
+  await type("Result", "x" + "\u200b".repeat(12) + " y");
+  expect(find("Save").disabled).toBe(true);
+  await type("Result", "Publish \u200b dashboard");
   expect(dom.window.document.body.textContent).toContain("2 / 2 words");
   expect(find("Save").disabled).toBe(false);
 });

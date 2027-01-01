@@ -447,7 +447,7 @@ class LeadGoal(unittest.TestCase):
     def test_goal_result_word_limit_and_paragraphs(self):
         body = "First paragraph.\n\nSecond:\n  " + "målet " * 9996 + "done"
         self.assertEqual(len(body.split()), 10_000)
-        given = body.replace("\n", "\r\n").replace("First", "Fi\u200brst")
+        given = body.replace("\n", "\r\n").replace("First ", "Fi\u200brst\x1f")
         saved = self.tap("save", draft=dict(DRAFT, result=given))
         for notice in (saved["notice"], self.remind(120)["notice"]):
             self.assertIn("kontor-fleet goal status", notice)

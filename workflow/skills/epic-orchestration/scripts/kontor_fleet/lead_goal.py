@@ -153,7 +153,7 @@ def _custody(owner):
 def _plain(text, *, paragraphs=False):
     text = _HIDDEN.sub("", unicodedata.normalize("NFC", text))
     if paragraphs:
-        return "\n".join(text.splitlines()).strip()
+        return "\n".join(text.replace("\x1f", " ").splitlines()).strip()
     return " ".join(text.split())
 
 
