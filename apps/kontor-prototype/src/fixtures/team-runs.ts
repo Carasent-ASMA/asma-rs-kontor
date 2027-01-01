@@ -64,7 +64,8 @@ export function teamSnapshot(state = ""): TeamSnapshot {
   if (state === "partial") {
     drafts.slots[3] = { ...drafts.slots[3]!, state: "unknown", agentId: null, detail: "", model: null };
     forms.slots[1] = { ...forms.slots[1]!, state: "permission", detail: "Waiting for a native permission" };
-    snapshot.ungrouped = [{ agentId: "other-specialist", title: "Unassigned specialist" }];
+    snapshot.ungrouped = [{ agentId: "other-specialist", title: "Unassigned specialist", workspaceId: "demo-lead", state: "idle" }];
+    snapshot.backgroundSessions = [{ agentId: "build-monitor", title: "Build monitor", workspaceId: "demo-lead", state: "working" }];
   }
   if (state === "another") {
     forms.decision = { ...decision, goalId: "other-goal", question: "Where should form progress be saved?" };

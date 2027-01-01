@@ -29,7 +29,8 @@ export function TeamsDemo() {
     return { sent: true, message: null };
   };
   const onOpen = async (agentId: string) => {
-    if (!data.runs.some(run => run.slots.some(slot => slot.agentId === agentId)) && !data.ungrouped.some(item => item.agentId === agentId))
+    if (!data.runs.some(run => run.slots.some(slot => slot.agentId === agentId)) &&
+        ![...data.ungrouped, ...(data.backgroundSessions ?? [])].some(item => item.agentId === agentId))
       return "This specialist is no longer listed.";
     logHostEvent("navigation.openAgent", agentId);
     setSpecialist(agentId);

@@ -54,7 +54,7 @@ describe("Native ticket discovery", () => {
       .mockResolvedValueOnce({ entries: entries.slice(0, 200), pageInfo: { hasMore: true, nextCursor: "two" } })
       .mockResolvedValueOnce({ entries: entries.slice(199), pageInfo: { hasMore: false } });
     const children = await directChildren({ agents: { list } } as unknown as Parameters<typeof directChildren>[0], lead);
-    const filter = { labels: { "paseo.parent-agent-id": lead }, includeArchived: false };
+    const filter = { labels: { "paseo.parent-agent-id": lead }, includeArchived: false, includeBackground: true };
     expect(list.mock.calls).toEqual([[{ filter, page: { limit: 200 } }], [{ filter, page: { limit: 200, cursor: "two" } }]]);
     expect([...children.keys()]).toEqual(ids);
   });
