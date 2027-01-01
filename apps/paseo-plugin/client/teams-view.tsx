@@ -3,6 +3,8 @@ import { Pressable, Text, View, useWindowDimensions, type ScrollView as NativeSc
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
 import type { Specialist, TeamRun, TeamSnapshot } from "../shared/team-runs";
 import { composerRunningInk, readableInk } from "./session-status-ink";
+import { useSharedPulse } from "./composer-pulse";
+import { WorkSpinnerMark } from "./work-spinner";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 
 const filters = { all: "All", needs: "Needs you", working: "Working", done: "Done" };
@@ -43,9 +45,13 @@ const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
 const grow = { flex: 1, minWidth: 0 } as const;
 const touchHeight = Math.max(CONTROL_HEIGHT, 44);
 const hit = { minWidth: 44, minHeight: touchHeight, alignItems: "center", justifyContent: "center" } as const;
-const icons = { done: "CircleCheck", needs: "CircleAlert", working: "LoaderCircle", blocked: "OctagonAlert",
+const icons = { done: "CircleCheck", needs: "CircleAlert", working: null, blocked: "OctagonAlert",
   unknown: "CircleHelp", closed: "CircleStop", idle: "CircleDashed", permission: "LockKeyhole" };
 type State = keyof typeof icons;
+function WorkingMark({ colors }: { colors: Colors }) {
+  const pulse = useSharedPulse(true);
+  return <WorkSpinnerMark colors={colors} pulse={pulse} />;
+}
 export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen, onReply }: Props) {
   const { width, fontScale } = useWindowDimensions();
   const [size, resize] = useState(width), [more, showMore] = useState(false);
@@ -65,7 +71,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     <Text style={{ fontSize: size, fontWeight: bold ? "600" : "400", color: readableInk(color, c, 4.5), flexShrink: 1 }}>{text}</Text>;
   const icon = (name: string, color = c.foreground, size = 17) => <Icon name={name} color={color} size={size} />;
   const badge = (s: State, label = states[s]) => <View style={{ ...row, gap: 4 }}>
-    {icon(icons[s], ink(s), 14)}{txt(label, ink(s), 13, true)}</View>;
+    {s === "working" ? <WorkingMark colors={c} /> : icon(icons[s], ink(s), 14)}{txt(label, ink(s), 13, true)}</View>;
   const control = (id: string, label: string, name: string, press: () => void) =>
     <Pressable testID={id} accessibilityRole="button" accessibilityLabel={label} onPress={press} style={hit}>
       <View style={{ ...hit, minHeight: 32, minWidth: 32, borderRadius: 18, backgroundColor: c.surface2 }}>{icon(name)}</View>

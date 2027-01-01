@@ -27,7 +27,7 @@ const draw = (hostId: string) => ui.hooks.render(() => display({ host: { id: hos
 beforeEach(() => { ui.state = preference(true); ui.hooks = ui.fresh(); });
 afterEach(() => { ui.hooks.unmount(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-vi.mock("react-native", () => ({ Text: () => null }));
+vi.mock("react-native", () => ({ Easing: { linear: (v: number) => v }, Text: () => null }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({}));
 vi.mock("../client/session-actions", () => ({ openSessionById: vi.fn() }));
 let notify: (state: DirectoryState) => void;
