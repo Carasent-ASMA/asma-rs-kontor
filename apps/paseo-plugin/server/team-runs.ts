@@ -1,3 +1,4 @@
+import { byTicket, directChildren, ticketRole, type Observation } from "./ticket-teams";
 import { homedir } from "node:os";
 import { lstatSync, realpathSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -79,12 +80,30 @@ export function verifyEpicPath(root: string, dir: string, epic: string, ticket: 
   }
 }
 
+// A Fleet delivery or QA worktree can live outside the epic directory.
+// Validate its native project root and workspace attachment independently
+// of the ticket label. No project can opt in by changing a chat title.
+export function attachedTicket(root: string, w: Awaited<ReturnType<typeof workspace>>, scope: Scope, ticket: string) {
+  const dir = w.projectRootPath, epic = dir && basename(dir);
+  const name = w.title ?? w.name;
+  if (!dir || !epic || !belongsToProject(epic, scope.project) || !belongsToProject(ticket, scope.project) ||
+      (w.projectCustomName ?? w.projectDisplayName) !== "ESW • " + epic ||
+      !("parentWorkspaceId" in w) || w.parentWorkspaceId !== scope.workspaceId ||
+      !(name === "TSW • " + ticket || name === "ASW • " + ticket || name?.startsWith("ASW • " + ticket + " • "))) return false;
+  const physical = realpathSync(root), expected = join(physical, epic);
+  if ((dir !== join(root, epic) && dir !== expected) || realpathSync(dir) !== expected) return false;
+  return [physical, expected].every(path => {
+    const meta = lstatSync(path);
+    return meta.isDirectory() && meta.uid === process.getuid?.() && !(meta.mode & 0o022);
+  });
+}
+
 async function target(api: PaseoApi, home: string, scope: Scope, id: string, ticket: string) {
   const w = await workspace(api, id), projectId = w.projectId!;
   // An epic has its own native workspace group. Pin that exact ID at reservation.
   const binding = await readBinding(promptsRoot(home), projectId);
   if (binding) check(binding.project_key === scope.project);
-  else {
+  else if (!attachedTicket(join(homedir(), ".local/share/paseo/epic-projects"), w, scope, ticket)) {
     // Direct ticket workspaces are outside the desk project. Match the private
     // checkout and both native names, never an arbitrary unbound directory.
     const dir = w.workspaceDirectory, epic = dir && basename(dirname(dir));
@@ -193,16 +212,20 @@ export function projectSlot(s: Scope, r: Placement, slot: PlacementSlot, agent?:
   const base = { id: slot.id, role: slot.role };
   if (!agent || !slot.binding || !eligible(agent, s, r, slot) || digest(identity(agent)) !== digest(slot.binding))
     return { ...base, agentId: null, model: null, state: "unknown", detail: "Placement unconfirmed" };
-  const progress = turn(agent) && turn(agent) === slot.progress?.turn ? slot.progress : undefined;
-  const state = outstanding(agent) ? "permission" : agent.lastError || agent.attentionReason === "error" ? "blocked" :
-    working(agent) ? "working" : progress?.state === "blocked" ? "blocked" : cleanIdle(agent) && progress?.state === "done" ? "done" : "idle";
+  return projectActivity(base, agent, slot.progress);
+}
+
+function projectActivity(base: Pick<Specialist, "id" | "role" | "caption">, agent: Agent, recorded?: PlacementSlot["progress"]): Specialist {
+  const progress = turn(agent) && turn(agent) === recorded?.turn ? recorded : undefined;
+  const state = outstanding(agent) ? "permission" : agent.status === "error" || agent.lastError || agent.attentionReason === "error" ? "blocked" :
+    working(agent) || agent.status === "initializing" ? "working" : agent.status === "closed" ? "closed" : progress?.state === "blocked" ? "blocked" : cleanIdle(agent) && progress?.state === "done" ? "done" : "idle";
   const detail = state === "permission" ? "Open chat for native controls" : state === progress?.state ? progress.detail :
-    state === "blocked" ? "Check the specialist chat" : state === "working" ? "In progress" : "No active turn";
+    state === "blocked" ? "Check the specialist chat" : state === "closed" ? "Session closed" : state === "working" ? "In progress" : "No active turn";
   return { ...base, agentId: agent.id, model: agent.runtimeInfo?.model ?? agent.model ?? null, state, detail };
 }
 
 type Query = z.infer<typeof teamScope>;
-export async function projectRuns(api: PaseoApi, query: Query, candidates: string[] = []): Promise<TeamSnapshot> {
+export async function projectRuns(api: PaseoApi, query: Query, candidates: string[] = [], discover = false, titles = false): Promise<TeamSnapshot> {
   const home = resolveTrustedPaseoHome(rawHome()).root;
   const owner = { agentId: query.lead, workspaceId: query.workspaceId, cwd: "" };
   const s = await authorize(api, home, owner);
@@ -230,16 +253,27 @@ export async function projectRuns(api: PaseoApi, query: Query, candidates: strin
   }));
   const listed = data.filter(r => r !== null);
   const linked = new Set(listed.flatMap(r => r.slots.map(slot => slot.agentId)));
-  const other = await Promise.all([...new Set(candidates)].filter(id => !linked.has(id)).map(async id => {
+  const observed: Observation[] = [];
+  const native = discover ? await directChildren(api, s.lead) : new Map<string, Agent>();
+  for (const [id, child] of native) if (!agents.has(id)) agents.set(id, Promise.resolve(child));
+  const reserved = new Set(runs.flatMap(r => r.slots.map(slot => slot.binding?.agentId)));
+  const other = await Promise.all([...new Set([...native.keys(), ...candidates])].filter(id => !linked.has(id)).map(async id => {
     const a = await get(id);
     if (!a || !ownedChild(a, s) || !a.workspaceId) return null;
-    const projectId = await project(a.workspaceId, a.labels?.task ?? "");
-    if (!projectId || (projectId !== s.nativeProject && !visible.some(r =>
-      r.target.workspace === a.workspaceId && r.target.projectId === projectId))) return null;
+    const key = ticketRole(a, s.project);
+    const projectId = await project(a.workspaceId, key?.ticket ?? "");
+    if (!projectId) return null;
+    if (discover && key && !reserved.has(id) && !a.labels?.["team.placement"]) {
+      const slot = projectActivity({ id: "native-" + a.id, role: key.role, caption: a.title?.trim() || "Specialist" }, a);
+      observed.push({ ticket: key.ticket, slot, created: Date.parse(a.createdAt) || 0 });
+      return null;
+    }
+    if (projectId !== s.nativeProject && !visible.some(r =>
+      r.target.workspace === a.workspaceId && r.target.projectId === projectId)) return null;
     return { agentId: id, title: a.title || "Specialist" };
   }));
   check(scopeKey(s) === scopeKey(await authorize(api, home, owner)) && revision === placements(home, s).revision);
-  return { ...query, project: s.project, observed: Date.now(), schema: 1, revision, runs: listed, ungrouped: other.filter(a => a !== null) };
+  return { ...query, project: s.project, observed: Date.now(), schema: 1, revision, runs: discover ? byTicket(s, listed, observed, titles) : listed, ungrouped: other.filter(a => a !== null) };
 }
 
 export function contributeTeamRuns(server: PluginServerContext) {
@@ -260,7 +294,7 @@ export function contributeTeamRuns(server: PluginServerContext) {
   });
   server.handle(readTeamRuns, async (input, context) => {
     check(personalSession.safeParse(context).success);
-    const { candidates, ...scope } = readTeamRuns.input.parse(input);
-    return projectRuns(context.paseo, scope, candidates);
+    const { candidates, discover, titles, ...scope } = readTeamRuns.input.parse(input);
+    return projectRuns(context.paseo, scope, candidates, discover, titles);
   });
 }

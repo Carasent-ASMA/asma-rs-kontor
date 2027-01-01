@@ -401,8 +401,7 @@ def fence(db, project, state):
             if pin := (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(task):
                 from . import prior_writer
 
-                prior_writer.original(db, pin)
-                _require(prior_writer.follows(pin, state.get("correction_proof")), "existing_order")
+                _require(prior_writer.follows(db, pin, state.get("correction_proof")), "existing_order")
             _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
 
 

@@ -806,7 +806,7 @@ def _linked_release(db, project, supervisor, goal, record, task):
     worker = attempt["agent_id"]
     saved = goal.get("worker_resumes", {}).get(worker)
     d._require(isinstance(saved, dict) and saved.get("linked") and saved["epic"] == goal["epic"]
-               and record["status"] == "active" and record["terms"]["owner"] == goal["owner"]
+               and record["status"] == "active"
                and state.get("delivery") and state["phase"] == "accepted" and attempt.get("accepted_id")
                and attempt["parent_input"] == dict(owner=goal["owner"], id=attempt["accepted_id"])
                and attempt["writer_epic"] == goal["epic"] and worker != goal["owner"], "outside_goal")
@@ -839,6 +839,7 @@ def release_check(supervisor, task, revision, receipts, destination=None):
                         "use goal plan with initial_qa. For settled work without that proof, use a separately "
                         "authorized integration ticket, with its own builder and independent checks before publication.")
         record = d._read(identity, expected=expected, envelope=True)
+        d._require(record["terms"]["owner"] == owner == goal["owner"], "outside_goal")
         if _belongs(record, goal):
             _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
             _live_plan(supervisor, goal, record, task)

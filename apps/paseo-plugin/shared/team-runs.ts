@@ -9,11 +9,12 @@ export const decisionSchema = z.object({
   recommended: z.number().int().nonnegative(),
 }).strict();
 const slotSchema = z.object({
-  id: z.string(), role: z.string(), agentId: z.string().nullable(), model: z.string().nullable(),
-  state: z.enum(["unknown", "idle", "working", "blocked", "done", "permission"]), detail: z.string(),
+  id: z.string(), role: z.string(), caption: z.string().optional(), agentId: z.string().nullable(), model: z.string().nullable(),
+  state: z.enum(["unknown", "idle", "closed", "working", "blocked", "done", "permission"]), detail: z.string(),
 });
 const runSchema = z.object({
   id: z.string(), ticket: z.string(), title: z.string().nullable(), template: z.string(),
+  groupedRunIds: z.array(z.string()).optional(),
   templateId: z.string(), templateRevision: z.string(), started: z.number(), revision: z.number(),
   slots: z.array(slotSchema), decision: decisionSchema.nullable(),
 });
@@ -27,7 +28,7 @@ export type TeamRun = z.infer<typeof runSchema>;
 export type Specialist = z.infer<typeof slotSchema>;
 export type TeamDecision = z.infer<typeof decisionSchema>;
 export const teamScope = z.object({ serverId: z.string().min(1), lead: z.uuid(), workspaceId: z.string().min(1) }).strict();
-export const readTeamRuns = defineRpc({ name: "teams.runs", input: teamScope.extend({ candidates: z.array(z.uuid()).max(80) }), output: snapshotSchema });
+export const readTeamRuns = defineRpc({ name: "teams.runs", input: teamScope.extend({ candidates: z.array(z.uuid()).max(80), discover: z.boolean().optional(), titles: z.boolean().optional() }), output: snapshotSchema });
 export const teamIndex = defineRpc({
   name: "teams.index",
   input: z.object({ serverId: z.string().min(1), leads: z.array(teamScope.omit({ serverId: true })).max(500) }).strict(),

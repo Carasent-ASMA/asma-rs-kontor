@@ -281,9 +281,8 @@ def _writer(db, identity, task, *, reassessed=None):
                        "writer_unsettled")
             rows = [row[1:]]
         else:
-            prior_writer.original(db, prior)
             d._require(state.get("delivery", {}).get("id") == identity
-                       and prior_writer.follows(prior, state.get("correction_proof")), "writer_unsettled")
+                       and prior_writer.follows(db, prior, state.get("correction_proof")), "writer_unsettled")
             prior = None
     for goal, body in rows:
         state = json.loads(body)

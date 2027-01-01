@@ -245,6 +245,10 @@ class PriorWriter(unittest.TestCase):
         with delivery._snapshot(h.project) as db:
             review = team.pending(db, identity, task, self.assignment, self.commit)
             self.assertEqual(review["writer"], self.assignment)
+            from kontor_fleet import prior_writer
+            pin = lifecycle.extension(identity)["prior_writers"][task]
+            other = dict(lineage=[[pin["assignment"], root, "0" * 64]])
+            self.assertFalse(prior_writer.follows(db, pin, other))
         self.finish_review("mobile-fix")
 
     def test_check_then_audit(self):

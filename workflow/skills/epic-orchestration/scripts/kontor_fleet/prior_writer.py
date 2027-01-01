@@ -18,9 +18,14 @@ def original(db, pin):
     return row[0], state
 
 
-def follows(pin, proof):
-    """Only the normal, independently validated failure chain can extend an earlier order."""
-    return any(item[0] == pin["assignment"] for item in (proof or {}).get("lineage", []))
+def follows(db, pin, proof):
+    """Match the recorded failure, including the exact evidence carried by dispatch."""
+    order, _ = original(db, pin)
+    failed = db.execute("""SELECT COALESCE(a.evidence_hash,r.evidence_hash) FROM results r
+                           LEFT JOIN reassessments a USING(assignment_id)
+                           WHERE r.assignment_id=? AND (r.outcome='failed' OR a.assignment_id IS NOT NULL)""",
+                        (pin["assignment"],)).fetchone()
+    return failed and [pin["assignment"], order, failed[0]] in (proof or {}).get("lineage", [])
 
 
 def _latest(db, task):

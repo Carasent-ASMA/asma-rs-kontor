@@ -24,6 +24,9 @@ The surrounding chat, specialist navigation and Goal replies are simulated
 locally. Reload to reset. Append `&open=1` for the sheet or `&teamState=partial`,
 `empty`, `loading`, `error`, `long`, `changed`, `uncertain` or `another` for alternate states.
 `long` includes two runs of one ticket and duplicate roles.
+Use `&teamState=automatic` for fourteen synthetic native chats across three tickets.
+The last ticket includes two engineers and two testers. The browser check follows
+both the role indicator and roster row to each of the fourteen chat targets.
 
 After building the prototype, run
 `EVIDENCE_DIR=/path/outside/checkout node apps/kontor-prototype/scripts/teams.browser.mjs`
