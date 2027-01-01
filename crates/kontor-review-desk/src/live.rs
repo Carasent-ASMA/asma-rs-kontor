@@ -818,6 +818,7 @@ struct Held {
 enum Decision {
     Skip,
     Restore,
+    RestoreHold,
     Recover,
     Work,
     Hold {
@@ -892,6 +893,28 @@ fn publication_matches(
     Ok(())
 }
 
+/// Whether the commit already shows a hold result.
+fn hold_visible(open: &Open) -> bool {
+    open.mark.as_ref().is_some_and(|mark| {
+        (mark.state == "PENDING" && mark.text.starts_with(PERSON)) || mark.state == "FAILURE"
+    })
+}
+
+/// Never post a second unsettled-attempt hold for one commit. If the hold post
+/// is already there but its status mark is missing, restore the mark instead.
+fn settle_hold(open: &Open, reason: &str, keep_record: bool) -> Decision {
+    if hold_visible(open) {
+        return Decision::Skip;
+    }
+    if open.has_hold_post() {
+        return Decision::RestoreHold;
+    }
+    Decision::Hold {
+        reason: reason.to_owned(),
+        keep_record,
+    }
+}
+
 /// The single admission and recovery decision for a pull request.
 fn decision(
     folder: &Path,
@@ -906,32 +929,31 @@ fn decision(
     }
     let waiting = open.waits(now);
     let latest_order = open.latest_order();
+    let ordered_after_mark =
+        latest_order.is_some_and(|at| open.mark.as_ref().is_none_or(|mark| at > mark.at));
     let record = match inspect_record(folder, &open.pr) {
         Ok(record) => record,
         Err(reason) => {
-            return if waiting {
-                Decision::Hold {
-                    reason,
-                    keep_record: false,
-                }
+            return if waiting || hold_visible(open) || open.has_hold_post() {
+                settle_hold(open, &reason, false)
             } else {
                 Decision::Skip
             };
         }
     };
     let Some(record) = record else {
-        if !waiting {
+        let restore_hold = open.has_hold_post() && !ordered_after_mark;
+        if !waiting && !restore_hold && !hold_visible(open) {
             return Decision::Skip;
         }
         return if open
             .mark
             .as_ref()
             .is_some_and(|mark| mark.state == "PENDING" && !mark.text.starts_with(PERSON))
+            || restore_hold
+            || hold_visible(open)
         {
-            Decision::Hold {
-                reason: "the earlier review attempt has no record".to_owned(),
-                keep_record: false,
-            }
+            settle_hold(open, "the earlier review attempt has no record", false)
         } else {
             Decision::Work
         };
@@ -978,11 +1000,8 @@ fn decision(
             return Decision::Work;
         }
         if record.has_started() {
-            return if waiting || open.mark.is_none() {
-                Decision::Hold {
-                    reason: "the earlier review attempt was interrupted".to_owned(),
-                    keep_record: true,
-                }
+            return if waiting || open.mark.is_none() || hold_visible(open) || open.has_hold_post() {
+                settle_hold(open, "the earlier review attempt was interrupted", true)
             } else {
                 Decision::Skip
             };
@@ -990,11 +1009,19 @@ fn decision(
         if newer_order {
             return Decision::Work;
         }
-        return if waiting || open.mark.is_none() || retry_due {
-            Decision::Hold {
-                reason: "the earlier review attempt is not settled".to_owned(),
-                keep_record: false,
-            }
+        let base_same = record.base == open.pr.base;
+        let head_same = record.head == open.pr.head;
+        let text_same = record.title == open.pr.title && record.body == open.pr.body;
+        if policy_ok && base_same && (!head_same || !text_same) {
+            return Decision::Work;
+        }
+        return if waiting
+            || open.mark.is_none()
+            || retry_due
+            || hold_visible(open)
+            || open.has_hold_post()
+        {
+            settle_hold(open, "the earlier review attempt is not settled", false)
         } else {
             Decision::Skip
         };
@@ -1013,11 +1040,8 @@ fn decision(
         return Decision::Skip;
     }
     if record.has_started() {
-        return if waiting || open.mark.is_none() {
-            Decision::Hold {
-                reason: "the earlier review attempt was interrupted".to_owned(),
-                keep_record: true,
-            }
+        return if waiting || open.mark.is_none() || hold_visible(open) || open.has_hold_post() {
+            settle_hold(open, "the earlier review attempt was interrupted", true)
         } else {
             Decision::Skip
         };
@@ -1244,6 +1268,18 @@ impl Job {
                     .map(|()| Refusal::None)
                     .map_err(|e| (e, Retry::Hour));
             }
+            Decision::RestoreHold => {
+                let Some(mark) = now.hold_post() else {
+                    return Ok(Refusal::None);
+                };
+                let (state, text) = restored(mark);
+                return self
+                    .forge
+                    .mark(&now.pr, state, &text)
+                    .await
+                    .map(|()| Refusal::None)
+                    .map_err(|e| (e, Retry::Hour));
+            }
             Decision::Recover => return self.recover(&now).await,
             Decision::Hold {
                 reason,
@@ -1324,8 +1360,14 @@ impl Job {
                         .hold_record(open, &record, "the earlier review attempt was interrupted")
                         .await;
                 }
+                let safe_refresh = !record.finished
+                    && policy_ok
+                    && record.base == pr.base
+                    && (record.head != pr.head
+                        || record.title != pr.title
+                        || record.body != pr.body);
                 if !inputs || !policy_ok {
-                    if record.finished || newer_order {
+                    if record.finished || newer_order || safe_refresh {
                         if self.daily.left() == 0 {
                             return Err(DAILY_LIMIT.to_owned());
                         }
@@ -1356,7 +1398,7 @@ impl Job {
                             .hold(open, "the earlier review attempt is not settled")
                             .await;
                     }
-                } else if record.finished {
+                } else if record.finished || newer_order {
                     if self.daily.left() == 0 {
                         return Err(DAILY_LIMIT.to_owned());
                     }
@@ -1742,7 +1784,7 @@ impl Job {
             open_questions: vec![],
             left_out: vec![],
         };
-        self.publish_hold(&open.pr, &outcome).await
+        self.publish_hold(open, &outcome).await
     }
 
     /// Hold an interrupted attempt, keeping any accepted blocker and gaps.
@@ -1753,15 +1795,21 @@ impl Job {
         reason: &str,
     ) -> Result<Refusal, String> {
         let outcome = check::held_outcome(&self.config, record, reason);
-        self.publish_hold(&open.pr, &outcome).await
+        self.publish_hold(open, &outcome).await
     }
 
-    async fn publish_hold(
-        &self,
-        pr: &room::PullRequest,
-        outcome: &Outcome,
-    ) -> Result<Refusal, String> {
+    async fn publish_hold(&self, open: &Open, outcome: &Outcome) -> Result<Refusal, String> {
+        let pr = &open.pr;
         let (state, text) = verdict(outcome, Retry::Never);
+        if open.has_hold_post() {
+            if !hold_visible(open)
+                && let Some(mark) = open.hold_post()
+            {
+                let (state, text) = restored(mark);
+                self.forge.mark(pr, state, &text).await?;
+            }
+            return Ok(Refusal::None);
+        }
         if let Some(body) = forge::post(outcome, &pr.head, &[], &self.config.book) {
             self.forge.post(pr, &body).await?;
         }
@@ -4579,6 +4627,123 @@ bindings:
         h.pr_state(number)["head"].as_str().unwrap().to_owned()
     }
 
+    fn done_seat(company: &str, name: &str) -> crate::session::Seat {
+        crate::session::Seat {
+            agent: format!("agent-{name}"),
+            model: Model {
+                company: company.to_owned(),
+                provider: "provider".to_owned(),
+                model: name.to_owned(),
+                effort: None,
+            },
+            corrected: false,
+            seconds: 1,
+        }
+    }
+
+    fn clean_report() -> crate::report::Report {
+        crate::report::Report {
+            blocking: vec![],
+            suggestions: vec![],
+            questions: vec![],
+            answers: vec![],
+            unread: vec![],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn done_attempt(
+        h: &Harness,
+        number: u64,
+        attempt: &str,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        policy: &str,
+        checker: crate::report::Report,
+        advisor: crate::report::Report,
+    ) -> crate::attempt::Record {
+        crate::attempt::Record {
+            schema_version: 1,
+            attempt: attempt.to_owned(),
+            repository: h.repo.clone(),
+            number,
+            base: base.to_owned(),
+            head: head.to_owned(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            started: Timestamp::now().to_string(),
+            policy: policy.to_owned(),
+            order: None,
+            checker: Some(crate::attempt::Checker {
+                attempt: attempt.to_owned(),
+                request: format!("{attempt}-checker"),
+                status: crate::attempt::Status::Done,
+                failures: vec![],
+                seat: Some(done_seat("a", "chk-a")),
+                report: Some(checker),
+            }),
+            advisors: vec![crate::attempt::Advisor {
+                attempt: attempt.to_owned(),
+                request: format!("{attempt}-security"),
+                specialist: "security".to_owned(),
+                status: crate::attempt::Status::Done,
+                questions: vec![],
+                failures: vec![],
+                error: None,
+                seat: Some(done_seat("b", "spec-b")),
+                report: Some(advisor),
+            }],
+            publication: None,
+            finished: false,
+            waiting_for: vec![],
+        }
+    }
+
+    fn write_attempt(h: &Harness, record: &crate::attempt::Record) -> (PathBuf, Vec<u8>) {
+        record.check().unwrap();
+        let file = h.attempt_path(record.number);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(record).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        (file, bytes)
+    }
+
+    fn history_file(h: &Harness, number: u64, attempt: &str) -> PathBuf {
+        let key = crate::room::key(&h.repo, number);
+        h.dir
+            .join(format!("desk/attempts/history/{key}-{attempt}.json"))
+    }
+
+    fn age_mark(h: &Harness, number: u64) {
+        h.edit(|state| {
+            let pr = state["prs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|pr| pr["number"] == json!(number))
+                .unwrap();
+            pr["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+    }
+
+    fn add_order(h: &Harness, number: u64) {
+        h.edit(|state| {
+            let pr = state["prs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|pr| pr["number"] == json!(number))
+                .unwrap();
+            pr["comments"].as_array_mut().unwrap().push(json!({
+                "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                "author": {"login": "someone"}
+            }));
+        });
+    }
+
     #[tokio::test]
     async fn an_interrupted_attempt_holds_only_that_pull_request_and_keeps_its_progress() {
         let h = Harness::new(&Plan {
@@ -4737,7 +4902,7 @@ bindings:
     }
 
     #[tokio::test]
-    async fn stale_or_unreadable_records_hold_only_their_pull_requests() {
+    async fn unreadable_records_hold_only_their_pull_requests_while_stale_heads_refresh() {
         let h = Harness::new(&PLAN);
         h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
         h.pr(2, &[("plain.rs", b"fn b() {}\n")]);
@@ -4777,18 +4942,22 @@ bindings:
                 format!("{PERSON}: the earlier review record could not be read"),
             )
         );
+        assert_eq!(h.mark(2), ("SUCCESS".to_owned(), "Passed".to_owned()));
         assert_eq!(
-            h.mark(2),
-            (
-                "PENDING".to_owned(),
-                format!("{PERSON}: the earlier review attempt is not settled"),
-            )
+            std::fs::read(history_file(&h, 2, "old-attempt")).unwrap(),
+            stale_bytes
         );
+        assert_ne!(std::fs::read(&stale_file).unwrap(), stale_bytes);
         h.round(&mut shift).await.unwrap();
         assert_eq!(h.mark(3), ("SUCCESS".to_owned(), "Passed".to_owned()));
-        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV A".to_owned(), "chk-a".to_owned())
+            ]
+        );
         assert_eq!(std::fs::read(&bad).unwrap(), bad_bytes);
-        assert_eq!(std::fs::read(&stale_file).unwrap(), stale_bytes);
     }
 
     #[tokio::test]
@@ -4907,6 +5076,645 @@ bindings:
             1,
             "the unfinished old record was not preserved separately"
         );
+    }
+
+    #[tokio::test]
+    async fn an_edited_title_and_description_starts_one_fresh_review_without_holds() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 50);
+        let head = h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h.reviews().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "review never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.edit(|state| {
+            state["prs"][0]["title"] = json!("A new title");
+            state["prs"][0]["body"] = json!("A new description");
+        });
+        Harness::drain(&mut shift).await;
+        assert!(h.posts(1).is_empty(), "a stale review was posted");
+        assert_eq!(
+            h.mark(1),
+            ("PENDING".to_owned(), "Being reviewed".to_owned())
+        );
+        let old_file = h.attempt_path(1);
+        let old_bytes = std::fs::read(&old_file).unwrap();
+        let old_record: Value = serde_json::from_slice(&old_bytes).unwrap();
+        assert_eq!(old_record["finished"], false);
+        assert!(old_record["publication"].is_null());
+        assert!(old_record["order"].is_null());
+        assert_eq!(old_record["checker"]["status"], "done");
+        let advisors = old_record["advisors"].as_array().unwrap();
+        assert!(!advisors.is_empty());
+        assert!(advisors.iter().all(|advisor| advisor["status"] == "done"));
+        let old_attempt = old_record["attempt"].as_str().unwrap().to_owned();
+        let first = h.reviews();
+
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert!(h.posts(1).is_empty(), "an unsettled hold was posted");
+        let fresh = &h.reviews()[first.len()..];
+        assert_eq!(
+            fresh,
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned()),
+                ("REV DB".to_owned(), "spec-b".to_owned())
+            ],
+            "the current text was not reviewed fresh"
+        );
+        assert_eq!(
+            std::fs::read(history_file(&h, 1, &old_attempt)).unwrap(),
+            old_bytes,
+            "the old record was not archived safely"
+        );
+        let current = PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A new title".to_owned(),
+            body: "A new description".to_owned(),
+            base: h.base.clone(),
+            head: head.clone(),
+        };
+        let record = crate::attempt::read(&h.dir.join("desk"), &current)
+            .unwrap()
+            .unwrap();
+        assert_ne!(record.attempt, old_attempt);
+        assert!(record.finished && record.publication.is_none());
+        assert_eq!(record.title, "A new title");
+        assert_eq!(record.body, "A new description");
+
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.posts(1).len(), 0);
+        assert_eq!(h.reviews().len(), fresh.len() + first.len());
+    }
+
+    #[tokio::test]
+    async fn stale_findings_are_not_accepted_for_edited_text_and_the_old_record_is_archived() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let mut blocking = clean_report();
+        blocking.blocking.push(crate::report::Finding {
+            file: "plain.rs".to_owned(),
+            line: 1,
+            problem: "Anybody reads it".to_owned(),
+            failure: "a stranger reads rows".to_owned(),
+            harm: crate::report::Harm::Leak,
+            normal_use: true,
+        });
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            &h.base,
+            "Old title",
+            "Old description",
+            "",
+            blocking,
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert!(h.posts(1).is_empty(), "stale findings were posted");
+        assert_eq!(
+            h.reviews(),
+            [("REV A".to_owned(), "chk-a".to_owned())],
+            "the edited pull request was not reviewed on its current text"
+        );
+        assert_eq!(
+            std::fs::read(history_file(&h, 1, "old-attempt")).unwrap(),
+            old_bytes
+        );
+        assert_ne!(std::fs::read(&file).unwrap(), old_bytes);
+        let current = PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head: head.clone(),
+        };
+        let record = crate::attempt::read(&h.dir.join("desk"), &current)
+            .unwrap()
+            .unwrap();
+        assert!(record.finished);
+        assert_eq!(record.title, "A change");
+        assert_eq!(record.body, "B");
+
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+        assert!(h.posts(1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_head_starts_one_fresh_review_and_archives_the_old_record() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            "old-head",
+            &h.base,
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+        h.edit(|state| {
+            state["prs"][0]["reviews"].as_array_mut().unwrap().push(json!({
+                "body": "### PR desk: A person must look\n\nOld hold.\n\n<!-- kontor-pr-desk old-head look -->",
+                "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": true,
+                "author": {"login": "desk"}
+            }));
+        });
+
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(
+            h.reviews(),
+            [("REV A".to_owned(), "chk-a".to_owned())],
+            "the new head was not reviewed fresh"
+        );
+        assert_eq!(
+            h.posts(1).len(),
+            1,
+            "a new hold was posted for the new head"
+        );
+        assert_eq!(
+            std::fs::read(history_file(&h, 1, "old-attempt")).unwrap(),
+            old_bytes
+        );
+        assert_ne!(std::fs::read(&file).unwrap(), old_bytes);
+        let current = PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head: head.clone(),
+        };
+        let record = crate::attempt::read(&h.dir.join("desk"), &current)
+            .unwrap()
+            .unwrap();
+        assert!(record.finished);
+        assert_eq!(record.head, head);
+
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+        assert_eq!(h.posts(1).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_base_change_is_held_once_across_hours_restarts_and_lost_marks() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            "old-base",
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt is not settled")
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(h.reviews().is_empty(), "a stale base was reviewed");
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.posts(1).len(),
+            1,
+            "the hold was posted again after an hour"
+        );
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+
+        h.edit(|state| state["prs"][0]["status"] = Value::Null);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                "A person must look, see the review".to_owned()
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1, "a lost mark reposted the hold");
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes + 1);
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes + 1);
+    }
+
+    #[tokio::test]
+    async fn a_hold_whose_status_mark_failed_is_not_reposted_after_restart() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            "old-base",
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+        h.edit(|state| state["fail_status"] = json!(["A person must look"]));
+
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1, "the hold post was not written");
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+        assert_eq!(h.mark(1).0, "ERROR");
+
+        h.edit(|state| state["fail_status"] = json!([]));
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                "A person must look, see the review".to_owned()
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1, "the hold was posted a second time");
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+    }
+
+    #[tokio::test]
+    async fn a_visible_person_mark_stops_the_timed_repeat_when_the_hold_post_is_not_listed() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            "old-base",
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt is not settled")
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1);
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        // The post list is bounded: the earlier hold post is no longer listed.
+        h.edit(|state| state["prs"][0]["reviews"] = json!([]));
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.posts(1).len(), 0, "the timed repeat posted a second hold");
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt is not settled")
+            )
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+    }
+
+    #[tokio::test]
+    async fn restoring_a_missing_hold_does_not_prefer_a_stale_passed_result() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            "old-base",
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+        h.edit(|state| {
+            let reviews = state["prs"][0]["reviews"].as_array_mut().unwrap();
+            reviews.push(json!({
+                "body": format!("### PR desk: A person must look\n\nEarlier hold.\n\n<!-- kontor-pr-desk {head} look -->"),
+                "createdAt": (Timestamp::now() - 2.hours()).to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": true,
+                "author": {"login": "desk"}
+            }));
+            reviews.push(json!({
+                "body": format!("### PR desk: Passed\n\nStale result.\n\n<!-- kontor-pr-desk {head} passed -->"),
+                "createdAt": (Timestamp::now() - 1.hour()).to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": true,
+                "author": {"login": "desk"}
+            }));
+        });
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                "A person must look, see the review".to_owned()
+            )
+        );
+        assert_eq!(h.posts(1).len(), 2, "a hold was posted again");
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_order_starts_a_fresh_review_after_a_guarded_hold() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            "old-base",
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt is not settled")
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1);
+        age_mark(&h, 1);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+
+        add_order(&h, 1);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(
+            h.reviews(),
+            [("REV A".to_owned(), "chk-a".to_owned())],
+            "the explicit order did not start a fresh review"
+        );
+        assert_eq!(h.posts(1).len(), 1, "the explicit order added a hold post");
+        assert_eq!(
+            std::fs::read(history_file(&h, 1, "old-attempt")).unwrap(),
+            old_bytes
+        );
+        let current = PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head,
+        };
+        let record = crate::attempt::read(&h.dir.join("desk"), &current)
+            .unwrap()
+            .unwrap();
+        assert!(record.finished);
+        assert_eq!(record.base, h.base);
+        assert!(record.order.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_order_on_a_matching_unfinished_record_starts_a_fresh_attempt() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            &h.base,
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+        add_order(&h, 1);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(
+            h.reviews(),
+            [("REV A".to_owned(), "chk-a".to_owned())],
+            "the explicit order reused the old answers"
+        );
+        assert_eq!(
+            std::fs::read(history_file(&h, 1, "old-attempt")).unwrap(),
+            old_bytes
+        );
+        assert_ne!(std::fs::read(&file).unwrap(), old_bytes);
+        let current = PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head,
+        };
+        let record = crate::attempt::read(&h.dir.join("desk"), &current)
+            .unwrap()
+            .unwrap();
+        assert!(record.finished && record.order.is_some());
+        assert_ne!(record.attempt, "old-attempt");
+    }
+
+    #[tokio::test]
+    async fn a_real_failed_review_still_retries_after_its_hour() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.says("chk-b", "REV A", Says::Refuse);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(AGAIN), "{text}");
+        let first = h.reviews();
+        assert!(!first.is_empty());
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews(), first, "the hour had not passed");
+
+        h.says("chk-a", "REV A", Says::Report(checker("", "")));
+        age_mark(&h, 1);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert!(
+            h.reviews().len() > first.len(),
+            "the real retry did not run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_matching_started_session_is_kept_and_its_hold_is_not_reposted() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            &h.base,
+            "A change",
+            "B",
+            "",
+            clean_report(),
+            clean_report(),
+        );
+        record.advisors[0].status = crate::attempt::Status::Started;
+        record.advisors[0].seat = None;
+        record.advisors[0].report = None;
+        let (file, old_bytes) = write_attempt(&h, &record);
+
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt was interrupted")
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+
+        h.edit(|state| state["prs"][0]["status"] = Value::Null);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                "A person must look, see the review".to_owned()
+            )
+        );
+        assert_eq!(
+            h.posts(1).len(),
+            1,
+            "an interrupted session reposted its hold"
+        );
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+    }
+
+    #[tokio::test]
+    async fn a_policy_change_without_order_holds_once_instead_of_accepting_stale_findings() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let mut blocking = clean_report();
+        blocking.blocking.push(crate::report::Finding {
+            file: "plain.rs".to_owned(),
+            line: 1,
+            problem: "Anybody reads it".to_owned(),
+            failure: "a stranger reads rows".to_owned(),
+            harm: crate::report::Harm::Leak,
+            normal_use: true,
+        });
+        let record = done_attempt(
+            &h,
+            1,
+            "old-attempt",
+            &head,
+            &h.base,
+            "A change",
+            "B",
+            "old-policy",
+            blocking,
+            clean_report(),
+        );
+        let (file, old_bytes) = write_attempt(&h, &record);
+
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt is not settled")
+            )
+        );
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(!h.posts(1)[0].contains("Anybody reads it"));
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+
+        age_mark(&h, 1);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1, "the policy hold was posted again");
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
     }
 
     #[tokio::test]
@@ -5541,7 +6349,8 @@ bindings:
     fn gh_node(pr: &Value) -> Value {
         let status = pr.get("status").filter(|status| !status.is_null());
         json!({
-            "number": pr["number"], "title": pr["title"], "body": "B", "state": pr["state"],
+            "number": pr["number"], "title": pr["title"],
+            "body": pr.get("body").and_then(Value::as_str).unwrap_or("B"), "state": pr["state"],
             "isDraft": pr.get("draft").and_then(Value::as_bool).unwrap_or(false),
             "baseRefOid": pr["base"], "headRefOid": pr["head"],
             "author": {"__typename": "User"},

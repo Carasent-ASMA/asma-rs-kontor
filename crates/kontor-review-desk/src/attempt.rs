@@ -495,8 +495,8 @@ pub fn draft_evidence(folder: &Path, pr: &PullRequest) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Keep a confirmed finished record under the history folder before a newer
-/// request gets its own authoritative record.
+/// Keep an earlier finished or safely replaceable unstarted record under the
+/// history folder before a newer request gets its own authoritative record.
 ///
 /// # Errors
 /// Refuses to touch a path whose bytes cannot be preserved.
