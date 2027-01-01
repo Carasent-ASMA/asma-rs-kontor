@@ -8,7 +8,7 @@ import type { PaseoApi, PaseoAgentListResult } from "@getpaseo/client";
 import { parse } from "yaml";
 import { z } from "zod";
 import { canReplyToGoal, goalSchema } from "../shared/goal";
-import { teamIndex, readTeamRuns, teamScope, type TeamSnapshot, type Specialist, type TeamDecision } from "../shared/team-runs";
+import { teamDisplay, mobileMembers, teamIndex, readTeamRuns, teamScope, type TeamSnapshot, type Specialist, type TeamDecision } from "../shared/team-runs";
 import { belongsToProject } from "../shared/tracker-key";
 import { placedLeads, command, placements, digest, requirePlacement as check, scopeKey, type Scope, type Template, type Placement, type Evidence, type PlacementSlot } from "./team-placement";
 import { projectIdentity } from "./project-identity";
@@ -118,10 +118,13 @@ function identity(a: Agent) { return { agentId: a.id, created: a.createdAt, prov
 function turn(a: Agent) {
   return "lastSettledTurnId" in a && typeof a.lastSettledTurnId === "string" ? a.lastSettledTurnId : null;
 }
-export function ownedChild(a: Agent, s: Scope) {
+function attachedChild(a: Agent, s: Scope) {
   const parent = parentBinding(a), server = a.labels?.["paseo.parent-server-id"];
-  return !a.internal && !a.background && !a.archivedAt && a.id !== s.lead && parent.status === "ok" && parent.parent === s.lead &&
+  return !a.internal && !a.archivedAt && a.id !== s.lead && parent.status === "ok" && parent.parent === s.lead &&
     (server === undefined || server === s.serverId) && !seatBinding(a.labels).seat;
+}
+export function ownedChild(a: Agent, s: Scope) {
+  return !a.background && attachedChild(a, s);
 }
 function eligible(a: Agent, s: Scope, r: Placement, slot: PlacementSlot) {
   return ownedChild(a, s) && a.workspaceId === r.target.workspace && a.labels?.orchestration === "paseo-direct"
@@ -259,30 +262,52 @@ export async function projectRuns(api: PaseoApi, query: Query, candidates: strin
   const reserved = new Set(runs.flatMap(r => r.slots.map(slot => slot.binding?.agentId)));
   const other = await Promise.all([...new Set([...native.keys(), ...candidates])].filter(id => !linked.has(id)).map(async id => {
     const a = await get(id);
-    if (!a || !ownedChild(a, s) || !a.workspaceId) return null;
+    if (!a || !attachedChild(a, s) || !a.workspaceId) return null;
     const key = ticketRole(a, s.project);
     const projectId = await project(a.workspaceId, key?.ticket ?? "");
     if (!projectId) return null;
-    if (discover && key && !reserved.has(id) && !a.labels?.["team.placement"]) {
+    if (!a.background && discover && key && !reserved.has(id) && !a.labels?.["team.placement"]) {
       const slot = projectActivity({ id: "native-" + a.id, role: key.role, caption: a.title?.trim() || "Specialist" }, a);
       observed.push({ ticket: key.ticket, slot, created: Date.parse(a.createdAt) || 0 });
       return null;
     }
     if (projectId !== s.nativeProject && !visible.some(r =>
       r.target.workspace === a.workspaceId && r.target.projectId === projectId)) return null;
-    return { agentId: id, title: a.title || "Specialist" };
+    const { state } = projectActivity({ id, role: "" }, a);
+    return { agentId: id, title: a.title || "Untitled session", workspaceId: a.workspaceId, state, background: !!a.background };
   }));
   check(scopeKey(s) === scopeKey(await authorize(api, home, owner)) && revision === placements(home, s).revision);
   const groups = discover ? byTicket(s, listed, observed, titles) : listed;
   // The client directory can omit workspace-less children. Never send details
   // of an excluded child, just withhold permission to hide the native control.
   const members = new Set(groups.flatMap(group => group.slots.flatMap(slot => slot.agentId ? [slot.agentId] : [])));
-  const allChildrenListed = discover ? native.size > 0 && members.size === native.size && [...native.keys()].every(id => members.has(id)) : undefined;
+  const foreground = [...native.values()].filter(a => !a.background);
+  const allChildrenListed = discover ? foreground.length > 0 && members.size === foreground.length && foreground.every(a => members.has(a.id)) : undefined;
+  const related = other.filter(a => a !== null);
+  const covered = new Set([...members, ...related.filter(a => !a.background).map(a => a.agentId)]);
+  const mobileCoverage = discover ? foreground.length > 0 && covered.size === foreground.length &&
+    foreground.every(a => covered.has(a.id) && !outstanding(a)) : undefined;
+  const sessions = (background: boolean) => related.filter(a => a.background === background)
+    .map(({ agentId, title, workspaceId, state }) => ({ agentId, title, workspaceId, state }));
   return { ...query, project: s.project, observed: Date.now(), schema: 1, revision, runs: groups,
-    allChildrenListed, ungrouped: other.filter(a => a !== null) };
+    allChildrenListed, mobileCoverage, ungrouped: sessions(false), backgroundSessions: sessions(true) };
 }
 
 export function contributeTeamRuns(server: PluginServerContext) {
+  server.handle(teamDisplay, async (input, context) => {
+    check(personalSession.safeParse(context).success);
+    const request = teamDisplay.input.parse(input);
+    const lead = request.action === "probe" ? null : request.lead;
+    const fallback = { version: 0 as const, lead, ids: [] };
+    if (request.action !== "renew") return fallback;
+    const { serverId, workspaceId } = request;
+    // Compute from the authorized lead again. Never relay caller-supplied IDs
+    // as instructions to the daemon, even when the client has a recent poll.
+    const fresh = await projectRuns(context.paseo, { serverId, workspaceId, lead: request.lead }, [], true);
+    const ids = mobileMembers(fresh);
+    return ids.length === request.ids.length && ids.every(id => request.ids.includes(id))
+      ? { ...fallback, ids } : fallback;
+  });
   server.handle(teamIndex, async (input, context) => {
     check(personalSession.safeParse(context).success);
     const { serverId, leads } = teamIndex.input.parse(input);

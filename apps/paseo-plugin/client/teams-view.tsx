@@ -17,8 +17,17 @@ const states = { ...filters, closed: "Closed", blocked: "Blocked", unknown: "Unk
 export function teamChip(snapshot: TeamSnapshot) {
   const count = (key: string) => snapshot.runs.filter(r => runState(r) === key).length;
   const needs = count("needs"), active = count("working"), done = count("done");
-  return ["Teams " + snapshot.runs.length, needs && needs + " need" + (needs === 1 ? "s" : "") + " you",
-    active && active + " working", count("blocked") && count("blocked") + " blocked", count("unknown") && count("unknown") + " partial", done && done + " done"].filter(Boolean).join(" · ");
+  const related = [...(snapshot.ungrouped ?? []), ...(snapshot.backgroundSessions ?? [])];
+  const sessions = [...snapshot.runs.flatMap(r => r.slots), ...related];
+  const permissions = sessions.filter(s => s.state === "permission").length;
+  const blocked = snapshot.runs.filter(r => r.slots.some(s => s.state === "blocked")).length;
+  const otherErrors = related.filter(s => s.state === "blocked").length;
+  return ["Teams " + snapshot.runs.length,
+    permissions && permissions + (permissions === 1 ? " permission" : " permissions"),
+    needs && needs + " need" + (needs === 1 ? "s" : "") + " you",
+    blocked && blocked + " blocked", otherErrors && otherErrors + " other blocked",
+    active && active + " working", count("unknown") && count("unknown") + " partial",
+    done && done + " done", related.length && related.length + " other"].filter(Boolean).join(" · ");
 }
 export type TeamMemory = {
   filter: Filter; selected?: string; screen: "list" | "roster" | "decision"; y: number; detailY: number;
@@ -45,11 +54,12 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
   const update = (patch: Partial<TeamMemory>) => { Object.assign(m, patch); redraw(n => n + 1); };
   const wide = size >= 760, narrow = size / fontScale < 370;
   const runs = snapshot?.runs ?? [], shown = runs.filter(r => m.filter === "all" || runState(r) === m.filter);
+  const specialistCount = runs.reduce((n, r) => n + r.slots.filter(s => s.agentId).length, 0);
   const selected = runs.find(r => r.id === m.selected) ?? (wide ? shown[0] : undefined);
   const showList = wide || !selected || m.screen === "list";
   const showDecision = m.screen === "decision" && !!selected?.decision;
   const border = { borderBottomWidth: 1, borderColor: c.border };
-  const ink = (s: State) => s === "done" ? c.statusSuccess : s === "needs" || s === "blocked" ? c.statusWarning :
+  const ink = (s: State) => s === "done" ? c.statusSuccess : s === "needs" || s === "blocked" || s === "permission" ? c.statusWarning :
     s === "working" ? composerRunningInk(c) : c.foregroundMuted;
   const txt = (text: ReactNode, color = c.foreground, size = 15, bold = false) =>
     <Text style={{ fontSize: size, fontWeight: bold ? "600" : "400", color: readableInk(color, c, 4.5), flexShrink: 1 }}>{text}</Text>;
@@ -175,7 +185,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
       {(!showList || showDecision) && control("back", "Back", "ChevronLeft", () => update({ screen: showDecision ? "roster" : "list", detailY: 0 }))}
       <View style={{ ...grow, paddingHorizontal: 6, gap: 3 }}>
         {txt(showDecision ? "Decision" : showList ? "Teams" : selected!.template, c.foreground, 21, true)}
-        {showList && snapshot && txt(runs.length + " teams · " + runs.reduce((n,r) => n + r.slots.filter(s => s.agentId).length, 0) + " specialists", c.foregroundMuted, 13)}
+        {showList && snapshot && txt(runs.length + (runs.length === 1 ? " team" : " teams") + " · " + specialistCount + (specialistCount === 1 ? " specialist" : " specialists"), c.foregroundMuted, 13)}
       </View>
       {control("info", "About Teams", "Info", () => showMore(!more))}
       {control("close", "Close Teams", "X", close)}
@@ -198,11 +208,17 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
           onScroll={e => { if (list.current && e.target === e.currentTarget) m.y = e.nativeEvent.contentOffset.y; }} scrollEventThrottle={16} style={grow}>
           {shown.map(card)}
           {!shown.length && <View style={{ padding: 16 }}>{txt(runs.length ? "No teams match this filter." : "No team runs yet.", c.foregroundMuted)}</View>}
-          {m.filter === "all" && !!snapshot.ungrouped.length && <View style={{ padding: 16 }}>
-            {txt("Ungrouped", c.foreground, 16, true)}
-            {snapshot.ungrouped.map(item => <Pressable key={item.agentId} accessibilityRole="button" onPress={() => open(item.agentId)}
-              style={{ ...row, minHeight: Math.max(touchHeight, 46) }}>{txt(item.title)}{icon("ChevronRight")}</Pressable>)}
-          </View>}
+          {m.filter === "all" && [
+            { title: "Other subagents", items: snapshot.ungrouped },
+            { title: "Background sessions", items: snapshot.backgroundSessions ?? [] },
+          ].map(({ title, items }) => items.length > 0 && <View key={title} style={{ padding: 16, gap: 8 }}>
+            {txt(title + " · " + items.length, c.foreground, 16, true)}
+            {items.map(item => <Pressable key={item.agentId} accessibilityRole="button" disabled={busy} onPress={() => open(item.agentId)}
+              style={{ ...row, ...border, minHeight: Math.max(touchHeight, 48) }}>
+              <View style={grow}>{txt(item.title)}</View>
+              {item.state && badge(item.state)}{icon("ChevronRight")}
+            </Pressable>)}
+          </View>)}
         </ScrollView>
       </View>}
       {selected && (!showList || wide) && <ScrollView ref={detail} testID="detail" key={selected.id + showDecision}

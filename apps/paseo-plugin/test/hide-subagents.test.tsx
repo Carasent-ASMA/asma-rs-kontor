@@ -2,7 +2,7 @@ import { isValidElement, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TeamSnapshot } from "../shared/team-runs";
-import { HideSubagentsCard, SubagentDisplay, covered, subagentDisplay, webPills, hideRule, type Tab } from "../client/hide-subagents";
+import { MobileSubagentDisplay, MobileHideCard, HideSubagentsCard, SubagentDisplay, covered, subagentDisplay, webPills, hideRule, type Tab } from "../client/hide-subagents";
 import { ShowGoalCard, goalDisplay } from "../client/goal-chip";
 import { ShowKontorCard, kontorDisplay } from "../client/kontor-chip";
 import { ShowChipCard, ShowTeamsCard, teamsDisplay } from "../client/show-teams";
@@ -15,6 +15,7 @@ const mock = await vi.hoisted(async () => {
 });
 vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useRef: (x: unknown) => mock.harness.react.useRef(x),
   useState: (x: unknown) => mock.harness.react.useState(x),
   useEffect: (fn: () => void, deps: unknown[]) => mock.harness.react.useEffect(fn, deps) }));
 vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() }));
@@ -163,7 +164,7 @@ vi.mock("../client/session-actions", () => ({ openSessionById: vi.fn() }));
 import { contributeTeams } from "../client/team-control";
 import { sessionEntry } from "./session-fixtures";
 import { emptyDirectoryState } from "../client/session-directory";
-import { teamIndex } from "../shared/team-runs";
+import { mobileMembers, teamDisplay, teamIndex } from "../shared/team-runs";
 
 it("scopes the marker to the matched tab and removes it with the Teams controller or a stale directory", async () => {
   vi.stubGlobal("CSS", { supports: () => true });
@@ -276,4 +277,66 @@ it.each([
   mock.settings = { status: "invalid", reset };
   (showCard()[2]!.onPress as () => void)();
   expect(reset).toHaveBeenCalledOnce();
+});
+
+const mobile = () => ({ ...snapshot(), mobileCoverage: true });
+const renderMobile = (s = mobile()) => mock.harness.render(() => MobileSubagentDisplay({ client, snapshot: s }));
+const supported = { version: 1, lead: null, ids: [] };
+
+it("shows the native switch only after a positive daemon probe", async () => {
+  rpc.mockResolvedValue(supported);
+  const display = () => mock.harness.render(() => MobileHideCard({ client, colors: {} as never }));
+  expect(display().props.supported).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(display().props.supported).toBe(true);
+  expect(rpc).toHaveBeenCalledWith(teamDisplay, { action: "probe" });
+});
+
+it("includes covered manual sessions, rejects unknowns, duplicates and permissions and excludes real background work", () => {
+  const other = { agentId: "b", title: "Research", state: "idle" as const };
+  const data = { ...mobile(), ungrouped: [other], backgroundSessions: [{ ...other, agentId: "c" }] };
+  expect(mobileMembers(data)).toEqual(["a", "b"]);
+  expect(mobileMembers({ ...data, mobileCoverage: false })).toEqual([]);
+  expect(mobileMembers({ ...data, ungrouped: [other, other] })).toEqual([]);
+  expect(mobileMembers({ ...data, ungrouped: [{ ...other, state: "permission" }] })).toEqual([]);
+  expect(mobileMembers({ ...data, ungrouped: [{ ...other, state: undefined }] })).toEqual([]);
+});
+
+it("renews projected children and releases on provider helpers, permission or unmount", async () => {
+  const renew = { action: "renew", lead: "lead", serverId: "host", workspaceId: "desk", ids: ["a"] };
+  const clear = { action: "clear", lead: "lead" };
+  const show = async (response = empty) => {
+    rpc.mockResolvedValueOnce(supported).mockResolvedValueOnce(response);
+    renderMobile();
+    await vi.advanceTimersByTimeAsync(1);
+  };
+  await show();
+  expect(rpc).toHaveBeenLastCalledWith(teamDisplay, renew);
+  mock.attention = { background: true };
+  await show();
+  expect(rpc).toHaveBeenLastCalledWith(teamDisplay, renew);
+  await show({ sessions: [{ id: "lead", empty: false, working: 0 }] });
+  expect(rpc).toHaveBeenLastCalledWith(teamDisplay, clear);
+  await show();
+  mock.attention = { attentionReason: "permission" };
+  renderMobile();
+  expect(rpc).toHaveBeenLastCalledWith(teamDisplay, clear);
+  mock.attention = {};
+  await show();
+  mock.harness.unmount();
+  expect(rpc).toHaveBeenLastCalledWith(teamDisplay, clear);
+});
+
+it("leaves unsupported devices alone and ignores a late probe after switching off", async () => {
+  renderMobile();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(rpc).toHaveBeenCalledTimes(1);
+  let finish!: (v: unknown) => void;
+  rpc.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  renderMobile();
+  mock.settings = ready(false);
+  renderMobile();
+  finish(supported);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(rpc).toHaveBeenCalledTimes(2);
 });

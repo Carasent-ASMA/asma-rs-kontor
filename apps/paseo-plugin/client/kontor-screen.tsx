@@ -24,7 +24,7 @@ import { FleetPage } from "./fleet-page";
 import { ShowGoalCard } from "./goal-chip";
 import { ShowKontorCard } from "./kontor-chip";
 import { ShowTeamsCard } from "./show-teams";
-import { HideSubagentsCard } from "./hide-subagents";
+import { MobileHideCard, HideSubagentsCard } from "./hide-subagents";
 import { HideChatTabsCard } from "./hide-chat-tabs";
 import { useReadSources } from "./use-read-sources";
 import { useResponsibility } from "./use-responsibility";
@@ -86,7 +86,7 @@ export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId"
   if (route.tab === "Overview" || route.tab === "Search" || route.tab === "Delivery" || route.tab === "Decisions" || route.tab === "AI teams & sessions") return sources.map((source) => source.id);
   return [];
 }
-type ScreenProps = PluginScreenProps & { teamPills?: boolean; webPills?: boolean };
+type ScreenProps = PluginScreenProps & { teamPills?: boolean; webPills?: boolean; mobileClient?: import("@getpaseo/plugin/client").PluginClientContext };
 export function KontorScreen(props: ScreenProps) {
   // Remount all host-local hooks on a host switch; routes remain host-scoped.
   return <HostScreen key={props.host.id} {...props} />;
@@ -444,7 +444,7 @@ function HostScreen(props: ScreenProps) {
     showKontor={<ShowKontorCard colors={colors} supported={!!props.teamPills} />}
     showGoal={<ShowGoalCard colors={colors} supported={!!props.teamPills} />}
     showTeams={<ShowTeamsCard colors={colors} supported={!!props.teamPills} />}
-    hideSubagents={<HideSubagentsCard colors={colors} supported={!!props.webPills} />}
+    hideSubagents={props.mobileClient ? <MobileHideCard colors={colors} client={props.mobileClient} /> : <HideSubagentsCard colors={colors} supported={!!props.webPills} />}
     hideChatTabs={<HideChatTabsCard colors={colors} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
     topicOffer={<TopicOfferSettingsCard colors={colors} />}
