@@ -19,7 +19,7 @@ vi.mock("react", async original => ({ ...await original<typeof import("react")>(
   useState: (x: unknown) => mock.harness.react.useState(x),
   useEffect: (fn: () => void, deps: unknown[]) => mock.harness.react.useEffect(fn, deps) }));
 vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() }));
-vi.mock("react-native", () => ({ View: "View" }));
+vi.mock("react-native", () => ({ Easing: { linear: (v: number) => v }, View: "View" }));
 vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 40, Action: "Action", Card: "Card", Copy: "Copy" }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useSettings: (setting: unknown) => { mock.readSetting(setting); return mock.settings; },
@@ -35,7 +35,7 @@ const snapshot = (state = "idle", agentId: string | null = "a") => ({
 } as unknown as TeamSnapshot);
 const ready = (hide: boolean) => ({ status: "ready", values: { hide }, revision: "rev", save: vi.fn(), saving: false });
 const empty = { sessions: [{ id: "lead", empty: true, working: 0 }] };
-const rpc = vi.fn<() => Promise<unknown>>();
+const rpc = vi.fn<(contract: unknown, input: { action?: string }) => Promise<unknown>>();
 const client = { rpc, addComposerPillItem: vi.fn() } as unknown as PluginClientContext;
 const render = (s: TeamSnapshot) => mock.harness.render(() => SubagentDisplay({ snapshot: s, client }));
 function actions(node: ReactNode): Record<string, unknown>[] {
@@ -305,19 +305,21 @@ it("includes covered manual sessions, rejects unknowns, duplicates and permissio
 it("renews projected children and releases on provider helpers, permission or unmount", async () => {
   const renew = { action: "renew", lead: "lead", serverId: "host", workspaceId: "desk", ids: ["a"] };
   const clear = { action: "clear", lead: "lead" };
-  const show = async (response = empty) => {
-    rpc.mockResolvedValueOnce(supported).mockResolvedValueOnce(response);
+  const show = async () => {
+    rpc.mockResolvedValueOnce(supported).mockResolvedValueOnce(empty);
     renderMobile();
     await vi.advanceTimersByTimeAsync(1);
   };
   await show();
   expect(rpc).toHaveBeenLastCalledWith(teamDisplay, renew);
   mock.attention = { background: true };
-  await show();
+  renderMobile();
+  await vi.advanceTimersByTimeAsync(5000);
   expect(rpc).toHaveBeenLastCalledWith(teamDisplay, renew);
-  await show({ sessions: [{ id: "lead", empty: false, working: 0 }] });
+  rpc.mockResolvedValueOnce({ sessions: [{ id: "lead", empty: false, working: 0 }] });
+  await vi.advanceTimersByTimeAsync(5000);
   expect(rpc).toHaveBeenLastCalledWith(teamDisplay, clear);
-  await show();
+  await vi.advanceTimersByTimeAsync(5000);
   mock.attention = { attentionReason: "permission" };
   renderMobile();
   expect(rpc).toHaveBeenLastCalledWith(teamDisplay, clear);
@@ -333,10 +335,47 @@ it("leaves unsupported devices alone and ignores a late probe after switching of
   expect(rpc).toHaveBeenCalledTimes(1);
   let finish!: (v: unknown) => void;
   rpc.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  renderMobile();
+  await vi.advanceTimersByTimeAsync(5000);
   mock.settings = ready(false);
   renderMobile();
   finish(supported);
   await vi.advanceTimersByTimeAsync(1);
   expect(rpc).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a covered chat hidden through a slow directory poll and repeated activity updates", async () => {
+  rpc.mockImplementation(async (_, { action }) => {
+    if (action === "probe") return supported;
+    if (action === "renew") return { version: 0, lead: "lead", ids: ["a"] };
+    return empty;
+  });
+  renderMobile();
+  const count = (action: string) => rpc.mock.calls.filter(([, input]) => input.action === action).length;
+  await vi.advanceTimersByTimeAsync(16_000);
+  expect(count("renew")).toBe(4);
+  mock.attention = { background: true };
+  for (let i = 0; i < 10; i++) {
+    renderMobile();
+    await vi.advanceTimersByTimeAsync(500);
+  }
+  expect(count("renew")).toBe(5);
+  expect(count("clear")).toBe(0);
+  mock.settings = ready(false);
+  renderMobile();
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(count("clear")).toBe(1);
+  expect(count("renew")).toBe(5);
+});
+
+it("does not cancel an in-flight provider check on a fresh snapshot of the same roster", async () => {
+  let finish!: (v: unknown) => void;
+  rpc.mockResolvedValueOnce(supported).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  renderMobile();
+  await vi.advanceTimersByTimeAsync(1000);
+  renderMobile();
+  await vi.advanceTimersByTimeAsync(1000);
+  finish(empty);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(rpc).toHaveBeenCalledTimes(3);
+  expect(rpc).toHaveBeenLastCalledWith(teamDisplay, expect.objectContaining({ action: "renew" }));
 });

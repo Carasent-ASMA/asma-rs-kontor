@@ -998,8 +998,10 @@ mobile display probe. The switch starts off. Teams must be visible and
 cover every foreground child, including **Other subagents**. Unknown
 slots, pending permissions, provider helpers and failed checks keep
 Subagents available or restore it. The daemon rechecks membership before
-each renewal. While connected, a lost renewal restores the original
-records within 15 seconds.
+each renewal. A covered chat checks every five seconds independently
+of the Teams list. Slow checks never overlap. While connected, a lost
+renewal restores the original records within 15 seconds. Working badges
+use the same rotating mark as the sidebar and respect Reduce Motion.
 
 Only this mobile connection receives temporary background flags for those
 foreground chats. The phone may cache them, skip automatic tabs and omit

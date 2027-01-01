@@ -310,7 +310,7 @@ fn status_reads_launch_setting_and_reports_stale_or_conflicting_config_dirs() {
 <plist version="1.0"><dict>
 <key>Label</key><string>com.example.kontor.daemon</string>
 <key>ProgramArguments</key><array>
-<string>/Users/example/bin/kontor-daemon</string>
+<string>/Users/operator/bin/kontor-daemon</string>
 <string>--state-root</string><string>{}</string>
 <string>--port</string><string>7717</string>
 <string>--config-dir</string><string>{}</string>
@@ -349,10 +349,10 @@ fn status_reads_launch_setting_and_reports_stale_or_conflicting_config_dirs() {
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>ProgramArguments</key><array>
-<string>/Users/example/bin/kontor-daemon</string>
+<string>/Users/operator/bin/kontor-daemon</string>
 <string>--state-root</string><string>{}</string>
 <string>--port</string><string>7717</string>
-<string>--config-dir</string><string>/Users/example/.local/share/kontor/old-copy</string>
+<string>--config-dir</string><string>/Users/operator/.local/share/kontor/old-copy</string>
 </array>
 </dict></plist>
 "#,
@@ -410,7 +410,7 @@ fn absent_launch_config_folder_uses_the_registered_default_without_drift() {
 <plist version="1.0"><dict>
 <key>Label</key><string>com.example.kontor.daemon</string>
 <key>ProgramArguments</key><array>
-<string>/Users/example/bin/kontor-daemon</string>
+<string>/Users/operator/bin/kontor-daemon</string>
 <string>--state-root</string><string>{}</string>
 <string>--port</string><string>7717</string>
 </array>

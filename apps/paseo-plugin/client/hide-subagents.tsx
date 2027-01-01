@@ -1,4 +1,4 @@
-import { createElement, useEffect, useRef, useState, type ComponentType } from "react";
+import { createElement, useEffect, useState, type ComponentType } from "react";
 import { View } from "react-native";
 import { defineSettings, type PluginAgentSnapshot } from "@getpaseo/plugin";
 import { useAgents, useSettings, type PluginClientContext } from "@getpaseo/plugin/client";
@@ -120,33 +120,39 @@ export function MobileSubagentDisplay({ snapshot, client }: { snapshot: TeamSnap
     ("pendingPermissions" in a && Array.isArray(a.pendingPermissions) && a.pendingPermissions.length > 0)) });
   const eligible = preference.status === "ready" && preference.values.hide && !pending.length && ids.length > 0 &&
     ids.length === children.length && ids.every(id => children.some(c => c.id === id && c.hostId === serverId));
-  const requested = useRef(false);
+  // Roster polls also wait for other leads. Neither their latency nor a new
+  // snapshot of the same members should interrupt this connection's 15 s lease.
+  const members = eligible ? ids.sort().join(",") : "";
   useEffect(() => {
-    if (!eligible) return;
-    return () => {
-      if (requested.current) void client.rpc(teamDisplay, { action: "clear", lead }).catch(() => {});
-      requested.current = false;
-    };
-  }, [client, lead, eligible]);
-  useEffect(() => {
-    if (!eligible) return;
-    let current = true;
-    const deadline = Date.now() + 6000;
+    if (!members) return;
+    const ids = members.split(",");
+    let current = true, requested = false, supported = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const clear = () => {
-      if (!current || !requested.current) return;
-      requested.current = false;
+      if (!requested) return;
+      requested = false;
       void client.rpc(teamDisplay, { action: "clear", lead }).catch(() => {});
     };
-    void (async () => {
-      const capability = await client.rpc(teamDisplay, { action: "probe" });
-      if (!current || capability.version !== 1) return clear();
-      const result = await client.rpc(readSessionSubagents, { hostId: serverId, sessionIds: [lead] });
-      const row = result?.sessions.length === 1 ? result.sessions[0] : null;
-      if (!current || row?.id !== lead || !row.empty || row.working !== 0 || Date.now() >= deadline) return clear();
-      requested.current = true;
-      await client.rpc(teamDisplay, { action: "renew", serverId, workspaceId, lead, ids });
-    })().catch(clear);
-    return () => { current = false; };
-  }, [client, eligible, snapshot]);
+    const renew = async () => {
+      const started = Date.now();
+      try {
+        if (!supported) supported = (await client.rpc(teamDisplay, { action: "probe" })).version === 1;
+        if (!current || !supported) return;
+        const result = await client.rpc(readSessionSubagents, { hostId: serverId, sessionIds: [lead] });
+        if (!current) return;
+        const row = result?.sessions.length === 1 ? result.sessions[0] : null;
+        if (row?.id !== lead || !row.empty || row.working !== 0 || Date.now() - started >= 6000) return clear();
+        requested = true;
+        await client.rpc(teamDisplay, { action: "renew", serverId, workspaceId, lead, ids });
+      } catch {
+        if (current) { supported = false; clear(); }
+      } finally {
+        // One check at a time, with room for relay latency and a slow read.
+        if (current) timer = setTimeout(renew, Math.max(1000, started + 5000 - Date.now()));
+      }
+    };
+    void renew();
+    return () => { current = false; clearTimeout(timer); clear(); };
+  }, [client, members, lead, serverId, workspaceId]);
   return null;
 }
