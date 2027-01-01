@@ -43,15 +43,30 @@ class ReturnedReview(unittest.TestCase):
         self.assertEqual(c.g.goal()["status"], dict(pause="paused", stop="stopped", done="done")[decision])
         return c
 
-    def test_pause_then_resume(self):
-        c = self.returned("pause")
-        c.g.tap("resume")
+    def assert_one_audit(self, c):
         c.restart()
         c.restart()
         goal, = c.placed("AUD", c.s.commit)
         auditor = c.h.state(goal)["attempts"][-1]["agent_id"]
         self.assertEqual(c.accept(auditor, goal)["role"], "AUD")
         self.assertEqual(c.case.charges(), 3)
+
+    def test_pause_then_resume(self):
+        c = self.returned("pause")
+        c.g.tap("resume")
+        self.assert_one_audit(c)
+
+    def test_start_after_stop(self):
+        c = self.returned("stop")
+        c.g.tap("start")
+        self.assert_one_audit(c)
+
+    def test_reopen_after_close_without_proof(self):
+        c = self.returned("done")
+        goal = c.g.goal()
+        draft = {key: goal[key] for key in ("name", "result", "merge", "release", "limit")}
+        c.g.tap("save", draft=draft)
+        self.assert_one_audit(c)
 
     def test_stop(self):
         c = self.returned("stop")

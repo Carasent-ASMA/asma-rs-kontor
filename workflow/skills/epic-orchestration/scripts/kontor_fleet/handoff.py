@@ -271,10 +271,11 @@ def retain(db, goal, state, fields, payload):
               "check" if not review else None)
     if review and review["role"] == "QA" and payload.get("verdict") == "pass":
         # A returned verdict needs no new permission. The pinned plan is only
-        # a scheduling hint. A paused plan can still owe an audit on resume.
+        # a scheduling hint. Stop and close can be reversed, so keep the
+        # obligation. _derive checks live authorization before scheduling.
         try:
             plan = delivery._raw(token["id"])
-            if plan["status"] in ("active", "paused") and lifecycle.audit_required(plan["lifecycle"], token["task"]):
+            if lifecycle.audit_required(plan["lifecycle"], token["task"]):
                 action = "audit"
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             # Preserve the receipt even if the plan is temporarily unavailable.
