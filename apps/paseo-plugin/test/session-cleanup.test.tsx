@@ -57,13 +57,24 @@ const colors = {
 const candidate = (sessionId: string, patch: Partial<PlacementReconciliationReport["candidates"][number]> = {}): PlacementReconciliationReport["candidates"][number] => ({
   sessionId, title: `SWE • ADHOC • ${sessionId}`, placement: "unresolved" as const,
   latestNativeActivity: { at: Date.parse("2026-12-20T09:00:00.000Z"), source: "updatedAt" },
+  history: { state: "verified" as const, signal: "abandoned" as const, itemCount: 2, evidence: "The operator explicitly abandoned this session.", reason: null },
   eligible: true, action: "review-archive-unresolved-placement" as const,
   blockers: [], reasons: ["Unresolved placement has no linked work and no active protection; manual review only, nothing is archived."],
   ...patch,
 });
-const report = (patch: Partial<PlacementReconciliationReport> = {}): PlacementReconciliationReport => ({
-  dryRun: true, writes: [], writeCount: 0, inventoryComplete: true, evaluatedAt: Date.parse("2026-12-31T12:00:00.000Z"),
-  candidates: [
+const summaryFor = (candidates: readonly PlacementReconciliationReport["candidates"][number][], patch: Partial<PlacementReconciliationReport["summary"]> = {}): PlacementReconciliationReport["summary"] => {
+  const eligible = candidates.filter((entry) => entry.eligible).length;
+  return {
+    total: candidates.length, eligible, protected: candidates.length - eligible,
+    historyVerified: candidates.filter((entry) => entry.history.state === "verified").length,
+    historyUnverified: candidates.filter((entry) => entry.history.state !== "verified").length,
+    eligibleOffset: 0, eligibleLimit: 25, eligibleHasMore: false,
+    protectedOffset: 0, protectedLimit: 25, protectedHasMore: false,
+    ...patch,
+  };
+};
+const report = (patch: Partial<PlacementReconciliationReport> = {}): PlacementReconciliationReport => {
+  const candidates = patch.candidates ?? [
     candidate("agt_ready"),
     candidate("agt_linked", {
       title: "SWE • ASMA-100 • Linked work", placement: "resolved", action: "review-archive-linked",
@@ -71,16 +82,21 @@ const report = (patch: Partial<PlacementReconciliationReport> = {}): PlacementRe
     }),
     candidate("agt_protected", {
       title: "SWE • ADHOC • Waiting", eligible: false, action: "none", blockers: ["Waiting work", "Schedule inventory unavailable"],
+      history: { state: "unverified", signal: null, itemCount: 0, evidence: null, reason: "Conversation history was not read because other evidence protects this session." },
       reasons: ["No complete schedule inventory was supplied, so scheduled work cannot be excluded."],
     }),
-  ],
-  comparison: {
-    unchanged: true, identityEqual: true, historyEqual: true,
-    beforeIdentity: "[]", afterIdentity: "[]", beforeHistory: "[]", afterHistory: "[]",
-  },
-  blockedByInventory: false,
-  ...patch,
-});
+  ];
+  return {
+    dryRun: true, writes: [], writeCount: 0, inventoryComplete: true, evaluatedAt: Date.parse("2026-12-31T12:00:00.000Z"),
+    candidates,
+    comparison: {
+      unchanged: true, identityEqual: true, historyEqual: true, historyVerified: true,
+    },
+    summary: summaryFor(candidates),
+    blockedByInventory: false,
+    ...patch,
+  };
+};
 
 beforeEach(() => { harness.fresh(); rpc.read.mockReset(); });
 
@@ -151,7 +167,8 @@ describe("cleanup review sheet (read-only)", () => {
       candidates: [],
       inventoryComplete: false,
       blockedByInventory: true,
-      comparison: { ...report().comparison, unchanged: false, identityEqual: false },
+      summary: summaryFor([], { total: 0, eligible: 0, protected: 0, historyVerified: 0, historyUnverified: 0 }),
+      comparison: { ...report().comparison, unchanged: false, identityEqual: false, historyEqual: false, historyVerified: false },
     });
     const tree = draw(CleanupSheetView({ colors, onClose: vi.fn(), review: { state: { status: "ready", report: blocked }, check: vi.fn() } }) as Element);
     const body = texts(tree);
@@ -161,6 +178,38 @@ describe("cleanup review sheet (read-only)", () => {
       "No recommendations are shown while the evidence is incomplete or was changing.",
     ]));
     expect(walk(tree).some((element) => element.props.testID === "session-cleanup-incomplete")).toBe(true);
+  });
+
+  it("shows verified positive history and unverified history evidence distinctly", () => {
+    const tree = draw(CleanupSheetView({ colors, onClose: vi.fn(), review: { state: { status: "ready", report: report() }, check: vi.fn() } }) as Element);
+    const body = texts(tree).join(" ");
+    expect(body).toContain("Conversation history: verified · abandoned · 2 messages — The operator explicitly abandoned this session.");
+    expect(body).toContain("Conversation history: unverified — Conversation history was not read because other evidence protects this session.");
+    expect(texts(tree).some((line) => line.includes("Conversation history is unverified for 1 session"))).toBe(true);
+  });
+
+  it("bounds rendered rows and pages results for large reports", () => {
+    const many = Array.from({ length: 10535 }, (_, index) => candidate(`agt_${index}`, {
+      eligible: index < 1000,
+      action: index < 1000 ? "review-archive-unresolved-placement" : "none",
+      ...(index < 1000 ? {} : { blockers: ["Durable work"] }),
+    }));
+    const page = vi.fn();
+    const paged = report({
+      candidates: many,
+      summary: summaryFor(many, { eligible: 1000, protected: 9535, historyUnverified: 0, eligibleHasMore: true, protectedHasMore: true }),
+    });
+    const tree = draw(CleanupSheetView({ colors, onClose: vi.fn(), review: { state: { status: "ready", report: paged }, check: vi.fn(), page } }) as Element);
+    const walkAll = walk(tree);
+    expect(walkAll.filter((element) => typeof element.props.testID === "string" && element.props.testID.startsWith("session-cleanup-eligible-"))).toHaveLength(25);
+    expect(walkAll.filter((element) => typeof element.props.testID === "string" && element.props.testID.startsWith("session-cleanup-protected-"))).toHaveLength(25);
+    expect(texts(tree)).toEqual(expect.arrayContaining(["1000 ready for manual review · 9535 protected · two independent reads matched", "Showing 1–25 of 1000"]));
+    const next = walkAll.find((element) => element.props.label === "Next ready page")!;
+    expect(next.props.disabled).toBe(false);
+    (next.props.onPress as () => void)();
+    expect(page).toHaveBeenCalledWith("eligible", 25);
+    const prev = walkAll.find((element) => element.props.label === "Previous ready page")!;
+    expect(prev.props.disabled).toBe(true);
   });
 
   it("can re-check on request and renders a matched empty report honestly", async () => {

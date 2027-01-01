@@ -85,3 +85,23 @@ export const ensureDeskSetupRpc = defineRpc({
   input: deskSetupChoicesSchema,
   output: deskSetupReceiptSchema,
 });
+
+/** The most recent automatic or explicit retry outcome, shown in Settings so failures stay visible. */
+export const deskSetupAutoStatusSchema = z.object({
+  state: z.enum(["completed", "skipped", "blocked", "unavailable", "failed"]),
+  reason: z.string().max(1000).nullable(),
+  writes: z.number().int().nonnegative(),
+  at: z.string().min(1).max(80),
+}).strict();
+export type DeskSetupAutoStatus = z.infer<typeof deskSetupAutoStatusSchema>;
+
+export const deskSetupStatusSchema = z.object({
+  last: deskSetupAutoStatusSchema.nullable(),
+}).strict();
+
+/** Read-only status of the last setup attempt; reads plugin state only, never the host. */
+export const readDeskSetupStatusRpc = defineRpc({
+  name: "desks.setup-status",
+  input: z.object({}).strict(),
+  output: deskSetupStatusSchema,
+});

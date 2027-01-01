@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
@@ -22,9 +22,13 @@ import { primeInBackground, publicConnectorGap, safeHostError, withPublicHostCli
 import { loadPublicHostConnector, type LoadPublicNodeConnector, type PublicNodeConnector } from "./paseo-host";
 import type { KontorPluginConfig } from "./config";
 import {
+  deskSetupAutoStatusSchema,
+  deskSetupStatusSchema,
   ensureDeskSetupRpc,
   executeDeskSetupRpc,
   planDeskSetupRpc,
+  readDeskSetupStatusRpc,
+  type DeskSetupAutoStatus,
   type DeskSetupChoicesInput,
   type DeskSetupPlanView,
   type DeskSetupReceiptView,
@@ -42,6 +46,9 @@ const MAX_WORKSPACE_PAGES = 100;
  * A clean install can gain these entries before the first desk setup runs.
  */
 const SAMPLER_STATE_ENTRIES = new Set(["capacity-history-v1", "capacity-identity-v1", "vendor-usage-cache-v1"]);
+/** Our own diagnostics/status beside the setup intent are not evidence of a prior Kontor installation. */
+const DESK_STATUS_FILE = "desk-setup-status-v1.json";
+const SETUP_METADATA_ENTRIES = new Set([DESK_STATUS_FILE]);
 
 type HostProject = {
   projectId?: string;
@@ -141,7 +148,7 @@ export async function probeKontorInstallation(paseoHome: string): Promise<Kontor
       return { fresh: false, installation: "existing" };
     }
   }
-  const relevantState = stateEntries.filter((entry) => !SAMPLER_STATE_ENTRIES.has(entry));
+  const relevantState = stateEntries.filter((entry) => !SAMPLER_STATE_ENTRIES.has(entry) && !SETUP_METADATA_ENTRIES.has(entry));
   const config = await directoryHasEntries(configPath);
   if (config.error) return { fresh: false, installation: "existing" };
   const otherState = relevantState.filter((entry) => entry !== DESK_SETUP_STATE);
@@ -401,18 +408,49 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
     return connected.ok ? connected.value : unavailablePlan(connected.gap);
   };
 
+  const autoStatusFile = join(paseoHome, STATE_DIR, KONTOR_STATE, DESK_STATUS_FILE);
+  const readAutoStatus = async (): Promise<DeskSetupAutoStatus | null> => {
+    try {
+      const parsed = deskSetupAutoStatusSchema.safeParse(JSON.parse(await readFile(autoStatusFile, "utf8")));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  };
+  const writeAutoStatus = async (state: DeskSetupAutoStatus["state"], reason: string | null, writes: number): Promise<void> => {
+    try {
+      const directory = dirname(autoStatusFile);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const temporary = `${autoStatusFile}.${process.pid}.tmp`;
+      await writeFile(temporary, JSON.stringify(deskSetupAutoStatusSchema.parse({ state, reason: reason === null ? null : reason.slice(0, 1000), writes, at: now() })), { mode: 0o600 });
+      await rename(temporary, autoStatusFile);
+    } catch {
+      // Status reporting is best effort; it never blocks or changes setup.
+    }
+  };
+  const recordReceipt = async (receipt: DeskSetupReceiptView): Promise<DeskSetupReceiptView> => {
+    if (receipt.state === "completed") await writeAutoStatus("completed", null, receipt.writes);
+    else if (receipt.state === "blocked") await writeAutoStatus("blocked", receipt.reason, receipt.writes);
+    else await writeAutoStatus("skipped", receipt.reason, 0);
+    return receipt;
+  };
+
   const ensureSetup = async (
     client: DeskSetupHostClient,
     hostId: string,
     installation: KontorInstallationProbe,
     choices: DeskSetupChoices | undefined,
     fallbackGap: (gap: string) => DeskSetupReceiptView,
+    options: { readonly automatic?: boolean; readonly requirePriorIntent?: boolean } = {},
   ): Promise<DeskSetupReceiptView> => {
     const problem = capabilityProblem(client);
     if (problem) return blockedReceipt(problem);
     const store = storeFor(config, hostId, deps);
     const prior = await priorIntent(store);
     if (prior.error) return blockedReceipt(`The desk setup state could not be read: ${prior.error}`);
+    if (options.requirePriorIntent && !prior.intent) {
+      return { state: "skipped", reason: "No unfinished desk setup belongs to this host; nothing was done.", writes: 0 };
+    }
     if (prior.intent?.state === "completed") {
       return { state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 };
     }
@@ -426,6 +464,17 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
     let inventory: DeskSetupInventory;
     try { inventory = await readHostInventory(client); } catch (error) {
       return fallbackGap(error instanceof Error ? error.message : String(error));
+    }
+    // Automatic first-install provisioning is limited to an empty native Paseo inventory. A
+    // home that already has user projects or workspaces proves prior Paseo use, not a first
+    // installation, even when Kontor never saved any state of its own. The operator can still
+    // review and create the defaults explicitly from Kontor Settings.
+    if (options.automatic && !prior.intent && installation.fresh && (inventory.projects.length > 0 || inventory.workspaces.length > 0)) {
+      return {
+        state: "skipped",
+        reason: "This Paseo home already has projects or workspaces, so first-install defaults were not created automatically. Review the desk plan in Kontor Settings to create them explicitly.",
+        writes: 0,
+      };
     }
     const plan = planDeskSetup({
       hostId, inventory, fresh: installation.fresh, installation: installation.installation,
@@ -448,7 +497,7 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
       try { inventory = await readHostInventory(client); } catch (error) { return unavailablePlan(error instanceof Error ? error.message : String(error)); }
       const plan = planDeskSetup({
         hostId: self, inventory, fresh: installation.fresh, installation: installation.installation,
-        priorIntent: prior.intent, directories, choices: choicesOf(input),
+        priorIntent: prior.intent, directories, choices: choicesOf(input), explicit: true,
       }, now());
       return planView(plan);
     });
@@ -481,7 +530,7 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
         try { inventory = await readHostInventory(client); } catch (error) { return blockedReceipt(error instanceof Error ? error.message : String(error)); }
         const replanned = planDeskSetup({
           hostId: self, inventory, fresh: installation.fresh, installation: installation.installation,
-          priorIntent: prior.intent, directories, choices: choicesOf(input.choices),
+          priorIntent: prior.intent, directories, choices: choicesOf(input.choices), explicit: true,
         }, input.createdAt);
         if (replanned.status !== "plan") return blockedReceipt(`The desk setup plan changed before execution: ${replanned.reason}`);
         if (replanned.hostId !== self || replanned.intentId !== input.intentId || replanned.planDigest !== input.planDigest) {
@@ -492,8 +541,10 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
       const host = createAdapter(client, now);
       return receiptView(await executeDeskSetup(plan, store, host));
     }).catch((error: unknown) => ({ ok: false as const, gap: error instanceof Error ? error.message : String(error), ran: false }));
-    return connected.ok ? connected.value : blockedReceipt(connected.gap);
+    return recordReceipt(connected.ok ? connected.value : blockedReceipt(connected.gap));
   });
+
+  server.handle(readDeskSetupStatusRpc, async (): Promise<{ last: DeskSetupAutoStatus | null }> => ({ last: await readAutoStatus() }));
 
   server.handle(ensureDeskSetupRpc, async (input, { paseo }): Promise<DeskSetupReceiptView> => {
     if (disposed) return blockedReceipt("Kontor is stopping, so desk setup is unavailable.");
@@ -502,16 +553,16 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
     const installation = await probe(paseoHome);
     const store = storeFor(config, self, deps);
     const prior = await priorIntent(store);
-    if (prior.error) return blockedReceipt(`The desk setup state could not be read: ${prior.error}`);
+    if (prior.error) return recordReceipt(blockedReceipt(`The desk setup state could not be read: ${prior.error}`));
     if (prior.intent?.state === "completed") {
-      return { state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 };
+      return recordReceipt({ state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 });
     }
     if (!installation.fresh && !prior.intent) {
-      return { state: "skipped", reason: "Defaults are created only on a genuinely fresh setup; existing or upgraded installations receive no automatic changes.", writes: 0 };
+      return recordReceipt({ state: "skipped", reason: "Defaults are created only on a genuinely fresh setup; existing or upgraded installations receive no automatic changes.", writes: 0 });
     }
     const connected = await connect(paseo, (client) => ensureSetup(client, self, installation, choicesOf(input), blockedReceipt))
       .catch((error: unknown) => ({ ok: false as const, gap: error instanceof Error ? error.message : String(error), ran: false }));
-    return connected.ok ? connected.value : blockedReceipt(connected.gap);
+    return recordReceipt(connected.ok ? connected.value : blockedReceipt(connected.gap));
   });
 
   const storeDirectory = join(dirname(config.paseoWorktreesRoot), STATE_DIR, KONTOR_STATE, DESK_SETUP_STATE, DESK_SETUP_HOSTS);
@@ -533,23 +584,30 @@ export function contributeDeskSetup(server: PluginServerContext, config: Pick<Ko
   };
 
   // Fresh-install trigger: only on a genuinely fresh setup or when a durable prior intent still
-  // needs verified resume. Existing/upgraded installs with no unsettled intent return before
-  // connecting, so ordinary plugin load never mutates them.
+  // needs verified resume. Unfinished intent and its ownership are checked before the upgrade
+  // return, so ordinary state written after an interrupted setup never strands the remaining
+  // desks. Existing/upgraded installs with no unsettled intent return before connecting, so
+  // ordinary plugin load never mutates them.
   if (deps.autoSetup !== false) {
     void (async () => {
       try {
         if (disposed) return;
         const installation = await probe(paseoHome);
-        if (installation.installation === "upgrade") return;
-        if (!installation.fresh && !(await hasUnsettledFileIntent())) return;
+        const unsettled = await hasUnsettledFileIntent();
+        if (!installation.fresh && !unsettled) return;
+        if (installation.installation === "upgrade" && !unsettled) return;
         if (disposed) return;
         const connected = await withDirectHost(config.paseoHost ?? "", load, async ({ client, serverId }) => {
-          if (disposed) return;
-          return ensureSetup(client, serverId, installation, undefined, (gap) => blockedReceipt(gap));
+          if (disposed) return null;
+          return ensureSetup(client, serverId, installation, undefined, (gap) => blockedReceipt(gap), { automatic: true });
         });
-        void connected;
-      } catch {
-        // Automatic fresh setup is best effort; the explicit RPCs report exact gaps and recovery.
+        if (disposed) return;
+        if (connected.ok && connected.value) await recordReceipt(connected.value);
+        else if (!connected.ok) await writeAutoStatus("unavailable", connected.gap, 0);
+      } catch (error) {
+        // Automatic setup reports its failure in plugin state for Settings; explicit RPCs also
+        // return the exact gap and recovery path.
+        await writeAutoStatus("failed", error instanceof Error ? error.message : String(error), 0);
       }
     })();
   }

@@ -14,7 +14,7 @@ import type { OrganizationWorkspace } from "./session-organization";
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 const catalogNote = (kontord: string) => `Read-only. Sources are configured on the server; no path, title or renamed ID is inferred. Governed scheduler, gates and team activation: not shown here. ${kontord} Console owns policy and administration.`;
-export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, projects, keyboard, capacity, hideChatTabs, limitSwitch, topicOffer, hostMonitor, kontord = kontordSentence(null) }: {
+export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, projects, keyboard, capacity, hideChatTabs, limitSwitch, topicOffer, hostMonitor, deskSetup, workstreamAssignment, kontord = kontordSentence(null) }: {
   lookup?: LookupProps; initialOffset?: number; onScroll?: (y: number) => void;
   state: OrganizationSettingsState; colors: Colors; entries: readonly DirectoryEntry[];
   sources: readonly ReadSourceSummary[]; sourceError: string | null; refresh: () => void;
@@ -36,6 +36,10 @@ export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, stat
   topicOffer?: ReactNode;
   /** The Host monitor card, kept in its own host-scoped settings document. */
   hostMonitor?: ReactNode;
+  /** Recovery, retry and preference controls for the four default desks. */
+  deskSetup?: ReactNode;
+  /** Workstream matching, conflicts, suggestions and owner approval path. */
+  workstreamAssignment?: ReactNode;
   /** What kontor.status observed on this host; unknown when absent. */
   kontord?: string;
 }) {
@@ -127,6 +131,8 @@ export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, stat
     {limitSwitch}
     {topicOffer}
     {hostMonitor}
+    {deskSetup}
+    {workstreamAssignment}
     <Card title="Configured sources" colors={colors}>
       <View testID="settings-catalog-note"><Disclosure small label="Read-only · configured on the server" colors={colors}><Copy colors={colors} muted small>{catalogNote(kontord)}</Copy></Disclosure></View>
       {reading ? <Copy colors={colors}>Reading configured sources…</Copy> : null}

@@ -21,6 +21,7 @@ import { contributeSessionCreate } from "./server/session-create";
 import { contributeDeskSetup } from "./server/desk-setup-service";
 import { contributePlacementReconciliation } from "./server/placement-reconciliation";
 import { contributeWorkstreamAssignment } from "./server/workstream-assignment-service";
+import { createInstalledWorkstreamRegistryOwner } from "./server/workstream-registry-owner";
 import type { WorkstreamRegistryOwner } from "./shared/workstream-assignment";
 import { contributeSessionPage } from "./server/session-page";
 import { contributeSessionSubagents } from "./server/session-subagents";
@@ -90,7 +91,12 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const sessionConfig = readConfig();
   const stopDeskSetup = contributeDeskSetup(server, sessionConfig);
   const stopPlacementReconciliation = contributePlacementReconciliation(server);
-  const stopWorkstreamAssignment = contributeWorkstreamAssignment(server, { owner: trusted.workstreamRegistryOwner });
+  // The installed entry always has the operator-owned registry authority available. Trusted
+  // composition may still supply a different owner; the default file-backed owner reads only
+  // operator paths, verifies approvals from the operator file and applies into its own overlay.
+  const stopWorkstreamAssignment = contributeWorkstreamAssignment(server, {
+    owner: trusted.workstreamRegistryOwner ?? createInstalledWorkstreamRegistryOwner(),
+  });
   contributeSessionRename(server, sessionConfig);
   const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
   const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);

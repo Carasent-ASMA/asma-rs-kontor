@@ -167,6 +167,34 @@ export function disambiguateWorkstream(match: WorkstreamMatch, choiceKey: string
   return { status: "matched", workstream: chosen.key, name: chosen.name, source: chosen.source };
 }
 
+/** Operator-owned separate approval records; Kontor only reads this authority file and never writes it. */
+export const workstreamOwnerApprovalRecordSchema = z.object({
+  proposalId: z.string().min(1).max(128),
+  workstreamKey: z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/),
+  name: z.string().trim().min(1).max(200),
+  approver: z.string().trim().min(1).max(200),
+  approvedAt: z.string().min(1).max(80),
+  decision: z.literal("approved"),
+}).strict();
+export type WorkstreamOwnerApprovalRecord = z.infer<typeof workstreamOwnerApprovalRecordSchema>;
+export const workstreamOwnerApprovalsSchema = z.object({
+  schema_version: z.literal(1),
+  approvals: z.array(workstreamOwnerApprovalRecordSchema).max(1000),
+}).strict();
+
+/** The installed owner's own applied additions; readback merges them over the read-only workspace registry. */
+export const workstreamOwnerAdditionSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  proposalId: z.string().min(1).max(128),
+  approver: z.string().trim().min(1).max(200),
+  approvedAt: z.string().min(1).max(80),
+  acceptedAt: z.string().min(1).max(80),
+}).strict();
+export const workstreamOwnerAdditionsSchema = z.object({
+  schema_version: z.literal(1),
+  workstreams: z.record(z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/), workstreamOwnerAdditionSchema),
+}).strict();
+
 export const workstreamProposalSchema = z.object({
   proposalId: z.string().min(1).max(128),
   rootKey: z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/),

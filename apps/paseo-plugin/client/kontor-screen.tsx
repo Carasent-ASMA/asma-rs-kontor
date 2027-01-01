@@ -18,6 +18,8 @@ import { useBackShortcut } from "./keyboard-shortcuts";
 import { KeyboardSettingsCard } from "./keyboard-settings-card";
 import { useHostMonitorSettings } from "./use-host-monitor-settings";
 import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
+import { DeskSetupSettingsCard } from "./desk-setup-settings-card";
+import { WorkstreamAssignmentCard } from "./workstream-assignment-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
 import { TopicOfferSettingsCard } from "./topic-offer-settings";
 import { FleetPage } from "./fleet-page";
@@ -439,7 +441,9 @@ function HostScreen(props: PluginScreenProps) {
     hideChatTabs={<HideChatTabsCard colors={colors} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
     topicOffer={<TopicOfferSettingsCard colors={colors} />}
-    hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
+    hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />}
+    deskSetup={<DeskSetupSettingsCard colors={colors} />}
+    workstreamAssignment={<WorkstreamAssignmentCard colors={colors} />} />;
   else if (route.tab === "Fleet") page = <FleetPage key={host.id} colors={colors} compact={layout.compact} hostId={host.id} />;
   else if (route.tab === "Board" || route.tab === "Graph") page = <GraphPage key={routeViewKey(route)} mode={route.tab} hostId={host.id} theme={{ ...props.theme, colors }} compact={layout.compact} sources={sources} selectedId={route.sourceId} reads={reads} available={sourceState.available} error={sourceState.error} epicKey={scopedEpic} onBoard={() => visit({ tab: "Board" })}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })}

@@ -54,6 +54,16 @@ export const promoteSessionInput = z.object({
 }).strict();
 export type PromoteSessionInput = z.infer<typeof promoteSessionInput>;
 
+/** Bounded user-visible workstream summary; full resolution stays in the advisory sidecar. */
+export const promotionWorkstreamSummarySchema = z.object({
+  status: z.enum(["matched", "inherit", "conflict", "unmatched"]),
+  workstream: z.string().nullable(),
+  name: z.string().nullable(),
+  source: z.enum(["registry", "plan", "declared", "parent"]).nullable(),
+  message: z.string().nullable(),
+}).strict();
+export type PromotionWorkstreamSummary = z.infer<typeof promotionWorkstreamSummarySchema>;
+
 export const promotionOutcomeSchema = z.object({
   requestId: z.string().uuid(),
   state: z.enum(["unchanged", "promoted", "handoff", "unknown", "refused"]),
@@ -67,6 +77,8 @@ export const promotionOutcomeSchema = z.object({
   acknowledgement: z.enum(["not-required", "verified", "unknown"]),
   message: z.string(),
   checkedAt: z.string(),
+  /** Workstream matching/inheritance/conflict recorded beside promotion; never a session label. */
+  workstream: promotionWorkstreamSummarySchema.nullable().optional(),
 }).strict();
 export type PromotionOutcome = z.infer<typeof promotionOutcomeSchema>;
 
@@ -76,7 +88,10 @@ export const promotionValidationSchema = z.object({
   revision: z.string().nullable(),
 }).strict();
 export type PromotionValidation = z.infer<typeof promotionValidationSchema>;
-export const promotionListEntrySchema = z.object({ record: promotionRecordSchema, validation: promotionValidationSchema }).strict();
+export const promotionListEntrySchema = z.object({
+  record: promotionRecordSchema, validation: promotionValidationSchema,
+  workstream: promotionWorkstreamSummarySchema.nullable().optional(),
+}).strict();
 export type PromotionListEntry = z.infer<typeof promotionListEntrySchema>;
 
 export const promoteSession = defineRpc({ name: "sessions.promote", input: promoteSessionInput, output: promotionOutcomeSchema });

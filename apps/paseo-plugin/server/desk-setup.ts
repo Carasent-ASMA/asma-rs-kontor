@@ -6,11 +6,13 @@ import { basename, dirname, join } from "node:path";
 /**
  * The setup owner for Kontor's four default desks.
  *
- * Defaults are created only on a genuinely fresh Kontor setup — which may still contain
- * unrelated Paseo projects and workspaces — never automatically on upgrade. Disabled or custom
- * choices are respected, unrelated projects are preserved, existing desks are never duplicated,
- * ambiguous IDs/names stop the plan, and every write is preceded by a durable intent, confirmed
- * by exact native ID/name/directory readback, and resumed safely after a crash without a restart.
+ * Automatic defaults are created only on a genuinely fresh Kontor setup with an empty native
+ * Paseo inventory; an existing Paseo home with user projects is never treated as a first
+ * launch. The operator can still review and create missing defaults explicitly from Settings.
+ * Disabled or custom choices are respected, unrelated projects are preserved, existing desks
+ * are never duplicated, ambiguous IDs/names stop the plan, and every write is preceded by a
+ * durable intent, confirmed by exact native ID/name/directory readback, and resumed safely
+ * after a crash without a restart.
  */
 
 // Every default desk starts with the supported ADHOC origin workspace the native lead
@@ -50,6 +52,12 @@ export type DeskSetupContext = {
   /** Directory the setup owner will use for each desk's project/workspace. */
   readonly directories: Partial<Record<DeskSetupId, string>>;
   readonly choices?: DeskSetupChoices;
+  /**
+   * True only when the operator explicitly asks for a setup plan (or retries it from Settings).
+   * An explicit request may plan missing defaults on an existing or upgraded installation; it
+   * still never modifies unrelated projects and stays idempotent for existing complete desks.
+   */
+  readonly explicit?: boolean;
 };
 
 export type DeskSetupWrite = {
@@ -73,6 +81,8 @@ export type DeskSetupPlan =
     /** Native IDs that existed before this intent; they are never adopted, renamed or modified. */
     readonly excludedProjectIds: readonly string[];
     readonly excludedWorkspaceIds: readonly string[];
+    /** True when an operator explicitly planned missing defaults beyond an earlier completed setup. */
+    readonly explicit?: boolean;
   };
 
 export type DeskSetupIntentOperation = {
@@ -259,24 +269,28 @@ export function planDeskSetup(context: DeskSetupContext, now = new Date().toISOS
   if (duplicateIds(inventory.projects) || duplicateIds(inventory.workspaces)) return skip("Ambiguous IDs in the native project or workspace inventory.");
   if (inventory.projects.some((project) => !project.id.trim()) || inventory.workspaces.some((workspace) => !workspace.id.trim())) return skip("Ambiguous blank native project or workspace ID.");
   if (context.priorIntent) {
-    if (context.priorIntent.state === "completed") return skip("Desk defaults were already set up on this host; nothing to do.");
-    if (context.priorIntent.hostId !== context.hostId.trim()) return skip("A prior desk setup intent belongs to another host; nothing was changed.");
-    const writes = intentWrites(context.priorIntent);
-    if (writes.length === 0) return skip("A prior desk setup intent is unsettled; reconcile it before planning another.");
-    return {
-      status: "plan",
-      hostId: context.priorIntent.hostId,
-      intentId: context.priorIntent.intentId,
-      planDigest: context.priorIntent.planDigest,
-      createdAt: context.priorIntent.createdAt,
-      writes,
-      excludedProjectIds: context.priorIntent.excludedProjectIds ?? [],
-      excludedWorkspaceIds: context.priorIntent.excludedWorkspaceIds ?? [],
-    };
+    if (context.priorIntent.state !== "completed") {
+      if (context.priorIntent.hostId !== context.hostId.trim()) return skip("A prior desk setup intent belongs to another host; nothing was changed.");
+      const writes = intentWrites(context.priorIntent);
+      if (writes.length === 0) return skip("A prior desk setup intent is unsettled; reconcile it before planning another.");
+      return {
+        status: "plan",
+        hostId: context.priorIntent.hostId,
+        intentId: context.priorIntent.intentId,
+        planDigest: context.priorIntent.planDigest,
+        createdAt: context.priorIntent.createdAt,
+        writes,
+        excludedProjectIds: context.priorIntent.excludedProjectIds ?? [],
+        excludedWorkspaceIds: context.priorIntent.excludedWorkspaceIds ?? [],
+      };
+    }
+    // A completed intent is idempotent for automatic setup. An explicit operator plan may still
+    // find newly enabled or missing defaults from the current inventory.
+    if (!context.explicit) return skip("Desk defaults were already set up on this host; nothing to do.");
   }
   if (context.installation !== "fresh" || !context.fresh) {
     if (completeDesks(inventory).size === DESK_SETUP_DEFAULTS.length) return skip("All four desk defaults already exist; nothing to do.");
-    return skip("Defaults are created only on a genuinely fresh setup; existing or upgraded installations receive no automatic changes.");
+    if (!context.explicit) return skip("Defaults are created only on a genuinely fresh setup; existing or upgraded installations receive no automatic changes.");
   }
   const disabled = new Set(choices?.disabled ?? []);
   const selected = DESK_SETUP_DEFAULTS.filter((desk) => !disabled.has(desk.id));
@@ -321,7 +335,7 @@ export function planDeskSetup(context: DeskSetupContext, now = new Date().toISOS
     });
   }
   if (writes.length === 0) return skip("All selected desk defaults already exist; nothing to do.");
-  return { status: "plan", hostId, intentId, planDigest: deskSetupPlanDigest(writes), createdAt: now, writes, excludedProjectIds, excludedWorkspaceIds };
+  return { status: "plan", hostId, intentId, planDigest: deskSetupPlanDigest(writes), createdAt: now, writes, excludedProjectIds, excludedWorkspaceIds, ...(context.explicit ? { explicit: true } : {}) };
 }
 
 export type DeskSetupHost = {
@@ -469,14 +483,24 @@ export async function executeDeskSetup(plan: DeskSetupPlan, store: DeskSetupInte
   return withLock(store, async () => {
     const existing = await store.read();
     if (existing && existing.intentId !== plan.intentId) {
-      if (existing.state === "completed") return { state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 };
-      return { state: "blocked", reason: "A prior desk setup intent is unsettled; reconcile it before starting another.", writes: 0 };
+      if (existing.state === "completed") {
+        // Automatic/default plans never supersede a completed setup. Only a newly reviewed explicit
+        // operator plan for still-missing defaults may follow it.
+        if (!plan.explicit) return { state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 };
+      } else {
+        return { state: "blocked", reason: "A prior desk setup intent is unsettled; reconcile it before starting another.", writes: 0 };
+      }
     }
-    if (existing && existing.state === "completed") return { state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 };
+    if (existing && existing.intentId === plan.intentId && existing.state === "completed") {
+      return { state: "skipped", reason: "Desk defaults were already set up on this host; nothing to do.", writes: 0 };
+    }
+    // A completed earlier intent may be superseded only by a newly reviewed explicit plan whose
+    // missing desks are not complete yet; planDeskSetup already verified the current inventory.
+    const resume = existing && existing.intentId === plan.intentId ? existing : null;
 
-    const excludedProjectIds = new Set(existing?.excludedProjectIds ?? plan.excludedProjectIds);
-    const excludedWorkspaceIds = new Set(existing?.excludedWorkspaceIds ?? plan.excludedWorkspaceIds);
-    let currentOperations: DeskSetupIntentOperation[] = (existing?.operations ?? plan.writes.map((write) => ({
+    const excludedProjectIds = new Set(resume?.excludedProjectIds ?? plan.excludedProjectIds);
+    const excludedWorkspaceIds = new Set(resume?.excludedWorkspaceIds ?? plan.excludedWorkspaceIds);
+    let currentOperations: DeskSetupIntentOperation[] = (resume?.operations ?? plan.writes.map((write) => ({
       id: write.id,
       projectRequestId: write.projectRequestId,
       workspaceRequestId: write.workspaceRequestId,
@@ -486,7 +510,7 @@ export async function executeDeskSetup(plan: DeskSetupPlan, store: DeskSetupInte
       projectId: null,
       workspaceId: null,
     }))).map((operation) => ({ ...operation }));
-    const createdAt = existing?.createdAt ?? plan.createdAt;
+    const createdAt = resume?.createdAt ?? plan.createdAt;
     let intent: DeskSetupIntent = {
       schema: 1,
       intentId: plan.intentId,
@@ -495,7 +519,7 @@ export async function executeDeskSetup(plan: DeskSetupPlan, store: DeskSetupInte
       createdAt,
       state: "intent",
       operations: currentOperations,
-      readback: existing?.readback ?? null,
+      readback: resume?.readback ?? null,
       message: null,
       excludedProjectIds: [...excludedProjectIds],
       excludedWorkspaceIds: [...excludedWorkspaceIds],

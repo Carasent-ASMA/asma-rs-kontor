@@ -5,11 +5,15 @@ import { z } from "zod";
  * Read-only placement and lifecycle reconciliation.
  *
  * This is a dry run: it never archives, edits, relabels or delegates an effect. It proposes a
- * manual review only from current evidence — never from a timer or age. Linked work requires an
- * authoritative work-owner completion declaration and a separately verified current tracker
- * closed root. Uncertain, initializing, attention/error, busy, waiting, scheduled, durable,
- * parent/child, running, stale, partial-inventory and missing-evidence sessions stay protected.
- * A failed or inconsistent independent second read produces zero recommendations.
+ * manual review only from positive current evidence — never from a timer or age. A session must
+ * have verified conversation history explicitly marking it abandoned or superseded; references,
+ * paused work, pending decisions, active dependencies and unanswered user messages stay
+ * protected. Linked work additionally requires an authoritative work-owner completion
+ * declaration and a separately verified current tracker closed root. Uncertain, initializing,
+ * attention/error, busy, waiting, scheduled, durable, parent/child, running, stale,
+ * partial-inventory, missing-history and missing-evidence sessions stay protected. A failed or
+ * inconsistent independent second read produces zero recommendations. Comparison material is
+ * private: only bounded equality/count fields are returned.
  */
 
 export type WorkOwnerCompletion = {
@@ -42,6 +46,30 @@ export type ReconciliationSchedule = {
   readonly status: "clear" | "ongoing" | "unknown";
   readonly gap?: string;
   readonly hostId?: string;
+};
+
+export type HistorySignal =
+  | "abandoned" | "superseded"
+  | "reference" | "paused" | "pending-decision" | "active-dependency"
+  | "unanswered" | "no-evidence";
+
+export type ConversationHistoryEvidence = {
+  /** `verified` only when an actual bounded conversation timeline was read and compared. */
+  readonly state: "verified" | "unverified";
+  /** Private comparison digest of the actual message content; never copied into the report. */
+  readonly digest: string | null;
+  readonly itemCount: number;
+  /** Latest explicit operator signal; null when history was unverified. */
+  readonly signal: HistorySignal | null;
+  /** Bounded, content-free explanation for display. */
+  readonly evidence: string | null;
+  /** Bounded reason when unverified or protected. */
+  readonly reason: string | null;
+};
+
+export type ConversationMessage = {
+  readonly role: "user" | "assistant" | "other";
+  readonly text: string;
 };
 
 export type ReconciliationSession = {
@@ -84,6 +112,8 @@ export type ReconciliationSession = {
   readonly placement: "resolved" | "unresolved" | "uncertain";
   readonly placementReason?: string | null;
   readonly link?: ReconciliationLink | null;
+  /** Actual conversation evidence, absent only when no bounded history read was possible. */
+  readonly conversationHistory?: ConversationHistoryEvidence | null;
 };
 
 export type BlockReason =
@@ -102,6 +132,13 @@ export type BlockReason =
   | "Already archived"
   | "Stale evidence"
   | "Unknown session state"
+  | "Conversation history unverified"
+  | "No positive cleanup evidence"
+  | "Conversation indicates reference"
+  | "Conversation indicates paused work"
+  | "Conversation indicates pending decision"
+  | "Conversation indicates active dependency"
+  | "Conversation has an unanswered user message"
   | "Unresolved row still names linked work without completion and closure"
   | "Missing work-owner completion declaration"
   | "Work-owner completion is not authoritative"
@@ -114,10 +151,31 @@ export type ReconciliationCandidate = {
   readonly title: string;
   readonly placement: ReconciliationSession["placement"];
   readonly latestNativeActivity: { readonly at: number; readonly source: string } | null;
+  readonly history: {
+    readonly state: "verified" | "unverified";
+    readonly signal: HistorySignal | null;
+    readonly itemCount: number;
+    readonly evidence: string | null;
+    readonly reason: string | null;
+  };
   readonly eligible: boolean;
   readonly action: "none" | "review-archive-unresolved-placement" | "review-archive-linked";
   readonly blockers: readonly BlockReason[];
   readonly reasons: readonly string[];
+};
+
+export type PlacementReconciliationSummary = {
+  readonly total: number;
+  readonly eligible: number;
+  readonly protected: number;
+  readonly historyVerified: number;
+  readonly historyUnverified: number;
+  readonly eligibleOffset: number;
+  readonly eligibleLimit: number;
+  readonly eligibleHasMore: boolean;
+  readonly protectedOffset: number;
+  readonly protectedLimit: number;
+  readonly protectedHasMore: boolean;
 };
 
 export type ReconciliationReport = {
@@ -131,11 +189,9 @@ export type ReconciliationReport = {
     readonly unchanged: boolean;
     readonly identityEqual: boolean;
     readonly historyEqual: boolean;
-    readonly beforeIdentity: string;
-    readonly afterIdentity: string;
-    readonly beforeHistory: string;
-    readonly afterHistory: string;
+    readonly historyVerified: boolean;
   };
+  readonly summary: PlacementReconciliationSummary;
   readonly blockedByInventory: boolean;
 };
 
@@ -165,6 +221,108 @@ export function latestNativeActivity(session: Pick<ReconciliationSession, "updat
     if (at > best.at) best = { at, source };
   }
   return best;
+}
+
+export function unverifiedHistoryEvidence(reason = "No bounded conversation history could be read, so manual-cleanup evidence is unverified."): ConversationHistoryEvidence {
+  return { state: "unverified", digest: null, itemCount: 0, signal: null, evidence: null, reason };
+}
+
+const POSITIVE_ABANDONED = [
+  /\b(?:abandon|abandoned|abandoning)\b/,
+  /\b(?:no longer (?:needed|needed anymore|relevant|required|in use)|not needed(?: anymore)?|don'?t need (?:this|it|anymore)|do not need (?:this|it))\b/,
+  /\b(?:archive|close|cancel|discard|stop|delete|remove) (?:this|it)(?: session| chat| conversation| work| task)?\b/,
+  /\b(?:we(?:'re| are) done with|finished with) (?:this|it)\b/,
+  /\b(?:obsolete|throw (?:this|it) away|scrap (?:this|it))\b/,
+  /\bno longer working (?:on|with) (?:this|it)\b/,
+];
+const POSITIVE_SUPERSEDED = [
+  /\bsuperseded by\b/,
+  /\breplaced by\b/,
+  /\bduplicate of\b/,
+  /\b(?:continue|moved|move|hand(?:ed)? off|pick(?:ed)? up) (?:this )?(?:in|to|by) (?:the )?(?:new )?(?:session|chat|thread|ticket|epic|lead)\b/,
+  /\buse .{1,80} instead\b/,
+  /\bfollow[- ]?up (?:is|in) (?:session|chat|thread|ticket|epic|lead)\b/,
+];
+const PROTECTIVE_REFERENCE = [
+  /\breference\b/,
+  /\brefer(?:ence)? to\b/,
+  /\bkeep (?:this|it) (?:open|around|for|as)\b/,
+  /\bkeep (?:this|it)? ?(?:for )?(?:later|next|reference|records?)\b/,
+  /\b(?:next|another|future) (?:year|time|week|month|quarter|sprint)\b/,
+  /\bfor later\b/,
+  /\b(?:notes?|documentation) for\b/,
+  /\bremember (?:this|it)\b/,
+];
+const PROTECTIVE_PAUSED = [/\b(?:paused?|pause|on hold|hold(?:ing)? off|postpone|postponed|defer(?:red)?|suspend(?:ed)?|come back (?:to|to this)|revisit)\b/];
+const PROTECTIVE_PENDING = [
+  /\b(?:pending|awaiting|waiting for) (?:a )?(?:decision|approval|review|answer|response|input|confirmation|sign[- ]?off)\b/,
+  /\b(?:need|needs|must) (?:to )?(?:decide|confirm|approve|review|discuss)\b/,
+  /\btbd\b|\bto be decided\b|\bopen question\b/,
+  /\b(?:decision|decide)\b/,
+];
+const PROTECTIVE_DEPENDENCY = [
+  /\b(?:depends on|dependency|blocked by|blocking|waiting (?:on|for)|depend(?:s)? upon)\b/,
+  /\b(?:still working|work in progress|in progress|active work|keep working|continue working|next step|todo|to do|action item|pending task)\b/,
+  /\b(?:do not|don'?t) (?:archive|close|delete|remove)\b/,
+  /\b(?:keep|leave) (?:this|it) (?:active|open|running|working)\b/,
+];
+
+function matches(patterns: readonly RegExp[], text: string): boolean {
+  return patterns.some((pattern) => pattern.test(text));
+}
+
+function normalizeMessageText(text: string): string {
+  return text.toLocaleLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function classifyText(text: string): { signal: HistorySignal; evidence: string } | null {
+  const normalized = normalizeMessageText(text);
+  if (!normalized) return null;
+  const abandoned = matches(POSITIVE_ABANDONED, normalized);
+  const superseded = matches(POSITIVE_SUPERSEDED, normalized);
+  const reference = matches(PROTECTIVE_REFERENCE, normalized);
+  const paused = matches(PROTECTIVE_PAUSED, normalized);
+  const pending = matches(PROTECTIVE_PENDING, normalized);
+  const dependency = matches(PROTECTIVE_DEPENDENCY, normalized);
+  const positive = abandoned || superseded;
+  const protective = reference || paused || pending || dependency;
+  if (positive && protective) {
+    return { signal: "no-evidence", evidence: "The latest operator message mixes cleanup wording with a protection or dependency condition, so it stays protected." };
+  }
+  if (positive) {
+    return superseded
+      ? { signal: "superseded", evidence: "The latest operator message explicitly marks this session as superseded by or moved to another place." }
+      : { signal: "abandoned", evidence: "The latest operator message explicitly states the session is no longer needed or should be abandoned." };
+  }
+  if (reference) return { signal: "reference", evidence: "The conversation marks this session as a reference to keep." };
+  if (paused) return { signal: "paused", evidence: "The conversation marks this work as paused, deferred or on hold." };
+  if (pending) return { signal: "pending-decision", evidence: "The conversation names a pending decision, review or approval." };
+  if (dependency) return { signal: "active-dependency", evidence: "The conversation names an active dependency, wait or continuing work." };
+  return null;
+}
+
+/**
+ * Classify bounded conversation messages. Only an explicit operator statement of abandonment or
+ * supersession, with no protective condition and no unanswered final user message, is positive
+ * manual-cleanup evidence. Everything else stays protected; age is never considered here.
+ */
+export function classifyConversationHistory(messages: readonly ConversationMessage[], digest: string): ConversationHistoryEvidence {
+  const meaningful = messages.filter((message) => message.role !== "other" && message.text.trim().length > 0);
+  const itemCount = meaningful.length;
+  if (itemCount === 0) {
+    return { state: "verified", digest, itemCount: 0, signal: "no-evidence", evidence: null, reason: "The verified conversation history contains no operator message establishing abandonment or supersession." };
+  }
+  for (let index = meaningful.length - 1; index >= 0; index -= 1) {
+    const message = meaningful[index]!;
+    if (message.role !== "user") continue;
+    const classified = classifyText(message.text);
+    if (classified) return { state: "verified", digest, itemCount, ...classified, reason: classified.signal === "no-evidence" ? classified.evidence : null };
+  }
+  const last = meaningful.at(-1)!;
+  if (last.role === "user") {
+    return { state: "verified", digest, itemCount, signal: "unanswered", evidence: "The last conversation message is an unanswered user message.", reason: "An unanswered user message stays protected until the conversation is resolved." };
+  }
+  return { state: "verified", digest, itemCount, signal: "no-evidence", evidence: null, reason: "No explicit operator statement of abandonment or supersession was found in the conversation history." };
 }
 
 function isRunningWork(session: ReconciliationSession): boolean {
@@ -344,6 +502,26 @@ function blockersFor(input: {
   } else {
     blockers.push("Missing evidence");
   }
+
+  // Positive manual-cleanup evidence must come from actual, verified conversation history.
+  const history = session.conversationHistory;
+  if (!history || history.state !== "verified") {
+    blockers.push("Conversation history unverified");
+    reasons.push(history?.reason ?? "The conversation history was not read or verified, so cleanup stays protected.");
+  } else if (history.signal === "abandoned" || history.signal === "superseded") {
+    reasons.push(`${history.evidence ?? "The conversation history explicitly supports cleanup."} Manual review only; positive history evidence was verified.`);
+  } else {
+    switch (history.signal) {
+      case "reference": blockers.push("Conversation indicates reference"); break;
+      case "paused": blockers.push("Conversation indicates paused work"); break;
+      case "pending-decision": blockers.push("Conversation indicates pending decision"); break;
+      case "active-dependency": blockers.push("Conversation indicates active dependency"); break;
+      case "unanswered": blockers.push("Conversation has an unanswered user message"); break;
+      default: blockers.push("No positive cleanup evidence"); break;
+    }
+    if (history.evidence) reasons.push(history.evidence);
+    if (history.reason) reasons.push(history.reason);
+  }
   return { blockers: [...new Set(blockers)], reasons: [...new Set(reasons)] };
 }
 
@@ -367,16 +545,45 @@ export function sessionHistory(session: ReconciliationSession): Record<string, u
     cascading: session.cascading ?? false, busy: session.busy ?? false, stale: session.stale ?? false,
     placement: session.placement, placementReason: session.placementReason ?? null, link: session.link ?? null,
     parentBindingConflict: session.parentBindingConflict ?? false, linkConflictReason: session.linkConflictReason ?? null,
+    conversationHistory: session.conversationHistory ?? null,
   };
+}
+
+/** Compact private digest for equality comparison; never returned in the report. */
+function hashString(value: string): string {
+  let first = 0x811c9dc5, second = 0x9e3779b9;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${first.toString(16).padStart(8, "0")}${second.toString(16).padStart(8, "0")}`;
 }
 
 function digest(rows: readonly ReconciliationSession[], select: (session: ReconciliationSession) => Record<string, unknown>): string {
   const normalized = [...rows].sort((left, right) => left.id.localeCompare(right.id)).map((session) => [session.id, select(session)]);
-  return JSON.stringify(normalized);
+  return hashString(JSON.stringify(normalized));
 }
 
 function uniqueIds(rows: readonly ReconciliationSession[]): boolean {
   return new Set(rows.map((session) => session.id)).size === rows.length && rows.every((session) => typeof session.id === "string" && session.id.length > 0);
+}
+
+/**
+ * True only when this session has no blocker other than conversation history, so the server
+ * knows it is safe to spend one bounded timeline read on it. Never used for eligibility.
+ */
+export function needsConversationHistory(
+  input: { readonly now: number; readonly inventoryComplete: boolean; readonly sessions: readonly ReconciliationSession[] },
+  session: ReconciliationSession,
+): boolean {
+  const provisional: ReconciliationSession = {
+    ...session,
+    conversationHistory: { state: "verified", digest: "probe", itemCount: 0, signal: "abandoned", evidence: "probe", reason: null },
+  };
+  const graph = parentGraph(input.sessions);
+  const latest = latestNativeActivity(provisional);
+  return blockersFor({ session: provisional, now: input.now, inventoryComplete: input.inventoryComplete, latest, graph }).blockers.length === 0;
 }
 
 export function planPlacementReconciliation(input: {
@@ -393,27 +600,45 @@ export function planPlacementReconciliation(input: {
       : session.placement === "unresolved" ? "review-archive-unresolved-placement"
         : "review-archive-linked";
     if (eligible) {
-      if (session.placement === "unresolved") reasons.push("Unresolved placement has no linked work and no active protection; manual review only, nothing is archived.");
-      if (session.placement === "resolved") reasons.push("Work owner declared completion and the tracker separately verified the current closed root; manual review only, nothing is archived.");
+      if (session.placement === "unresolved") reasons.push("Positive verified history evidence and no active protection; manual review only, nothing is archived.");
+      if (session.placement === "resolved") reasons.push("Positive verified history evidence, work-owner completion and separate tracker closed root; manual review only, nothing is archived.");
     }
+    const history = session.conversationHistory;
+    const reason = history?.reason ?? (history?.state === "verified" ? null : "Conversation history was not verified.");
+    const historyView = {
+      state: history?.state === "verified" ? "verified" as const : "unverified" as const,
+      signal: history?.state === "verified" ? history.signal : null,
+      itemCount: history?.state === "verified" ? Math.max(0, Math.floor(history.itemCount)) : 0,
+      evidence: history?.state === "verified" && history.evidence ? history.evidence.slice(0, 400) : null,
+      reason: reason === null ? null : reason.slice(0, 400),
+    };
     return {
       sessionId: session.id,
-      title: session.title,
+      title: session.title.slice(0, 200),
       placement: session.placement,
       latestNativeActivity: latest,
-      eligible,
-      action,
-      blockers,
-      reasons,
+      history: historyView,
+      eligible, action, blockers,
+      reasons: reasons.map((reason) => reason.slice(0, 400)),
     };
   });
   return { candidates };
 }
 
+const DEFAULT_PAGE_SIZE = 25;
+const MAX_PAGE_SIZE = 100;
+
+function pageBounds(offset: number | undefined, limit: number | undefined): { offset: number; limit: number } {
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset!)) : 0;
+  const safeLimit = Number.isFinite(limit) ? Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(limit!))) : DEFAULT_PAGE_SIZE;
+  return { offset: safeOffset, limit: safeLimit };
+}
+
 /**
  * Execute the read-only dry run and compare identity/history against an independent second read
  * when supplied. A failed or inconsistent second read, duplicate IDs or changed state produces
- * zero recommendations. It returns an empty write list by construction.
+ * zero recommendations. It returns an empty write list by construction and a bounded page of
+ * rows with private comparison digests reduced to equality booleans and counts.
  */
 export async function dryRunPlacementReconciliation(input: {
   readonly now: number;
@@ -421,6 +646,10 @@ export async function dryRunPlacementReconciliation(input: {
   readonly sessions: readonly ReconciliationSession[];
   /** Optional independent read after planning, used to prove the native state did not change. */
   readonly readState?: () => Promise<readonly ReconciliationSession[]>;
+  readonly eligibleOffset?: number;
+  readonly eligibleLimit?: number;
+  readonly protectedOffset?: number;
+  readonly protectedLimit?: number;
 }): Promise<ReconciliationReport> {
   const before = input.sessions.map((session) => structuredClone(session));
   const beforeIdentity = digest(before, sessionIdentity);
@@ -440,36 +669,81 @@ export async function dryRunPlacementReconciliation(input: {
   const afterHistory = digest(after, sessionHistory);
   const consistent = secondReadOk && uniqueIds(before) && uniqueIds(after)
     && before.length === after.length && beforeIdentity === afterIdentity && beforeHistory === afterHistory;
+  const historyVerified = before.length > 0 && before.every((session) => session.conversationHistory?.state === "verified");
+  const eligibleAll = consistent ? candidates.filter((candidate) => candidate.eligible) : [];
+  const protectedAll = consistent ? candidates.filter((candidate) => !candidate.eligible) : [];
+  const eligiblePage = pageBounds(input.eligibleOffset, input.eligibleLimit);
+  const protectedPage = pageBounds(input.protectedOffset, input.protectedLimit);
+  const eligibleSlice = eligibleAll.slice(eligiblePage.offset, eligiblePage.offset + eligiblePage.limit);
+  const protectedSlice = protectedAll.slice(protectedPage.offset, protectedPage.offset + protectedPage.limit);
+  const summary: PlacementReconciliationSummary = {
+    total: consistent ? candidates.length : 0,
+    eligible: eligibleAll.length,
+    protected: protectedAll.length,
+    historyVerified: consistent ? before.filter((session) => session.conversationHistory?.state === "verified").length : 0,
+    historyUnverified: consistent ? before.filter((session) => session.conversationHistory?.state !== "verified").length : 0,
+    eligibleOffset: eligiblePage.offset,
+    eligibleLimit: eligiblePage.limit,
+    eligibleHasMore: eligiblePage.offset + eligiblePage.limit < eligibleAll.length,
+    protectedOffset: protectedPage.offset,
+    protectedLimit: protectedPage.limit,
+    protectedHasMore: protectedPage.offset + protectedPage.limit < protectedAll.length,
+  };
   return {
     dryRun: true,
     writes: [],
     writeCount: 0,
     inventoryComplete: input.inventoryComplete,
     evaluatedAt: input.now,
-    candidates: consistent ? candidates : [],
+    candidates: [...eligibleSlice, ...protectedSlice],
     blockedByInventory: !input.inventoryComplete || !secondReadOk,
     comparison: {
       unchanged: consistent,
       identityEqual: beforeIdentity === afterIdentity,
       historyEqual: beforeHistory === afterHistory,
-      beforeIdentity,
-      afterIdentity,
-      beforeHistory,
-      afterHistory,
+      historyVerified,
     },
+    summary,
   };
 }
 
 const latestActivitySchema = z.object({ at: z.number(), source: z.string() }).strict();
+const historySignalSchema = z.enum(["abandoned", "superseded", "reference", "paused", "pending-decision", "active-dependency", "unanswered", "no-evidence"]);
 export const placementReconciliationCandidateSchema = z.object({
   sessionId: z.string(),
-  title: z.string(),
+  title: z.string().max(200),
   placement: z.enum(["resolved", "unresolved", "uncertain"]),
   latestNativeActivity: latestActivitySchema.nullable(),
+  history: z.object({
+    state: z.enum(["verified", "unverified"]),
+    signal: historySignalSchema.nullable(),
+    itemCount: z.number().int().nonnegative(),
+    evidence: z.string().max(400).nullable(),
+    reason: z.string().max(400).nullable(),
+  }).strict(),
   eligible: z.boolean(),
   action: z.enum(["none", "review-archive-unresolved-placement", "review-archive-linked"]),
   blockers: z.array(z.string()),
-  reasons: z.array(z.string()),
+  reasons: z.array(z.string().max(400)),
+}).strict();
+export const placementReconciliationSummarySchema = z.object({
+  total: z.number().int().nonnegative(),
+  eligible: z.number().int().nonnegative(),
+  protected: z.number().int().nonnegative(),
+  historyVerified: z.number().int().nonnegative(),
+  historyUnverified: z.number().int().nonnegative(),
+  eligibleOffset: z.number().int().nonnegative(),
+  eligibleLimit: z.number().int().positive(),
+  eligibleHasMore: z.boolean(),
+  protectedOffset: z.number().int().nonnegative(),
+  protectedLimit: z.number().int().positive(),
+  protectedHasMore: z.boolean(),
+}).strict();
+export const placementReconciliationInputSchema = z.object({
+  eligibleOffset: z.number().int().min(0).optional(),
+  eligibleLimit: z.number().int().min(1).max(MAX_PAGE_SIZE).optional(),
+  protectedOffset: z.number().int().min(0).optional(),
+  protectedLimit: z.number().int().min(1).max(MAX_PAGE_SIZE).optional(),
 }).strict();
 export const placementReconciliationReportSchema = z.object({
   dryRun: z.literal(true),
@@ -482,11 +756,9 @@ export const placementReconciliationReportSchema = z.object({
     unchanged: z.boolean(),
     identityEqual: z.boolean(),
     historyEqual: z.boolean(),
-    beforeIdentity: z.string(),
-    afterIdentity: z.string(),
-    beforeHistory: z.string(),
-    afterHistory: z.string(),
+    historyVerified: z.boolean(),
   }).strict(),
+  summary: placementReconciliationSummarySchema,
   blockedByInventory: z.boolean(),
 }).strict();
 
@@ -495,6 +767,6 @@ export type PlacementReconciliationReport = z.infer<typeof placementReconciliati
 
 export const readPlacementReconciliation = defineRpc({
   name: "sessions.placement-reconciliation",
-  input: z.object({}).strict(),
+  input: placementReconciliationInputSchema,
   output: placementReconciliationReportSchema,
 });

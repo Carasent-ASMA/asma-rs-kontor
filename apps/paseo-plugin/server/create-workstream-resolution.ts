@@ -2,7 +2,31 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { readConfig } from "./config";
-import { createWorkstreamResolutionSchema, type CreateWorkstreamResolution } from "../shared/workstream-assignment";
+import { createWorkstreamResolutionSchema, type CreateWorkstreamResolution, type WorkstreamMatch } from "../shared/workstream-assignment";
+
+/** Build the bounded advisory sidecar from one resolver answer; never adds a session label. */
+export function createWorkstreamResolution(input: {
+  readonly requestId: string;
+  readonly rootKey: string;
+  readonly rootKind: "epic" | "issue";
+  readonly parentKey?: string | null;
+  readonly createdAt?: string;
+}, match: WorkstreamMatch): CreateWorkstreamResolution {
+  const base = {
+    schema: 1 as const, requestId: input.requestId, rootKey: input.rootKey, rootKind: input.rootKind,
+    parentKey: input.parentKey ?? null, createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+  if (match.status === "matched") {
+    return { ...base, status: "matched", workstream: match.workstream, name: match.name, source: match.source, candidates: [], suggestion: null, message: null };
+  }
+  if (match.status === "inherit") {
+    return { ...base, status: "inherit", workstream: match.workstream, name: null, source: "parent", candidates: [], suggestion: null, message: null };
+  }
+  if (match.status === "conflict") {
+    return { ...base, status: "conflict", workstream: null, name: null, source: null, candidates: match.candidates.map((candidate) => ({ ...candidate })), suggestion: null, message: match.message };
+  }
+  return { ...base, status: "unmatched", workstream: null, name: null, source: null, candidates: [], suggestion: match.suggestion ? { ...match.suggestion } : null, message: match.reason };
+}
 
 /** Beside the strict creation records, never inside them: workstream data has its own sidecar. */
 export function createWorkstreamResolutionRoot(): string {

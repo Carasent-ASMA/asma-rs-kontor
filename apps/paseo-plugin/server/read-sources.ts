@@ -104,7 +104,24 @@ export async function readWorkstreamRegistry(workspace = process.env.KONTOR_PLUG
     const document = parseDocument(content);
     if (document.errors.length) throw new Error(`Workstream registry must be valid YAML and must not repeat keys: ${document.errors.map((error) => error.message).join("; ")}`);
     const raw = z.object({ schema_version: z.literal(1), workstreams: workstreamRegistrySchema.shape.workstreams, desks: workstreamRegistrySchema.shape.desks }).parse(document.toJS());
-    return { ...result, workstreams: raw.workstreams, desks: raw.desks, revision: sha256(bytes) };
+    // The read-only workspace registry stays untouched. An operator-authorized owner may have applied
+    // explicit approvals into its own state; readback merges those additions with a distinct revision.
+    let additions: Record<string, { name: string }> = {};
+    let additionsRevision = "";
+    try {
+      const overlayFile = join(dirname(readConfig().paseoWorktreesRoot), "plugin-state", "kontor", "workstream-registry-owner-v1", "additions.json");
+      const overlayRaw = await boundedRead(overlayFile);
+      const overlayParsed = z.object({ schema_version: z.literal(1), workstreams: z.record(z.string(), z.object({ name: z.string().trim().min(1).max(200) }).passthrough()) }).strict().parse(JSON.parse(overlayRaw));
+      const validKey = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
+      additions = Object.fromEntries(Object.entries(overlayParsed.workstreams).filter(([key]) => !(key in raw.workstreams) && validKey.safeParse(key).success).map(([key, entry]) => [key, { name: entry.name }]));
+      if (Object.keys(additions).length) additionsRevision = sha256(overlayRaw).slice(0, 16);
+    } catch (error) {
+      if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
+        result.diagnostics.push("Owner registry additions were unreadable and were not applied.");
+      }
+    }
+    const revision = additionsRevision ? `${sha256(bytes)}:owner:${additionsRevision}` : sha256(bytes);
+    return { ...result, workstreams: { ...raw.workstreams, ...additions }, desks: raw.desks, revision };
   } catch (error) { result.diagnostics.push(`Workstream registry unavailable: ${error instanceof Error ? error.message : String(error)}`); return result; }
 }
 const exportPlan: ExportPlan = async (path) => {

@@ -10,12 +10,18 @@ const NOW = Date.parse("2026-12-31T12:00:00.000Z");
 const DAY = 24 * 60 * 60 * 1000;
 const ago = (ms: number) => new Date(NOW - ms).toISOString();
 
+const verifiedAbandoned = {
+  state: "verified" as const, digest: "a".repeat(64), itemCount: 2, signal: "abandoned" as const,
+  evidence: "The latest operator message explicitly states the session is no longer needed or should be abandoned.", reason: null,
+};
+
 function base(overrides: Partial<ReconciliationSession> = {}): ReconciliationSession {
   return {
     id: "agt_1", title: "SWE • ADHOC • Old work", status: "idle", archivedAt: null,
     createdAt: ago(60 * DAY), updatedAt: ago(10 * DAY),
     placement: "unresolved", placementReason: "No workspace reference",
     schedule: { status: "clear", hostId: "host-a" },
+    conversationHistory: verifiedAbandoned,
     ...overrides,
   };
 }
@@ -52,15 +58,49 @@ describe("read-only placement and lifecycle reconciliation", () => {
       updatedAt: ago(10 * DAY), lastUserMessageAt: ago(1 * DAY),
       activeTurnStartedAt: ago(20 * DAY), attentionTimestamp: null, createdAt: ago(30 * DAY),
     })).toEqual({ at: NOW - DAY, source: "lastUserMessageAt" });
-    // No 7/8/90/365-day threshold: a truly old unresolved chat is still eligible when no protection
-    // applies, and a recent one is not rejected for age either. Nothing in the plan mentions a day count.
+    // No 7/8/90/365-day threshold: with positive verified history evidence a truly old or recent
+    // unresolved chat is eligible when no protection applies. Age itself never flags anything.
     for (const age of [1, 7, 8, 90, 365]) {
       const candidate = planOne(base({ updatedAt: ago(age * DAY), createdAt: ago((age + 1) * DAY) }));
       expect(candidate, `age ${age}d`).toMatchObject({ eligible: true, action: "review-archive-unresolved-placement", blockers: [] });
       expect(candidate.blockers.join(" ")).not.toMatch(/\b(7|8|90|365)\b|day/);
     }
-    // A recent metadata update is not a recommendation blocker either; it is evidence only.
     expect(planOne(base({ updatedAt: ago(60_000) })).eligible).toBe(true);
+    // Age alone never flags: the same old session without verified positive history stays protected.
+    const noHistory = planOne(base({ updatedAt: ago(365 * DAY), conversationHistory: undefined }));
+    expect(noHistory.eligible).toBe(false);
+    expect(noHistory.blockers).toContain("Conversation history unverified");
+    const noEvidence = planOne(base({ updatedAt: ago(365 * DAY), conversationHistory: { ...verifiedAbandoned, signal: "no-evidence", evidence: null } }));
+    expect(noEvidence.eligible).toBe(false);
+    expect(noEvidence.blockers).toContain("No positive cleanup evidence");
+  });
+
+  it("requires verified positive abandonment or supersession and protects references, pauses, pending decisions and dependencies", () => {
+    const eligible = (overrides: Partial<ReconciliationSession>) => planOne(base(overrides));
+    expect(eligible({})).toMatchObject({ eligible: true, action: "review-archive-unresolved-placement", blockers: [] });
+    expect(eligible({ conversationHistory: { ...verifiedAbandoned, signal: "superseded", digest: "b".repeat(64) } })).toMatchObject({
+      eligible: true, action: "review-archive-unresolved-placement",
+    });
+    for (const [signal, blocker] of [
+      ["reference", "Conversation indicates reference"],
+      ["paused", "Conversation indicates paused work"],
+      ["pending-decision", "Conversation indicates pending decision"],
+      ["active-dependency", "Conversation indicates active dependency"],
+      ["unanswered", "Conversation has an unanswered user message"],
+      ["no-evidence", "No positive cleanup evidence"],
+    ] as const) {
+      const candidate = eligible({ updatedAt: ago(400 * DAY), conversationHistory: { ...verifiedAbandoned, signal, evidence: "reason", digest: "c".repeat(64) } });
+      expect(candidate.eligible, signal).toBe(false);
+      expect(candidate.action).toBe("none");
+      expect(candidate.blockers).toContain(blocker);
+    }
+    expect(eligible({ conversationHistory: { ...verifiedAbandoned, state: "unverified", signal: null, digest: null, reason: "timeline unavailable" } }).blockers)
+      .toContain("Conversation history unverified");
+    expect(eligible({ placement: "uncertain" }).blockers).toContain("Uncertain placement");
+    // Linked work additionally requires both the work-owner completion and separate tracker closure.
+    expect(planOne(linked())).toMatchObject({ eligible: true, action: "review-archive-linked", blockers: [] });
+    expect(planOne(linked({ link: { rootKey: "ASMA-100" }, conversationHistory: { ...verifiedAbandoned, state: "unverified", signal: null, digest: null } })).blockers)
+      .toEqual(expect.arrayContaining(["Conversation history unverified", "Missing work-owner completion declaration", "Missing tracker closed-root verification"]));
   });
 
   it("treats unreadable, malformed optional and future activity timestamps as stale evidence", () => {
@@ -199,5 +239,47 @@ describe("read-only placement and lifecycle reconciliation", () => {
     // Duplicate IDs are inconsistent identity evidence and never yield a recommendation.
     const duplicate = await dryRunPlacementReconciliation({ now: NOW, inventoryComplete: true, sessions: [base(), base()] });
     expect(duplicate.candidates).toEqual([]);
+  });
+
+  it("compares actual conversation history privately and returns compact equality flags instead of digest strings", async () => {
+    const sessions = [base({ id: "agt_history", updatedAt: ago(10 * DAY) })];
+    const changedMessage = await dryRunPlacementReconciliation({
+      now: NOW, inventoryComplete: true, sessions,
+      readState: async () => [{ ...sessions[0]!, conversationHistory: { ...verifiedAbandoned, digest: "d".repeat(64) } }],
+    });
+    expect(changedMessage.comparison).toMatchObject({ unchanged: false, identityEqual: true, historyEqual: false });
+    expect(changedMessage.candidates).toEqual([]);
+    expect(JSON.stringify(changedMessage)).not.toContain("beforeHistory");
+    expect(JSON.stringify(changedMessage)).not.toContain(verifiedAbandoned.digest);
+    const report = await dryRunPlacementReconciliation({ now: NOW, inventoryComplete: true, sessions });
+    expect(report.comparison).toEqual({ unchanged: true, identityEqual: true, historyEqual: true, historyVerified: true });
+    expect(report.summary).toMatchObject({ total: 1, eligible: 1, protected: 0, historyVerified: 1, historyUnverified: 0 });
+  });
+
+  it("returns bounded pages with summary counts at realistic scale", async () => {
+    const rows: ReconciliationSession[] = [];
+    for (let index = 0; index < 10535; index += 1) {
+      const eligible = index < 1000;
+      rows.push(base({
+        id: `agt_${String(index).padStart(5, "0")}`,
+        title: `SWE • A work item for the session inventory ${index}`,
+        updatedAt: ago(30 * DAY),
+        ...(eligible ? {} : { placement: "resolved" as const, link: { rootKey: `EX-${index}` } }),
+      }));
+    }
+    const report = await dryRunPlacementReconciliation({ now: NOW, inventoryComplete: true, sessions: rows });
+    expect(report.summary).toMatchObject({ total: 10535, eligible: 1000, protected: 9535, historyVerified: 10535, historyUnverified: 0 });
+    expect(report.summary.eligibleHasMore).toBe(true);
+    expect(report.summary.protectedHasMore).toBe(true);
+    expect(report.candidates.filter((candidate) => candidate.eligible)).toHaveLength(25);
+    expect(report.candidates.filter((candidate) => !candidate.eligible)).toHaveLength(25);
+    expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThan(50_000);
+    const next = await dryRunPlacementReconciliation({
+      now: NOW, inventoryComplete: true, sessions: rows,
+      eligibleOffset: 25, eligibleLimit: 25, protectedOffset: 25, protectedLimit: 25,
+    });
+    expect(next.summary).toMatchObject({ eligibleOffset: 25, protectedOffset: 25 });
+    expect(next.candidates[0]?.sessionId).toBe("agt_00025");
+    expect(next.candidates.find((candidate) => !candidate.eligible)?.sessionId).toBe("agt_01025");
   });
 });

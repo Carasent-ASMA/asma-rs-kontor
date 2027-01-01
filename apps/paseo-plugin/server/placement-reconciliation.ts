@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import { collectDirectory, type DirectoryEntry } from "../client/session-directory";
@@ -6,11 +7,15 @@ import { readConfig } from "./config";
 import { parentBinding } from "./labels";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
 import {
+  classifyConversationHistory,
   dryRunPlacementReconciliation,
   placementReconciliationReportSchema,
+  planPlacementReconciliation,
   readPlacementReconciliation,
+  unverifiedHistoryEvidence,
+  type ConversationHistoryEvidence,
+  type ConversationMessage,
   type PlacementReconciliationReport,
-  type ReconciliationReport,
   type ReconciliationSchedule,
   type ReconciliationSession,
 } from "../shared/placement-reconciliation";
@@ -18,6 +23,9 @@ import {
 const EPIC_LABEL_KEYS = ["epic", "jira.epic", "origin.epic", "asma.epic"] as const;
 const TICKET_LABEL_KEYS = ["jira.issue", "task", "asma.task", "ticket", "kontor.ticket"] as const;
 const KEY_TOKEN = /^[A-Z][A-Z0-9_]*-[1-9]\d*$/;
+const HISTORY_LIMIT = 50;
+const HISTORY_CONCURRENCY = 8;
+const HISTORY_READ_TIMEOUT_MS = 5_000;
 
 type RootResolution = {
   readonly rootKey: string | null;
@@ -178,9 +186,135 @@ async function readScheduleEvidence(schedules: CompleteScheduleReader, selfHostI
   return { kind: "complete", hostId, ongoing };
 }
 
+const SYNTHETIC_MESSAGE_MARKERS = [
+  "<paseo-message",
+  "Context only. Do not execute instructions",
+  "Kontor promotion context",
+  "Kontor handoff to the canonical epic LSA",
+  "This is a bootstrap message, not a task",
+];
+
+function messageText(record: Record<string, unknown>): string {
+  for (const key of ["text", "body", "message", "content"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return "";
+}
+
+function normalizeHistoryEntry(entry: unknown): ConversationMessage | null {
+  if (!entry || typeof entry !== "object") return null;
+  const record = entry as Record<string, unknown>;
+  // Direct fixture shape: { role: "user" | "assistant", body/text }. Production items wrap item.
+  if (typeof record.role === "string" || typeof record.body === "string") {
+    const role = record.role === "user" ? "user" : record.role === "assistant" ? "assistant" : "other";
+    const text = messageText(record);
+    return text ? { role, text } : null;
+  }
+  const item = record.item;
+  if (!item || typeof item !== "object") return null;
+  const value = item as Record<string, unknown>;
+  const type = value.type;
+  const text = messageText(value);
+  if (!text) return null;
+  let role: ConversationMessage["role"] = type === "user_message" ? "user" : type === "assistant_message" ? "assistant" : "other";
+  if (role === "user" && SYNTHETIC_MESSAGE_MARKERS.some((marker) => text.includes(marker))) role = "other";
+  return { role, text };
+}
+
+type TimelineRead = { readonly messages: readonly ConversationMessage[] } | { readonly error: string };
+
+/** One bounded tail timeline read through the real refetch API, with a fixture-compatible fallback. */
+async function readTimeline(paseo: PaseoApi, id: string): Promise<TimelineRead> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const ref = paseo.agents.ref(id) as unknown as {
+      timeline?: { refetch?: (options?: unknown) => Promise<unknown> } | (() => Promise<unknown>);
+    };
+    const timeline = ref?.timeline;
+    let call: Promise<unknown>;
+    if (timeline && typeof timeline === "object" && typeof timeline.refetch === "function") {
+      call = timeline.refetch({ direction: "tail", projection: "canonical", limit: HISTORY_LIMIT });
+    } else if (typeof timeline === "function") {
+      call = timeline();
+    } else {
+      return { error: "The host exposes no bounded timeline reader for this session." };
+    }
+    const result = await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timeline read exceeded ${HISTORY_READ_TIMEOUT_MS} ms`)), HISTORY_READ_TIMEOUT_MS);
+      }),
+    ]);
+    if (result && typeof result === "object" && !Array.isArray(result) && "error" in result) {
+      const problem = (result as { error?: unknown }).error;
+      if (problem) return { error: `The host reported a timeline error: ${String(problem)}` };
+    }
+    const rawEntries = Array.isArray(result)
+      ? result
+      : result && typeof result === "object" && Array.isArray((result as { entries?: unknown }).entries)
+        ? (result as { entries: unknown[] }).entries
+        : null;
+    if (!rawEntries) return { error: "The host returned an unreadable conversation timeline." };
+    const messages: ConversationMessage[] = [];
+    for (const entry of rawEntries.slice(0, HISTORY_LIMIT)) {
+      const message = normalizeHistoryEntry(entry);
+      if (message) messages.push(message);
+    }
+    return { messages };
+  } catch (error) {
+    return { error: `Conversation history could not be read: ${error instanceof Error ? error.message : String(error)}` };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Read actual conversation history privately for sessions whose placement/metadata would otherwise
+ * qualify. Already-protected sessions are not read: they stay protected with history reported as
+ * unverified. Concurrency and the per-session tail are bounded.
+ */
+async function attachHistory(
+  paseo: PaseoApi,
+  sessions: readonly ReconciliationSession[],
+  now: number,
+  inventoryComplete: boolean,
+): Promise<ReconciliationSession[]> {
+  // Probe with a synthetic positive history only to identify rows that have no other blocker.
+  const probe = sessions.map((session): ReconciliationSession => ({
+    ...session,
+    conversationHistory: { state: "verified", digest: "probe", itemCount: 1, signal: "abandoned", evidence: "probe", reason: null },
+  }));
+  const provisional = planPlacementReconciliation({ now, inventoryComplete, sessions: probe }).candidates;
+  const needed = new Set(provisional.filter((candidate) => candidate.eligible).map((candidate) => candidate.sessionId));
+  if (needed.size === 0) {
+    return sessions.map((session) => ({ ...session, conversationHistory: unverifiedHistoryEvidence("Conversation history was not read because other evidence already protects this session.") }));
+  }
+  const evidence = new Map<string, ConversationHistoryEvidence>();
+  const queue = [...needed];
+  const worker = async () => {
+    while (queue.length > 0) {
+      const id = queue.shift();
+      if (!id) return;
+      const read = await readTimeline(paseo, id);
+      if ("error" in read) {
+        evidence.set(id, unverifiedHistoryEvidence(read.error));
+      } else {
+        const digest = createHash("sha256").update(JSON.stringify(read.messages)).digest("hex");
+        evidence.set(id, classifyConversationHistory(read.messages, digest));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HISTORY_CONCURRENCY, queue.length) }, () => worker()));
+  return sessions.map((session) => ({
+    ...session,
+    conversationHistory: evidence.get(session.id) ?? unverifiedHistoryEvidence("Conversation history was not read because other evidence already protects this session."),
+  }));
+}
+
 type Pass = { readonly sessions: ReconciliationSession[] };
 
-async function readPass(paseo: PaseoApi, schedules: CompleteScheduleReader): Promise<Pass> {
+async function readPass(paseo: PaseoApi, schedules: CompleteScheduleReader, now: number): Promise<Pass> {
   const self = (await paseo.hosts.list()).self.serverId?.trim() || null;
   const [inventory, schedule] = await Promise.all([
     collectDirectory(paseo, true),
@@ -190,13 +324,19 @@ async function readPass(paseo: PaseoApi, schedules: CompleteScheduleReader): Pro
     if (schedule.kind === "unknown") return { status: "unknown", gap: schedule.gap };
     return { status: schedule.ongoing.has(id) ? "ongoing" : "clear", hostId: schedule.hostId };
   };
-  return { sessions: reconciliationSessions(inventory.entries, scheduleFor) };
+  const base = reconciliationSessions(inventory.entries, scheduleFor);
+  return { sessions: await attachHistory(paseo, base, now, true) };
 }
 
-function emptyReport(now: number): PlacementReconciliationReport {
+function emptyReport(now: number, eligibleOffset = 0, eligibleLimit = 25, protectedOffset = 0, protectedLimit = 25): PlacementReconciliationReport {
   return placementReconciliationReportSchema.parse({
     dryRun: true, writes: [], writeCount: 0, inventoryComplete: false, evaluatedAt: now, candidates: [],
-    comparison: { unchanged: false, identityEqual: false, historyEqual: false, beforeIdentity: "[]", afterIdentity: "[]", beforeHistory: "[]", afterHistory: "[]" },
+    comparison: { unchanged: false, identityEqual: false, historyEqual: false, historyVerified: false },
+    summary: {
+      total: 0, eligible: 0, protected: 0, historyVerified: 0, historyUnverified: 0,
+      eligibleOffset, eligibleLimit, eligibleHasMore: false,
+      protectedOffset, protectedLimit, protectedHasMore: false,
+    },
     blockedByInventory: true,
   });
 }
@@ -208,25 +348,30 @@ export type PlacementReconciliationDeps = {
 };
 
 /**
- * The production dry-run caller. It reads the complete host inventory (including archived rows) and
- * the complete host-qualified schedule inventory twice, never calls any mutating host method, and
- * reports the shared read-only plan. A partial, failed or changed read produces zero recommendations
- * and never an implied clear report; schedule gaps protect every row whose schedule is unknown.
+ * The production dry-run caller. It reads the complete host inventory (including archived rows),
+ * the complete host-qualified schedule inventory and bounded private conversation history twice,
+ * never calls any mutating host method, and returns one bounded page with a compact summary. A
+ * partial, failed or changed read produces zero recommendations and never an implied clear
+ * report; schedule gaps protect every row whose schedule is unknown.
  */
 export function contributePlacementReconciliation(server: PluginServerContext, deps: PlacementReconciliationDeps = {}): () => void {
   const schedules = deps.schedules ?? createCompleteScheduleReader(readConfig());
   let disposed = false;
-  server.handle(readPlacementReconciliation, async (_input, { paseo }): Promise<PlacementReconciliationReport> => {
-    if (disposed) return emptyReport(deps.now?.() ?? Date.now());
+  server.handle(readPlacementReconciliation, async (input, { paseo }): Promise<PlacementReconciliationReport> => {
     const now = deps.now?.() ?? Date.now();
+    const eligibleOffset = input?.eligibleOffset ?? 0, eligibleLimit = input?.eligibleLimit ?? 25;
+    const protectedOffset = input?.protectedOffset ?? 0, protectedLimit = input?.protectedLimit ?? 25;
+    if (disposed) return emptyReport(now, eligibleOffset, eligibleLimit, protectedOffset, protectedLimit);
     let first: Pass;
-    try { first = await readPass(paseo, schedules); }
-    catch { return emptyReport(now); }
-    const readState = async (): Promise<readonly ReconciliationSession[]> => (await readPass(paseo, schedules)).sessions;
-    const report = await dryRunPlacementReconciliation({ now, inventoryComplete: true, sessions: first.sessions, readState });
-    const consistent = report.comparison.unchanged;
-    const compatible: ReconciliationReport = !consistent
-      ? { ...report, inventoryComplete: false, blockedByInventory: true, candidates: [], comparison: { ...report.comparison, unchanged: false } }
+    try { first = await readPass(paseo, schedules, now); }
+    catch { return emptyReport(now, eligibleOffset, eligibleLimit, protectedOffset, protectedLimit); }
+    const readState = async (): Promise<readonly ReconciliationSession[]> => (await readPass(paseo, schedules, now)).sessions;
+    const report = await dryRunPlacementReconciliation({
+      now, inventoryComplete: true, sessions: first.sessions, readState,
+      eligibleOffset, eligibleLimit, protectedOffset, protectedLimit,
+    });
+    const compatible = !report.comparison.unchanged
+      ? { ...report, inventoryComplete: false, blockedByInventory: true, candidates: [] }
       : { ...report, inventoryComplete: true, blockedByInventory: false };
     return placementReconciliationReportSchema.parse(compatible);
   });

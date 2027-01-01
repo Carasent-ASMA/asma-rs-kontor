@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeDeskSetup, probeKontorInstallation, type KontorInstallationProbe } from "../server/desk-setup-service";
 import { createFileDeskSetupIntentStore, memoryDeskSetupIntentStore, planDeskSetup, type DeskSetupIntent } from "../server/desk-setup";
-import { ensureDeskSetupRpc, executeDeskSetupRpc, planDeskSetupRpc } from "../shared/desk-setup";
+import { ensureDeskSetupRpc, executeDeskSetupRpc, planDeskSetupRpc, readDeskSetupStatusRpc } from "../shared/desk-setup";
 
 type Project = { projectId: string; projectDisplayName: string; projectCustomName: string | null; projectRootPath: string };
 type Workspace = { id: string; projectId: string; name: string; title: string; workspaceDirectory: string; projectRootPath: string };
@@ -23,9 +23,10 @@ function fixture(options: {
   store?: ReturnType<typeof memoryDeskSetupIntentStore> | null;
   load?: () => Promise<unknown>;
   directories?: Partial<Record<"adam" | "tickets" | "pr-review" | "pr-keeper", string>>;
+  emptyInventory?: boolean;
 } = {}) {
-  const projects: Project[] = [{ projectId: "proj_user", projectDisplayName: "My unrelated project", projectCustomName: null, projectRootPath: "/work/user" }];
-  const workspaces: Workspace[] = [{ id: "wks_user", projectId: "proj_user", name: "main", title: "main", workspaceDirectory: "/work/user", projectRootPath: "/work/user" }];
+  const projects: Project[] = options.emptyInventory ? [] : [{ projectId: "proj_user", projectDisplayName: "My unrelated project", projectCustomName: null, projectRootPath: "/work/user" }];
+  const workspaces: Workspace[] = options.emptyInventory ? [] : [{ id: "wks_user", projectId: "proj_user", name: "main", title: "main", workspaceDirectory: "/work/user", projectRootPath: "/work/user" }];
   let projectSeq = 0, workspaceSeq = 0;
   const calls: string[] = [];
   const createProjectDirectory = vi.fn(async (input: { parentPath: string; name: string }, requestId?: string) => {
@@ -77,7 +78,8 @@ function fixture(options: {
   const callPlan = (input: unknown = {}) => handler(planDeskSetupRpc.name)(planDeskSetupRpc.input.parse(input), { paseo }) as Promise<ReturnType<typeof planDeskSetupRpc.output.parse>>;
   const callExecute = (input: unknown) => handler(executeDeskSetupRpc.name)(executeDeskSetupRpc.input.parse(input), { paseo }) as Promise<ReturnType<typeof executeDeskSetupRpc.output.parse>>;
   const callEnsure = (input: unknown = {}) => handler(ensureDeskSetupRpc.name)(ensureDeskSetupRpc.input.parse(input), { paseo }) as Promise<ReturnType<typeof ensureDeskSetupRpc.output.parse>>;
-  return { projects, workspaces, calls, listProjects, fetchWorkspaces, createProjectDirectory, addProject, renameProject, createWorkspace, restartServer, callPlan, callExecute, callEnsure, store, stop };
+  const callStatus = () => handler(readDeskSetupStatusRpc.name)(readDeskSetupStatusRpc.input.parse({}), { paseo }) as Promise<ReturnType<typeof readDeskSetupStatusRpc.output.parse>>;
+  return { projects, workspaces, calls, listProjects, fetchWorkspaces, createProjectDirectory, addProject, renameProject, createWorkspace, restartServer, callPlan, callExecute, callEnsure, callStatus, store, stop };
 }
 
 describe("production desk setup caller", () => {
@@ -100,11 +102,14 @@ describe("production desk setup caller", () => {
     f.stop();
   });
 
-  it("skips upgrades and existing installations without changing anything or restarting", async () => {
+  it("skips automatic ensure on upgrades and existing installations without changing anything or restarting; an explicit operator plan stays read-only", async () => {
     for (const probe of [{ fresh: false, installation: "upgrade" } as const, { fresh: false, installation: "existing" } as const]) {
       const f = fixture({ probe });
-      await expect(f.callPlan()).resolves.toMatchObject({ status: "skip", reason: expect.stringContaining("genuinely fresh"), writes: [] });
-      await expect(f.callEnsure()).resolves.toMatchObject({ state: "skipped", writes: 0 });
+      // An explicit Settings review may inspect missing defaults without writing; automatic ensure
+      // and plugin load never create them on an existing or upgraded installation.
+      const planned = await f.callPlan();
+      expect(planned).toMatchObject({ status: "plan", writes: expect.arrayContaining([expect.objectContaining({ id: "adam" })]) });
+      await expect(f.callEnsure()).resolves.toMatchObject({ state: "skipped", writes: 0, reason: expect.stringContaining("genuinely fresh") });
       expect(f.createProjectDirectory).not.toHaveBeenCalled();
       expect(f.addProject).not.toHaveBeenCalled();
       expect(f.createWorkspace).not.toHaveBeenCalled();
@@ -233,13 +238,28 @@ describe("production desk setup caller", () => {
   });
 
   it("runs the automatic fresh-install setup once through supported operations and never connects on upgrade or existing installs", async () => {
-    // Fresh: the background trigger plans and executes the four defaults.
+    // Fresh with an empty native inventory: the background trigger plans and executes the four defaults.
     const store = memoryDeskSetupIntentStore();
-    const fresh = fixture({ store, autoSetup: true });
+    const fresh = fixture({ store, autoSetup: true, emptyInventory: true });
     await vi.waitFor(() => { expect(store.current()?.state).toBe("completed"); });
     expect(fresh.restartServer).not.toHaveBeenCalled();
     expect(store.current()?.operations).toHaveLength(4);
     fresh.stop();
+
+    // A prior install with user projects but no saved Kontor state is not a genuine first launch.
+    const projectHome = await mkdtemp(join(tmpdir(), "kontor-desk-existing-projects-"));
+    try {
+      const upgradeStore = memoryDeskSetupIntentStore();
+      const upgradeWithProjects = fixture({ store: upgradeStore, autoSetup: true, paseoWorktreesRoot: join(projectHome, "worktrees") });
+      await vi.waitFor(async () => {
+        const status = await upgradeWithProjects.callStatus();
+        expect(status.last?.state).toBe("skipped");
+      });
+      expect(upgradeStore.current()).toBeNull();
+      expect(upgradeWithProjects.createProjectDirectory).not.toHaveBeenCalled();
+      expect(upgradeWithProjects.workspaces).toHaveLength(1);
+      upgradeWithProjects.stop();
+    } finally { await rm(projectHome, { recursive: true, force: true }); }
 
     // Upgrade: returns before connecting, so ordinary load never touches the host.
     const upgradeLoad = vi.fn(async () => ({ createHostClient: () => { throw new Error("must not connect"); } }));
@@ -291,5 +311,58 @@ describe("production desk setup caller", () => {
       expect((await fileStore.read())?.operations).toHaveLength(4);
       f.stop();
     } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
+  it("resumes an interrupted setup on a later load after ordinary Kontor state has appeared (upgrade probe), preserving completed desks", async () => {
+    const home = await mkdtemp(join(tmpdir(), "kontor-desk-upgrade-resume-"));
+    try {
+      const worktreesRoot = join(home, "worktrees");
+      const storeDir = join(home, "plugin-state", "kontor", "desk-setup-v1", "hosts");
+      const planned = planDeskSetup({
+        hostId: "server-1", inventory: { projects: [], workspaces: [] }, fresh: true, installation: "fresh",
+        directories: defaultDirectories, choices: undefined,
+      }, "2026-12-31T09:00:00.000Z");
+      if (planned.status !== "plan") throw new Error("expected plan");
+      const fileStore = createFileDeskSetupIntentStore(storeDir, "server-1");
+      await fileStore.write({
+        schema: 1, intentId: planned.intentId, hostId: planned.hostId, planDigest: planned.planDigest, createdAt: planned.createdAt,
+        state: "unsettled", readback: null, message: "interrupted", excludedProjectIds: planned.excludedProjectIds, excludedWorkspaceIds: planned.excludedWorkspaceIds,
+        operations: planned.writes.map((write) => ({
+          id: write.id, projectRequestId: `desk-setup:${planned.intentId}:${write.id}:project`, workspaceRequestId: `desk-setup:${planned.intentId}:${write.id}:workspace`,
+          projectName: write.projectName, workspaceName: write.workspaceName, directory: write.directory, projectId: null, workspaceId: null,
+        })),
+      });
+      // Ordinary plugin state makes the installation probe return "upgrade"; the unsettled intent
+      // is checked before that return and still resumes without duplicating completed desks.
+      await mkdir(join(home, "plugin-state", "kontor", "session-create-v1"), { recursive: true });
+      await writeFile(join(home, "plugin-state", "kontor", "session-create-v1", "x.json"), "{}");
+      const f = fixture({ probe: { fresh: false, installation: "upgrade" }, autoSetup: true, paseoWorktreesRoot: worktreesRoot, store: null });
+      await vi.waitFor(async () => { expect((await fileStore.read())?.state).toBe("completed"); });
+      expect(f.restartServer).not.toHaveBeenCalled();
+      expect((await fileStore.read())?.operations).toHaveLength(4);
+      expect(f.createProjectDirectory).toHaveBeenCalledTimes(4);
+      expect(f.createWorkspace).toHaveBeenCalledTimes(4);
+      f.stop();
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
+  it("recovers an interrupted setup explicitly through desks.setup-ensure when ordinary state exists", async () => {
+    const store = memoryDeskSetupIntentStore();
+    const f = fixture({ probe: { fresh: false, installation: "upgrade" }, store });
+    const planned = await f.callPlan();
+    if (planned.status !== "plan") throw new Error("expected plan");
+    await store.write({
+      schema: 1, intentId: planned.intentId, hostId: planned.hostId, planDigest: planned.planDigest, createdAt: planned.createdAt,
+      state: "unsettled", readback: null, message: "interrupted", excludedProjectIds: planned.excludedProjectIds, excludedWorkspaceIds: planned.excludedWorkspaceIds,
+      operations: planned.writes.map((write) => ({
+        id: write.id, projectRequestId: `desk-setup:${planned.intentId}:${write.id}:project`, workspaceRequestId: `desk-setup:${planned.intentId}:${write.id}:workspace`,
+        projectName: write.projectName, workspaceName: write.workspaceName, directory: write.directory, projectId: null, workspaceId: null,
+      })),
+    });
+    const receipt = await f.callEnsure();
+    expect(receipt).toMatchObject({ state: "completed", writes: 4 });
+    expect(f.restartServer).not.toHaveBeenCalled();
+    expect(f.workspaces.filter((workspace) => workspace.name === "ADHOC")).toHaveLength(4);
+    f.stop();
   });
 });

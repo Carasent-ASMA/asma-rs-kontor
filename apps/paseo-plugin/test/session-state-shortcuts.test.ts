@@ -120,7 +120,7 @@ describe("Goals in Questions", () => {
     expect(startSwitchCounts({ ...state, entries: both }, "Live").needs_input.text).toBe("1");
     expect(filterDirectoryEntries(both, { ...VIEW, status: "needs_input" }).map(entry => entry.id)).toEqual(["other"]);
     expect(rows({})[0]?.goal?.label).toBe("Goal · Working");
-    expect(rows({ status: "needs", button: "resume" })[0]?.goal).toEqual({ label: "Goal · Waiting", question: false, proposal: false });
+    expect(rows({ status: "needs", button: "resume" })[0]?.goal).toEqual({ label: "Goal · Reminders idle", question: false, proposal: false });
     for (const status of ["working", "checking", "paused", "done", "stopped"] as const)
       expect(filterDirectoryEntries(rows({ status }), { ...VIEW, status: "needs_input" })).toHaveLength(0);
   });

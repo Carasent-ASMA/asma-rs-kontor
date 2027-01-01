@@ -80,15 +80,25 @@ export function fixtureCleanup(get: () => FixtureSession[], hostId: string): (me
       placementReason: placement === "unresolved" ? "No workspace reference" : placement === "uncertain" ? "Workspace reference not found in host inventory" : null,
       linkConflictReason: root.conflict,
       link: root.link,
+      // Synthetic fixture evidence: only the unmatched unlinked row carries explicit verified
+      // abandonment history; every other synthetic row reports history as unverified and stays protected.
+      conversationHistory: agent.id === "agt_f_unmatched"
+        ? { state: "verified" as const, digest: "fixture-unmatched-abandoned", itemCount: 1, signal: "abandoned" as const, evidence: "The synthetic operator message explicitly abandons this session.", reason: null }
+        : { state: "unverified" as const, digest: null, itemCount: 0, signal: null, evidence: null, reason: "Conversation history was not read in this synthetic fixture." },
     };
   });
-  return async (method: string) => {
+  return async (method: string, input: unknown) => {
     if (method !== "sessions.placement-reconciliation") throw new Error(`RPC ${method} is not served by the cleanup fixture.`);
+    const page = input && typeof input === "object" ? input as { eligibleOffset?: number; eligibleLimit?: number; protectedOffset?: number; protectedLimit?: number } : {};
     return dryRunPlacementReconciliation({
       now: Date.now(),
       inventoryComplete: true,
       sessions: snapshot(),
       readState: async () => snapshot(),
+      ...(page.eligibleOffset !== undefined ? { eligibleOffset: page.eligibleOffset } : {}),
+      ...(page.eligibleLimit !== undefined ? { eligibleLimit: page.eligibleLimit } : {}),
+      ...(page.protectedOffset !== undefined ? { protectedOffset: page.protectedOffset } : {}),
+      ...(page.protectedLimit !== undefined ? { protectedLimit: page.protectedLimit } : {}),
     });
   };
 }

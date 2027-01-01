@@ -27,6 +27,7 @@ import { LeadSourcePicker, type LeadSource } from "./new-lead-source";
 import { modelAlias, modelVendor, routeLabel } from "./session-usage";
 import { VendorMark } from "./vendor-mark";
 import { CREATE_CHECK_RPC_MS, capCreateCheckDelayMs, createCheckDelayMs, createCheckRemainingMs, createCheckWaitExceeded, firstCreateCheckDelay, isCreateTransportFailure, shouldAutoRecoverCreate, type CreateRecoveryState } from "./create-recovery";
+import { CreationWorkstreamNote } from "./workstream-resolution-note";
 
 export type CreateDraft = { readonly topic: string; readonly role?: CreateRole; readonly start?: CreateStart; readonly projectId?: string;
   readonly issueKey?: string; readonly sourceAgentId?: string; readonly provider?: string; readonly model?: string; readonly effort?: string | null; readonly modeId?: string | null;
@@ -376,6 +377,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       {outcome.agentId ? <Text selectable style={muted}>Session ID: {outcome.agentId}</Text> : null}
       <Copy colors={colors} small>{outcome.message}</Copy>
       {outcome.routeNotice ? <Copy colors={colors}>{outcome.routeNotice}</Copy> : null}
+      <CreationWorkstreamNote requestId={outcome.requestId} colors={colors} />
       {outcome.differences.map((line) => <Text key={line} style={muted}>• {line}</Text>)}
       {created ? <Text style={muted}>{personaLine(outcome.persona, providerLabel)}</Text> : null}
       {openNote ? <Text style={muted}>{openNote}</Text> : null}
