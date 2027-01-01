@@ -26,6 +26,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- When an operator resumes a linked standalone delivery under its approved Goal, Fleet keeps the original assignment and limits. A correction after initial QA keeps the failure receipt and still requires fresh QA and audit checks.
+
 - Fleet can enroll a revised standalone plan after earlier architect reviews have been settled. The latest independent review must cover the revised plan, and each earlier objection needs a recorded decision. An unchanged, acknowledged report remains usable for initial QA registration after its chat closes.
 
 - Fleet accepts an operator text in a worker chat after its settled order when a later operator message in the owning lead chat that does not begin with stop lifts it, binds the worker text in the proof and refuses a stop with the local time and a plain instruction (ASMA-9954).
