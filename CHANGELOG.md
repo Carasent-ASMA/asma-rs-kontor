@@ -7,6 +7,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Added
 
 - Challenge complex plans before implementation, check correction evidence before QA and reassess repeated rejections. Epic Portfolio shows effectiveness with coverage for newly planned Direct work.
@@ -23,6 +25,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Archived sessions have their own state tile, last after Favorites, in Sessions, the side panel and Start or switch. It replaces the Archived history switch: it lists archived sessions alone, newest archived first, with the time each was archived, and every other tile leaves them out (ASMA-9925).
 
 ### Fixed
+
+- Fleet can enroll a revised standalone plan after earlier architect reviews have been settled. The latest independent review must cover the revised plan, and each earlier objection needs a recorded decision. An unchanged, acknowledged report remains usable for initial QA registration after its chat closes.
 
 - Fleet accepts an operator text in a worker chat after its settled order when a later operator message in the owning lead chat that does not begin with stop lifts it, binds the worker text in the proof and refuses a stop with the local time and a plain instruction (ASMA-9954).
 
@@ -1189,7 +1193,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.2.1...v0.3.0
