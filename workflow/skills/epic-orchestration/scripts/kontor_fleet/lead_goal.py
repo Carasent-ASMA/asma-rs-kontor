@@ -847,7 +847,11 @@ def _prove(db, goal, identity, receipts, *, release=None):
             need({"QA", "AUD"} <= reviews.keys(), f"Require both independent QA and audit for {task}.")
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
             builder = qa["delivery"]["review"]["builder"]
-            need(audit["delivery"]["review"]["builder"] == builder
+            from . import plan_history
+
+            excluded = plan_history.excluded(record["lifecycle"]["quality"][task])
+            need(excluded.isdisjoint({builder, qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]})
+                 and audit["delivery"]["review"]["builder"] == builder
                  and qa["delivery"]["review"]["revision"] == audit["delivery"]["review"]["revision"]
                  and len({goal["owner"], builder, record["lifecycle"]["quality"][task]["advisor"],
                           qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 5,
@@ -998,6 +1002,8 @@ def _plan(root, owner, body, supervisor):
     chosen["approved_goal"] = goal
     from . import quality
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw, supervisor=supervisor)
+    if standalone:
+        chosen["dispositions"] = body["quality"][ticket].get("predecessors", {})
     if body.get("initial_qa"):
         from . import prior_writer
         chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"], quality=chosen["quality"])

@@ -308,6 +308,10 @@ def _report(state):
            and hashlib.sha256(items[-1]["text"].encode()).hexdigest() == proof["result_sha256"]
            and items[-1].get("messageId") == proof["message_id"],
            "The native architect reply has changed. Reconcile the exact original turn.")
+    if "epic" not in scope:
+        _check("intermediate_tools_sha256" not in proof and not any(
+            r.get("type") == "tool_call" and (r.get("status") != "completed" or r.get("error") is not None)
+            for r in items), "A failed lookup cannot earn a consultation receipt.")
     if "plan_end_turn_sha256" in proof:
         # Repeat both native reads before acknowledging or enrolling a recovered plan.
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
@@ -330,8 +334,14 @@ def _answer(scope, text):
 
 def newer_review(db, order, scope, challenge=None):
     """A later receipt on this task fences an older pre-send retry inside the placement transaction."""
-    if not scope or "epic" not in scope:
+    if not scope:
         return False
+    if "epic" not in scope:
+        # A later reservation, even before receipt, prevents an old send.
+        return bool(db.execute("""
+            SELECT 1 FROM dispatch prior JOIN dispatch fresh ON fresh.rowid>prior.rowid
+            WHERE prior.goal=? AND json_extract(fresh.body,'$.plan_challenge.task')=?
+        """, (order, scope["task"])).fetchone())
     return bool(db.execute("""
         SELECT 1 FROM dispatch prior JOIN dispatch fresh ON fresh.rowid > prior.rowid
         JOIN pins p ON p.goal_id=fresh.goal JOIN results r USING(assignment_id)
@@ -348,7 +358,7 @@ def inactive_advice(db, order, state, task, challenge):
     from . import archive_check, dispatch, lead_goal
 
     scope = state.get("plan_challenge") or {}
-    if not (challenge and scope.get("task") == task and "delivery" not in state
+    if not ("epic" in scope and challenge and scope.get("task") == task and "delivery" not in state
             and newer_review(db, order, scope, challenge)):
         return False
     attempts = state["attempts"]
@@ -436,6 +446,11 @@ def current(db, owner, policy, *, terms=None, task=None):
            and state["attempts"][-1]["assignment_id"] == policy["challenge"]
            and state["attempts"][-1]["agent_id"] == policy["advisor"] and scope["plan"] == policy["plan"],
            "Reconcile the architect challenge for the current goal before assigning work.")
+    if "epic" not in scope:
+        from . import plan_history
+
+        _check(_matches(job, scope), "Keep the original standalone Goal.")
+        plan_history.check(db, task, policy)
     if "epic" in scope:
         _check(_matches(job, scope) and job["status"] in lead_goal.OPEN and job["status"] != "paused"
                and not job.get("halted")
@@ -474,6 +489,11 @@ def retained_config(pin, watch):
     return retained
 
 
+def receipt(scope, proof):
+    return dict(kind="receive-plan-v1", revision=scope["commit"], plan_digest=scope["plan"],
+                result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
+
+
 def witness(pin, project, fields, payload):
     """Only the original native lead can acknowledge receipt of independent advice."""
     from . import archive_check, lead_goal, reply, team
@@ -494,9 +514,7 @@ def witness(pin, project, fields, payload):
                and attempt["assignment_id"] == identity and attempt.get("parent_input") == {
                    "owner": owner, "id": attempt["accepted_id"]}
                and archive_check._turn(order, state, attempt, plan=True)
-               and payload == dict(kind="receive-plan-v1", revision=scope["commit"], plan_digest=scope["plan"],
-                                   result_sha256=proof["result_sha256"],
-                                   return_readback_sha256=proof["return_readback_sha256"]),
+               and payload == receipt(scope, proof),
                "Acknowledge only the sealed report of the original independent architect.")
         if db.execute("SELECT 1 FROM results WHERE assignment_id=?", (identity,)).fetchone():
             return None  # Only the identical settlement can be read back.

@@ -1115,6 +1115,7 @@ def proof(
     end_trace=None,
     comparisons=None,
     notices=None,
+    retire_plan=False,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -1265,7 +1266,13 @@ def proof(
 
         if closed or following is not None or window is not None or review_probe or read_result is not None:
             raise ValueError("Require the current idle advisory turn.")
-        operation["planEnd"] = architect.history(state, attempt, place, labels, rows)
+        activity = architect.history(state, attempt, place, labels, rows)
+        if retire_plan:
+            if saved or "epic" in state["plan_challenge"]:
+                raise ValueError("Only an unsealed standalone consultation may retire.")
+            operation["retirePlan"] = activity
+        else:
+            operation["planEnd"] = activity
     elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")
@@ -1373,6 +1380,10 @@ def proof(
             source["cleanup"] = True
         if data.get("cleanup") is True:
             source.update(cleanup=True, review_shells_sha256=guidance._sha(data["shells"]))
+    elif retire_plan:
+        if "retirePlan" not in operation or "planEnd" in data:
+            raise ValueError("Missing original retirement evidence.")
+        source = {"retired_plan_sha256": guidance._sha(data.get("retirePlan"))}
     elif "planEnd" in operation:
         source = {"plan_end_turn_sha256": guidance._sha(data.get("planEnd"))}
     elif "commit" in operation:

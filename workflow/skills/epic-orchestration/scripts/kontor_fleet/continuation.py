@@ -599,7 +599,7 @@ try {
           part.error!==null || part.epoch!==page.epoch || part.hasNewer!==true ||
           [part.gap,part.reset,part.staleCursor].some(v=>v!==false) ||
           part.activeSegmentStartSeq!==page.activeSegmentStartSeq || part.retirements?.length!==0 ||
-          (operation.planEnd!==undefined && !Array.isArray(part.retirements)) ||
+          ((operation.planEnd!==undefined || operation.retirePlan!==undefined) && !Array.isArray(part.retirements)) ||
           pluginHash(part.agent)!==pluginHash(page.agent) || pluginHash(part.window)!==pluginHash(page.window) ||
           !part.entries.some(e=>e.sourceSeqRanges?.some(r=>r.endSeq===cursor.seq-1)) ||
           part.entries.some(e=>e.seqStart>=cursor.seq) ||
@@ -611,7 +611,7 @@ try {
     // interval before any slicing or duplicate folding, separately from the
     // provider-switch tail. Never infer completeness from normalized rows.
     let planSource;
-    if (operation.planEnd!==undefined) {
+    if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
       if (part.hasOlder!==false || raw.length>64000 || raw[0]?.seqStart!==page.window?.minSeq ||
           page.agentId!==id || page.hasNewer!==false) throw Error();
       planSource=raw;
@@ -1756,7 +1756,7 @@ try {
           (e!==accepted && e.seqStart<=accepted.seqEnd) ||
           (e!==accepted && !["assistant_message","reasoning","tool_call","todo","compaction"].includes(item.type)) ||
           (item.type==="tool_call" && item.status!=="completed" &&
-            !((rechecked || intermediate) && item.status==="failed")))
+            !((rechecked || intermediate || operation.retirePlan) && item.status==="failed")))
         throw Error();
       for (const range of ranges) spans.push(range);
     }
@@ -1786,8 +1786,12 @@ try {
       evidence.committed=committed;
       if (closed) evidence.attentionReason=agent.attentionReason;
     }
-    if (operation.planEnd!==undefined) {
-      // A read-only plan receipt, never a live event or a Paseo commitment.
+    if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
+      // Retirement can explain a failed foreground lookup. Never emit planEnd for it.
+      const retiring=operation.retirePlan!==undefined;
+      const activity=retiring ? operation.retirePlan : operation.planEnd;
+      if (retiring && (operation.planEnd!==undefined || [agent,page.agent,head.agent].some(a=>
+          a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0))) throw Error();
       // Require both complete foreground inputs and Claude's own final stop on this session.
       const calls=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
       if (!parent || reuse || closed || boundary || intermediate || rechecked || commit ||
@@ -1795,7 +1799,7 @@ try {
           input.clientMessageId!=null || page.planSource?.length!==rows.length ||
           agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
           agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
-          calls.some(c=>c.error!=null) || pluginHash(calls)!==operation.planEnd ||
+          (retiring ? !calls.some(c=>c.status==="failed") : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Resolve only the SDK installed with the qualified local server, never the checkout.
       const {createRequire}=await import("node:module");
@@ -1845,14 +1849,23 @@ try {
           !exact(main.at(-1),tail,"assistant",last.text)) throw Error();
       const toolIds=calls.filter(x=>x.name!=="task_notification").map(x=>x.callId);
       const pending=new Set(), issued=new Set();
+      const tool=id=>calls.find(c=>c.callId===id);
       for (const {type,message:m} of main.slice(3,-1)) {
         if (type==="assistant" && (m.stop_reason!=null && m.stop_reason!=="tool_use" ||
             m.id===last.messageId || m.id===ready.item.messageId)) throw Error();
         for (const block of m.content) {
           if (type==="user") {
-            if (block.type!=="tool_result" || block.is_error || !pending.delete(block.tool_use_id)) throw Error();
+            if (block.type!=="tool_result" || !pending.delete(block.tool_use_id)) throw Error();
+            if (retiring) {
+              const c=tool(block.tool_use_id);
+              if (!c || (c.status==="failed" ? pluginHash(block)!==pluginHash(c.error) :
+                  block.is_error || block.content!==c.detail.output)) throw Error();
+            } else if (block.is_error) throw Error();
           } else if (block.type==="tool_use") {
             if (!named(block.id) || issued.has(block.id)) throw Error();
+            if (retiring && (block.name!=="Bash" || block.input?.command!==tool(block.id)?.detail.command ||
+                Object.keys(block.input).some(k=>!["command","description"].includes(k)) ||
+                calls[issued.size]?.callId!==block.id)) throw Error();
             pending.add(block.id);
             issued.add(block.id);
           } else if (!["thinking","text"].includes(block.type)) throw Error();
@@ -1860,8 +1873,9 @@ try {
       }
       if (pending.size || issued.size!==toolIds.length || new Set(toolIds).size!==issued.size ||
           toolIds.some(key=>!issued.has(key))) throw Error();
-      evidence.planEnd=pluginHash(["kontor.plan-end-turn.v1",evidence.session,parent.owner,
-        accepted.turnId,accepted.seqStart,tail.seqEnd,operation.planEnd,history]);
+      const tag=retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
+      evidence[retiring ? "retirePlan" : "planEnd"]=pluginHash([tag,evidence.session,parent.owner,
+        accepted.turnId,accepted.seqStart,tail.seqEnd,activity,history]);
     }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)

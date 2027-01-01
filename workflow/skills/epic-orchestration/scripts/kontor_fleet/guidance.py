@@ -628,6 +628,9 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
     owner = (attempt.get("parent_input") or {}).get("owner")
     if challenge and fields["outcome"] == "verified":
         raise GuidanceError("For an architect report acknowledge receipt only. No verified verdict is available.")
+    if (challenge and "epic" not in challenge and not replay and "original_evidence_hash" not in fields
+            and (fields["outcome"] != "intervention" or payload.get("kind") != "retire-plan-v1")):
+        raise GuidanceError("Preserve the consultation until independently retired or acknowledged.")
     if review:
         # The original lead may verify receipt of the independent review.
         # The builder may neither perform nor verify that assignment.
@@ -1036,6 +1039,11 @@ def record(config_dir: Path, result: Path) -> dict:
     # Only a new positive confirmation requires live identity. A later caller
     # can still obtain a readback of an identical settled result.
     initial = None
+    retirement = payload.get("kind") == "retire-plan-v1"
+    if retirement:
+        from . import plan_retirement
+
+        retirement_witness = plan_retirement.witness(config_dir, project, fields, payload)
     if outcome == "received":
         from . import architect
         if "original_evidence_hash" in fields:
@@ -1079,6 +1087,8 @@ def record(config_dir: Path, result: Path) -> dict:
                 architect.acknowledge(db, witness)
         else:
             _verify_supervised_result(db, fields, payload, replay=previous is not None)
+        if retirement and previous is None:
+            plan_retirement.retain(db, fields, digest, payload, retirement_witness)
         inconclusive_marker = None
         if previous is None:
             # A continuation may have reached the worker before its reply

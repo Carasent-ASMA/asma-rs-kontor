@@ -661,6 +661,8 @@ def check_challenge(db, terms, extension, task=None, *, unchanged=()):
                 scope = architect.reserved_scope(db, terms, name, policy, extension)
             else:
                 scope = architect.current(db, terms["owner"], policy, terms=terms, task=name)
+                if "ticket_topic" in terms:
+                    _require(scope["parent"] == extension["parent_proof"], "missing_authority")
             if enrolling:
                 root = _checkout_key(scope["cwd"])
                 _require(scope["workspace_id"] not in spaces and root not in roots, "checkout_owner_changed")
@@ -733,12 +735,12 @@ def reserve(db, project, goal, state, phase):
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
         check_challenge(db, terms, extension, token["task"])
+        from . import quality
+        quality.independent(extension, token, _effective(state))
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
             lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))
         else:
-            from . import quality
-            quality.independent(extension, token, _effective(state))
             check_route(terms, _effective(state))
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_spend (
         mandate TEXT NOT NULL, effect TEXT NOT NULL, goal TEXT NOT NULL,

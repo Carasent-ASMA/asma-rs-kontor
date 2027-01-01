@@ -17,7 +17,7 @@ def _latest(db, task):
 
 def _challenged(db, terms, task, policy, request, state, job, place):
     """A challenge received after the builder pin cannot be retrofitted to the order."""
-    from . import architect, direct, dispatch, quality
+    from . import architect, direct, dispatch, plan_history, quality
 
     attempt = state["attempts"][-1]
     ticket = "ticket_topic" in terms
@@ -36,6 +36,7 @@ def _challenged(db, terms, task, policy, request, state, job, place):
           task, None if ticket else terms["epic"], terms.get("ticket_topic"), terms.get("ticket_topic"),
           attempt["placement_commit"])).fetchone()
     if not (receipt and receipt[0] and receipt[0] == attempt.get("goal_run")
+            and attempt["agent_id"] not in plan_history.excluded(policy)
             and attempt["agent_id"] != policy["advisor"] and attempt.get("consequential_writer")
             and plan.keys() == {"plan"} and quality._text(plan["plan"])
             and hashlib.sha256(plan["plan"].encode()).hexdigest() == policy["plan"]

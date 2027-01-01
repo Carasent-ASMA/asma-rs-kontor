@@ -76,6 +76,13 @@ def _new_record(identity, record):
         os.close(fd)
 
 
+def _admit(db, terms, extension, dispositions, *, unchanged=()):
+    from . import plan_history
+
+    d.check_challenge(db, terms, extension, unchanged=unchanged)
+    return plan_history.publication(db, terms, extension, dispositions)
+
+
 def publish(
     supervisor,
     terms,
@@ -88,6 +95,7 @@ def publish(
     quality=None,
     prior_writers=None,
     approved_goal=None,
+    dispositions=None,
 ):
     """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
@@ -132,6 +140,9 @@ def publish(
         d._require(held, "publisher_busy")
         if (d._folder() / (identity + ".json")).exists():
             d._require(d._read(identity, envelope=True) == record, "goal_changed")
+            if "ticket_topic" in terms:
+                with guidance._history(project, wait=False) as db:
+                    _admit(db, terms, extension, dispositions)
             return identity
         # Serialize first publication with first placement. Existing work needs
         # its original evidence and migration path, never a new budget.
@@ -157,8 +168,8 @@ def publish(
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
                 )
-            d.check_challenge(db, terms, extension)
-            before = _ordered(db, epic, terms["tasks"], quality) | audited
+            accounted = _admit(db, terms, extension, dispositions)
+            before = _ordered(db, epic, terms["tasks"], quality, accounted=accounted) | audited
             prior = prior_writers or {}
             d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys(), "existing_order")
             if prior:
@@ -196,7 +207,7 @@ def _overlap(db, key, other, shared, terms, prior, goal, authorization):
         prior_writer.interrupted_audit(db, key, terms, task, prior[task], goal, authorization)
 
 
-def _ordered(db, epic, tasks, quality):
+def _ordered(db, epic, tasks, quality, *, accounted=()):
     """Only an enrolled challenge can account for earlier settled advice on that task."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return set()
@@ -224,6 +235,10 @@ def _ordered(db, epic, tasks, quality):
            WHERE json_extract(a.value,'$.writer_epic')=?
               OR json_extract(a.value,'$.work_key[1]') IN (SELECT key FROM json_each(?))
         """, (json.dumps(challenges), epic, json.dumps(tasks))):
+        # _admit has matched this exact set against pins and results in this transaction.
+        if accounted and consultation and name in challenges and name in tasks:
+            if json.loads(raw)["attempts"][-1]["assignment_id"] in accounted:
+                continue
         if settled:
             attempts = json.loads(raw)["attempts"]
             if index != len(attempts) - 1:
@@ -244,7 +259,7 @@ def _ordered(db, epic, tasks, quality):
 
 
 def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
-           quality=None, prior_writers=None, approved_goal=None):
+           quality=None, prior_writers=None, approved_goal=None, dispositions=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
     An existing task never changes. Runs, results and stops stay with this record, and every
@@ -297,6 +312,10 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         extension["excluded_vendors"] = vendors
     lifecycle.validate(grown, extension)
     if (grown, extension, "active") == (old, pinned, record["status"]):
+        if "ticket_topic" in grown:
+            with guidance._history(grown["project"], wait=False) as db:
+                d._require(d._read(identity, envelope=True) == record, "goal_changed")
+                _admit(db, grown, extension, dispositions)
         return identity
     versions = [*record.get("versions", []), [guidance._hash(old), guidance._hash(pinned)]]
     updated = dict(record, status="active", terms=grown, lifecycle=extension, versions=versions)
@@ -310,7 +329,7 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
                     architect.renewal(db, old, key, previous[key], quality[key], approved_goal, authorization)
             unchanged = (old["tasks"].keys() - renewed if added and record["status"] == "active"
                          and "ticket_topic" not in old and pinned["authorization"] == authorization else ())
-            d.check_challenge(db, grown, extension, unchanged=unchanged)
+            _admit(db, grown, extension, dispositions, unchanged=unchanged)
             earlier = _ordered(db, None, dict.fromkeys(added | renewed), quality)
             d._require(earlier - renewed == new_prior.keys(), "existing_order")
             for key, other, names in _others(grown["project"], identity) if added else ():
