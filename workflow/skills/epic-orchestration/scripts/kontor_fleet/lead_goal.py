@@ -928,7 +928,8 @@ def _prove(db, goal, identity, receipts, *, release=None, linked=None, component
         reviews = {state["delivery"]["review"]["role"]: (order, state) for order, state in orders
                    if state["delivery"]["review"]["writer"] == writer}
         need(reviews, f"Nobody checked the newest builder result of {task}.")
-        integration.verify(db, record, goal, identity, task, part, writer, reviews, given)
+        integration.verify(db, record, goal, identity, task, part, writer, reviews, given,
+                           publishing=not release or task == target and part == component)
         if release:
             required = {"QA"} | {state["delivery"]["review"]["role"] for _, state in orders}
             need(required <= reviews.keys(), f"Missing {', '.join(sorted(required - reviews.keys()))} for {task}.")

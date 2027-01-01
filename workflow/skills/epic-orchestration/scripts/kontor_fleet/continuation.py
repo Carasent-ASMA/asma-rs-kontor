@@ -236,7 +236,8 @@ def snapshot(
     if bundle_pin:
         if bundle_role == "SWE":
             metadata = verified_qa.swe_metadata(
-                Path(place["swe_bundle"]), root, place["commit"], bundle_pin, resume=allow_descendant
+                Path(place["swe_bundle"]), root, place["commit"], bundle_pin, resume=allow_descendant,
+                repair=place if "correction" in place else None,
             )
             baseline = metadata.get("Instruction-Baseline-Commit") or place["commit"]
             identity = verified_qa.writer_checkout(
@@ -245,6 +246,7 @@ def snapshot(
                 timeout=timeout,
                 allow_work_changes=allow_descendant,
                 baseline=baseline,
+                repair=place if "correction" in place else None,
             )
             swe_identity = {
                 key: identity[key] for key in ("branch", "ref", "root", "git_dir")

@@ -727,10 +727,14 @@ fresh assignment ID and add this field to its ordinary placement.
 Use the predecessor's exact revision as the placement commit. For a
 squashed upstream with an identical tree, start at the tracked squash
 commit. Require fresh QA and audit on that SHA too. Integrate the named
-base and retain both histories. Retry the same placement and assignment
-after interruption. A changed base needs a new preflight. Reconcile a
-reserved order before starting another. Keep all real failures on the
-correction path. A rejection or open check cannot authorize a successor.
+base and retain both histories. Before reservation, a changed base needs
+a new preflight. After reservation, retry or resume the same assignment
+with its original base, even if the tracked branch has advanced. A
+rewritten branch that no longer contains that base requires reconciliation.
+Reconcile a reserved order before starting another. Correct a rejected
+integration using its own original placement commit and deadline. Its
+predecessor, accepted checks and integration inputs stay pinned through
+each correction. A rejection or open check cannot authorize a successor.
 
 At merge supply the actual repository and source to the publication
 check. A linked worktree of the same repository is sufficient for merge.
@@ -745,6 +749,24 @@ kontor-fleet goal release-check --task KEY-101 --revision "$CLI_SHA" \
   --check "$MODULE_QA" --check "$MODULE_AUDIT" \
   --check "$CLI_QA" --check "$CLI_AUDIT"
 ```
+
+Use a clean linked checkout on a named branch for supervised writers.
+Keep the same registered worktree through review. When the operator
+changes the wanted result or approves a continuing Goal, submit the
+unchanged component plan again and order fresh checks. Keep the original
+component outcomes and receipts.
+
+Install the new Fleet reader with the project CLI wheel first. Only
+then activate the new Rust merge command. Hold managed merges throughout
+the switch. For rollback, restore the Rust command before restoring the
+old wheel. If any linked work already exists, retain compatible readers
+until that work is reconciled.
+
+Integrate the module before publishing the catalog. Refresh the tracked
+mainline and regenerate both mirrors and the pin from the actual merged
+module. Preserve the project section in AGENTS.md. The preview pin alone
+cannot authorize catalog publication. Recheck the merged module and its
+catalog combination if either commit changes.
 
 Keep both pairs of receipts for `goal finish`. A dependency or generated
 output change reopens the combination. Unrelated upstream changes alone

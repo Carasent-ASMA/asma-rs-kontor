@@ -9,6 +9,7 @@ import test_fleet_supervised_corrections as host
 from kontor_fleet import delivery, dispatch, guidance, lead_goal, lifecycle
 
 
+WALL_CLOCK = delivery.now
 TASK = "SYN-2"
 BIND = host.BINDING_SWE
 
@@ -84,12 +85,12 @@ class Components(unittest.TestCase):
         c.case.start()
         return c.case.root
 
-    def settle(self, order, root, *, reject=False):
+    def settle(self, order, root, *, reject=False, message="Ready for checks"):
         """Obtain both distinct terminal answers and their sealed receipts."""
         h, c = self.h, self.c
         worker = h.state(order)["attempts"][-1]["agent_id"]
         h.world.process_requests()
-        h.finish(worker, "Ready for checks")
+        h.finish(worker, message)
         rev = h.git_at(root, "rev-parse", "HEAD")
         h.record(order, outcome="verified", executor=worker,
                  evidence={"revision": rev})
@@ -174,8 +175,92 @@ class Components(unittest.TestCase):
         return lead_goal.release_check(self.c.watch, TASK, rev, checks,
                                        source=root, repository="example/"+key)
 
+    def test_renew_components(self):
+        """The approved planner can rebind unchanged work to a new result."""
+        from kontor_fleet import integration
+
+        with patch.object(integration, "adapter", self.adapter), \
+                patch.object(integration, "project_config", return_value=self.h.root):
+            c = self.c
+            first = c.plan(self.order)
+            identity = first["delivery_id"]
+            original = delivery._read(identity, envelope=True)
+            c.tap("save", draft=dict(direct.DRAFT, result="Also verify catalog compatibility."))
+            revised = c.plan(self.order)
+            self.assertEqual(revised.get("delivery_id"), identity, revised)
+            renewal = delivery._read(identity, envelope=True)
+            revised_plan = integration.plan(renewal, TASK)
+            self.assertEqual(revised_plan["result"], guidance._hash(c.goal()["result"]))
+            self.assertEqual(revised_plan["parts"], integration.plan(original, TASK)["parts"])
+            self.assertIn([guidance._hash(original["terms"]), guidance._hash(original["lifecycle"])],
+                          renewal["versions"])
+            c.finish()
+            c.tap("done")
+            c.begin(name="Second goal", result="Verify the CLI and module again.")
+            next_plan = c.plan(self.order)
+            self.assertEqual(next_plan.get("delivery_id"), identity, next_plan)
+            active = delivery._read(identity, envelope=True)
+            self.assertEqual(integration.plan(active, TASK)["authorization"],
+                             lead_goal._authorization(c.goal()))
+            self.assertNotEqual(active["lifecycle"]["authorization"],
+                                renewal["lifecycle"]["authorization"])
+            self.assertEqual(c.plan(self.order), next_plan)
+
+    def test_plugin_publication(self):
+        """The plugin lives below the top of the approved checkout."""
+        import os
+        from kontor_fleet import publication
+
+        h = self.h
+        order = self.enroll()
+        plugin = h.cwd / "apps/paseo-plugin"
+        (plugin / "scripts").mkdir(parents=True)
+        (plugin / "scripts/install.mjs").write_text("export {}")
+        h.git_at(h.cwd, "add", "apps")
+        h.git_at(h.cwd, "commit", "-qm", "SYN-2 Install checked plugin")
+        proofs = self.settle(order, h.cwd)
+        with patch.dict(os.environ, KONTOR_RELEASE_CHECKS=json.dumps(proofs["checks"])):
+            result = publication.check(self.c.watch, None, None, plugin)
+            self.assertEqual(result["status"], "verified")
+            (plugin / "scripts/install.mjs").write_text("changed")
+            with self.assertRaises(ValueError):
+                publication.check(self.c.watch, None, None, plugin)
+
+    def test_unmanaged_checkout(self):
+        """Primary clones and detached worktrees cannot replace a writer."""
+        from kontor_fleet import integration
+
+        with self.assertRaisesRegex(ValueError, "checkout_changed"):
+            integration.checkout(self.src)
+        self.h.git_at(self.cli, "switch", "--detach")
+        with self.assertRaisesRegex(ValueError, "checkout_changed"):
+            integration.checkout(self.cli)
+
+    def test_remounted_checkout(self):
+        """Device numbering may change while the directory stays intact."""
+        from kontor_fleet import integration
+
+        root = self.h.cwd
+        before = integration.checkout(root)
+        dev, inode = delivery._checkout_key(root)
+        with patch.object(delivery, "_checkout_key", return_value=(dev + 1, inode)):
+            self.assertEqual(integration.checkout(root), before)
+        sibling = root.with_name("saved")
+        root.rename(sibling)
+        try:
+            root.mkdir()
+            (root / ".git").write_bytes((sibling / ".git").read_bytes())
+            self.assertNotEqual(integration.checkout(root), before)
+        finally:
+            (root / ".git").unlink()
+            root.rmdir()
+            sibling.rename(root)
+
     def test_pair(self):
         """A second managed repo keeps its own builder, checks and pin."""
+        # The native helper uses wall time. Each new reservation must
+        # advance with it, even when the full scenario spans several leases.
+        self.enterContext(patch.object(delivery, "now", WALL_CLOCK))
         module = self.build()
         with patch("kontor_fleet.integration.adapter", self.adapter), \
                 patch("kontor_fleet.integration.project_config",
@@ -207,6 +292,10 @@ class Components(unittest.TestCase):
                     source=self.src, repository="example/module")
             self.assertEqual(self.publish("module", checks)["status"],
                              "verified")
+            with self.assertRaisesRegex(ValueError, "dependency_unpublished"):
+                self.publish("cli", checks)
+            self.h.git_at(self.src, "merge", "--ff-only", rev)
+            self.h.git_at(self.src, "update-ref", "refs/remotes/origin/main", rev)
             self.assertEqual(self.publish("cli", checks)["status"], "verified")
             before = self.counts()
             for i in range(5):
@@ -232,6 +321,7 @@ class Components(unittest.TestCase):
             self.render(self.h.git_at(self.h.cwd, "rev-parse", "HEAD"))
             companion = self.settle("refresh", self.cli)
             checks = module["checks"] + companion["checks"]
+            self.h.git_at(self.h.cwd, "update-ref", "refs/remotes/origin/main", "HEAD")
             self.assertEqual(self.publish("cli", checks)["status"], "verified")
             self.assertEqual(self.c.finish(*checks)["status"], "done")
 
@@ -416,6 +506,100 @@ class Components(unittest.TestCase):
         self.assertEqual(self.h.deliver(*files)["status"], "accepted")
         self.h.world.process_requests()
         return self.h.state(goal)["attempts"][-1]["agent_id"]
+
+    def test_renderer_does_not_own_writer_lock(self):
+        """Renderer work cannot exclude a concurrent reservation."""
+        from contextlib import closing
+        import sqlite3
+
+        def probe(config, checkouts, revisions=None):
+            if revisions and "cli" in revisions:
+                file = guidance._state_file(self.h.project, create=False)
+                with closing(sqlite3.connect(file, timeout=0)) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.rollback()
+            return self.adapter(config, checkouts, revisions)
+
+        self.build()
+        with patch("kontor_fleet.integration.adapter", probe), \
+                patch("kontor_fleet.integration.project_config", return_value=self.h.root):
+            self.assertEqual(self.c.plan(self.order)["status"], "active")
+            files = self.files("companion", "cli")
+            self.assertEqual(self.h.deliver(*files)["status"], "accepted")
+            self.render(self.h.git_at(self.h.cwd, "rev-parse", "HEAD"))
+            self.settle("companion", self.cli)
+
+    def test_generated_prefix(self):
+        """A rendered workflow section never authorizes a project edit."""
+        from kontor_fleet import verified_qa
+
+        root, git = self.cli, self.h.git_at
+
+        def header(prefix, suffix):
+            (root / "AGENTS.md").write_text(prefix + "<!-- template-part: project -->" + suffix)
+            git(root, "add", "AGENTS.md")
+            git(root, "commit", "-qm", "Change instructions")
+            rev = git(root, "rev-parse", "HEAD")
+            return rev, {"AGENTS.md": git(root, "rev-parse", rev + ":AGENTS.md")}
+
+        base, _ = header("previous", "project")
+        updated, outputs = header("rendered", "project")
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(root, updated, baseline=base)
+        verified_qa.writer_checkout(root, updated, baseline=base, generated=outputs)
+        changed, outputs = header("rendered", "hand edit")
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(root, changed, baseline=updated, generated=outputs)
+
+    def test_generated_removals(self):
+        """A complete mirror can drop or rename only its own generated files."""
+        from kontor_fleet import verified_qa
+
+        root = self.cli
+        git = self.h.git_at
+        mirrors = [root / name / "skills" / "check" for name in (".github", ".agents")]
+        for folder in mirrors:
+            folder.mkdir(parents=True)
+            for name in ("old", "removed", "SKILL.md"):
+                (folder / name).write_text(name)
+        local = root / ".agents/skills/local/SKILL.md"
+        local.parent.mkdir()
+        local.write_text("keep")
+        git(root, "add", ".")
+        git(root, "commit", "-qm", "Old mirrors")
+        base = git(root, "rev-parse", "HEAD")
+        for folder in mirrors:
+            (folder / "old").rename(folder / "new")
+            (folder / "removed").unlink()
+        git(root, "add", ".")
+        git(root, "commit", "-qm", "Regenerate both trees")
+        revision = git(root, "rev-parse", "HEAD")
+        outputs = {str(f.relative_to(root)): git(root, "hash-object", str(f))
+                   for group in mirrors for f in group.iterdir()}
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(root, revision, baseline=base)
+        verified_qa.writer_checkout(root, revision, baseline=base, generated=outputs)
+        local.unlink()
+        git(root, "commit", "-qam", "Unrelated removal")
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(root, git(root, "rev-parse", "HEAD"),
+                                        baseline=revision, generated=outputs)
+
+    def test_intermediate_merge(self):
+        """An exact upstream integration may precede the final build commit."""
+        from kontor_fleet import verified_qa
+
+        h = self.h
+        original = h.git_at(h.cwd, "rev-parse", "HEAD")
+        h.commit_file("work", "content")
+        base = self.advance("AGENTS.md")
+        h.git_at(h.cwd, "merge", "-q", "--no-edit", base)
+        revision = h.commit_file("result", "generated")
+        verified_qa.writer_checkout(h.cwd, revision, baseline=original, integrated_base=base)
+        h.commit_file("AGENTS.md", "temporary hand edit")
+        restored = h.commit_file("AGENTS.md", h.git_at(h.cwd, "show", base + ":AGENTS.md"))
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(h.cwd, restored, baseline=original, integrated_base=base)
 
     def test_guarded_inputs(self):
         """Only attested generated files and exact upstream files may change."""

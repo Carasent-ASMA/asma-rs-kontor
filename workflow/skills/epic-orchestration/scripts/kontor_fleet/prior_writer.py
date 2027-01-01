@@ -29,14 +29,24 @@ def follows(db, pin, proof):
 
 
 def _latest(db, task, *, primary=None, skip=None):
-    return db.execute("""
+    from . import dispatch
+
+    rows = db.execute("""
         SELECT rowid,goal,body FROM dispatch
         WHERE json_extract(body,'$.attempts[#-1].work_key[0]') IN ('SWE','DEV')
           AND json_extract(body,'$.attempts[#-1].work_key[1]')=?
           AND goal IS NOT ?
           AND (? IS NULL OR json_extract(body,'$.delivery.id') IS NOT ?
                OR json_type(body,'$.delivery.component') IS NULL)
-        ORDER BY rowid DESC LIMIT 1""", (task, skip, primary, primary)).fetchone()
+        ORDER BY rowid DESC""", (task, skip, primary, primary))
+    for row in rows:
+        if primary:
+            state = json.loads(row[2])
+            if (state.get("delivery", {}).get("id") == primary
+                    and dispatch._settled_unsent(db, row[1], state)):
+                continue
+        return row
+    return None
 
 
 def _challenged(db, terms, task, policy, request, state, job, place):

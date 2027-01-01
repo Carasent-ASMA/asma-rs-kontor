@@ -54,9 +54,17 @@ def checkout(root: Path) -> dict:
     # Keep the remote private even if a legacy reader allowed credentials.
     remote = (git(root, "remote", "get-url", "--all", "origin")
               if "origin" in git(root, "remote").splitlines() else None)
+    # The volume device number can change on remount. Keep the canonical
+    # paths and the persistent identities of both sides of the worktree.
+    directory = []
+    for path in (root, root / ".git", Path(admin)):
+        d._require(not path.is_symlink(), "checkout_changed")
+        info = path.stat()
+        directory.extend((info.st_ino, getattr(info, "st_birthtime_ns",
+                                               getattr(info, "st_birthtime", None))))
     return dict(common=common, branch=branch, git_dir=admin,
                 remote=guidance._hash(remote),
-                directory=list(d._checkout_key(root)))
+                directory=directory)
 
 
 def slug(origin: str) -> str:
@@ -156,14 +164,22 @@ def enroll(pin: Path, terms: dict, extension: dict, plans: dict,
         plan = dict(parts=parts, config=str(config), pin=str(pin),
                     owner=terms["owner"], authorization=extension["authorization"],
                     result=guidance._hash(goal["result"]))
-        d._require(existing.setdefault(task, plan) == plan, "task_fixed")
+        if task in existing:
+            # Only an explicit approved planner replay can renew the scope.
+            # Preserve repository assignments and the component outcomes.
+            before = existing[task]
+            d._require(before["parts"] == parts and before["config"] == str(config),
+                       "task_fixed")
+            if before["authorization"] == plan["authorization"]:
+                d._require(before["owner"] == plan["owner"], "missing_authority")
+        existing[task] = plan
         for name, part in parts.items():
             if part["cwd"] == terms["tasks"][task]["cwd"]:
                 continue
             for other in [*terms["tasks"].values(),
                           *extension.get("initial_qa", {}).values()]:
                 d._require(d._checkout_key(other["cwd"]) !=
-                           tuple(part["checkout"]["directory"]),
+                           d._checkout_key(part["cwd"]),
                            "checkout_owner_changed")
     extension["components"] = existing
     validate(terms, extension)
@@ -315,7 +331,7 @@ def inputs(db, identity: str, record: dict, task: str, part: dict) -> dict:
 
 
 def combination(db, identity: str, record: dict, task: str, component,
-                revision: str) -> tuple[dict, dict]:
+                revision: str, *, prepared=None) -> tuple[dict, dict]:
     """Seal the exact reviewed input set, including generated output hashes."""
     contract = plan(record, task)
     parts = contract["parts"]
@@ -326,16 +342,63 @@ def combination(db, identity: str, record: dict, task: str, component,
     revisions[name] = revision
     config = project_config(Path(contract["pin"]))
     d._require(str(config) == contract["config"], "goal_changed")
-    report = _inventory(config, parts, revisions)
+    # Recheck the registered inventory inside the transaction. Reuse
+    # rendering only for the very same immutable Git pair, re-bound below.
+    report = _inventory(config, parts, revisions if prepared is None else None)
     for k, observed in report["repositories"].items():
         d._require(all(observed[field] == parts[k][field] for field in
                        ("origin", "branch", "common", "upstream",
                         "dependencies")), "repository_mismatch")
+    seal = dict(component=name, repository=part["origin"], revision=revision,
+                result=contract["result"], inputs=dependencies)
+    if prepared is not None:
+        d._require(dict(seal, generated=prepared["generated"]) == prepared
+                   and guidance._sha(prepared["generated"]), "combination_changed")
+        return prepared, {}
     outputs = report["outputs"].get(name, {})
     d._require(not dependencies or outputs, "combination_changed")
-    return dict(component=name, repository=part["origin"],
-                result=contract["result"], inputs=dependencies,
-                generated=guidance._hash(outputs)), outputs
+    return dict(seal, generated=guidance._hash(outputs)), outputs
+
+
+def prepare_result(project, assignment, payload):
+    """Render outside the reservation lock. Exact settled replays need no files."""
+    with d._reader(project, False) as db:
+        if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+            return None
+        row = db.execute("""
+            SELECT body FROM dispatch JOIN pins ON goal_id=goal
+            LEFT JOIN results USING (assignment_id)
+            WHERE pins.assignment_id=? AND results.assignment_id IS NULL""",
+                         (assignment,)).fetchone()
+        if not row:
+            return None
+        token = json.loads(row[0]).get("delivery") or {}
+        if not token.get("lifecycle") or token.get("review"):
+            return None
+        identity, task = token["id"], token["task"]
+        record = d._read(identity, expected=token["terms_hash"], envelope=True)
+        component = token.get("component")
+        contract = plan(record, task)
+        if not contract or not contract["parts"][key(record, task, component)]["dependencies"]:
+            return None
+        revision = payload.get("revision")
+        d._require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision),
+                   "checkpoint_mismatch")
+        return combination(db, identity, record, task, component, revision)
+
+
+def published_inputs(parts: dict, inputs: dict) -> None:
+    """Only exact, integrated input revisions qualify for publication."""
+    for name, proof in inputs.items():
+        part = parts[name]
+        root = Path(part["cwd"])
+        try:
+            git(root, "merge-base", "--is-ancestor", proof["revision"], part["upstream"])
+        except ValueError as error:
+            raise d.Hold("dependency_unpublished",
+                         "Integrate the checked dependency and refresh the tracked "
+                         "mainline before publishing its consumer.") from error
 
 
 def publication_target(record: dict, task: str, repository: str | None,
@@ -368,7 +431,7 @@ def publication_target(record: dict, task: str, repository: str | None,
 
 
 def verify(db, record: dict, goal: dict, identity: str, task: str,
-           component, writer: str, reviews: dict, given: dict) -> None:
+           component, writer: str, reviews: dict, given: dict, *, publishing=False) -> None:
     """Prove both the individual decisions and the exact dependent pair."""
     from . import successor
 
@@ -403,3 +466,5 @@ def verify(db, record: dict, goal: dict, identity: str, task: str,
             for _, state in reviews.values():
                 d._require(state["delivery"]["review"].get("combination")
                            == seal, "combination_changed")
+            if publishing:
+                published_inputs(contract["parts"], seal["inputs"])
