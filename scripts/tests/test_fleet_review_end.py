@@ -457,7 +457,7 @@ class ReviewEnd(unittest.TestCase):
         self.check_successor("PASS", "inconclusive")
 
     def test_unsettled_writer_gets_independent_confirmation_after_adverse_end(self):
-        self.state["delivery"]["review"].update(role="QA", initial=True)
+        self.state["delivery"]["review"].update(role="QA", initial=True, writer="a" * 64)
         self.check_successor("REJECT", "intervention")
 
     def check_successor(self, verdict, outcome):
@@ -507,6 +507,16 @@ class ReviewEnd(unittest.TestCase):
             ),
         )
         self.assertEqual(next_review(), successor)
+        if outcome == "intervention":
+            # A later review may have no answer to pass on, or itself be inconclusive.
+            second = "e" * 64
+            db.execute("insert into pins values (?,?)", (second, child))
+            for status in ("failed", "inconclusive"):
+                db.execute("insert into results values (?,?)", (second, status))
+                note = lifecycle.notice(db, dict(review, predecessor=second))
+                self.assertIn(original, note)
+                self.assertIn("reproduce", note)
+                db.execute("delete from results where assignment_id=?", (second,))
         db.execute(
             "update dispatch set body=? where goal=?",
             (

@@ -622,10 +622,20 @@ def notice(db, review):
     before = review.get("predecessor")
     if not before:
         return ""
-    if db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='intervention'", (before,)).fetchone():
-        return (f"Read the full adverse report from assignment {before} and independently reproduce its findings. "
-                "Return REJECT for a confirmed defect. Explain any disagreement with evidence. "
-                "Return HOLD if the report or evidence is unavailable.")
+    if review.get("initial"):
+        # An intervening check may have no report. Carry the findings directly.
+        adverse = [row[0] for row in db.execute("""
+            SELECT p.assignment_id FROM pins p JOIN dispatch d ON d.goal=p.goal_id
+            JOIN results r USING(assignment_id)
+            WHERE r.outcome='intervention' AND json_extract(d.body,'$.delivery.review.initial')=1
+              AND json_extract(d.body,'$.delivery.review.writer')=?
+              AND json_extract(d.body,'$.delivery.review.revision')=?
+            ORDER BY d.rowid""", (review["writer"], review["revision"]))]
+        if adverse:
+            return (f"Reconcile predecessor {before} and any findings it returned. "
+                    f"Read the full adverse reports from {', '.join(adverse)} and independently reproduce their findings. "
+                    "Return REJECT for a confirmed defect. Explain any disagreement with evidence. "
+                    "Return HOLD if an adverse report or its evidence is unavailable.")
     if db.execute("SELECT 1 FROM results WHERE assignment_id=? AND outcome='verified'", (before,)).fetchone():
         return (f"Assignment {before} already gave a verdict on this revision, before the current goal or wanted result. "
                 "That verdict does not count now. Read its findings and check each open one again.")
