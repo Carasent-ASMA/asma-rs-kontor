@@ -59,6 +59,34 @@ def _objective(record):
     return None
 
 
+def _task_scope(record, task):
+    """Pin the work and its limits independently of sibling tasks and grant rotation."""
+    terms = record["terms"]
+    extension = record.get("lifecycle", {})
+    tasks = terms["tasks"]
+    own = {task: tasks[task]} if task in tasks else tasks
+    return guidance._hash([dict(terms, tasks=own, grant=None),
+                           extension.get("authorization"), extension.get("parent_proof")])
+
+
+def _mandate(request, *, refusal=False):
+    source = request["handoff"]
+    doc = delivery._read(source["mandate"], expected=source["terms"], envelope=True)
+    terms = doc["terms"]
+    delivery._require(terms["owner"] == request["parent"], "goal_changed")
+    if "objective" in source:
+        delivery._require(_objective(doc) == source["objective"], "goal_changed")
+    if "scope" in source:
+        delivery._require(_task_scope(doc, source["task"]) == source["scope"], "goal_changed")
+    else:  # Earlier evidence permits only an exact match or a grant-only renewal.
+        delivery._require(guidance._hash(dict(terms, grant=request["grant"])) == source["terms"], "goal_changed")
+    if terms["grant"] != request["grant"]:
+        extension = doc.get("lifecycle", {})
+        delivery._require(refusal and source["approval"] and extension.get("authorization") == source["approval"]
+                          and extension.get("parent_proof") == request["parent_proof"], "watch_changed")
+    return terms
+
+
 def refused(project, request, fields, place, reason):
     """Remember an authenticated delegated request. No pin, slot, spend or send yet."""
     from . import dispatch
@@ -89,7 +117,7 @@ def refused(project, request, fields, place, reason):
     request["handoff"] = dict(files=_files(request), mandate=place["delivery_id"],
                               terms=guidance._hash(terms), reason=reason, task=place["task"],
                               approval=doc.get("lifecycle", {}).get("authorization"),
-                              objective=_objective(doc))
+                              objective=_objective(doc), scope=_task_scope(doc, place["task"]))
     with guidance._history(project) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS delivery_refusals (
             goal TEXT PRIMARY KEY, request TEXT NOT NULL)""")
@@ -116,13 +144,7 @@ def _run(project, request, check_handoff, check_authority, registration, scan_un
                           and registration(pin, binding, host) == request["grant"]
                           and supervision.parent_identity(request["parent"]) == request["parent_proof"],
                           "watch_changed")
-        record = delivery._read(source["mandate"], envelope=True)
-        if "objective" in source:
-            delivery._require(_objective(record) == source["objective"], "goal_changed")
-        terms = record["terms"]
-        delivery._require(guidance._hash(terms) == source["terms"]
-                          and terms["owner"] == request["parent"] and terms["grant"] == request["grant"],
-                          "goal_changed")
+        _mandate(request)
         return True
 
     def guard(*args):
@@ -162,17 +184,12 @@ def _retry(db, goal, raw):
                                                 (goal, raw)).fetchone():
         return request
     source = request["handoff"]
-    doc = delivery._read(source["mandate"], expected=source["terms"], envelope=True)
-    # A new generation alone is not a renewal. Only a published version with
-    # this same owner, approval, limits and work can replace the prior digest.
-    terms = doc["terms"]
-    if terms["grant"] != request["grant"]:
-        extension = doc.get("lifecycle", {})
-        delivery._require(source["approval"] and extension.get("authorization") == source["approval"]
-                          and extension.get("parent_proof") == request["parent_proof"]
-                          and guidance._hash(dict(terms, grant=request["grant"])) == source["terms"],
-                          "watch_changed")
-        source["terms"] = guidance._hash(terms)
+    # Only an unreserved refusal can take a newer version. An existing
+    # watcher reservation keeps its exact request, charge and version.
+    terms = _mandate(request, refusal=True)
+    current = guidance._hash(terms)
+    if current != source["terms"]:
+        source["terms"] = current
         request["grant"] = terms["grant"]
         delivery._require(db.execute("UPDATE delivery_refusals SET request=? WHERE goal=? AND request=?",
                                      (json.dumps(request), goal, raw)).rowcount == 1)
@@ -199,10 +216,12 @@ def advance(project, check_handoff, check_authority, registration, scan_until):
             break
         request = None
         try:
-            with guidance._history(project, wait=False) as db:
-                if len(work) > 1:
+            # A hold during retry must not roll back the rotation position.
+            if len(work) > 1:
+                with guidance._history(project, wait=False) as db:
                     db.execute("INSERT OR REPLACE INTO handoff_cursor VALUES (1, ?)", (goal,))
-                if raw not in (None, "pending_writer"):
+            if raw not in (None, "pending_writer"):
+                with guidance._history(project, wait=False) as db:
                     request = _retry(db, goal, raw)
             if not request:
                 with supervision.owner(project, "handoff-"+goal) as acquired:
@@ -250,9 +269,16 @@ def retain(db, goal, state, fields, payload):
     writer = review["writer"] if review else fields["assignment_id"]
     action = ("correct" if review and payload.get("verdict") == "reject" else
               "check" if not review else None)
-    if (review and review["role"] == "QA" and payload.get("verdict") == "pass"
-            and lifecycle.audit_required(lifecycle.extension(token["id"]), token["task"])):
-        action = "audit"
+    if review and review["role"] == "QA" and payload.get("verdict") == "pass":
+        # A returned verdict needs no new permission. The pinned plan is only
+        # a scheduling hint. A paused plan can still owe an audit on resume.
+        try:
+            plan = delivery._raw(token["id"])
+            if plan["status"] in ("active", "paused") and lifecycle.audit_required(plan["lifecycle"], token["task"]):
+                action = "audit"
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            # Preserve the receipt even if the plan is temporarily unavailable.
+            action = "audit"
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
         assignment_id TEXT PRIMARY KEY, writer TEXT NOT NULL, request TEXT NOT NULL,
         evidence TEXT NOT NULL, adverse TEXT, action TEXT)""")
@@ -526,17 +552,27 @@ def _derive(project, assignment, check_authority, registration, *, pending_write
             receipt = _receipt(db, assignment)
         token = receipt["state"]["delivery"]
         review = token.get("review")
+        if review and review.get("handover") and not db.execute(
+                "SELECT 1 FROM results WHERE assignment_id=?", (review["writer"],)).fetchone():
+            # A shared checkout can pass to QA before the writer settles.
+            # A review can never supply that writer's own evidence.
+            delivery._require(receipt["payload"]["verdict"] != "reject", "strategy_required")
+            raise delivery.Hold("writer_unsettled", "Verify and record the original correction result before audit.")
         writer = _receipt(db, review["writer"]) if review else receipt
         original = writer["state"]["delivery"]
         task, mandate = token["task"], token["id"]
         watch = writer["watch"]
         delivery._require(task == original["task"] and mandate == original["id"])
-        terms = delivery._read(mandate)
+        record = delivery._read(mandate, envelope=True)
+        terms = record["terms"]
         action = "check"
         if review:
             verdict = receipt["payload"]["verdict"]
             delivery._require(verdict == "reject" or verdict == "pass" and review["role"] == "QA")
             action = "correct" if verdict == "reject" else "audit"
+        if action == "audit":
+            extension = lifecycle.extension(mandate, expected=token["lifecycle"])
+            delivery._require(lifecycle.audit_required(extension, task), "review_not_delegated")
         _funded(db, mandate, task, action)
         identity = writer["state"]["attempts"][-1]["assignment_id"]
         if not pending_writer:
@@ -574,7 +610,8 @@ def _derive(project, assignment, check_authority, registration, *, pending_write
                    excluded=proposal["excluded_vendors"], assignment=str(_json(root / "job.json", job)),
                    placement=str(_json(root / "place.json", proposal["placement"])))
     request["handoff"] = dict(files=_files(request), mandate=mandate, terms=guidance._hash(terms),
-                              reason=action, task=task, source=assignment, digests=digests)
+                              reason=action, task=task, source=assignment, digests=digests,
+                              objective=_objective(record), scope=_task_scope(record, task))
     return request
 
 
@@ -637,8 +674,7 @@ def fence(db, state, request, *, placing):
     token = state["delivery"]
     delivery._require(token["task"] == source["task"] and token["id"] == source["mandate"]
                       and token["terms_hash"] == source["terms"] and _files(request) == source["files"])
-    if "objective" in source:
-        delivery._require(_objective(delivery._read(token["id"], envelope=True)) == source["objective"], "goal_changed")
+    _mandate(request)
     if source["reason"] == "correct":
         receipt = _receipt(db, source["source"])
         review = receipt["state"]["delivery"]["review"]

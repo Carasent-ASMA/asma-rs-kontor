@@ -703,7 +703,7 @@ class HandoffProgress(unittest.TestCase):
         self.assertEqual(self.accept(reviewer, goal)["role"], "QA")
         self.record_service_review(2, retained=False)
 
-    def record_service_review(self, charges, *, retained):
+    def record_service_review(self, charges, *, retained, pending_writer=False):
         goal, original, labels = self.w.observer
         state = self.h.state(goal)
         attempt = state["attempts"][-1]
@@ -767,12 +767,13 @@ class HandoffProgress(unittest.TestCase):
         dispatch.review_witness._persist(self.h.project, goal, original, watch, event)
         self.restart()
         self.assertIn("reply_proof", self.h.state(goal))
-        self.assertEqual(self.history()["results"], charges-1)
+        self.assertEqual(self.history()["results"], charges-1-pending_writer)
         with patch.dict(os.environ, PASEO_AGENT_ID=worker):
             result, _ = self.h.record(goal, outcome="verified", executor=worker,
                                       evidence=dict(revision=self.s.commit, role="QA", order=goal,
                                                     answer="PASS", verdict="pass"))
         self.assertTrue(result["recorded"])
-        self.restart()
-        self.assertEqual(self.history()["results"], charges)
+        rows = self.restart()
+        self.assertEqual(self.history()["results"], charges-pending_writer)
         self.assertEqual(self.case.charges(), charges)
+        return rows

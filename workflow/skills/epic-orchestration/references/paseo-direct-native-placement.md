@@ -279,10 +279,15 @@ ancestry. A session title, a notice or a busy lead grants no authority.
 - The independent recheck gets the exact revision and earlier findings.
   For a completed correction awaiting settlement, a checked idle writer can
   yield its checkout to QA in the reservation transaction. The writer and
-  reviewer never own that checkout concurrently. A recheck order supplies
-  no proof of success. A recorded QA pass starts an audit when the delegated
-  plan requires one. Keep the Goal open until independent settlement and
-  the required publication checks succeed.
+  reviewer never own that checkout concurrently. The lead must still
+  verify and record the original writer's correction result. A QA verdict
+  cannot supply the writer's evidence. A further rejection needs the
+  independent strategy review for the next round.
+- Record the exact independent verdict even during a pause or after a stop.
+  This grants no authority to continue. When the plan is active and both the
+  writer result and QA pass are verified, the watcher starts any required
+  audit. Keep the Goal open until independent settlement and the required
+  publication checks succeed.
 - A restart reads the original acceptance before taking further action.
   A running worker can recover an expired short lease only when its exact
   accepted input, live session, reservation and debit still match. This
