@@ -1547,10 +1547,10 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   To change the limit, copy the [example](../../config/examples/orchestration/goals.yml)
   to the registered project's `config/orchestration/goals.yml`, set
   `goal_body_word_limit` to a positive whole number and reopen the goal editor.
-  If you already use `result_max_words`, you can rename it or keep it as the
-  only key. Fleet rechecks the limit on save and approval. Existing goals stay
-  readable. Paragraphs are preserved and the body must fit in 512 KiB of UTF-8
-  text. Run `kontor-fleet goal limits` to check the setting. Use
+  This is the only setting the file accepts. Fleet rechecks the limit on
+  save and approval. Existing goals stay readable. Paragraphs are preserved
+  and the body must fit in 512 KiB of UTF-8 text.
+  Run `kontor-fleet goal limits` to check the setting. Use
   `kontor-fleet goal propose --result -` to read a long result from standard
   input. Run limits are unchanged.
 - **Questions.** Type an answer on the question card and tap **Send reply**.

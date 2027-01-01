@@ -514,31 +514,30 @@ class LeadGoal(unittest.TestCase):
         self.assertEqual(self.goal()["result"], "Shorter goal.")
         self.assertEqual(pin.read_text(), "goal_body_word_limit: 1\n")
 
-    def test_goal_result_example_and_legacy_setting(self):
+    def test_goal_result_example_and_override(self):
         config = self.h.root / "orchestration/goals.yml"
         example = Path(__file__).resolve().parents[2] / "config/examples/orchestration/goals.yml"
         shutil.copyfile(example, config)
         self.assertIn("goal_body_word_limit: 10000", config.read_text())
-        self.assertEqual(lead_goal.result_max_words(self.watch), 10_000)
-        config.write_text("result_max_words: 2\n")
-        self.assertEqual(lead_goal.result_max_words(self.watch), 2)
+        self.assertEqual(lead_goal.goal_body_word_limit(self.watch), 10_000)
+        config.write_text("goal_body_word_limit: 2\n")
+        self.assertEqual(lead_goal.goal_body_word_limit(self.watch), 2)
         self.assertEqual(self.propose(result="Three whole words.")["reason"], "goal_invalid")
         self.assertEqual(self.propose(result="Two words.")["status"], "waiting")
-        config.write_text("result_max_words: 2\ngoal_body_word_limit: 3\n")
-        with self.assertRaisesRegex(ValueError, "remove result_max_words"):
+        config.write_text("unknown: 2\ngoal_body_word_limit: 3\n")
+        with self.assertRaisesRegex(ValueError, "Use only goal_body_word_limit"):
             self.tap("start")
         self.assertEqual(self.goal()["status"], "start")
 
     def test_invalid_goal_result_setting_never_grants_a_change(self):
         config = self.h.root / "orchestration/goals.yml"
         self.begin()
-        for key in ("goal_body_word_limit", "result_max_words"):
-            for value in ("0", "-1", "true", "2.5", "'5'", "[]", "[", f"2\n{key}: 3", "2\nunknown: 3"):
-                config.write_text(f"{key}: {value}\n")
-                with self.subTest(key=key, value=value):
-                    self.assertIn("goal_body_word_limit", self.change(result="A changed goal.")["action"])
-                    with self.assertRaisesRegex(ValueError, "goal_body_word_limit"):
-                        self.tap("save", draft=DRAFT)
+        for value in ("0", "-1", "true", "2.5", "'5'", "[]", "[", "2\ngoal_body_word_limit: 3", "2\nunknown: 3"):
+            config.write_text(f"goal_body_word_limit: {value}\n")
+            with self.subTest(value=value):
+                self.assertIn("goal_body_word_limit", self.change(result="A changed goal.")["action"])
+                with self.assertRaisesRegex(ValueError, "goal_body_word_limit"):
+                    self.tap("save", draft=DRAFT)
         config.write_text("unknown: 2\n")
         with self.assertRaisesRegex(ValueError, "Use only goal_body_word_limit"):
             self.tap("save", draft=DRAFT)
