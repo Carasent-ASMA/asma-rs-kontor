@@ -585,6 +585,15 @@ try {
          a.labels["paseo.parent-server-id"]!==instance.serverId) ||
         (a.parentAgentId!=null && a.parentAgentId!==parent.owner))) throw Error();
   }
+  // Paseo omits runningCount when it equals count. Older summaries can
+  // supply just runningCount. Require a zero and reject conflicting fields.
+  function emptyReviewInventory(a) {
+    const b=a?.backgroundWork;
+    return (b?.count===0 || b?.runningCount===0) &&
+      (b.count===undefined || b.count===0) &&
+      (b.runningCount===undefined || b.runningCount===0) &&
+      (b.heartbeatCount===undefined || b.heartbeatCount===0);
+  }
   async function readTimeline(...args) {
     const page=await client.fetchAgentTimeline(...args);
     if (page.entries.some(e=>e.item.type==="parent_input")) throw Error();
@@ -1246,7 +1255,15 @@ try {
           if (!key || typeof key!=="string" || e.provider!==provider ||
               !started || e.turnId!==started || ended.has(key)) return fail();
           const scope=pluginHash([provider,started,key,i.name,i.detail?.type,i.detail?.command]);
-          if (running.has(key) && running.get(key)!==scope) return fail();
+          // Claude and OpenCode first announce an empty shell command.
+          // Require a separate running event with the actual command before
+          // its result. Never replace one nonempty command with another.
+          const shell=i.detail?.type==="shell" && ["claude","opencode"].includes(provider);
+          const placeholder=shell && pluginHash([provider,started,key,i.name,"shell",""]);
+          if (shell && i.detail.command==="" && i.status!=="running") return fail();
+          if (running.has(key) && running.get(key)!==scope &&
+              !(shell && running.get(key)===placeholder && i.status==="running" &&
+                typeof i.detail.command==="string" && i.detail.command.trim())) return fail();
           if (i.status==="running") running.set(key,scope);
           if (i.status==="completed" || i.status==="failed") {
             ended.set(key,{paired:running.delete(key) && e.turnId===started,result:pluginHash(i)});
@@ -1309,7 +1326,7 @@ try {
             a?.id!==id || (running ? a.status!=="running" || a.activeTurn?.turnId!==turn :
               a.activeTurn || (a.status!=="idle" && !(enrolling && outcome && a.status==="closed" &&
                 a.attentionReason==="finished" && !a.lastError && a.waitingOn===0 &&
-                a.backgroundWork?.runningCount===0 && (a.backgroundWork.count??0)===0))) ||
+                emptyReviewInventory(a)))) ||
             a.provider!==provider || a.model!==model || user.provider!==provider ||
             user.rejected || a.nextTurnPending || a.archivedAt || a.pendingPermissions?.length!==0 ||
             Object.entries(labels).some(([k,v])=>a.labels?.[k]!==v) ||
@@ -1757,8 +1774,7 @@ try {
     const intermediate=operation.intermediate ?? reviewTrace;
     if (reviewTrace) {
       reviewStage='queue';
-      if ([agent,page.agent,head.agent].some(a=>a?.backgroundWork?.runningCount!==0 ||
-          (a.backgroundWork.count!==undefined && a.backgroundWork.count!==0))) throw Error();
+      if ([agent,page.agent,head.agent].some(a=>!emptyReviewInventory(a))) throw Error();
       reviewStage='trace';
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
           !["claude","codex","opencode"].includes(agent.provider) ||

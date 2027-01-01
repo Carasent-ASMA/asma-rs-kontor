@@ -297,6 +297,16 @@ class NativeEvent(unittest.TestCase):
                 if(mode.startsWith("paired")) {
                   for (const {item, turnId} of page.entries.slice(3)) {
                     if(item.type!=="tool_call") continue;
+                    if(mode.startsWith("paired-shell-") && item.detail?.type==="shell") {
+                      const command=mode==="paired-shell-changed" ? "git diff" : "";
+                      const name=mode==="paired-shell-name" ? "other" : item.name;
+                      this.send({type:"timeline",provider,turnId,item:{...item,name,status:"running",error:null,
+                                 detail:{...item.detail,command}}});
+                      if(mode==="paired-shell-empty") {
+                        this.send({type:"timeline",provider,turnId,item});
+                        continue;
+                      }
+                    }
                     this.send({type:"timeline",provider,turnId:mode==="paired-absent" ? undefined : turnId,
                                item:{...item,status:"running",error:null}});
                     if(mode==="paired-missing") break;
@@ -364,10 +374,12 @@ class NativeEvent(unittest.TestCase):
             page = doc["initial"] = deepcopy(doc["page"])
             page["entries"] = page["entries"][:2]
             page["window"].update(maxSeq=2, nextSeq=3)
-            if mode in ("auto-close", "broken-close"):
-                reason = "finished" if mode == "auto-close" else "interrupted"
+            if mode in ("auto-close", "auto-close-zero", "broken-close"):
+                reason = "finished" if mode.startswith("auto-close") else "interrupted"
                 for agent in (doc["page"]["agent"], doc["agent"]):
                     agent.update(status="closed", attentionReason=reason)
+                    if mode == "auto-close-zero":
+                        agent["backgroundWork"] = {"count": 0}
         if command is not None:
             row.update(status="completed", error=None, detail=dict(type="shell", command=command, output="done"))
         if failure_row is not None:
@@ -569,11 +581,31 @@ class NativeEvent(unittest.TestCase):
         self.assertEqual(self.scan(closed=True)[1]["reply_proof"], state["reply_proof"])
         self.assertFalse(self.event("claude", "broken-close", verdict="PASS"))
 
+    def test_zero_total_is_a_complete_inventory(self):
+        self.observed = self.event("claude", "ordinary", verdict="REJECT")
+        path = self.case.cli / "page.json"
+        doc = json.loads(path.read_text())
+        for agent in (doc["agent"], doc["page"]["agent"]):
+            agent["backgroundWork"] = {"count": 0}
+        path.write_text(json.dumps(doc))
+        result, state = self.scan(closed=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertIn("reply_proof", state)
+
+    def test_compact_zero_inventory_during_automatic_close(self):
+        self.observed = self.event("claude", "auto-close-zero", verdict="REJECT")
+        self.assertTrue(self.observed)
+        result, state = self.scan(closed=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertIn("reply_proof", state)
+
     def test_no_guess_at_background_count(self):
         self.observed = self.event("claude", "ordinary", verdict="REJECT")
         path = self.case.cli / "page.json"
         original = json.loads(path.read_text())
-        for missing in (None, {}, {"runningCount": 1}, {"runningCount": 0, "count": 1}):
+        for missing in (None, {}, {"count": 1}, {"count": None}, {"count": 0, "runningCount": None},
+                        {"count": 0, "heartbeatCount": 1}, {"count": 0, "runningCount": 1},
+                        {"runningCount": 1}, {"runningCount": 0, "count": 1}):
             doc = deepcopy(original)
             for agent in (doc["agent"], doc["page"]["agent"]):
                 agent["backgroundWork"] = missing
@@ -613,6 +645,16 @@ class NativeEvent(unittest.TestCase):
         self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
         starts.return_value = ({1: 100, 2: 1577836808}, {2: 1}, set())
         self.assertEqual(self.scan(closed=True)[0]["status"], "history_unconfirmed")
+
+    def test_shell_placeholder_needs_a_matching_nonempty_start(self):
+        for provider in ("claude", "opencode"):
+            with self.subTest(provider=provider):
+                event = self.event(provider, "paired-shell-start", verdict="REJECT", command="git status")
+                self.assertTrue(event)
+                self.assertIn("reviewCalls", event)
+        for mode in ("paired-shell-name", "paired-shell-changed", "paired-shell-empty"):
+            with self.subTest(mode=mode):
+                self.assertFalse(self.event("claude", mode, verdict="REJECT", command="git status"))
 
     def test_paired_tool_must_settle_once_on_its_own_turn(self):
         for mode in ("paired-missing", "paired-conflict", "paired-absent"):

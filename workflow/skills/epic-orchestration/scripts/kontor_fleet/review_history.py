@@ -187,12 +187,27 @@ def obligations(db, review, bundle):
     return reports, pending
 
 
+def _ancestor_sources(db, review):
+    """Check accepted links again without changing the issued writer or review."""
+    from . import integration, successor
+
+    issued = review.get("reassessments", {})
+    if not issued and not db.execute("""
+            SELECT 1 FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+            WHERE p.assignment_id=? AND json_type(d.body,'$.delivery.follows') IS NOT NULL""",
+            (review["writer"],)).fetchone():
+        return {}
+    live = successor.reassessments(db, integration.writer_token(db, review["writer"]))
+    d._require(issued.items() <= live.items(), "checkpoint_mismatch")
+    return live
+
+
 def _ancestor_objections(db, review, bundle, reports, pending):
     """Require an answer for each counterexample carried by a successor.
     Keep the private receipt local. The brief already identifies it by digest.
     """
     covered = {item["source"] for item in pending.values()}
-    for key, sha in sorted(review.get("reassessments", {}).items()):
+    for key, sha in sorted(_ancestor_sources(db, review).items()):
         if sha in covered:
             continue
         row = db.execute("""SELECT r.evidence_hash, a.original_evidence_hash, a.evidence_hash
@@ -230,6 +245,12 @@ def current(db, token):
         if pending:
             raise guidance.GuidanceError("The order omitted prior findings. Require a fresh independent review.")
     known = {item["source"] for item in token.get("review_findings", {}).values()}
+    try:
+        ancestors = _ancestor_sources(db, token["review"])
+    except d.Hold as error:
+        raise guidance.GuidanceError("Reconcile the ancestor evidence before passing.") from error
+    if not known.issuperset(ancestors.values()):
+        raise guidance.GuidanceError("An ancestor was reassessed. Check the changed evidence before passing.")
     for key, _ in _reports(db, token["review"]):
         late = db.execute("SELECT evidence_hash FROM reassessments WHERE assignment_id=?", (key,)).fetchone()
         if late and late[0] not in known:

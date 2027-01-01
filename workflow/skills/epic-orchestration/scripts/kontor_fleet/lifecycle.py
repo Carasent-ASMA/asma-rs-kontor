@@ -882,7 +882,7 @@ def notice(db, review):
             "It supplied no acceptance. Return HOLD if its evidence is unavailable.")
 
 
-def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None):
+def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None, _handoff=False):
     """Read-only preparation. The normal dispatcher repeats admission at use."""
     if pending_writer is None:
         d._require(Path(evidence).is_absolute(), "absolute_writer_receipt_required")
@@ -935,6 +935,7 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
         # Validate external links before inspecting a legacy receipt through them.
         digest = verified_qa.pin(bundle, root, commit, role=role)
         note, _ = review_context(db, review, bundle)
+        earlier = notice(db, review) if _handoff and not pinned else note
         vendors = contributors(db, pin, identity, task)
         d._time(review["ceiling"])
         d._budget(db, identity, terms, debit=1)
@@ -963,14 +964,16 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     if "combination" in review:
         body += "\nCheck dependency pins and generated outputs for this exact combination: " + json.dumps(
             review["combination"], sort_keys=True)
-    if note:
-        body += "\n" + note
     ending = ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
               "If unable to review, return only HOLD. Do not issue a verdict for another revision."
               f"\nReviewed revision: {commit}\n{line}")
-    # Preserve an exact pre-upgrade brief on replay. Admission still checks both hashes.
-    if not pinned or pinned != [(guidance._hash(body + ending),)]:
-        body += (
+
+    def render(context):
+        text = body + ("\n" + context if context else "")
+        # Preserve an exact pre-upgrade brief on replay. Admission still checks both hashes.
+        if pinned == [(guidance._hash(text + ending),)]:
+            return text + ending
+        return text + (
             "\nIndependently check the agreed criteria on this revision. "
             "Cover the change, affected callers and contracts, unresolved findings, "
             "credible regressions and target integration. Reuse evidence only for "
@@ -978,9 +981,10 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
             "mandatory checks. Group findings by cause. Show concrete impact or risk "
             "for each blocker, including security, data integrity and target failures "
             "even at low severity. Separate unrelated debt, improvements and preferences."
-        )
+        ) + ending
+
     job = dict(goal_id=goal, role=role, risk="consequential",
-               operation=OPERATIONS[role], brief=body + ending)
+               operation=OPERATIONS[role], brief=render(note))
     from . import lead_goal
     expires = lead_goal.review_expiry(record, review["ceiling"])
     d._time(expires)
@@ -997,6 +1001,8 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     else:
         place["writer_receipt"] = str(evidence)
     place.update({role.lower()+"_bundle": str(bundle), role.lower()+"_digest": digest})
-    return dict(binding=spec["binding"], assignment=job, placement=place, excluded_vendors=sorted(vendors),
+    # Only the private handoff can compare an unreserved earlier proposal.
+    prior = dict(earlier_job=dict(job, brief=render(earlier))) if earlier != note else {}
+    return dict(binding=spec["binding"], assignment=job, placement=place, excluded_vendors=sorted(vendors), **prior,
                 **({"predecessor": review["predecessor"]} if "predecessor" in review else {}),
                 proposal_only=True, native_actuation_authorized=False)

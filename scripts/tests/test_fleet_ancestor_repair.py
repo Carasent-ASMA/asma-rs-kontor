@@ -80,6 +80,66 @@ class LateCounterexample(unittest.TestCase):
             self.h.deliver(*files)
         self.assertEqual(self.c.case.charges(), before)
 
+    def test_ancestor_reassessed_between_reservation_and_settlement(self):
+        self.integrate()
+        h, suite = self.h, self.c.suite
+        worker = h.state("integrate")["attempts"][-1]["agent_id"]
+        h.finish(worker, "Ready for review")
+        h.record("integrate", outcome="verified", executor=worker, evidence={"revision": self.revision})
+        h.world.close_worker(worker)
+        h.world.write()
+        suite.receipt = h.root / "integrate.evidence.json"
+        suite.commit, suite.writer, self.c.case.worker = self.revision, "integrate", worker
+        order = suite.propose("QA")
+        job, place = suite.files(order)
+        goal, binding = order["assignment"]["goal_id"], order["binding"]
+        self.assertEqual(h.deliver(job, place, binding=binding, excluded=("red",))["status"], "accepted")
+        h.world.process_requests()
+        suite.terminal(job, place, binding, "PASS")
+        sealed = h.state(goal)
+        attempt = sealed["attempts"][-1]
+        self.assertEqual(sealed["delivery"]["review_findings"], {})
+        charges = self.c.case.charges()
+        digest = self.adverse(self.primary)
+
+        def record(outcome, verdict):
+            return h.record(goal, outcome=outcome, executor=attempt["agent_id"], verifier=self.c.lead,
+                            evidence=dict(revision=self.revision, role="QA", answer="PASS", verdict=verdict))[0]["recorded"]
+
+        with self.assertRaisesRegex(guidance.GuidanceError, "reassessed"):
+            record("verified", "pass")
+        self.assertTrue(record("inconclusive", "unconfirmed"))
+        self.assertFalse(record("inconclusive", "unconfirmed"))
+        self.assertEqual(h.state(goal), sealed)
+        self.assertEqual(self.c.case.charges(), charges)
+        with delivery._snapshot(h.project) as db:
+            key = (attempt["assignment_id"],)
+            self.assertEqual(db.execute("SELECT outcome FROM results WHERE assignment_id=?", key).fetchone(), ("inconclusive",))
+            self.assertEqual(db.execute("SELECT action FROM delivery_receipts WHERE assignment_id=?", key).fetchone(), (None,))
+            self.assertEqual(db.execute("SELECT evidence_hash FROM reassessments WHERE assignment_id=?",
+                                        (self.ancestor,)).fetchone(), (digest,))
+
+        h.world.close_worker(attempt["agent_id"])
+        h.world.write()
+        fresh = suite.propose("QA")
+        self.assertEqual(fresh["predecessor"], attempt["assignment_id"])
+        self.assertIn(digest, fresh["assignment"]["brief"])
+        self.assertIn(self.ancestor, fresh["assignment"]["brief"])
+        self.assertEqual(fresh, suite.propose("QA"))
+        self.assertEqual(self.c.case.charges(), charges)
+
+        def recheck(state):
+            pending = state["delivery"]["review_findings"]
+            key, = pending
+            self.assertEqual(pending[key]["source"], digest)
+            self.assertNotEqual(state["attempts"][-1]["agent_id"], attempt["agent_id"])
+            checked = {key: dict(outcome="refuted", check="Read the integration commit",
+                                 observed="The integration includes the required update.")}
+            return "Review dispositions: " + json.dumps(checked) + "\nPASS"
+
+        suite.verify("QA", "pass", issued=fresh, report=recheck)
+        self.assertEqual(self.c.case.charges(), charges + 1)
+
     def test_late_ancestor_before_correction(self):
         self.integrate()
         files = self.repair()

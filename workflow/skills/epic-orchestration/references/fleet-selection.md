@@ -1399,7 +1399,10 @@ The read supplies no verdict for the successor.
 For an ambiguous shell command in a closed Claude turn, retirement
 requires matched start and result events on the original call and turn,
 a complete matching trace and a separate process check. All background
-inventories must show zero running work. A gap, conflicting event,
+inventories must show zero running work. Paseo may report a total of
+zero without a separate running count when both counts are equal.
+Missing inventory, even after a closed session clears it, cannot
+establish completion. A gap, conflicting event,
 interruption or surviving descendant leaves the original check pending.
 A failed tool remains failed through compaction.
 

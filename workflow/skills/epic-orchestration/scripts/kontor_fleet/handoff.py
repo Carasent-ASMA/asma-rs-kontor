@@ -45,6 +45,10 @@ def pending(db):
 
 
 def _files(request):
+    if prior := (request.get("handoff") or {}).get("earlier_job"):
+        path = Path(request["assignment"]).with_name("job.json")
+        original = guidance._read_bytes(path, guidance._MAX_EVIDENCE_BYTES, private=True)
+        delivery._require(hashlib.sha256(original).hexdigest() == prior, "checkpoint_mismatch")
     return {name: hashlib.sha256(guidance._read_bytes(Path(request[name]), 1024*1024)).hexdigest()
             for name in ("assignment", "placement", "host")}
 
@@ -501,7 +505,7 @@ def _check(project, root, writer, terms, role, *, pending_writer=None):
     _link(_mkdir(bundle / "links"), "0001", brief)
     _write(bundle / (role + ".md"), f"Verified {role} v1\nCheckout: {cwd}\nCommit: {revision}\nRead links/0001.\n")
     return lifecycle.cycle(Path(writer["watch"]["config"]), terms["epic"], task, role,
-                           brief, bundle, writer["evidence"], pending_writer=pending_writer)
+                           brief, bundle, writer["evidence"], pending_writer=pending_writer, _handoff=True)
 
 
 def renewed(state, request, grant):
@@ -528,6 +532,46 @@ def retire_renewed(db, goal, state, request, grant):
     delivery._require(receipt["watch"] == request and receipt["state"] == state)
     renewed(state, request, grant)
     return db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, json.dumps(request))).rowcount == 1
+
+
+def _unreserved(db, goal):
+    """Even a partial order or an orphaned debit rules out changing instructions."""
+    delivery._require(not db.execute("""
+        SELECT 1 FROM dispatch WHERE goal=?1
+        UNION ALL SELECT 1 FROM supervised WHERE goal=?1
+        UNION ALL SELECT 1 FROM slots WHERE goal=?1
+        UNION ALL SELECT 1 FROM delivery_spend WHERE goal=?1
+        UNION ALL SELECT 1 FROM pins WHERE goal_id=?1
+    """, (goal,)).fetchone(), "existing_order")
+    if _table(db, "delivery_refusals"):
+        delivery._require(not db.execute("SELECT 1 FROM delivery_refusals WHERE goal=?", (goal,)).fetchone(),
+                          "existing_order")
+
+
+def _job(project, root, proposal, record, sources):
+    """A materialized pre-upgrade brief may predate its first reservation."""
+    path, updated = root / "job.json", root / "job-with-reports.json"
+    job = proposal["assignment"]
+    earlier = proposal.get("earlier_job")
+    if earlier and (os.path.lexists(path) or os.path.lexists(root / "place.json")):
+        original = guidance._read_bytes(path, guidance._MAX_EVIDENCE_BYTES, private=True)
+        if original == json.dumps(earlier, sort_keys=True).encode():
+            # Match the complete old rendering, immutable placement and original
+            # delegation. Never infer a prior brief by parsing untrusted content.
+            placement = guidance._read_bytes(root / "place.json", guidance._MAX_EVIDENCE_BYTES, private=True)
+            delivery._require(placement == json.dumps(proposal["placement"], sort_keys=True).encode(),
+                              "checkpoint_mismatch")
+            for item in sources:
+                token, watch = item["state"]["delivery"], item["watch"]
+                delivery._require(token["terms_hash"] == guidance._hash(record["terms"])
+                                  and token["lifecycle"] == guidance._hash(record["lifecycle"])
+                                  and watch["parent"] == record["terms"]["owner"]
+                                  and watch["grant"] == record["terms"]["grant"], "watch_changed")
+            with delivery._snapshot(project) as db:
+                _unreserved(db, job["goal_id"])
+                return _json(updated, job), hashlib.sha256(original).hexdigest()
+    delivery._require(not os.path.lexists(updated), "checkpoint_mismatch")
+    return _json(path, job), None
 
 
 def _derive(project, assignment, check_authority, registration, *, pending_writer=False):
@@ -607,12 +651,15 @@ def _derive(project, assignment, check_authority, registration, *, pending_write
                 _check(project, root, writer, terms, "AUD" if action == "audit" else "QA",
                        pending_writer=assignment if pending_writer else None))
     job = proposal["assignment"]
+    assignment_path, earlier = _job(project, root, proposal, record, [writer, *reports])
     request = dict(watch, grant=terms["grant"], goal_id=job["goal_id"], binding=proposal["binding"],
-                   excluded=proposal["excluded_vendors"], assignment=str(_json(root / "job.json", job)),
+                   excluded=proposal["excluded_vendors"], assignment=str(assignment_path),
                    placement=str(_json(root / "place.json", proposal["placement"])))
     request["handoff"] = dict(files=_files(request), mandate=mandate, terms=guidance._hash(terms),
                               reason=action, task=task, source=assignment, digests=digests,
                               objective=_objective(record), scope=_task_scope(record, task))
+    if earlier:
+        request["handoff"]["earlier_job"] = earlier
     return request
 
 
@@ -676,6 +723,8 @@ def fence(db, state, request, *, placing):
     delivery._require(token["task"] == source["task"] and token["id"] == source["mandate"]
                       and token["terms_hash"] == source["terms"] and _files(request) == source["files"])
     _mandate(request)
+    if placing and source.get("earlier_job"):
+        _unreserved(db, token["goal"])
     if source["reason"] == "correct":
         receipt = _receipt(db, source["source"])
         review = receipt["state"]["delivery"]["review"]
