@@ -136,6 +136,9 @@ def _commands() -> argparse.ArgumentParser:
     source.add_argument("--plugin", action=_Once)
     publication.add_argument("--revision", action=_Once)
     gate = steps.add_parser("release-check", help="Verify the exact reviewed commit before merge or release.")
+    for boundary in (gate, publication):
+        boundary.add_argument("--repository", action=_Once, help="Repository owner/name at publication.")
+        boundary.add_argument("--source", action=_Once, type=Path, help="Actual source Git checkout.")
     gate.add_argument("--task", required=True, action=_Once)
     gate.add_argument("--revision", required=True, action=_Once)
     gate.add_argument("--check", required=True, action="append", metavar="RECEIPT")
@@ -594,9 +597,11 @@ def run(args: argparse.Namespace):
             return dict(status="ready", resultMaxWords=lead_goal.goal_body_word_limit(owner))
         if args.step == "publication":
             from . import publication
-            return publication.check(owner, args.title, args.revision, args.plugin)
+            return publication.check(owner, args.title, args.revision, args.plugin,
+                                     repository=args.repository, source=args.source)
         if args.step == "release-check":
-            return lead_goal.release_check(owner, args.task, args.revision, args.check, args.destination)
+            return lead_goal.release_check(owner, args.task, args.revision, args.check, args.destination,
+                                           repository=args.repository, source=args.source)
         if args.step == "status":
             return lead_goal.status(owner, args.epic, args.task)
         if args.step == "run":

@@ -46,6 +46,11 @@ _CONDITION = {
     "ledger_unavailable": "stable_ledger_snapshot",
     "spend_evidence_changed": "original_debits_verified",
     "missing_history": "original_order_and_receipt_verified",
+    "repository_mismatch": "registered_checkout_verified",
+    "pinned_refs_mismatch": "tracked_revision_verified",
+    "combination_changed": "dependency_revision_verified",
+    "check_unproven": "independent_review_verified",
+    "review_unconfirmed": "independent_review_verified",
     "checkout_owner_changed": "original_writer_verified",
     "checkout_occupied": "writer_settled",
     "checkout_changed": "pinned_revision_verified",
@@ -92,6 +97,11 @@ _ADVICE = {
     "epic_fixed": "One goal works in one epic. Finish or stop it before another epic.",
     "existing_order": "This ticket already has its own orders. Continue them with the ordinary dispatch, or name a new ticket.",
     "goal_invalid": "Check the order against the documented fields.",
+    "repository_mismatch": "Use the registered repository and its managed worktree for this component.",
+    "pinned_refs_mismatch": "Refresh the project's tracked upstream and name its exact integration commit.",
+    "combination_changed": "Regenerate from the verified dependency revision and check the exact combination.",
+    "check_unproven": "Reconcile the original independent QA and audit receipts for this revision.",
+    "review_unconfirmed": "Reconcile the outstanding independent review before continuing.",
     "goal_missing": "This chat has no goal yet.",
     "goal_moved": "The goal changed meanwhile. Look at it again.",
     "overlapping_goals": "Another approval already covers this work. Continue it with the ordinary dispatch, or name a new ticket.",
@@ -355,6 +365,13 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False,
     _require(terms.get("ticket_topic") == raw.get("ticket_topic")
              and terms["project"] == project and terms["epic"] == scope
              and (raw["task"] in terms["tasks"] or raw["task"] in record.get("lifecycle", {}).get("planned", {})))
+    if "follows" in raw:
+        _require(intent is None and role in ("SWE", "DEV"), "checkpoint_mismatch")
+        from . import lead_goal
+        with _reader(project, inspection) as db:
+            ceiling = lifecycle._writer(db, identity, raw["task"], component=raw.get("component"),
+                                        skip=order)[3]
+        raw.setdefault("expires_at", lead_goal.review_expiry(record, ceiling))
     if intent is None and "expires_at" not in raw and role not in lifecycle.OPERATIONS:
         # Fresh builders inherit the approved date (open-ended by default).
         # Existing reservations and tighter explicit placements never move.
@@ -398,16 +415,25 @@ def fence(db, project, state):
             _require(token["review"]["slot"] == state["slot"], "checkout_owner_changed")
             lifecycle.fence(db, identity, task, token["goal"], token["review"])
         else:
-            if pin := (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(task):
+            from . import integration, successor
+            record = _read(identity, envelope=True)
+            part = integration.current(record, task, token.get("component"))
+            if part:
+                _require(part["checkout"] == token.get("checkout"), "checkout_changed")
+            if "follows" in token:
+                successor.fence(db, token)
+            if "follows" not in token and not token.get("component") and (
+                    pin := (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(task)):
                 from . import prior_writer
 
                 _require(prior_writer.follows(db, pin, state.get("correction_proof")), "existing_order")
-            _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
+            _lineage(db, identity, task, token["goal"], state.get("correction_proof"),
+                     component=token.get("component"), follows=token.get("follows"))
 
 
-def _lineage(db, identity, task, goal, correction):
-    """One root per task and one child per failed assignment, even after settlement."""
-    predecessor = (correction or {}).get("failed_assignment_id")
+def _lineage(db, identity, task, goal, correction, *, component=None, follows=None):
+    """One root per component. Corrections and integrations share child custody."""
+    predecessor = (correction or {}).get("failed_assignment_id") or (follows or {}).get("assignment")
     from .dispatch import _settled_unsent
 
     for other, body in db.execute("""
@@ -415,8 +441,10 @@ def _lineage(db, identity, task, goal, correction):
               AND json_extract(body,'$.delivery.id')=?
               AND json_extract(body,'$.delivery.task')=?
               AND json_type(body,'$.delivery.review') IS NULL
-              AND (? IS NULL OR json_extract(body,'$.correction_proof.failed_assignment_id')=?)
-        """, (goal, identity, task, predecessor, predecessor)):
+              AND json_extract(body,'$.delivery.component') IS ?
+              AND (? IS NULL OR json_extract(body,'$.correction_proof.failed_assignment_id')=?
+                   OR json_extract(body,'$.delivery.follows.assignment')=?)
+        """, (goal, identity, task, component, predecessor, predecessor, predecessor)):
         if not _settled_unsent(db, other, json.loads(body)):
             raise Hold("existing_lineage", "Reconcile the existing order and continue its recorded history.")
 
@@ -426,6 +454,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
     record = _read(place["delivery_id"], envelope=True)
     terms = record["terms"]
     if "tasks" not in terms:
+        _require("component" not in place and "follows" not in place, "outside_goal")
         if fields and fields["role"] in lifecycle.OPERATIONS:
             # A publisher can bind one exact, independently placed audit for
             # a legacy order. It cannot replace a goal's lifecycle or limits.
@@ -448,10 +477,21 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         return terms
     name = place["task"]
     task = terms["tasks"].get(name)
+    if task and name in record.get("lifecycle", {}).get("components", {}):
+        from . import integration
+        integration.current(record, name, place.get("component"))
+    if "component" in place:
+        from . import integration
+        _require(task and integration.key(record, name, None) != place["component"], "outside_goal")
+        task = integration.source(record, name, place["component"])
+        task.pop("review_sha256", None)
+        task.pop("brief_hash", None)
     if not task:
         _require(name in record.get("lifecycle", {}).get("planned", {}))
         task = lifecycle.planned_task(record, place)
     child = dict(terms, **task, task=name, risk="consequential", terms_hash=guidance._hash(terms))
+    if "component" in place:
+        child["component"] = place["component"]
     if extension := record.get("lifecycle"):
         child["lifecycle"] = guidance._hash(extension)
         if "parent_proof" in extension:
@@ -473,7 +513,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         else:
             review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
                                       place["writer_receipt"], reassessed=reassessed,
-                                      keep=(reserved or {}).get("goal"))
+                                      keep=(reserved or {}).get("goal"), component=place.get("component"))
         from . import lead_goal
         # The original reservation stays pinned when the owner later edits the goal.
         expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
@@ -487,7 +527,18 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         return child
     _require("writer_receipt" not in place)
     intent = json.loads(place.get("correction", "{}"))
-    if pin := (extension or {}).get("prior_writers", {}).get(name):
+    if "follows" in place:
+        from . import successor
+        _require(extension and fields and db and "correction" not in place
+                 and fields["role"] in ("SWE", "DEV"), "checkpoint_mismatch")
+        token = dict(id=place["delivery_id"], task=name, goal=fields["goal_id"],
+                     ceiling=place["expires_at"], component=place.get("component"))
+        child["follows"] = successor.prepare(db, record, token, place["follows"],
+                                             Path(place["cwd"]), place["commit"])
+        child["baseline"] = place["commit"]
+        child.pop("brief_hash", None)
+        return child
+    if not place.get("component") and (pin := (extension or {}).get("prior_writers", {}).get(name)):
         _require(any(item.get("assignment_id") == pin["assignment"]
                      and item.get("rejected_commit") == pin["revision"]
                      for item in intent.get("rejection_history", [])), "existing_order")
@@ -575,6 +626,9 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
             if target := place.get("verification_of"):
                 from . import delegation
                 delegation._target(db, target, place, watch["parent"], None, watch)
+    elif "follows" in place:
+        with _reader(project, False) as db:
+            terms = task_terms(place, fields=fields, db=db, reserved=prior)
     else:
         terms = task_terms(place)
     _require(terms["grant"] == watch["grant"])
@@ -604,7 +658,10 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
                          tasks=token["tasks"], planned=[])
         _require(token.setdefault("terms_hash", terms["terms_hash"]) == terms["terms_hash"], "goal_changed")
         token.update(tasks=sorted(set(terms["tasks"]) | set(terms.get("planned", []))), task=terms["task"])
-        for key in ("lifecycle", "review"):
+        if not prior and "review" not in terms and "lifecycle" in terms:
+            from . import integration
+            token["checkout"] = integration.checkout(Path(place["cwd"]))
+        for key in ("lifecycle", "review", "component", "follows"):
             if key in terms and (not prior or key in token):
                 _require(token.setdefault(key, terms[key]) == terms[key], "goal_changed")
             else:
@@ -668,6 +725,10 @@ def check_challenge(db, terms, extension, task=None, *, unchanged=()):
     roots = {_checkout_key(check["cwd"]) for check in checks.values()}
     if enrolling:
         roots.update(_checkout_key(t["cwd"]) for t in terms["tasks"].values())
+        for plan in extension.get("components", {}).values():
+            for part in plan["parts"].values():
+                spaces.add(part["workspace_id"])
+                roots.add(_checkout_key(part["cwd"]))
     for name, policy in policies.items():
         if "challenge" in policy and (task is None or name == task):
             if name in unchanged:
@@ -866,7 +927,8 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             parent = terms["owner"]  # Offline inspection only. bind() requires the live parent.
         _binding(terms, project, binding, parent, place, fields)
         if "tasks" in terms and "dispatch" in tables and "review" not in terms:
-            _lineage(db, identity, place["task"], goal, dispatch._correction(place))
+            _lineage(db, identity, place["task"], goal, dispatch._correction(place),
+                     component=place.get("component"), follows=terms.get("follows"))
         remaining = _budget(db, identity, terms, debit=1)
     if "correction" in place:
         if not db:

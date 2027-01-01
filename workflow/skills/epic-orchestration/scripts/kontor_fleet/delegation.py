@@ -180,6 +180,12 @@ def accept(pin: Path, goal: str, watcher) -> dict:
     token = state["delivery"]
     if before := (token.get("review") or {}).get("predecessor"):
         extra["predecessor"] = before
+    if component := token.get("component"):
+        extra["component"] = component
+    if link := token.get("follows"):
+        extra.update(predecessor=link["assignment"], base=link["base"])
+    if seal := (token.get("review") or {}).get("combination"):
+        extra["combination"] = seal
     return dict(
         status="accepted",
         goal_id=goal,

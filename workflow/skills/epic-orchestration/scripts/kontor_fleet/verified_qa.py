@@ -1010,6 +1010,8 @@ def writer_checkout(
     *,
     allow_work_changes: bool = False,
     baseline: str | None = None,
+    integrated_base: str | None = None,
+    generated: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Validate the SWE writer's linked checkout and instruction custody.
 
@@ -1207,11 +1209,34 @@ def writer_checkout(
     if base != head:
         base_tree = guarded_tree(base)
         head_tree = current_tree
-        if head_tree != base_tree:
+        # Settlement only. Never relax live writer or resume custody.
+        expected = dict(base_tree)
+        if integrated_base or generated:
+            if allow_work_changes:
+                raise ValueError("Require a clean integration checkout.")
+            if integrated_base:
+                if not _COMMIT.fullmatch(integrated_base) or not _swe_git_ok(
+                    root, "merge-base", "--is-ancestor", integrated_base,
+                    head, timeout=timeout
+                ):
+                    raise ValueError("The tracked integration input is absent.")
+                upstream = guarded_tree(integrated_base)
+                # A merge may preserve the writer's original file or take
+                # exactly the tracked input. No third variant is authorized.
+                for path in set(expected) | set(upstream):
+                    if head_tree.get(path) == upstream.get(path):
+                        if path in upstream:
+                            expected[path] = upstream[path]
+                        else:
+                            expected.pop(path, None)
+            for path, blob in (generated or {}).items():
+                if _swe_instruction_path(path):
+                    expected[path] = ("100644", "blob", blob)
+        if head_tree != expected:
             changed = sorted(
                 path
-                for path in set(head_tree) | set(base_tree)
-                if head_tree.get(path) != base_tree.get(path)
+                for path in set(head_tree) | set(expected)
+                if head_tree.get(path) != expected.get(path)
             )
             raise ValueError(
                 "Instruction history drift in target checkout: "
@@ -1220,8 +1245,11 @@ def writer_checkout(
         shallow = git("rev-parse", "--is-shallow-repository").strip()
         if shallow == b"true":
             raise ValueError("Target checkout history is incomplete.")
-        revisions = git("rev-list", f"{base}..{head}").decode().splitlines()
-        if head not in revisions:
+        # Only the named, independently pinned upstream history can be
+        # excluded. Inspect all intermediate writer commits as before.
+        exclude = ["^" + integrated_base] if integrated_base else []
+        revisions = git("rev-list", f"{base}..{head}", *exclude).decode().splitlines()
+        if head not in revisions and head != integrated_base:
             raise ValueError("Target checkout history is incomplete.")
         for revision in revisions:
             if revision == head:

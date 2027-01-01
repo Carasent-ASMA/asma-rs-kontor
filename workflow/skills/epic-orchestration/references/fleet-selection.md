@@ -667,6 +667,90 @@ kontor-fleet goal finish --result "The dashboard runs." --check "$QA_RECEIPT" --
 | `say` | Report one sentence with `--now`, one clear question with `--needs` or the start of the final check with `--checking`. A reply moves a plain question to Checking. Read it. Use `--now` for progress only when no watch needs to stay active. If it leaves the question open, repeat only what is still needed with `--needs`. A reply never changes permissions. |
 | `finish` | Give the receipt files that settled the independent QA and audit passes. Repeat `--check` for each planned ticket and reviewer role. Kontor accepts only the newest passes of the newest builder results. Each one must be ordered after the last change of the wanted result. Only a check from before this goal keeps its value, and at least one check must be new. When the wanted result changed after a verdict, the review command orders a new check of the same revision. Keep its sentence about the earlier verdict in the brief. Every audit that you planned must have answered. Give its receipt too, with the auditor's exact last answer as `answer`. An earlier check of the same version counts as well, and so does an earlier audit until an audit of a corrected version passed. Recover missing receipts from the original orders with their owners. Correct rejected work and obtain fresh independent checks. Only the operator may decide whether to close despite an unresolved earlier verdict. Manual closure without `--check` stops outstanding orders. It proves no check and satisfies no release gate. |
 
+#### Continuing integration on one ticket
+
+Keep the original Goal open. Before enrolling components, upgrade every
+reader of that Goal, including the installed Fleet CLI, plugin runtime
+and running watchers. Install the project's trusted catalog integration
+in the same interpreter. An older reader refuses the new lifecycle field
+for the whole Goal. If a release needs rollback after enrollment, keep a
+compatible reader for this history. Never strip fields, replace the
+ledger or edit an earlier order to make an old reader accept it.
+
+Prepare the registered managed worktrees using the project workflow.
+Check each origin, branch, tracked upstream and native workspace. Add
+`components` to the existing `goal plan --order` document. Keep the
+original task exactly as approved, including its original baseline. For
+example, replace the paths, IDs and full commit placeholders below.
+
+```json
+{
+  "components": {
+    "KEY-101": {
+      "module": {
+        "cwd": "/managed/module", "workspace_id": "original-workspace",
+        "baseline": "ORIGINAL_MODULE_SHA", "result": "Deliver the module"
+      },
+      "cli": {
+        "cwd": "/managed/catalog", "workspace_id": "catalog-workspace",
+        "baseline": "CATALOG_BASE_SHA", "result": "Regenerate and verify the CLI"
+      }
+    }
+  }
+}
+```
+
+The installed project reader checks repository ownership and declares
+dependencies. A path or matching commit alone grants no access. The
+original placement stays in `TSW • KEY-101`. Select the catalog workspace
+`TSW • KEY-101 • cli` with `"component": "cli"` in its writer placement.
+Use the original team binding and ordinary supervised dispatch for both.
+Require a clean, committed result from each builder. Use `cycle` with that
+builder's own receipt for each independent QA and audit. The catalog
+review names the module assignment, evidence, revision and generated
+output digest. Regenerate the approved pin and all managed outputs from
+that module revision before submitting the catalog result.
+
+When an integration needs a new writer after a verified result, use a
+fresh assignment ID and add this field to its ordinary placement.
+
+```json
+{
+  "follows": {
+    "writer": "/evidence/latest-writer.json",
+    "checks": ["/evidence/qa.json", "/evidence/audit.json"],
+    "base": "EXACT_TRACKED_UPSTREAM_SHA"
+  }
+}
+```
+
+Use the predecessor's exact revision as the placement commit. For a
+squashed upstream with an identical tree, start at the tracked squash
+commit. Require fresh QA and audit on that SHA too. Integrate the named
+base and retain both histories. Retry the same placement and assignment
+after interruption. A changed base needs a new preflight. Reconcile a
+reserved order before starting another. Keep all real failures on the
+correction path. A rejection or open check cannot authorize a successor.
+
+At merge supply the actual repository and source to the publication
+check. A linked worktree of the same repository is sufficient for merge.
+At installation supply the exact authorized source checkout and approved
+destination. Set `KONTOR_RELEASE_CHECKS` to a JSON array of both sets of
+receipt paths for the supported merge or install command. For a manual
+check use the same evidence and target. For example,
+
+```sh
+kontor-fleet goal release-check --task KEY-101 --revision "$CLI_SHA" \
+  --repository "$CLI_OWNER_REPO" --source "$CLI_WORKTREE" \
+  --check "$MODULE_QA" --check "$MODULE_AUDIT" \
+  --check "$CLI_QA" --check "$CLI_AUDIT"
+```
+
+Keep both pairs of receipts for `goal finish`. A dependency or generated
+output change reopens the combination. Unrelated upstream changes alone
+do not invalidate checks on an unchanged revision. The lead, builder,
+QA reviewer and auditor must be distinct for each publication.
+
 **A question with a recommendation**
 
 For an ordinary question, include a recommended reply when you can
