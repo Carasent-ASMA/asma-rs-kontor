@@ -10,6 +10,7 @@ export const decisionSchema = z.object({
 }).strict();
 const slotSchema = z.object({
   id: z.string(), role: z.string(), caption: z.string().optional(), agentId: z.string().nullable(), model: z.string().nullable(),
+  effort: z.string().optional(),
   state: z.enum(["unknown", "idle", "closed", "working", "blocked", "done", "permission"]), detail: z.string(),
 });
 const runSchema = z.object({

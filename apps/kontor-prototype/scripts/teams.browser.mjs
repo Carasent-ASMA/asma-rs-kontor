@@ -56,19 +56,25 @@ async function verify(width, theme, scale, state = "") {
     });
     assert.deepEqual(clipped, [], tag + " small or clipped hit targets in " + label);
     const unreadable = await id("teams-sheet").evaluate(sheet => {
+      // Measure legibility against the composited chip, including translucent tints.
+      const channels = css => css.match(/[\d.]+/g).map(Number);
+      function background(node) {
+        if (!node) return [255, 255, 255];
+        const [r, g, b, a = 1] = channels(getComputedStyle(node).backgroundColor);
+        if (a === 1) return [r, g, b];
+        const under = background(node.parentElement);
+        return [r, g, b].map((v, i) => a * v + (1 - a) * under[i]);
+      }
       function luminance(rgb) {
-        const [r, g, b] = rgb.match(/\d+/g).map(x => x / 255)
+        const [r, g, b] = rgb.map(x => x / 255)
           .map(x => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
         return r * 0.2126 + g * 0.7152 + b * 0.0722;
       }
       const low = [];
       for (const node of sheet.querySelectorAll("div, span")) {
         if (node.childElementCount || !node.textContent.trim() || !node.clientHeight || node.closest('[aria-disabled="true"]')) continue;
-        let surface = node;
-        while (surface && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement;
-        if (!surface) continue;
-        const fg = luminance(getComputedStyle(node).color);
-        const bg = luminance(getComputedStyle(surface).backgroundColor);
+        const fg = luminance(channels(getComputedStyle(node).color));
+        const bg = luminance(background(node));
         const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
         if (ratio < 4.5) low.push([node.textContent, ratio.toFixed(2)]);
       }
@@ -112,6 +118,46 @@ async function verify(width, theme, scale, state = "") {
       assert.equal(await id("confirm").count(), 0);
       return;
     }
+    if (state === "seats" || state === "room" || state === "active-room") {
+      const many = state === "seats";
+      const role = n => many ? "role-seats-native-" + n : "role-room-" + ["Engineer", "Tester"][n];
+      await id(role(0)).waitFor();
+      assert.equal(await id("seat-details").count(), 0);
+      await capture("compact");
+      const target = role(many ? 6 : 1);
+      const before = await id(target).boundingBox();
+      await press(target);
+      await id("seat-config").waitFor();
+      assert.equal(await id(target).getAttribute("aria-expanded"), "true");
+      assert.deepEqual(await id(target).boundingBox(), before);
+      const config = () => id("seat-config").innerText();
+      assert.match(await config(), /Anthropic.*\/.*(Claude Opus 5.6|Sonnet 4.6).*@.*xhigh/s);
+      if (many) {
+        assert.match(await id("seat-details").innerText(), /Auditor 4/);
+        assert.doesNotMatch(await id("seat-details").innerText(), /native[- ]\d/i);
+      }
+      await capture("focused");
+      await press(role(0));
+      assert.equal(await id("seat-details").count(), 1);
+      assert.equal(await id(target).getAttribute("aria-expanded"), "false");
+      assert.match(await config(), /OpenAI.*GPT-6.*xhigh/s);
+      await press(role(0));
+      assert.equal(await id("seat-details").count(), 0);
+      if (many) {
+        await press(role(1));
+        assert.match(await config(), /Effort unknown/);
+        await press(role(2));
+        assert.match(await config(), /DeepSeek.*Flash.*@.*max/s);
+        await capture("long-model");
+        await press("member-native-2");
+        assert.equal(await id("specialist-chat").innerText(), "specialist-seats-2");
+        await press("return-lead");
+        await id("member-native-2").waitFor();
+      }
+      await press("filter-working");
+      assert.equal(await id("seat-details").count(), 0);
+      return;
+    }
     await id("team-drafts").waitFor();
     await capture("teams");
     if (state === "automatic") {
@@ -140,24 +186,32 @@ async function verify(width, theme, scale, state = "") {
       }
       const roundTrip = async (target, expected) => {
         await press(target);
+        const member = "member-native-" + target.split("-native-")[1];
+        await press(member);
         assert.equal(await id("specialist-chat").innerText(), expected);
         await press("return-lead");
-        await id(target).waitFor();
+        await id(member).waitFor();
+        await press(target);
+        assert.equal(await id("seat-details").count(), 0);
       };
       for (const [run, size, first] of [["drafts", 3, 1], ["forms", 5, 4], ["restore", 6, 9]]) {
         const chat = i => "specialist-" + run + "-" + (i - first);
         for (let i = first; i < first + size; i++) await roundTrip("role-" + run + "-native-" + i, chat(i));
         await press("team-" + run);
-        await id("member-native-" + first).waitFor();
-        assert.equal(await page.locator('[data-testid^="member-"]').count(), size);
+        await id("roster-role-" + run + "-native-" + first).waitFor();
+        assert.equal(await page.locator('[data-testid^="roster-role-"]').count(), size);
         assert.doesNotMatch(await id("detail").innerText(), /native[- ]\d/i);
         if (run === "restore") {
           for (const [slot, label, caption] of repeated) {
-            assert((await id("member-native-" + slot).innerText()).includes(label + " · " + caption));
+            const key = "roster-role-restore-native-" + slot;
+            assert.equal((await id(key).innerText()).trim(), label);
+            await press(key);
+            assert((await id("seat-details").innerText()).includes(caption));
+            await press(key);
           }
           await capture("roster");
         }
-        for (let i = first; i < first + size; i++) await roundTrip("member-native-" + i, chat(i));
+        for (let i = first; i < first + size; i++) await roundTrip("roster-role-" + run + "-native-" + i, chat(i));
         if (touch) await press("back");
       }
       return;
@@ -196,9 +250,11 @@ async function verify(width, theme, scale, state = "") {
     }
     if (state === "long") {
       await count(6);
-      const listY = await scrollToEnd("list");
+      await scrollToEnd("list");
       await capture("repeated");
       await press("role-again-Regression");
+      const listY = await scrollToEnd("list");
+      await press("member-Regression");
       assert.equal(await id("specialist-chat").innerText(), "second-3");
       await press("return-lead");
       await expectScroll("list", listY);
@@ -208,6 +264,7 @@ async function verify(width, theme, scale, state = "") {
       const teamY = await id("list").evaluate(element => element.scrollTop);
       assert(teamY > 0);
       await press("team-again");
+      await press("roster-role-again-Regression");
       const detailY = await scrollToEnd("detail");
       await capture("duplicate-role");
       await press("member-Regression");
@@ -236,6 +293,7 @@ async function verify(width, theme, scale, state = "") {
     }
     await press("filter-working");
     await press("team-forms");
+    await press("roster-role-forms-Engineer");
     await press("member-Engineer");
     assert.equal(await id("specialist-chat").innerText(), "specialist-forms-1");
     await press("return-lead");
@@ -292,6 +350,11 @@ async function verify(width, theme, scale, state = "") {
 }
 
 try {
+  for (const [width, theme, scale, state] of [[390, "dark", 1, "seats"], [320, "light", 1.5, "seats"],
+    [1240, "dark", 1, "seats"], [390, "light", 1, "room"], [390, "dark", 1, "active-room"]]) {
+    await verify(width, theme, scale, state);
+    console.log("PASS", width, theme, scale, state);
+  }
   for (const width of [390, 320, 1240]) {
     for (const theme of ["dark", "light"]) for (const scale of [1, 1.5]) {
       await verify(width, theme, scale);

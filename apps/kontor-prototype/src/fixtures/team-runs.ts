@@ -41,6 +41,33 @@ export function teamSnapshot(state = ""): TeamSnapshot {
     schema: 1, lead: "10000000-0000-4000-8000-000000000001", serverId: "demo-host", project: "DEMO",
     workspaceId: "demo-lead", observed, revision: 1, runs, ungrouped: [],
   };
+  if (state === "seats") {
+    const team = run("seats", 10002, "", "Direct", ["SWE", "QA", "QA", ...Array(6).fill("AUD")], 1);
+    team.title = null;
+    team.slots = team.slots.map((s, i) => ({
+      ...s, id: "native-" + i, state: "closed", detail: "Session closed",
+      model: i === 0 ? "GPT-6.3 Astra" : i === 2 ? "DeepSeek V4.1 Flash" : "Claude Opus 5.6",
+      effort: i === 1 ? undefined : i === 2 ? "max" : "xhigh",
+    }));
+    snapshot.runs = [team];
+    return snapshot;
+  }
+  if (state === "room" || state === "active-room") {
+    const active = state === "active-room";
+    const roles = active ? ["SWE", "QA", "AUD", "UX"] : ["SWE", "QA"];
+    const team = run("room", 10001, "Prevent duplicate reviews when a pull request changes during review", "Direct", roles, 1);
+    team.slots = team.slots.map((s, i) => ({
+      ...s, caption: "Specialist", state: active ? (["done", "working", "blocked", "permission"] as const)[i]! : "idle",
+      detail: active ? ["Verified", "In progress", "Waiting for test results", "Open chat for native controls"][i]! : "No active turn",
+      effort: "xhigh", model: ["GPT-6.2", "Sonnet 4.6", "Opus 4.6", "GPT-6.2"][i]!,
+    }));
+    snapshot.runs = [team];
+    if (active) {
+      snapshot.ungrouped = [{ agentId: "other", title: "Review notes", workspaceId: "demo-lead", state: "closed" }];
+      snapshot.backgroundSessions = [{ agentId: "build", title: "Build monitor", workspaceId: "demo-lead", state: "working" }];
+    }
+    return snapshot;
+  }
   if (state === "automatic") {
     let nextSlot = 0;
     function ticket(id: string, key: number, title: string, roles: string[], current: number, captions: string[]): TeamRun {

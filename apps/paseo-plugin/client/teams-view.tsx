@@ -1,10 +1,9 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View, useWindowDimensions, type ScrollView as NativeScroll } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
-import type { Specialist, TeamRun, TeamSnapshot } from "../shared/team-runs";
-import { composerRunningInk, readableInk } from "./session-status-ink";
-import { useSharedPulse } from "./composer-pulse";
-import { WorkSpinnerMark } from "./work-spinner";
+import type { TeamRun, TeamSnapshot } from "../shared/team-runs";
+import { readableInk, textPrimary } from "./session-status-ink";
+import { TeamSeats, StateBadge, states, tint } from "./team-seats";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 
 const filters = { all: "All", needs: "Needs you", working: "Working", done: "Done" };
@@ -15,7 +14,6 @@ export const runState = (run: TeamRun) => run.decision ? "needs" :
   run.slots.some(s => s.state === "blocked" || s.state === "permission") ? "blocked" :
   run.slots.some(s => s.state === "unknown") ? "unknown" :
   run.slots.length && run.slots.every(s => s.state === "closed") ? "closed" : "idle";
-const states = { ...filters, closed: "Closed", blocked: "Blocked", unknown: "Unknown", idle: "Idle", permission: "Permission" };
 export function teamChip(snapshot: TeamSnapshot) {
   const count = (key: string) => snapshot.runs.filter(r => runState(r) === key).length;
   const needs = count("needs"), active = count("working"), done = count("done");
@@ -32,7 +30,7 @@ export function teamChip(snapshot: TeamSnapshot) {
     done && done + " done", related.length && related.length + " other"].filter(Boolean).join(" · ");
 }
 export type TeamMemory = {
-  filter: Filter; selected?: string; screen: "list" | "roster" | "decision"; y: number; detailY: number;
+  focusedSeat?: string; filter: Filter; selected?: string; screen: "list" | "roster" | "decision"; y: number; detailY: number;
   draft?: { runId: string; key: string; text: string }; attempted?: Set<string>; feedback?: string;
 };
 export function createTeamMemory(): TeamMemory { return { filter: "all", screen: "list", y: 0, detailY: 0 }; }
@@ -45,19 +43,16 @@ const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
 const grow = { flex: 1, minWidth: 0 } as const;
 const touchHeight = Math.max(CONTROL_HEIGHT, 44);
 const hit = { minWidth: 44, minHeight: touchHeight, alignItems: "center", justifyContent: "center" } as const;
-const icons = { done: "CircleCheck", needs: "CircleAlert", working: null, blocked: "OctagonAlert",
-  unknown: "CircleHelp", closed: "CircleStop", idle: "CircleDashed", permission: "LockKeyhole" };
-type State = keyof typeof icons;
-function WorkingMark({ colors }: { colors: Colors }) {
-  const pulse = useSharedPulse(true);
-  return <WorkSpinnerMark colors={colors} pulse={pulse} />;
-}
 export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen, onReply }: Props) {
   const { width, fontScale } = useWindowDimensions();
   const [size, resize] = useState(width), [more, showMore] = useState(false);
   const [, redraw] = useState(0), [busy, setBusy] = useState(false);
   const list = useRef<NativeScroll>(null), detail = useRef<NativeScroll>(null);
-  const update = (patch: Partial<TeamMemory>) => { Object.assign(m, patch); redraw(n => n + 1); };
+  const update = (patch: Partial<TeamMemory>) => {
+    if (patch.screen) m.focusedSeat = undefined;
+    Object.assign(m, patch);
+    redraw(n => n + 1);
+  };
   const wide = size >= 760, narrow = size / fontScale < 370;
   const runs = snapshot?.runs ?? [], shown = runs.filter(r => m.filter === "all" || runState(r) === m.filter);
   const specialistCount = runs.reduce((n, r) => n + r.slots.filter(s => s.agentId).length, 0);
@@ -65,13 +60,10 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
   const showList = wide || !selected || m.screen === "list";
   const showDecision = m.screen === "decision" && !!selected?.decision;
   const border = { borderBottomWidth: 1, borderColor: c.border };
-  const ink = (s: State) => s === "done" ? c.statusSuccess : s === "needs" || s === "blocked" || s === "permission" ? c.statusWarning :
-    s === "working" ? composerRunningInk(c) : c.foregroundMuted;
   const txt = (text: ReactNode, color = c.foreground, size = 15, bold = false) =>
     <Text style={{ fontSize: size, fontWeight: bold ? "600" : "400", color: readableInk(color, c, 4.5), flexShrink: 1 }}>{text}</Text>;
   const icon = (name: string, color = c.foreground, size = 17) => <Icon name={name} color={color} size={size} />;
-  const badge = (s: State, label = states[s]) => <View style={{ ...row, gap: 4 }}>
-    {s === "working" ? <WorkingMark colors={c} /> : icon(icons[s], ink(s), 14)}{txt(label, ink(s), 13, true)}</View>;
+  const badge = (state: keyof typeof states) => <StateBadge colors={c} state={state} />;
   const control = (id: string, label: string, name: string, press: () => void) =>
     <Pressable testID={id} accessibilityRole="button" accessibilityLabel={label} onPress={press} style={hit}>
       <View style={{ ...hit, minHeight: 32, minWidth: 32, borderRadius: 18, backgroundColor: c.surface2 }}>{icon(name)}</View>
@@ -91,41 +83,31 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     catch { update({ feedback: "Couldn’t confirm this chat. Refresh Teams or open it in Paseo." }); }
     finally { setBusy(false); }
   };
-  const roleLabel = (r: TeamRun, slot: Specialist) => {
-    const peers = r.slots.filter(s => s.role === slot.role);
-    return peers.length > 1 ? slot.role + " " + (peers.indexOf(slot) + 1) : slot.role;
-  };
-  const roleState = (r: TeamRun, slot: Specialist) => r.decision?.slot === slot.id ? "needs" : slot.state;
+  const seats = (run: TeamRun, pane: "list" | "roster") =>
+    <TeamSeats run={run} colors={c} pane={pane} focused={m.focusedSeat} busy={busy}
+      onFocusSeat={focusedSeat => update({ focusedSeat })} onOpen={open} />;
   const repeated = (r: TeamRun) => runs.some(other => r.id !== other.id && r.ticket === other.ticket);
-  const keyLine = (r: TeamRun) => [r.ticket, r.template, repeated(r) && new Date(r.started).toLocaleTimeString(),
+  const keyLine = (r: TeamRun) => [r.title && r.title !== r.ticket && r.ticket, r.template, repeated(r) && new Date(r.started).toLocaleTimeString(),
     repeated(r) && r.id.slice(0, 6)].filter(Boolean).join("  ·  ");
   const card = (r: TeamRun) => {
     const state = runState(r), listed = r.slots.filter(s => s.agentId).length;
-    return <View key={r.id} style={{ ...border, paddingHorizontal: 16, paddingVertical: 9, gap: 3,
+    const fullTitle = narrow || (r.title && r.title !== r.ticket);
+    return <View key={r.id} style={{ ...border, paddingHorizontal: 16, paddingVertical: 7, gap: 2,
       backgroundColor: wide && selected === r ? c.surface2 : c.surface1 }}>
       <Pressable testID={"team-" + r.id} accessibilityRole="button" accessibilityLabel={[(r.title || r.ticket), keyLine(r), states[state], r.id].join(", ")}
         onPress={() => pick(r)} style={{ ...row, minHeight: Math.max(touchHeight, 46), gap: 10 }}>
-        <View style={{ ...hit, minHeight: 34, minWidth: 34, borderRadius: 10, backgroundColor: c.surface2 }}>
-          {icon(state === "needs" ? "ShieldCheck" : "Layers", ink(state), 18)}</View>
-        <View style={{ ...grow, gap: 5 }}>
-          {txt(r.title || r.ticket, c.foreground, 18, true)}
+        <View style={{ ...hit, minHeight: 34, minWidth: 34, borderRadius: 10, backgroundColor: tint(textPrimary(c), c) }}>
+          {icon(state === "needs" ? "ShieldCheck" : "Layers", textPrimary(c), 18)}</View>
+        <View style={{ ...grow, gap: 2 }}>
+          {txt(r.title || r.ticket, c.foreground, 17, true)}
           <View style={{ ...row, flexWrap: "wrap", justifyContent: "space-between", gap: 4 }}>
-            {txt(keyLine(r), c.foregroundMuted, 13)}{badge(state)}
+            {txt(keyLine(r), c.foregroundMuted, 13)}
+            {fullTitle && badge(state)}
           </View>
         </View>
+        {!fullTitle && badge(state)}
       </Pressable>
-      <View style={{ ...row, flexWrap: "wrap", gap: 5 }}>
-        {r.slots.map(slot => {
-          const s = roleState(r, slot);
-          return <Pressable key={slot.id} testID={"role-" + r.id + "-" + slot.id} accessibilityRole="button"
-            accessibilityLabel={roleLabel(r, slot) + ", " + (slot.caption || slot.id) + ", " + states[s]} disabled={!slot.agentId || busy}
-            onPress={() => slot.agentId && open(slot.agentId)} style={{ ...hit, flexGrow: 1, flexBasis: fontScale > 1 ? Math.round(60 * fontScale) : narrow ? 50 : 60 }}>
-            <View style={{ ...hit, alignSelf: "stretch", minHeight: 27, padding: 3, borderRadius: 7, backgroundColor: c.surface2 }}>
-              {badge(s, roleLabel(r, slot))}
-            </View>
-          </Pressable>;
-        })}
-      </View>
+      {seats(r, "list")}
       {listed < r.slots.length && txt(listed + " of " + r.slots.length + " listed · " + (r.slots.length - listed) + " unknown", c.foregroundMuted, 13)}
       {r.decision ? <Pressable accessibilityRole="button" testID={"alert-" + r.id} onPress={() => pick(r, true)}
         style={{ ...row, minHeight: touchHeight, justifyContent: "space-between" }}>
@@ -177,13 +159,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
       {button("review", "Review options  →", () => pick(r, true))}
     </View>}
     {txt("Specialists", c.foreground, 17, true)}
-    {r.slots.map(s => <Pressable key={s.id} accessibilityRole="button" disabled={!s.agentId || busy} testID={"member-" + s.id}
-      onPress={() => s.agentId && open(s.agentId)} style={{ ...row, ...border, paddingBottom: 13, minHeight: Math.max(touchHeight, 62) }}>
-      <View style={{ ...grow, gap: 5 }}><View style={{ ...row, justifyContent: "space-between", flexWrap: "wrap" }}>
-        {txt(s.caption ? roleLabel(r, s) + " · " + s.caption : s.role.toLowerCase() === s.id ? s.role : s.role + " · " + s.id.replace(/[-_]/g, " "), c.foreground, 16, true)}{badge(roleState(r, s))}</View>
-        {txt(s.detail || states[s.state], c.foreground, 14)}{s.model && txt(s.model, c.foregroundMuted, 13)}</View>
-      {s.agentId && icon("ChevronRight", c.foregroundMuted)}
-    </Pressable>)}
+    {seats(r, "roster")}
   </>;
   const changed = m.draft && !runs.some(r => r.decision && m.draft!.key === JSON.stringify([r.id,r.revision,r.decision.goalId,r.decision.version,r.decision.question]));
   return <View testID="teams" onLayout={e => resize(e.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, backgroundColor: c.surface1 }}>
@@ -194,7 +170,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
         {showList && snapshot && txt(runs.length + (runs.length === 1 ? " team" : " teams") + " · " + specialistCount + (specialistCount === 1 ? " specialist" : " specialists"), c.foregroundMuted, 13)}
       </View>
       {control("info", "About Teams", "Info", () => showMore(!more))}
-      {control("close", "Close Teams", "X", close)}
+      {control("close", "Close Teams", "X", () => { m.focusedSeat = undefined; close(); })}
     </View>
     {more && <View style={{ padding: 12 }}>{txt("Teams group specialists by ticket under this lead. Idle and missing specialists do not count as done. Permission requests stay in Paseo.", c.foregroundMuted, 14)}</View>}
     {m.feedback && snapshot && <View accessibilityLiveRegion="polite" style={{ padding: 10 }}>{txt(m.feedback)}</View>}

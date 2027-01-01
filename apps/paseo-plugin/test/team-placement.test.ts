@@ -239,6 +239,14 @@ describe("Live placement projection", () => {
     for (const labels of [{ task: "DEMO-2" }, { role: "AUD" }, { orchestration: "kontor" }])
       expect(projectSlot(owner, bound, bound.slots[0]!, specialist(b, {}, labels))).toMatchObject(unknown);
     expect(projectSlot(owner, bound, bound.slots[0]!, child)).toMatchObject({ state: "idle", agentId: b.agentId, model: "Example" });
+    const seat = (patch: object) => projectSlot(owner, bound, bound.slots[0]!, specialist(b, patch));
+    const routed = JSON.stringify(["example-route", "openai/gpt-6.2"]);
+    expect(seat({ runtimeInfo: { model: "default", extra: { runtimeModel: routed }, thinkingOptionId: "low" },
+      thinkingOptionId: "high", effectiveThinkingOptionId: "xhigh" })).toMatchObject({ model: "openai/gpt-6.2", effort: "xhigh" });
+    expect(seat({ thinkingOptionId: "high", runtimeInfo: { thinkingOptionId: "low" } }).effort).toBe("high");
+    expect(seat({ runtimeInfo: { thinkingOptionId: "max" } }).effort).toBe("max");
+    expect(seat({ model: "[invalid" }).model).toBeNull();
+    expect(seat({})).not.toHaveProperty("effort");
   });
 
   it("shows completion only for the settled turn and prioritizes native permissions and live activity", () => {
