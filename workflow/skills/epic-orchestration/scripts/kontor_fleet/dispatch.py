@@ -401,6 +401,11 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
             intents.append(_correction_normalize(raw.pop(key)))
     if len(intents) == 2 and intents[0] != intents[1]:
         raise guidance.GuidanceError("Conflicting correction intent fields.")
+    if "follows" in raw:
+        from . import successor
+        delivery._require(project and role in ("SWE", "DEV") and not intents,
+                          "checkpoint_mismatch")
+        raw["follows"] = successor.normalize(raw["follows"])
     if project and role in ("SWE", "DEV", "QA", "AUD") and "task" in raw:
         delivery.inherit(project, raw, intents[0] if intents else None, role=role, observed=observed, inspection=inspection, order=order)
     if "delivery_id" in raw and "expires_at" not in raw:
@@ -445,6 +450,11 @@ def _placement(placement, *, inspection=False, project=None, role=None, observed
                 if "verification_of" in fields:
                     guidance._sha(fields["verification_of"])
                     base = [item | {"verification_of"} for item in base]
+    for field in ("component", "follows"):
+        if field in fields:
+            delivery._require("delivery_id" in fields and not ticket.issubset(fields),
+                              "outside_goal")
+            base = [item | {field} for item in base]
     if "failure_receipt" in fields and role == "QA" and not intents and "delivery_id" not in fields:
         base = [item | {"failure_receipt"} for item in base]
     if set(fields) not in [set(variant) for variant in base]:
@@ -495,6 +505,7 @@ def _swe_bundle_metadata(place: dict, digest: str, *, resume: bool) -> dict[str,
         place["commit"],
         digest,
         resume=resume,
+        repair=place if "correction" in place else None,
     )
 
 
@@ -538,8 +549,9 @@ def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
                 "Verified SWE correction must use the original qualified commit as "
                 "instruction baseline.",
             )
+            from . import successor
             require(
-                original != place["commit"],
+                original != place["commit"] or successor.rejected_start(place, intent),
                 "Verified SWE correction baseline must predate the rejected revision.",
             )
             require(
@@ -578,6 +590,7 @@ def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
             timeout=_CHECKOUT_SECONDS,
             allow_work_changes=resume,
             baseline=baseline,
+            repair=place if intent else None,
         )
         return {
             key: identity[key] for key in ("branch", "ref", "root", "git_dir")
@@ -858,7 +871,9 @@ def _correction_validate(
     elif place["commit"] != rejected_commit:
         raise DispatchError("Correction placement must pin the rejected revision.")
     if original_commit == rejected_commit:
-        raise DispatchError("Correction baseline must predate the rejected revision.")
+        from . import successor
+        require(successor.rejected_start(place, intent),
+                "Correction baseline must predate the rejected revision.")
     agent_id = _uuid4(
         intent["agent_id"], "Correction requires the full original engineer identity."
     )
@@ -2524,6 +2539,13 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
             job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
             if job:
                 state = direct._mapping(json.loads(job[0], object_pairs_hook=direct._unique))
+                if work == key and slot and state.get("slot") != slot:
+                    from . import integration
+                    attempt = state["attempts"][-1]
+                    if (attempt.get("assignment_id") == identity
+                            and attempt.get("prompt_hash") == prompt
+                            and integration.distinct(task, slot, state)):
+                        continue
                 if outcome is None and _unused_refusal(state, identity, prompt):
                     continue
                 unused = _settled_unsent(db, goal, state)
@@ -2587,6 +2609,11 @@ def _writer_admission(db, goal, state):
     for prior in attempts[:-1]:
         if _unused_refusal(state, prior["assignment_id"], prior["prompt_hash"]):
             pending.discard(prior["assignment_id"])
+    token = state.get("delivery", {})
+    if findings := token.get("follows", {}).get("reassessments"):
+        from . import successor
+        successor.ancestors(db, token)
+        pending.difference_update(findings)
     require(not pending, "Existing writer requires an explicit correction or reconciliation. "
             "Preserve the original worker and limits. The original owner must reconcile delivery "
             "and recover missing scope from the original evidence. Check prior assignments: "
@@ -2617,6 +2644,9 @@ def _slot_orders(db, slot, current, role, task):
         if _settled_unsent(db, goal, row):
             continue
         if row.get("slot") != slot:
+            from . import integration
+            if integration.distinct(task, slot, row):
+                continue
             prior_role, _ = row["attempts"][-1]["work_key"]
             if prior_role in _writer_roles(role):
                 attempt = row["attempts"][-1]
@@ -2824,7 +2854,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         latest = None
         from .reconciliation import reviewed_inputs
 
-        prior = orders.get(validated["failed_goal_id"], {}).get("correction_proof") or {}
+        failed = orders.get(validated["failed_goal_id"], {})
+        prior = failed.get("correction_proof") or {}
+        from . import successor
+        findings = successor.reassessments(db, failed.get("delivery", {}))
         checkpoint = validated.get("fresh_checkpoint") or prior.get("checkpoint")
         for agent, rows in timelines.items():
             context = reviewed_inputs(rows, owner, checkpoint) if agent == custodian else {}
@@ -2940,7 +2973,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                 if row:
                     relevant.add(goal)
                 if outcome == "failed":
-                    outstanding.append([identity, goal, evidence])
+                    if findings.get(identity) != evidence:
+                        outstanding.append([identity, goal, evidence])
                 elif _linked_success(row, outstanding, identity, agent, slot, owner):
                     outstanding.clear()
             require(not pending_owner, "Unconfirmed readiness history proof.")
@@ -3281,6 +3315,8 @@ def _workspace(place: dict) -> None:
     if topic and not ticket:
         require(project == "ESW • " + place["epic"], "Use the original epic project.")
     space = ("ASW • " if "lsa_bundle" in place else "TSW • ") + place["task"]
+    if "component" in place:
+        space += " • " + place["component"]
     if "pending_writer" in place:
         space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
@@ -3500,6 +3536,12 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
 
 
+def _has_resume_inputs(state: dict) -> bool:
+    """A first-build correction has checkout inputs without a successor link."""
+    token = state.get("delivery") or {}
+    return bool(token.get("follows") or ("checkout" in token and state.get("correction_proof")))
+
+
 def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None, pins=(), enrollment=None) -> None:
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
@@ -3531,6 +3573,13 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         for persist in pins:
             persist(db)
         durable = "delivery" in state
+        # Reconcile prior sends separately. Check dependencies before
+        # opening a continuation and again in the charging transaction.
+        if phase == "resuming" and durable:
+            # Check the same history as the final release before charging.
+            _check_inputs(db, goal, state["slot"], state)
+        elif phase == "checking" and _has_resume_inputs(state):
+            delivery.fence(db, project, state)
         if durable and phase == "placing" and pins:
             require(enrollment and state["watch_intent"] == guidance._hash(enrollment),
                     "Missing authorized recovery watch.")
@@ -3838,7 +3887,13 @@ def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
                 ),
                 _WORKER_FRESH,
             )
-            return
+            if verified_only and "operation" not in seat["labels"]:
+                original = prior.get("correction", {})
+                require(original.get("native") and original["labels"] == seat["labels"]
+                        and prior["assignment_id"] == state.get("delivery", {}).get(
+                            "follows", {}).get("assignment"), _WORKER_FRESH)
+                return True
+            return False
         raise DispatchError(_WORKER_FRESH)
 
 
@@ -4094,7 +4149,7 @@ def _inspect(
     elif correction:
         labels = correction["labels"]
     info = None
-    if correction and correction.get("explicit"):
+    if correction and (correction.get("explicit") or correction.get("native")):
         expected_id = attempt.get("agent_id", correction.get("agent_id"))
         require(
             isinstance(expected_id, str) and bool(expected_id),
@@ -4961,6 +5016,14 @@ def _supervise(
             )
         before_read = deepcopy(state) if guarded else None
         receipt = _observe(state, info, rows, check, place, title, accept)
+        # Checking never reserves or sends a continuation. After a restart
+        # restore only the correlated prior input, even if a new send is barred.
+        if (not observe and state["phase"] == "checking"
+                and _has_resume_inputs(state)
+                and receipt["status"] in ("accepted", "interrupted", "reply_candidate")):
+            authorize(observing=True)
+            accept()
+            receipt.update(state)
         if guarded and terminal and (
             receipt["status"] != "reply_candidate" or _remaining(place, attempt) <= 0
         ):
@@ -5492,7 +5555,7 @@ def _supervise(
         # an interrupted call is ambiguous and may only be reconciled.
         reserved = False
 
-        def withdraw():
+        def withdraw(cause):
             # Only a proven pre-call refusal may remove an intent. Compare
             # the full reservation, revision, slot and lease in one transaction.
             # A busy ledger vetoes release immediately. Only this cleanup of a
@@ -5502,6 +5565,8 @@ def _supervise(
                 if "initiator" in state:
                     authorize(lease_only=True)
                 require(previous[-1] is record, "Continuation changed.")
+                if "delivery" in state:
+                    delivery.retain_debit(state, record, cause)
                 previous.pop()
                 if checkpoint is not None:
                     state["checkpoint_proof"] = checkpoint
@@ -5556,7 +5621,7 @@ def _supervise(
             try:
                 confirm()
             except Exception:
-                withdraw()
+                withdraw("final_check")
                 raise
             reserved = True
             return confirm  # Recheck cancellation after the final native read.
@@ -5579,7 +5644,7 @@ def _supervise(
             # The qualified client explicitly refused before invoking
             # transport. EOF, timeout or missing input never reach here.
             require(reserved and previous[-1] is record, "Unexpected native refusal.")
-            withdraw()
+            withdraw("client_withheld")
             return {**state, "status": "held", "reason": "changed_before_send"}
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
@@ -5924,7 +5989,13 @@ def _correction_receipt(receipt: dict) -> dict:
 
 def _check_pending(db, goal, slot, state):
     _check_reservation(db, goal, slot, state)
+    _check_inputs(db, goal, slot, state)
+
+
+def _check_inputs(db, goal, slot, state):
     token = state.get("delivery", {})
+    if "follows" in token or "checkout" in token:
+        delivery.fence(db, delivery._read(token["id"])["project"], state)
     if review := token.get("review"):
         delivery.lifecycle.fence(db, token["id"], token["task"], goal, review)
     proof = state.get("correction_proof")
@@ -7131,7 +7202,7 @@ def _dispatch(
                 raise
 
         if (
-            attempt_value.get("correction", {}).get("explicit")
+            (attempt_value.get("correction", {}).get("explicit") or retained_readiness)
             and attempt_value.get("correction_retry")
         ):
             present = True
@@ -7164,14 +7235,15 @@ def _dispatch(
                             identity == initial_identity,
                             "Checkout or branch changed. Preserve work.",
                         )
-                    _explicit_worker_check(
-                        place,
-                        attempt_value,
-                        owner,
-                        route=route_value,
-                        project=project,
-                        order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
-                    )
+                    if explicit_correction:
+                        _explicit_worker_check(
+                            place,
+                            attempt_value,
+                            owner,
+                            route=route_value,
+                            project=project,
+                            order_goal=(state.get("correction_proof") or {}).get("failed_goal_id"),
+                        )
                     return False
                 if probe == "capacity":
                     raise DispatchError(
@@ -7226,6 +7298,7 @@ def _dispatch(
     explicit_proof = None
     correction_worker = None
     correction_nonce = None
+    retained_readiness = None
     correction_retry = False
     skip_correction = False
     restarted = False
@@ -7270,6 +7343,11 @@ def _dispatch(
             previous_attempt = attempts[-1]
             previous_correction = previous_attempt.get("correction") or {}
             correction_worker = previous_attempt.get("agent_id")
+            # A supervised integration reusing a seat already reserved its
+            # readiness ID and debit. It is not a rejected assignment.
+            if not explicit_correction and "checkout" in state.get("delivery", {}):
+                correction_nonce = previous_attempt["nonce"]
+                retained_readiness = previous_correction["message_id"]
             if explicit_correction:
                 require(
                     state.get("correction_intent_id") == intent["id"],
@@ -7565,8 +7643,10 @@ def _dispatch(
         proof = explicit_proof or state.get("correction_proof") or {}
         fresh = not explicit_correction or "original_agent_id" in proof
         intake = challenge or (delegated_team and role in ("SWE", "DEV") and bool(fresh))
-        guide = guidance.prepare(path, route, assignment, reserve=pins,
-                                 **({"intake": True} if intake else {}))
+        options = {"intake": True} if intake else {}
+        if findings := state.get("delivery", {}).get("follows", {}).get("reassessments"):
+            options["reassessments"] = findings
+        guide = guidance.prepare(path, route, assignment, reserve=pins, **options)
         require(
             guide["goal_id"] == goal
             and guide["prompt"].startswith(fields["brief"] + "\n\n")
@@ -7664,9 +7744,11 @@ def _dispatch(
                 if allow_correction:
                     try:
                         if role == "SWE":
-                            _settled(project, state, seat, pin, owner, goal, verified_only=True)
+                            native_reuse = _settled(project, state, seat, pin, owner, goal,
+                                                    verified_only=True)
                         else:
                             _settled(project, state, seat, pin, owner, goal)
+                            native_reuse = False
                     except DispatchError as error:
                         if (
                             role in ("QA", "AUD") and seat.get("status") == "idle"
@@ -7713,10 +7795,14 @@ def _dispatch(
                                 correction=dict(
                                     labels=direct._mapping(seat.get("labels")),
                                     title=_sha(current["Name"]),
-                                    message_id=str(uuid.uuid4()),
+                                    message_id=retained_readiness or str(uuid.uuid4()),
                                 ),
                                 agent_id=seat["id"],
                             )
+                            if native_reuse:
+                                attempt["correction"]["native"] = True
+                            if retained_readiness:
+                                attempt["correction_retry"] = True
                         elif seat.get("status") == "closed" and not correction_retry:
                             seat = None
                         else:

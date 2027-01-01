@@ -727,16 +727,23 @@ def _finish(root, owner, body, supervisor):
         tasks = sorted({records[k]["terms"]["task"] for k in goal["audits"] if k in records})
         return _ask(root, goal, f"{text} Close without independent proof?"
                     + (" This stops audits for " + ", ".join(tasks) + "." if tasks else ""))
+    from . import integration
+    scope = d.ticket_scope(goal["ticket"]) if goal.get("ticket") else goal["epic"] or ""
+    identity = d.goal_id(_project(supervisor), scope)
+    record = _records(goal).get(identity)
+    prepared = integration.prepare_publication(identity, record)
     with d._reader(_project(supervisor), False) as db:
-        scope = d.ticket_scope(goal["ticket"]) if goal.get("ticket") else goal["epic"] or ""
-        proven, doubt = _prove(db, goal, d.goal_id(_project(supervisor), scope), body["check"])
+        proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared)
         goal["runs"] = _count(db, goal)
         goal["verified"] = _activity(db, goal["id"])[2]
     if doubt:  # Only the operator can overrule an earlier verdict.
         return _ask(root, goal, f"{text} The newest checks passed, but {doubt} did not. Close it anyway?")
+    components = (record or {}).get("lifecycle", {}).get("components", {})
+    stopped = sorted(task for task, plan in components.items() if plan.get("retired") == "stopped")
+    note = " This result excludes stopped tickets " + ", ".join(stopped) + "." if stopped else ""
     _set_records(goal, "completed", proven=proven)
-    goal.update(status="done", proven=True, now=text, button=None, suggested=None, version=goal["version"] + 1)
-    _save(root, goal, "Done. An independent tester confirmed it.")
+    goal.update(status="done", proven=True, now=text + note, button=None, suggested=None, version=goal["version"] + 1)
+    _save(root, goal, "Done. An independent tester confirmed it." + note)
     return dict(status="done")
 
 
@@ -818,42 +825,52 @@ def _linked_release(db, project, supervisor, goal, record, task):
         db, project, goal, task, None, supervisor, order, state, record), "outside_goal")
 
 
-def release_check(supervisor, task, revision, receipts, destination=None):
+def release_check(supervisor, task, revision, receipts, destination=None, *, repository=None, source=None):
     """Read the approved goal and verified reviews again at each publication boundary."""
     owner, project = _lead(), _project(supervisor)
     d._require(re.fullmatch("[0-9a-f]{40}", revision) and _KEY.fullmatch(task), "goal_invalid")
-    with _custody(owner) as root, d._reader(project, False) as db:
+    with _custody(owner) as root:
         goal = _working(root, owner)
         d._require(goal["status"] in ("working", "checking") and not goal.get("waiting")
                    and not goal["halted"] and not goal["suggested"] and not goal["button"], "goal_waiting")
-        d._require((goal["epic"] or goal.get("ticket") == task) and db, "missing_history")
+        d._require(goal["epic"] or goal.get("ticket") == task, "missing_history")
         if destination is None:
             d._require(goal["merge"] is True, "merge_not_approved")
         else:
             d._require(goal["release"] and destination in goal["release"].split(", "), "release_not_approved")
         # A release consumes no Fleet run, but a time bound still applies.
         d._require(not _used(goal, -1), "goal_expired")
-        identity, expected = d._enrolled(db, project, goal["epic"], task)
+        with d._reader(project, False) as db:
+            d._require(db, "missing_history")
+            identity, expected = d._enrolled(db, project, goal["epic"], task)
         if not identity:
             raise _hold("outside_goal", f"{task} has no authorized delivery plan. For an eligible earlier builder "
                         "use goal plan with initial_qa. For settled work without that proof, use a separately "
                         "authorized integration ticket, with its own builder and independent checks before publication.")
         record = d._read(identity, expected=expected, envelope=True)
         d._require(record["terms"]["owner"] == owner == goal["owner"], "outside_goal")
-        if _belongs(record, goal):
-            _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
-            _live_plan(supervisor, goal, record, task)
-        else:
-            d._require(identity == d.goal_id(project, goal["epic"], task), "outside_goal")
-            _linked_release(db, project, supervisor, goal, record, task)
-            _, doubt = _prove(db, goal, identity, receipts, release=(task, revision), linked=record)
+        from . import integration
+        target = integration.publication_target(record, task, repository, source, destination)
+        prepared = integration.prepare_publication(identity, record, task)
+        with d._reader(project, False) as db:
+            d._require(db and d._enrolled(db, project, goal["epic"], task) == (identity, expected),
+                       "goal_changed")
+            d._require(not _used(goal, -1), "goal_expired")
+            if _belongs(record, goal):
+                _, doubt = _prove(db, goal, identity, receipts, release=(task, revision), component=target, prepared=prepared)
+                _live_plan(supervisor, goal, record, task)
+            else:
+                d._require(identity == d.goal_id(project, goal["epic"], task), "outside_goal")
+                _linked_release(db, project, supervisor, goal, record, task)
+                _, doubt = _prove(db, goal, identity, receipts, release=(task, revision), linked=record, component=target, prepared=prepared)
         d._require(d._read(identity, expected=expected, envelope=True) == record, "goal_changed")
         if doubt:
             raise _hold("check_unproven", f"Reconcile {doubt} before publication.")
-        return dict(status="verified", task=task, revision=revision, destination=destination, version=goal["version"])
+        return dict(status="verified", task=task, revision=revision, destination=destination, version=goal["version"],
+                    **({"repository": repository} if repository else {}))
 
 
-def _prove(db, goal, identity, receipts, *, release=None, linked=None):
+def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=None, component=None):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
@@ -904,29 +921,44 @@ def _prove(db, goal, identity, receipts, *, release=None, linked=None):
                                            record["lifecycle"]["authorization"])
             repaired.add(task)
     tasks = {**record["terms"]["tasks"], **record["lifecycle"].get("planned", {})}
-    for task in (sorted({target} | repaired) if release else tasks):
+    from . import integration
+    selected = sorted({target} | repaired) if release else tasks
+    targets = []
+    for task in selected:
+        # Historical tickets are never authority to issue another order or
+        # publish. Their checks provide no credit toward this Goal.
+        if not release and record["lifecycle"].get("components", {}).get(task, {}).get("retired"):
+            continue
+        targets.append((task, None))
+        for name in integration.plan(record, task).get("parts", {}):
+            if name != integration.key(record, task, None):
+                targets.append((task, name))
+    for task, part in targets:
         d.check_challenge(db, record["terms"], record["lifecycle"], task)
         try:
-            writer = lifecycle._writer(db, identity, task)[0]
+            writer = lifecycle._writer(db, identity, task, component=part)[0]
         except d.Hold:
             need(False, f"The newest builder result of {task} is missing, open or refuted.")
         orders = [(order, json.loads(body)) for order, body in db.execute(
             """SELECT rowid, body FROM dispatch WHERE json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
-                AND json_type(body,'$.delivery.review') IS NOT NULL ORDER BY rowid""", (identity, task))]
+                AND json_type(body,'$.delivery.review') IS NOT NULL
+                AND json_extract(body,'$.delivery.component') IS ? ORDER BY rowid""", (identity, task, part))]
         reviews = {state["delivery"]["review"]["role"]: (order, state) for order, state in orders
                    if state["delivery"]["review"]["writer"] == writer}
         need(reviews, f"Nobody checked the newest builder result of {task}.")
+        integration.verify(db, record, goal, identity, task, part, writer, reviews, given, prepared=prepared or {},
+                           publishing=not release or task == target and part == component)
         if release:
             required = {"QA"} | {state["delivery"]["review"]["role"] for _, state in orders}
             need(required <= reviews.keys(), f"Missing {', '.join(sorted(required - reviews.keys()))} for {task}.")
             for role, (_, state) in reviews.items():
                 review = state["delivery"]["review"]
-                need(task != target or review["revision"] == release[1], f"{role} reviewed a different revision of {task}.")
+                need(task != target or part != component or review["revision"] == release[1], f"{role} reviewed a different revision of {task}.")
                 need(state["attempts"][-1]["agent_id"] not in (goal["owner"], review["builder"]),
                      f"{role} must be independent of the lead and builder.")
         if task in record["lifecycle"].get("prior_writers", {}):
             need({"QA", "AUD"} <= reviews.keys(), f"The earlier builder of {task} needs both QA and an independent audit.")
-        if task in repaired:
+        if task in repaired and part is None:
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
             builder = qa["delivery"]["review"]["builder"]
             revision = qa["delivery"]["review"]["revision"]
@@ -1063,7 +1095,7 @@ def _plan(root, owner, body, supervisor):
     if "audit" in body:
         d._require(not goal.get("ticket"), "outside_goal")
         return _audit(root, goal, body, base, pin, supervisor)
-    options = {"routes", "excluded_vendors", "initial_qa", "quality"}
+    options = {"routes", "excluded_vendors", "initial_qa", "quality", "components"}
     standalone = "ticket_topic" in body
     required = {"ticket_topic" if standalone else "epic", "project_id", "tasks"}
     d._require(required <= body.keys() <= required | options, "goal_invalid")

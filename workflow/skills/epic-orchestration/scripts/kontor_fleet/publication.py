@@ -42,14 +42,16 @@ def _plugin(directory):
                 d._require(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == files[key], "checkout_changed")
                 observed.add(key)
         d._require(observed == files.keys(), "checkout_changed")
-        return title, revision
+        return title, revision, Path(git("rev-parse", "--show-toplevel").decode().strip())
     except (subprocess.SubprocessError, OSError) as error:
         raise g._hold("checkout_changed", "Set KONTOR_RELEASE_SOURCE and KONTOR_RELEASE_REVISION to the reviewed checkout and commit.") from error
 
 
-def check(supervisor, title, revision, plugin=None):
+def check(supervisor, title, revision, plugin=None, *, repository=None, source=None):
     if plugin:
-        title, revision = _plugin(plugin)
+        title, revision, actual = _plugin(plugin)
+        d._require(not source or Path(source).resolve(strict=True) == actual, "repository_mismatch")
+        source = actual
     lead = g._lead()
     ticket = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*-[1-9]\d*)(?:\s|:|$)", (title or "").strip())
     task = ticket and ticket[1]
@@ -69,7 +71,8 @@ def check(supervisor, title, revision, plugin=None):
                 d._require(task not in record["terms"].get("tasks", {})
                            and task not in record.get("lifecycle", {}).get("planned", {})
                            and task not in record.get("lifecycle", {}).get("before", []), "outside_goal")
-        return dict(status="unmanaged", revision=revision)
+        return dict(status="unmanaged", revision=revision,
+                    **({"repository": repository} if repository else {}))
     if goal["status"] == "done":
         raise g._hold("goal_done", "This Goal is closed. Free discussion remains available. "
                       "Start a new approved Goal and plan before publishing new work.")
@@ -79,7 +82,8 @@ def check(supervisor, title, revision, plugin=None):
             raise ValueError
     except ValueError:
         raise g._hold("check_unproven", "Set KONTOR_RELEASE_CHECKS to a JSON list of independent review receipt paths.") from None
-    result = g.release_check(supervisor, task, revision, receipts, g.THIS_MAC if plugin else None)
+    result = g.release_check(supervisor, task, revision, receipts, g.THIS_MAC if plugin else None,
+                             repository=repository, source=source)
     if plugin:
         result["dependencies"] = "Not verified here. Check installed packages against the release lockfile separately."
     return result

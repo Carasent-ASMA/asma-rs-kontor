@@ -7,6 +7,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 ### Added
 
 - Local `kontor`, `kontor-fleet` and `python -m kontor_fleet` commands resolve
@@ -82,7 +84,16 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `pr-keeper.yml`; the unified configuration release runbook documents
   reconciliation, backup, installation, readback and rollback (ASMA-9865).
 
+- Fleet can link a companion repository and a later integration revision to the same approved delivery. The project CLI verifies managed checkouts, the module pin and generated files. Each changed revision needs fresh independent QA and audit results.
+
+### Changed
+
+- Lead chats can opt in to the Goal and Teams composer controls on each device.
+- Pause managed merges during adoption. Install the Fleet reader with the project CLI wheel before activating the Rust merge command. Reverse that order for rollback. Retain compatible readers while linked work is outstanding.
+
 ### Fixed
+
+- Merge checks bind the publication result to the selected repository as well as the commit.
 
 - Fleet registration diagnostics name the unreadable record path without
   suggesting `--config-dir` when `bind` must read every record, name the record
@@ -1379,7 +1390,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.3.0...v0.4.0

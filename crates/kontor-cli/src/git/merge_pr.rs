@@ -27,7 +27,12 @@ struct Options {
     state_root: Option<String>,
 }
 
-fn fleet_publication(facts: &PullRequestFacts, config: &Path) -> bool {
+fn fleet_publication(
+    facts: &PullRequestFacts,
+    config: &Path,
+    repository: &str,
+    source: &Path,
+) -> bool {
     let mut command = std::process::Command::new("kontor-fleet");
     command.env("KONTOR_CONFIG_DIR", config);
     command.args([
@@ -37,13 +42,18 @@ fn fleet_publication(facts: &PullRequestFacts, config: &Path) -> bool {
         &facts.title,
         "--revision",
         &facts.head_sha,
+        "--repository",
+        repository,
+        "--source",
     ]);
+    command.arg(source);
     let result = runner::run_program(command, std::time::Duration::from_secs(45), false);
     let answer = serde_json::from_str::<serde_json::Value>(&result.stdout).unwrap_or_default();
     if result.success()
         && !result.timed_out
         && matches!(answer["status"].as_str(), Some("verified" | "unmanaged"))
         && answer["revision"].as_str() == Some(facts.head_sha.as_str())
+        && answer["repository"].as_str() == Some(repository)
         && answer["destination"].is_null()
     {
         return true;
@@ -361,7 +371,9 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         commit::say("Dry run: Kontor publication attestation was not requested or checked");
         return ExitClass::Success;
     }
-    if std::env::var_os("PASEO_AGENT_ID").is_some() && !fleet_publication(&facts, &selected.root) {
+    if std::env::var_os("PASEO_AGENT_ID").is_some()
+        && !fleet_publication(&facts, &selected.root, &repo_slug, &path)
+    {
         return ExitClass::Code(1);
     }
     if runner::interrupted() {

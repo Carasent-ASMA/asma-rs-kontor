@@ -164,6 +164,11 @@ def accept(pin: Path, goal: str, watcher) -> dict:
     with delivery._snapshot(project) as db:
         fresh, current, remaining = _read(db, project, goal, child)
         _require(state == fresh and current == request)
+        # Reconciling a prior send cannot authorize a worker to start
+        # after its branch or dependency was invalidated.
+        token = fresh.get("delivery", {})
+        if "follows" in token or ("checkout" in token and fresh.get("correction_proof")):
+            delivery.fence(db, project, fresh)
         if target:
             _require(
                 _target(db, target, place, request["parent"], child, request)
@@ -180,6 +185,12 @@ def accept(pin: Path, goal: str, watcher) -> dict:
     token = state["delivery"]
     if before := (token.get("review") or {}).get("predecessor"):
         extra["predecessor"] = before
+    if component := token.get("component"):
+        extra["component"] = component
+    if link := token.get("follows"):
+        extra.update(predecessor=link["assignment"], base=link["base"])
+    if seal := (token.get("review") or {}).get("combination"):
+        extra["combination"] = seal
     return dict(
         status="accepted",
         goal_id=goal,

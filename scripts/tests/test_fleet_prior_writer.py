@@ -261,7 +261,7 @@ class PriorWriter(unittest.TestCase):
         self.prepare(started=started)
         self.review()
 
-    def review(self):
+    def review(self, *, complete=True):
         f, h, frozen, commit = self.f, self.h, self.frozen, self.commit
         result = f.plan(self.order)
         self.assertEqual(result["status"], "active", result)
@@ -275,13 +275,16 @@ class PriorWriter(unittest.TestCase):
         self.assertEqual(h.state(f.case.root), self.state)
         with self.assertRaisesRegex(ValueError, "independent_revision_required"):
             h.record(f.case.root, outcome="verified", executor=f.case.worker, evidence=dict(revision=commit))
-        self.finish_review(f.case.root)
+        return self.finish_review(f.case.root, complete=complete)
 
-    def finish_review(self, writer):
+    def finish_review(self, writer, *, complete=True, reject=False):
         f, h, frozen, commit = self.f, self.h, self.frozen, self.commit
-        brief = h.root / "brief"
+        base = h.root if complete else h.root / ("review-" + writer)
+        if not complete:
+            base.mkdir()
+        brief = base / "brief"
         brief.write_text("QA • SYN-2 • Review the frozen result\nVerify the file.")
-        bundle = h.root / "check-bundle"
+        bundle = base / "check-bundle"
         bundle.mkdir(mode=0o700)
         (bundle / "links").mkdir(mode=0o700)
         (bundle / "links/0001").symlink_to(os.path.relpath(brief, bundle / "links"))
@@ -324,13 +327,18 @@ class PriorWriter(unittest.TestCase):
         h.world.close_worker(f.case.worker)
         h.world.close_worker(reviewer)
         h.world.write()
-        self.assertIn("independent audit", f.finish(qa)["action"])
+        if complete or writer == f.case.root:
+            self.assertIn("independent audit", f.finish(qa)["action"])
+        else:
+            self.assertNotEqual(f.finish(qa)["status"], "done")
         f.suite.writer = writer
         f.suite.receipt = h.root / (writer + ".evidence.json")
         f.suite.commit = commit
         with self.assertRaises(ValueError):
             fixture.lead_goal.release_check(f.watch, "SYN-2", commit, [str(qa)])
-        audit = f.checked("AUD")
+        audit = f.checked("AUD", "reject") if reject else f.checked("AUD")
+        if not complete:
+            return dict(writer=str(f.suite.receipt), checks=[str(qa), str(audit)])
         for place in (None, "this Mac"):
             approval = fixture.lead_goal.release_check(f.watch, "SYN-2", commit, [str(qa), str(audit)], place)
             self.assertEqual(approval["status"], "verified")

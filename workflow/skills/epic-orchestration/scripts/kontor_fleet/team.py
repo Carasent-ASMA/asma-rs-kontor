@@ -95,6 +95,7 @@ def publish(
     prior_writers=None,
     approved_goal=None,
     dispositions=None,
+    components=None,
 ):
     """Kontor only, for a goal the operator started. A Paseo session cannot call it.
 
@@ -133,6 +134,9 @@ def publish(
         extension["initial_qa"] = initial_qa
     if excluded_vendors:
         extension["excluded_vendors"] = list(excluded_vendors)
+    if components is not None:
+        from . import integration
+        integration.enroll(pin, terms, extension, components, approved_goal)
     lifecycle.validate(terms, extension)
     legacy = plan_history.recheck_legacy(terms, extension)
     record = dict(status="active", terms=terms, lifecycle=extension)
@@ -259,7 +263,7 @@ def _ordered(db, epic, tasks, quality, *, accounted=()):
 
 
 def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
-           quality=None, prior_writers=None, approved_goal=None, dispositions=None):
+           quality=None, prior_writers=None, approved_goal=None, dispositions=None, components=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
     An existing task never changes. Runs, results and stops stay with this record, and every
@@ -312,6 +316,19 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     vendors = previous_vendors.union(excluded_vendors)
     if vendors and ("ticket_topic" not in grown or vendors != previous_vendors):
         extension["excluded_vendors"] = sorted(vendors)
+    # A new authorization for unrelated work must not reopen old
+    # components. Retain the terminal reason, including unproven stops.
+    # Reusing a ticket requires explicit enrollment of its exact parts.
+    if record["status"] in ("completed", "stopped") and pinned.get("components"):
+        extension["components"] = {
+            name: dict(plan, retired=plan.get("retired", record["status"]))
+            for name, plan in pinned["components"].items()}
+    for name, plan in extension.get("components", {}).items():
+        d._require(not plan.get("retired") or name not in terms["tasks"]
+                   or name in (components or {}), "goal_changed")
+    if components is not None:
+        from . import integration
+        integration.enroll(pin, grown, extension, components, approved_goal)
     lifecycle.validate(grown, extension)
     legacy = plan_history.recheck_legacy(grown, extension, previous=record)
     if (grown, extension, "active") == (old, pinned, record["status"]):
@@ -326,23 +343,24 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(held, "publisher_busy")
         with guidance._history(grown["project"], wait=False) as db:
             added = tasks.keys() - old["tasks"].keys()
+            linked = extension.get("components", {}).keys() - pinned.get("components", {}).keys()
             if renewed:
                 from . import architect
                 for key in renewed:
                     architect.renewal(db, old, key, previous[key], quality[key], approved_goal, authorization)
-            unchanged = (old["tasks"].keys() - renewed if added and record["status"] == "active"
+            unchanged = (old["tasks"].keys() - renewed if (added or linked) and record["status"] == "active"
                          and "ticket_topic" not in old and pinned["authorization"] == authorization else ())
             _admit(db, grown, extension, dispositions, unchanged=unchanged, legacy=legacy)
             earlier = _ordered(db, None, dict.fromkeys(added | renewed), quality)
             d._require(earlier - renewed == new_prior.keys(), "existing_order")
-            for key, other, names in _others(grown["project"], identity) if added else ():
-                _overlap(db, key, other, added & names, grown, new_prior, approved_goal, authorization)
+            for key, other, names in _others(grown["project"], identity) if added or linked else ():
+                _overlap(db, key, other, (added | linked) & names, grown, new_prior, approved_goal, authorization)
             for name in added:
                 if name in new_prior:
                     from . import prior_writer
                     prior_writer.recheck(db, grown, extension, name)
                     continue
-                d._require(d._enrolled(db, grown["project"], grown["epic"], name)[0] == identity, "overlapping_goals")
+                d._require(d._enrolled(db, grown["project"], grown["epic"], name, renewing=identity)[0] == identity, "overlapping_goals")
             lifecycle._replace(identity, record, updated)
     return identity
 
@@ -388,6 +406,11 @@ def inspect(pin, epic, task, supervisor):
         **({"ticket_topic": terms["ticket_topic"]} if "ticket_topic" in terms else {"epic": epic}),
         task=task,
         bindings=roles if task in extension.get("prior_writers", {}) else {writer["role"]: writer["binding"], **roles},
+        **(dict(components={
+            key: {field: part[field] for field in ("cwd", "workspace_id", "result")}
+            for key, part in extension["components"][task]["parts"].items()
+        })
+           if task in extension.get("components", {}) else {}),
         initial_qa=extension.get("initial_qa", {}).get(task),
         replacement=terms["replacement"],
         deadline=terms["deadline"],
@@ -441,9 +464,15 @@ def pending(db, identity, task, assignment, revision):
         ceiling = pin["ceiling"]
     else:
         if pin:
-            from . import prior_writer
-            d._require(prior_writer.follows(db, pin, state.get("correction_proof"))
-                       and d._utc(token["ceiling"]) <= d._utc(pin["ceiling"]), "checkpoint_mismatch")
+            from . import prior_writer, successor
+            if link := token.get("follows"):
+                d._require(link["prior"] == pin["assignment"], "checkpoint_mismatch")
+                prior_writer.original(db, pin)
+                successor.ancestors(db, token)
+            else:
+                d._require(prior_writer.follows(db, pin, state.get("correction_proof")),
+                           "checkpoint_mismatch")
+            d._require(d._utc(token["ceiling"]) <= d._utc(pin["ceiling"]), "checkpoint_mismatch")
         d._require(
             token.get("id") == identity
             and token.get("task") == task
@@ -503,6 +532,8 @@ def pending(db, identity, task, assignment, revision):
             "checkpoint_mismatch",
         )
     d.check(state)
+    if findings := token.get("follows", {}).get("reassessments"):
+        review["reassessments"] = findings
     return lifecycle._next(db, identity, review)
 
 

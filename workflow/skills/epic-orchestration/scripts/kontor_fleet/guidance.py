@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import uuid
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from . import direct
@@ -413,7 +413,7 @@ _REVIEW_COMMANDS = _FOREGROUND_COMMANDS + (
 )
 
 
-def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False) -> dict:
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False, reassessments=None) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
     goal, brief = fields.pop("goal_id"), fields.pop("brief")
@@ -531,6 +531,9 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         # Keep the original brief hash. The full sent prompt, including
         # the receiver check, is independently pinned by the evaluator.
         order = brief
+        if reassessments:
+            from . import successor
+            order += "\n\n" + successor.report(reassessments)
         if intake:
             order += (f"\n\nBefore work, run python -I -B -m kontor_fleet accept --goal={goal} "
                       "using the trusted project interpreter and assigned config. Start only on "
@@ -1084,6 +1087,18 @@ def record(config_dir: Path, result: Path) -> dict:
         from . import team
 
         initial = team.witness(config_dir, project, identity)
+    prepared = None
+    if (outcome in ("verified", "failed") and "original_evidence_hash" not in fields
+            and "revision" in payload):
+        from . import integration
+
+        # A failure may still deliver authentic generated files. Resolve their
+        # actual inputs outside the write lock, never from the result payload.
+        try:
+            prepared = integration.prepare_result(project, identity, payload)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            if outcome != "failed":
+                raise
     live_verifier = delegated = None
     if (outcome == "verified" and "confirmation_review" in payload
             and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
@@ -1139,7 +1154,14 @@ def record(config_dir: Path, result: Path) -> dict:
                     from . import lifecycle, team
 
                     team.require_initial(db, state, fields, payload, initial, project=project)
-                    lifecycle.writer_result(state, payload)
+                    lifecycle.writer_result(state, payload, db=db, prepared=prepared)
+                elif outcome == "failed" and prepared and state.get("phase") == "accepted":
+                    from . import lifecycle
+
+                    # Recheck custody and the exact pair in this transaction.
+                    # Losing that proof must never suppress a negative receipt.
+                    with suppress(OSError, ValueError, RuntimeError, KeyError, TypeError):
+                        lifecycle.writer_result(state, payload, db=db, prepared=prepared)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)
