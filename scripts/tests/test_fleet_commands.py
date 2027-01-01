@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -2001,6 +2002,7 @@ def test_cli_unreadable_nested_configuration_refuses_incomplete_publication(
         history_before = sorted(path.name for path in project.history.iterdir())
         extra.mkdir()
         (extra / "goals.yml").write_text("schema_version: 1\n")
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
     extra.chmod(0o000)
     try:
         args = (
@@ -2010,7 +2012,7 @@ def test_cli_unreadable_nested_configuration_refuses_incomplete_publication(
         )
         code_seen, out, err = invoke(monkeypatch, capsys, *args)
     finally:
-        extra.chmod(0o700)
+        extra.chmod(original_mode)
     assert code_seen == 1 and json.loads(out)["status"] == "held"
     assert os.strerror(errno.EACCES) in err
     assert str(extra) in err

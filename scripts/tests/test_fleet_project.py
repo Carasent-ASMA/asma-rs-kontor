@@ -769,7 +769,7 @@ def test_unreadable_snapshot_content_keeps_real_error_without_advice(
 
     def fail_target(self):
         if self == target:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self))
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
         return original(self)
 
     with monkeypatch.context() as patched:
@@ -778,6 +778,7 @@ def test_unreadable_snapshot_content_keeps_real_error_without_advice(
             project.selected()
     assert raised.value.errno == errno.EACCES
     text = str(raised.value)
+    assert str(target) in text
     assert "move it aside" not in text
     assert "Invalid configuration history" not in text
     assert _local_state(project.state) == before
@@ -872,12 +873,13 @@ def test_unreadable_local_subfolder_blocks_publication_and_retries(
     if stage == "first-bind":
         extra.mkdir()
         (extra / "goals.yml").write_text("schema_version: 1\n")
+        original_mode = stat.S_IMODE(extra.lstat().st_mode)
         extra.chmod(0o000)
         try:
             with pytest.raises(PermissionError) as raised:
                 project.bind()
         finally:
-            extra.chmod(0o700)
+            extra.chmod(original_mode)
         assert raised.value.errno == errno.EACCES
         text = str(raised.value)
         assert str(extra) in text
@@ -893,12 +895,13 @@ def test_unreadable_local_subfolder_blocks_publication_and_retries(
         state_before = _local_state(state)
         extra.mkdir()
         (extra / "goals.yml").write_text("schema_version: 1\n")
+        original_mode = stat.S_IMODE(extra.lstat().st_mode)
         extra.chmod(0o000)
         try:
             with pytest.raises(PermissionError) as raised:
                 project.current(force=True)
         finally:
-            extra.chmod(0o700)
+            extra.chmod(original_mode)
         assert raised.value.errno == errno.EACCES
         text = str(raised.value)
         assert str(extra) in text
@@ -936,6 +939,7 @@ def test_unreadable_local_enumeration_blocks_pending_recovery_and_retries(
     history_before = sorted(path.name for path in world.project.history.iterdir())
     extra = world.config / "orchestration/extra"
     assert extra.is_dir()
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
     extra.chmod(0o000)
     try:
         with pytest.raises(PermissionError) as raised:
@@ -955,7 +959,7 @@ def test_unreadable_local_enumeration_blocks_pending_recovery_and_retries(
             assert _local_state(world.aside) == aside_tree
         assert "pending_snapshot" in json.loads(world.project.record.read_text())
     finally:
-        extra.chmod(0o700)
+        extra.chmod(original_mode)
     result = world.project.current(force=True)
     assert result == world.pin
     assert "pending_snapshot" not in json.loads(world.project.record.read_text())
@@ -987,6 +991,7 @@ def test_unreadable_snapshot_enumeration_blocks_retained_and_selected_reads(
     record_before = project.record.read_bytes()
     selector_before = project.selector.read_bytes()
     pinned = pin / "orchestration/extra"
+    original_mode = stat.S_IMODE(pinned.lstat().st_mode)
     pinned.chmod(0o000)
     try:
         for action in (lambda: project.retained(pin.name), project.selected):
@@ -1000,10 +1005,44 @@ def test_unreadable_snapshot_enumeration_blocks_retained_and_selected_reads(
             assert project.record.read_bytes() == record_before
             assert project.selector.read_bytes() == selector_before
     finally:
-        pinned.chmod(0o700)
+        pinned.chmod(original_mode)
     assert project.retained(pin.name) == pin
     assert project.selected() == pin
     assert _local_state(project.state) == before_state
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_included_nested_lstat_fault_blocks_partial_selection_and_retries(
+    tmp_path, monkeypatch, code
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    extra = config / "orchestration/extra"
+    extra.mkdir()
+    target = extra / "goals.yml"
+    target.write_text("schema_version: 1\n")
+    project = Project(config)
+    with _os_error_at(monkeypatch, "lstat", target, code) as hits:
+        with pytest.raises(OSError) as raised:
+            project.bind()
+        assert hits
+    assert raised.value.errno == code
+    text = str(raised.value)
+    assert str(target) in text
+    assert "move it aside" not in text
+    assert not project.record.exists()
+    assert not os.path.lexists(project.selector)
+    assert not project.history.exists()
+    assert not any(path.is_file() for path in state.rglob("*"))
+    pin = project.bind()
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert project.selected() == pin
+    assert project.selector.read_text() == f"{pin}\n"
+    assert_private_local_pin(pin)
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
 
 
 def test_local_enumeration_excludes_host_and_non_yaml_and_allows_absent_tooling(
@@ -1753,10 +1792,11 @@ def test_copy_cannot_adopt_prior_authority_or_alter_other_selector(projects, tmp
 def test_link_and_missing_mount_stay_missing(projects, tmp_path):
     a, b = projects
     x = Project(a)
-    x.bind()
+    pin = x.bind()
     (a / "extra.yml").symlink_to(_fleet(b))
-    with pytest.raises(SelectionError):
+    with pytest.raises(SelectionError, match="Linked configuration entry."):
         x.current()
+    assert x.selected() == pin
     a.rename(tmp_path / "removed")
     with pytest.raises(OSError):
         x.current()

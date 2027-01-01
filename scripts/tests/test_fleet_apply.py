@@ -575,12 +575,13 @@ def test_apply_unreadable_nested_configuration_preserves_state_and_retries(konto
     service_before = _local_state(kontor.folder)
     state_before = _local_state(project.state)
     events_before = list(kontor.events)
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
     extra.chmod(0o000)
     try:
         with pytest.raises(PermissionError) as raised:
             change(kontor)
     finally:
-        extra.chmod(0o700)
+        extra.chmod(original_mode)
     assert raised.value.errno == errno.EACCES
     text = str(raised.value)
     assert str(extra) in text
@@ -613,12 +614,13 @@ def test_apply_pending_unreadable_nested_configuration_preserves_state(
     service_before = _local_state(kontor.folder)
     state_before = _local_state(project.state)
     events_before = list(kontor.events)
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
     extra.chmod(0o000)
     try:
         with pytest.raises(PermissionError) as raised:
             change(kontor)
     finally:
-        extra.chmod(0o700)
+        extra.chmod(original_mode)
     assert raised.value.errno == errno.EACCES
     text = str(raised.value)
     assert str(extra) in text

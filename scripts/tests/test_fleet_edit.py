@@ -10,6 +10,7 @@ import io
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -1203,11 +1204,12 @@ def test_edit_unreadable_nested_configuration_holds_without_effects_and_retries(
         return original_copy(*args, **kwargs)
 
     monkeypatch.setattr(edit.shutil, "copytree", observe_copy)
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
     extra.chmod(0o000)
     try:
         result = edit.command(kontor.config, payload)
     finally:
-        extra.chmod(0o700)
+        extra.chmod(original_mode)
     assert result["status"] == "held"
     reason = result["reason"]
     assert os.strerror(errno.EACCES) in reason
@@ -1255,11 +1257,12 @@ def test_edit_pending_unreadable_nested_configuration_preserves_state(
         return original_put(path, data, *args, **kwargs)
 
     monkeypatch.setattr(edit, "_put", observe_put)
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
     extra.chmod(0o000)
     try:
         result = edit.command(kontor.config, payload, approval=check["approval"])
     finally:
-        extra.chmod(0o700)
+        extra.chmod(original_mode)
     assert result["status"] == "held"
     assert os.strerror(errno.EACCES) in result["reason"]
     assert str(extra) in result["reason"]
