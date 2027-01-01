@@ -716,7 +716,7 @@ class NativeEvent(unittest.TestCase):
                 self.assertEqual(self.scan()[0]["status"], "reply_observed")
                 self.assertEqual(self.scan(witnessed=False)[0]["status"], "review_unconfirmed")
 
-    def test_compaction_with_witness_cannot_earn_a_verdict(self):
+    def test_compaction_with_witness_requires_complete_history(self):
         for verdict in ("REJECT", "PASS"):
             with self.subTest(verdict=verdict):
                 self.observed = self.event("codex", "compacted", verdict=verdict)
@@ -729,8 +729,14 @@ class NativeEvent(unittest.TestCase):
                     self.assertEqual(state["review_end"].get("adverse", False), verdict == "REJECT")
                     retirement = "unconfirmed_reject" if verdict == "REJECT" else "unconfirmed"
                     lifecycle.verify_reply(state, self.case.attempt, dict(verdict=retirement, answer="Review\n"+verdict))
-                    with self.assertRaises(ValueError):
-                        lifecycle.verify_reply(state, self.case.attempt, dict(verdict=verdict.lower(), answer="Review\n"+verdict))
+                    review = state["delivery"]["review"]
+                    facts = dict(role=review["role"], revision=review["revision"],
+                                 verdict=verdict.lower(), answer="Review\n"+verdict)
+                    if verdict == "PASS":
+                        lifecycle.verify_reply(state, self.case.attempt, facts)
+                    else:
+                        with self.assertRaises(ValueError):
+                            lifecycle.verify_reply(state, self.case.attempt, facts)
                 self.observed["last"] = "a" * 64
                 self.assertEqual(self.scan(closed=True)[0]["status"], "history_unconfirmed")
 

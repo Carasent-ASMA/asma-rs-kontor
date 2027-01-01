@@ -1078,13 +1078,20 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
     return continuation.pool_hash(activity), retire_only
 
 
+def clean_pass(end):
+    """The CLI and SDK matched the ordinary PASS, without any retirement-only evidence."""
+    return bool(end.get("review_end_sha256") and end.get("terminal_footer_sha256")
+                and not {"hold", "adverse", "cleanup", "review_notices_sha256",
+                         "review_processes_sha256"}.intersection(end))
+
+
 def review_note(end):
+    if clean_pass(end):
+        return "Both histories match. The original lead can verify the exact PASS without another review."
     if end.get("review_notices_sha256"):
         return "End notices followed the review. Preserve the report and retire without a verdict."
     if end.get("cleanup"):
         return "Review task ended without a verified ordinary result. Preserve the report and retire without a verdict."
-    if end.get("compacted"):
-        return "Review compacted. Preserve the report and retire without a verified verdict."
     if end.get("hold"):
         return "Review ended in HOLD without a witness. Record unconfirmed and inconclusive."
     return _REFUSALS["commit"]
@@ -1103,7 +1110,7 @@ def _end_marker(trace, rows):
 
 
 def review_end(state, attempt, place, title, labels, rows, *, closed=False, notices=None) -> dict:
-    """Identify a finished peer check for retirement only. Never attest its verdict."""
+    """Compare the original peer check with saved history without inventing a live event."""
     watch = state.get("recovery") or {}
     delivery = state.get("delivery") or {}
     review = delivery.get("review") or {}
@@ -1285,7 +1292,7 @@ def proof(
             operation["compacted"] = True
         if saved is None:
             terminal = event
-    # Peer delivery has no host commitment. Only a live event can establish a verdict.
+    # Peer delivery has no host commitment. Lost events use the separate matching-history path.
     # An advisory plan receipt can separately attest the provider's original end_turn.
     trace = (terminal or {}).get("intermediate")
     if saved is not None and "intermediate_tools_sha256" in saved:

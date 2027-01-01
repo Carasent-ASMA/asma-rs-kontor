@@ -1668,8 +1668,7 @@ try {
           !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
             !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
-    // Closed replies require a durable tail for verdicts. A separate
-    // end marker can only support non-verdict retirement. Keep
+    // A closed peer check needs a matching trace or commitment. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
     const closedPlan=closed && operation.standalonePlan!==undefined;
@@ -1715,7 +1714,7 @@ try {
           (operation.reviewTrace && reviewEnd) || input.messageId!==parent.id ||
           input.clientMessageId!=null || segment.some(e=>e.turnCompletionSha256!=null) ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
-      // Only the absence of a verdict is recoverable from peer history.
+      // Preserve the trace separately from any live event.
       if (operation.reviewNotices) evidence.reviewNotices=operation.reviewNotices;
       if (reviewEnd) evidence.reviewEnd=reviewEnd;
       else evidence.reviewTrace=reviewTrace;
@@ -1761,7 +1760,7 @@ try {
             !failed.every(f=>f.seqEnd<started.at(-1).seqStart || finalFailure(f))) throw Error();
       } else if (!sameRecheck(calls,rechecked)) throw Error();
     }
-    // Only a non-verdict may include compaction. Bind both markers to
+    // A complete context compaction preserves the turn. Bind both markers to
     // CLI activity above. Sorting spans alone cannot prove marker order.
     reviewStage='sequence';
     const spans=[];

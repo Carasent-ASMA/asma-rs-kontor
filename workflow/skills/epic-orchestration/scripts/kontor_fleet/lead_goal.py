@@ -171,7 +171,7 @@ def _places(value):
     return ", ".join(dict.fromkeys(_PLACES.get(place.lower(), place) for place in places))
 
 
-def result_max_words(supervisor):
+def goal_body_word_limit(supervisor):
     # The editor follows the registered project. Its selected snapshot is immutable.
     config = getattr(getattr(supervisor, "standing", None), "config", None)
     root = (config if isinstance(config, Path) else supervisor._selected()).resolve(strict=True)
@@ -185,12 +185,14 @@ def result_max_words(supervisor):
         if path != root / name:
             raise ValueError("Linked goal configuration.")
         settings = direct._mapping(direct.load_settings(guidance._read_bytes(path, 16 * 1024)))
-        maximum = settings.get("result_max_words")
-        if settings.keys() == {"result_max_words"} and type(maximum) is int and 0 < maximum <= 2**53 - 1:
-            return maximum
     except (OSError, ValueError, direct.yaml.YAMLError):
-        pass
-    raise _hold("goal_invalid", "Set result_max_words to a positive integer in orchestration/goals.yml.")
+        raise _hold("goal_invalid", "Check config/orchestration/goals.yml. Use one goal_body_word_limit setting.") from None
+    if settings.keys() != {"goal_body_word_limit"}:
+        raise _hold("goal_invalid", "Use only goal_body_word_limit in config/orchestration/goals.yml.")
+    maximum = settings["goal_body_word_limit"]
+    if type(maximum) is not int or not 0 < maximum <= 2**53 - 1:
+        raise _hold("goal_invalid", "Set goal_body_word_limit to a positive whole number in config/orchestration/goals.yml.")
+    return maximum
 
 
 def _result(value, supervisor):
@@ -199,7 +201,7 @@ def _result(value, supervisor):
         raise _hold("goal_invalid", "Keep the result within 512 KiB of UTF-8 text.")
     words = result.split()
     d._require(len(" ".join(words)) >= 10, "goal_invalid")
-    maximum = result_max_words(supervisor)
+    maximum = goal_body_word_limit(supervisor)
     if len(words) > maximum:
         raise _hold("goal_invalid", f"Shorten the result to at most {maximum} words.")
     return result
