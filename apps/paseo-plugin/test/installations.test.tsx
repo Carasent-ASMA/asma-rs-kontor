@@ -17,7 +17,7 @@ vi.mock("react/jsx-runtime", async () => ({ jsx: (type: never, { key, ...props }
   jsxs: (type: never, { children, ...props }: { children: ReactNode[] }, id?: string) => runtime.React.createElement(type, { ...props, key: id }, ...children), Fragment: runtime.React.Fragment }));
 vi.mock("react-native", () => {
   const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, typeof children === "function" ? null : children);
-  return { View: Plain, Text: Plain, Pressable: Plain, ScrollView: Plain, Platform: { OS: "web" } };
+  return { Easing: { linear: (v: number) => v }, View: Plain, Text: Plain, Pressable: Plain, ScrollView: Plain, Platform: { OS: "web" } };
 });
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => runtime.hosts, useAgents: () => [], useWorkspaces: () => [], useRpc: () => async () => null, useSettings: () => ({ status: "loading" }) }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({ SidebarRow: ({ onPress }: { onPress(): void }) => runtime.React.createElement("button", { id: "row", onClick: onPress }) }));
