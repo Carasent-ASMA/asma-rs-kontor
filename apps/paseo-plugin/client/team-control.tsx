@@ -86,29 +86,32 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
   // Per-device settings are available only in mounted client contributions.
   // Share one poll across split panes and the Teams screen. Keep navigation
   // memory across unmounts, but revoke every visible control and late read.
-  let viewers = 0, ready = false, epoch = 0;
+  // Each mounted pane owns one entry, including duplicate views of the same chat.
+  const viewers = new Set<Lead>();
+  let ready = false, epoch = 0;
   function reconcile() {
-    const active = !stopped && ready && viewers > 0;
+    const active = !stopped && ready && viewers.size > 0;
     if (active === online) return;
     online = active;
     if (online) void poll();
     else { epoch++; clearTimeout(timer); items.forEach(remove); publish(); }
   }
-  function useTeamsEnabled(hostId: string) {
+  function useTeamsEnabled(hostId: string, lead: string, workspaceId: string) {
     const state = useSettings(teamsDisplay);
     const enabled = hostId === serverId && state.status === "ready" && state.values.show === true;
     useEffect(() => {
       if (!enabled || stopped) return;
-      viewers++;
+      const view = { lead, workspaceId };
+      viewers.add(view);
       reconcile();
-      return () => { viewers--; reconcile(); };
-    }, [enabled]);
+      return () => { viewers.delete(view); reconcile(); };
+    }, [enabled, lead, workspaceId]);
     return enabled;
   }
   function Screen({ host, params, theme, navigation }: PluginScreenProps) {
     useSyncExternalStore(subscribe, () => version);
     const item = items.get(params.lead ?? "");
-    const enabled = useTeamsEnabled(host.id);
+    const enabled = useTeamsEnabled(host.id, params.lead ?? "", params.workspaceId ?? "");
     const valid = enabled && item && item.workspaceId === params.workspaceId && serverId === params.serverId && host.id === serverId;
     useEffect(() => {
       if (!valid) return;
@@ -146,7 +149,7 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
   }
   const stopScreen = client.addScreen({ id: screenId, title: "Teams", Component: Screen });
   function Display(tab: Tab) {
-    const enabled = useTeamsEnabled(tab.host.id);
+    const enabled = useTeamsEnabled(tab.host.id, tab.agentId, tab.workspaceId);
     const snapshot = useSyncExternalStore(subscribe, () => items.get(tab.agentId)?.snapshot ?? null);
     if (!enabled || !snapshot || tab.workspaceId !== snapshot.workspaceId) return null;
     if (snapshot.mobileCoverage && nativePills(client))
@@ -165,7 +168,11 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
     try {
       if (!online) return;
       const leads: Lead[] = [];
-      for (const e of entries) if (e.labels.role === "LSA" && e.workspaceId && !isArchivedSession(e) && e.status !== "closed")
+      // Closed describes the provider session. Paseo can still display its
+      // history and native children without resuming the provider.
+      const visible = [...viewers];
+      for (const e of entries) if (e.labels.role === "LSA" && e.workspaceId && !isArchivedSession(e) &&
+          (e.status !== "closed" || visible.some(v => v.lead === e.id && v.workspaceId === e.workspaceId)))
         leads.push({ lead: e.id, workspaceId: e.workspaceId });
       // The directory is a discovery hint only. The server checks the native
       // parent, project and ticket again before the chip can show any counts.

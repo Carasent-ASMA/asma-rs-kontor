@@ -307,3 +307,39 @@ it("opens only the same background child on the refreshed host and workspace", a
     expect(openAgent).toHaveBeenCalledOnce();
   } finally { c.stop(); }
 });
+
+it("discovers a viewed closed lead and its nine closed specialists without polling other closed leads", async () => {
+  vi.useFakeTimers();
+  const lead = sessionEntry("lead", { workspaceId: "desk", status: "closed", labels: { role: "LSA" } });
+  const other = { ...lead, id: "other" };
+  const children = Array.from({ length: 9 }, (_, k) => sessionEntry("child-" + k, {
+    status: "closed", workspaceId: "ticket", labels: { "paseo.parent-agent-id": lead.id, task: "DEMO-2", role: "QA" },
+  }));
+  const slots = children.map(c => ({ agentId: c.id, state: "closed" }));
+  const state = { ...emptyDirectoryState(false), status: "ready" as const, entries: [lead, other, ...children] };
+  const remove = vi.fn(), addComposerPill = vi.fn(() => ({ remove, update: vi.fn() }));
+  const rpc = vi.fn(async (contract: { name: string }, data: object) => contract.name === teamIndex.name ? [] :
+    { ...data, revision: 0, mobileCoverage: true, ungrouped: [], runs: [{ id: "ticket", slots }] });
+  const stop = contributeTeams({ addComposerPillItem, addScreen: () => vi.fn(), addComposerPill, rpc } as unknown as PluginClientContext, "host");
+  try {
+    notify(state);
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(rpc).toHaveBeenCalledWith(teamIndex, { serverId: "host", leads: [{ lead: "lead", workspaceId: "desk" }] });
+    expect(addComposerPill).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      agentId: "lead", workspaceId: "desk", button: expect.objectContaining({ title: "Teams 1" }),
+    }));
+    expect(draw("host")).toMatchObject({ props: { snapshot: { mobileCoverage: true, runs: [{ slots }] } } });
+    notify({ ...state, entries: [{ ...lead, archivedAt: "2026-10-01T00:00:00Z" }, ...children] });
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(remove).toHaveBeenCalledOnce();
+    expect(draw("host")).toBeNull();
+    notify(state);
+    ui.hooks.render(() => display({ host: { id: "host" }, agentId: lead.id, workspaceId: "foreign" }));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(addComposerPill).toHaveBeenCalledTimes(1);
+    draw("host");
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(addComposerPill).toHaveBeenCalledTimes(2);
+  } finally { stop(); }
+});
