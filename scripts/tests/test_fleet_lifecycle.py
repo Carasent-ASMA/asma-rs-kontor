@@ -80,13 +80,13 @@ class LifecycleTests(unittest.TestCase):
             files.append(path)
         return files
 
-    def terminal(self, job, placement, binding, verdict):
+    def terminal(self, job, placement, binding, verdict, *, answer=None):
         h = self.h
         sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
         original = sdk.read_bytes()
 
         def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
-            h.terminal_event(attempt["agent_id"], verdict.upper())
+            h.terminal_event(attempt["agent_id"], answer if answer is not None else verdict.upper())
             return self.wait(state, attempt, labels, rows, 8)
 
         try:
@@ -96,7 +96,7 @@ class LifecycleTests(unittest.TestCase):
         finally:
             sdk.write_bytes(original)
 
-    def verify(self, role, verdict, *, during=lambda: None, issued=None):
+    def verify(self, role, verdict, *, during=lambda: None, issued=None, report=None):
         h = self.h
         proposal = issued or self.propose(role)
         if issued is None:
@@ -114,9 +114,10 @@ class LifecycleTests(unittest.TestCase):
         if issued is not None:
             self.assertEqual(self.propose(role), issued)
         during()
-        self.terminal(job, placement, binding, verdict)
+        answer = report(h.state(goal)) if report else verdict.upper()
+        self.terminal(job, placement, binding, verdict, answer=answer)
         result, digest = h.record(goal, outcome="verified", executor=reviewer,
-                                  evidence={"revision": self.commit, "verdict": verdict, "role": role, "answer": verdict.upper(),
+                                  evidence={"revision": self.commit, "verdict": verdict, "role": role, "answer": answer,
                                             "order": goal})
         self.assertTrue(result["recorded"])
         h.world.close_worker(reviewer)

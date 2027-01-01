@@ -585,6 +585,15 @@ try {
          a.labels["paseo.parent-server-id"]!==instance.serverId) ||
         (a.parentAgentId!=null && a.parentAgentId!==parent.owner))) throw Error();
   }
+  // Paseo omits runningCount when it equals count. Older summaries can
+  // supply just runningCount. Require a zero and reject conflicting fields.
+  function emptyReviewInventory(a) {
+    const b=a?.backgroundWork;
+    return (b?.count===0 || b?.runningCount===0) &&
+      (b.count===undefined || b.count===0) &&
+      (b.runningCount===undefined || b.runningCount===0) &&
+      (b.heartbeatCount===undefined || b.heartbeatCount===0);
+  }
   async function readTimeline(...args) {
     const page=await client.fetchAgentTimeline(...args);
     if (page.entries.some(e=>e.item.type==="parent_input")) throw Error();
@@ -1212,6 +1221,7 @@ try {
     let armed=false, invalid=false, outcome, resolve, timer, sid, subscription;
     const enrolling=operation.reviewReady!==undefined;
     let started, received=false, original;
+    const running=new Map(), ended=new Map();
     if (enrolling && (!parent || operation.observer===undefined || input!==parent.id ||
         !["claude","codex","opencode"].includes(provider))) throw Error();
     const finished=new Promise(r=>{resolve=r});
@@ -1239,6 +1249,25 @@ try {
             hash(i.agentMessage.text)===prompt)) {
           received=true;
           return;
+        }
+        if (enrolling && i?.type==="tool_call" && !i.agentMessage && !i.callId?.startsWith("paseo-agent-message:")) {
+          const key=i.callId;
+          if (!key || typeof key!=="string" || e.provider!==provider ||
+              !started || e.turnId!==started || ended.has(key)) return fail();
+          const scope=pluginHash([provider,started,key,i.name,i.detail?.type,i.detail?.command]);
+          // Claude and OpenCode first announce an empty shell command.
+          // Require a separate running event with the actual command before
+          // its result. Never replace one nonempty command with another.
+          const shell=i.detail?.type==="shell" && ["claude","opencode"].includes(provider);
+          const placeholder=shell && pluginHash([provider,started,key,i.name,"shell",""]);
+          if (shell && i.detail.command==="" && i.status!=="running") return fail();
+          if (running.has(key) && running.get(key)!==scope &&
+              !(shell && running.get(key)===placeholder && i.status==="running" &&
+                typeof i.detail.command==="string" && i.detail.command.trim())) return fail();
+          if (i.status==="running") running.set(key,scope);
+          if (i.status==="completed" || i.status==="failed") {
+            ended.set(key,{paired:running.delete(key) && e.turnId===started,result:pluginHash(i)});
+          }
         }
         if (outcome || i?.type==="user_message" || i?.type==="provider_switch" ||
             i?.agentMessage!==undefined || i?.name==="agent_message" ||
@@ -1295,7 +1324,9 @@ try {
             page.entries.some(e=>e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
               e.item.callId?.startsWith("paseo-agent-message:") || (e.item.messageId===input && e!==user)) ||
             a?.id!==id || (running ? a.status!=="running" || a.activeTurn?.turnId!==turn :
-              a.status!=="idle" || a.activeTurn) ||
+              a.activeTurn || (a.status!=="idle" && !(enrolling && outcome && a.status==="closed" &&
+                a.attentionReason==="finished" && !a.lastError && a.waitingOn===0 &&
+                emptyReviewInventory(a)))) ||
             a.provider!==provider || a.model!==model || user.provider!==provider ||
             user.rejected || a.nextTurnPending || a.archivedAt || a.pendingPermissions?.length!==0 ||
             Object.entries(labels).some(([k,v])=>a.labels?.[k]!==v) ||
@@ -1389,6 +1420,11 @@ try {
             tail.provider!==a.provider || pluginHash(tail.turnMetrics)!==outcome.footer) throw Error();
         const reviewTrace=enrolling ? pluginHash(after.entries.filter(e=>e.turnId===turn &&
           ["tool_call","compaction"].includes(e.item.type)).map(e=>e.item)) : undefined;
+        const tools=after.entries.filter(e=>e.turnId===turn && e.item.type==="tool_call").map(e=>e.item);
+        if (enrolling && (running.size || [...ended].some(([key,final])=>
+            !tools.some(i=>i.callId===key && pluginHash(i)===final.result)))) throw Error();
+        const reviewCalls=enrolling && tools.length && tools.length===ended.size &&
+          tools.every(i=>ended.get(i.callId)?.paired) ? pluginHash(tools) : undefined;
         const runtime=enrolling ? await reviewShells(a,sid,after.entries.filter(e=>e.turnId===turn),user,tail)
           : undefined;
         const calls=!enrolling && parent && a.provider==="claude"
@@ -1396,7 +1432,7 @@ try {
         const intermediate=calls.some(e=>e.item.status==="failed") ?
           pluginHash(calls.map(e=>e.item)) : undefined;
         result={session,input,prompt,turn,first:user.seqStart,provider:a.provider,footer:outcome.footer,
-          destination,pendingTurn,intermediate,reviewTrace,...runtime,
+          destination,pendingTurn,intermediate,reviewTrace,reviewCalls,...runtime,
           seq:tail.seqEnd,message:item.messageId,last:hash(item.text),
           event:pluginHash(["turn_completed",id,session,input,turn,a.provider,outcome.timestamp,outcome.footer])};
       }
@@ -1737,6 +1773,9 @@ try {
     const reviewTrace=operation.reviewTrace ?? reviewEnd;
     const intermediate=operation.intermediate ?? reviewTrace;
     if (reviewTrace) {
+      reviewStage='queue';
+      if ([agent,page.agent,head.agent].some(a=>!emptyReviewInventory(a))) throw Error();
+      reviewStage='trace';
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
           !["claude","codex","opencode"].includes(agent.provider) ||
           (operation.reviewTrace && reviewEnd) || input.messageId!==parent.id ||

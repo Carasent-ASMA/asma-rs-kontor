@@ -133,6 +133,7 @@ class NativeReply(unittest.TestCase):
             workspaceId="w",
             status="idle",
             waitingOn=0,
+            backgroundWork=dict(runningCount=0),
             pendingPermissions=[],
             runtimeInfo=dict(sessionId=SESSION, provider=info["Provider"], model=info["Model"]),
             persistence=dict(sessionId=SESSION, provider=info["Provider"]),

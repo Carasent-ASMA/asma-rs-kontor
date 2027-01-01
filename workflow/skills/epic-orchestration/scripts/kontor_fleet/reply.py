@@ -896,7 +896,7 @@ def _ordinary_exit(code):
     return type(code) is int and 0 <= code <= 128 and code not in (124, 125)
 
 
-def _review_shell(row, provider, *, comparisons=None):
+def _review_shell(row, provider, *, comparisons=None, paired=False):
     detail, error = row["detail"], row.get("error")
     command = guidance._text(detail["command"])
     meta = row.get("metadata", {})
@@ -911,7 +911,12 @@ def _review_shell(row, provider, *, comparisons=None):
     scope = dict(closed_comparison=(comparisons is not None and provider == "claude"
                                     and row["name"] == "Bash" and row["status"] == "completed"
                                     and error is None and not _BACKGROUND.search(detail.get("output") or "")))
-    if ("…[truncated " in command or (not overlap and _detached(command, scope=scope))
+    detached = not overlap and _detached(command, scope=scope)
+    # An independently observed start and terminal result can establish an
+    # ended command despite ambiguous syntax. Only retirement is possible,
+    # and only after the closed turn passes the independent process census.
+    runtime_end = (paired and scope["closed_comparison"] and row.get("callId") and detached)
+    if ("…[truncated " in command or (detached and not runtime_end)
             or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
                    for obj in (meta, detail))
             or meta.get("status") not in (None, "completed", "running")
@@ -935,7 +940,7 @@ def _review_shell(row, provider, *, comparisons=None):
                 or provider == "codex" and type(code) is not int
                 or code is not None and not _ordinary_exit(code)):
             raise ReviewRefusal("Missing or interrupted review command exit status.")
-        if scope.get("comparison"):
+        if scope.get("comparison") or runtime_end:
             comparisons.append(row["callId"])
             return True
         return overlap or scope.get("retire", False)
@@ -1001,16 +1006,18 @@ def _previous_reviewer(token, target):
             and attempt["assignment_id"] == review["predecessor"] and attempt["agent_id"] == target)
 
 
-def _review_activity(rows, provider, *, witnessed=False, comparisons=None, delivery=None):
+def _review_activity(rows, provider, *, witnessed=False, comparisons=None, delivery=None, paired=False):
     """Bind the complete CLI tool trace. The SDK separately checks ordering, exits and shell inventory."""
     activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
     calls = [r for r in activity if r["type"] == "tool_call"]
     if (not calls and not witnessed) or len({_id(r["callId"]) for r in calls}) != len(calls):
         raise ReviewRefusal("Missing or repeated review tools.")
     tabs = set()
+    predecessor_read = False
     tools, retire_only = _ended_commands(calls, provider)
     for row in tools:
         detail, name, meta = row["detail"], row["name"], row.get("metadata", {})
+        scoped_read = False
         kind = (_TOOLS if provider == "claude" else _LOCAL_TOOLS).get(name)
         if provider == "codex" and name in _CODEX_SHELLS:
             kind = "shell"
@@ -1035,11 +1042,18 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
                 elif tool == "get_agent_activity":
                     # A completed history read is synchronous. Its contents
                     # supply no evidence for the current review.
-                    target = direct._mapping(detail.get("input")).get("agentId")
+                    args = direct._mapping(detail.get("input"))
+                    target, limit = args.get("agentId"), args.get("limit", 1)
                     output = detail.get("output")
                     if (isinstance(target, str) and target.strip() and isinstance(output, str)
-                            and direct._mapping(json.loads(output)).get("agentId") == target
+                            and args.keys() <= {"agentId", "limit"} and type(limit) is int and limit > 0
+                            and meta.get("truncated", False) is False and row.get("error") is None
+                            and direct._mapping(json.loads(output, object_pairs_hook=direct._unique)).get("agentId") == target
                             and _previous_reviewer(delivery or {}, target)):
+                        if predecessor_read or "toolCalls" in meta:
+                            raise ReviewRefusal("Require one scoped predecessor activity read.")
+                        predecessor_read = True
+                        scoped_read = row.get("mcp") == dict(server="paseo", tool="get_agent_activity")
                         kind = "unknown"
                 elif tool == "browser_new_tab":
                     match = re.match(r"Created browser tab browserId=([\w-]+) ", detail["output"])
@@ -1054,10 +1068,10 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
                                 raise ReviewRefusal("Review browser closure is unconfirmed.")
                             tabs.remove(tab)
                         kind = "unknown"
-        if not kind or kind != detail["type"] or row.get("mcp"):
+        if not kind or kind != detail["type"] or (row.get("mcp") is not None and not scoped_read):
             raise ReviewRefusal("Unknown review tool. Check for outstanding work in the original session.")
         if kind == "shell":
-            if _review_shell(row, provider, comparisons=comparisons):
+            if _review_shell(row, provider, comparisons=comparisons, paired=paired):
                 retire_only = True
         elif row["status"] != "completed" or row.get("error") is not None:
             if provider == "opencode" and _denied_local(row):
@@ -1290,8 +1304,12 @@ def proof(
             raise ReviewRefusal("Changed review context or checkout. Keep the original order pending.")
         event = review_witness.read(state)
         comparisons = [] if closed and not saved else None
+        paired = "reviewCalls" in event
+        if paired and event["reviewCalls"] != continuation.pool_hash(
+                [row for row in rows[3:] if row["type"] == "tool_call"]):
+            raise ReviewRefusal("Review tool starts or results changed.")
         trace, retire_only = _review_activity(
-            rows, attempt["provider"], witnessed=True, comparisons=comparisons, delivery=state["delivery"])
+            rows, attempt["provider"], witnessed=True, comparisons=comparisons, delivery=state["delivery"], paired=paired)
         if (trace != event["reviewTrace"] or saved and (
                 saved.get("terminal_event_sha256") != event["event"]
                 or saved.get("review_trace_sha256") != trace)):

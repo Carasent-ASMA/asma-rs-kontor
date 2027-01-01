@@ -619,6 +619,11 @@ def _open_jobs(project: str) -> list[dict]:
         return []
     ledger = guidance._state_file(project, create=False)
     with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        from . import handoff
+
+        # A refusal can wake the watcher before the first supervised order.
+        if not handoff._table(db, "supervised"):
+            return []
         return [json.loads(row[0]) for row in db.execute("SELECT request FROM supervised")]
 
 

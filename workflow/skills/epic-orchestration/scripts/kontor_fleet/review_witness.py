@@ -129,7 +129,7 @@ def _digest(state, event):
     # Only acceptance and the final seal may advance while this exchange is retained.
     attempt, = state["attempts"]
     base = {k: v for k, v in state.items()
-            if k not in ("phase", "revision", "attempts", "review_witness", "reply_proof")}
+            if k not in ("phase", "revision", "attempts", "review_witness", "reply_proof", "review_end")}
     issued = {k: v for k, v in attempt.items() if k != "accepted_id"}
     return guidance._hash(["kontor.review-event.v1", base, issued, event])
 
@@ -228,6 +228,10 @@ def _listen(fd):
             info, rows = dispatch._inspect(place, attempt, labels, title, parent["owner"])
             if len(rows) == 2 and info.get("Status") == "idle":
                 return "running"  # The SDK bounds the initial wait for admission.
+            if info.get("Status") == "closed" and rows and rows[-1].get("type") == "assistant_message":
+                # Let the original subscriber finish its bounded readback. It
+                # still needs the exact live event, session and terminal row.
+                return "idle"
             return dispatch._turn_status(state, info, rows, place, title)
 
         def anchor():
@@ -246,6 +250,9 @@ def _listen(fd):
                 return
             anchor()
             extra = {"cleanup"} if event.get("cleanup") is True and attempt["provider"] == "opencode" else set()
+            if "reviewCalls" in event:
+                guidance._sha(event["reviewCalls"])
+                extra.add("reviewCalls")
             dispatch.require(
                 event["input"] == parent["id"] and event["session"] == recovery["session"]
                 and event["prompt"] == attempt["prompt_hash"] and event["provider"] == attempt["provider"]

@@ -19,6 +19,7 @@ _REASONS = {
     "parked": ("new_evidence_and_owner_authorization", "inspect_parked_episode"),
     "needs_human": ("operator_decision", "keep_episode_parked"),
     "verification": ("independent_result_recorded", "verify_delivered_work"),
+    "review_settled": ("review_result_recorded", "inspect_the_independent_review_receipt"),
     "review_unconfirmed": ("exact_report_retained", "record_inconclusive_and_recheck"),
     "review_adverse": ("exact_report_retained", "preserve_rejection_and_record_intervention"),
     "unconfirmed_input": ("exact_input_observed", "reconcile_reserved_input_without_resend"),
@@ -86,10 +87,23 @@ def settlement(db, goal):
     return _effective_result(*final) if final else None
 
 
+def settled_review(db, state):
+    """A quiet parent needs the sealed result once, unless its next handoff already owns it."""
+    if (not (state.get("delivery") or {}).get("review") or not state.get("parent_delivery")
+            or not (state.get("review_end") or state.get("reply_proof"))):
+        return False
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_receipts'").fetchone():
+        return not db.execute("SELECT 1 FROM delivery_receipts WHERE assignment_id=? AND action IS NOT NULL",
+                              (state["attempts"][-1]["assignment_id"],)).fetchone()
+    return True
+
+
 def _incident(state, decision, outcome, status):
     if decision["status"] != "active":
         return decision["reason"], decision
     if outcome:
+        if outcome[0] == "verified" and state.get("delivery", {}).get("review"):
+            return "review_settled", None
         if outcome[0] == "failed":
             prior = len((state.get("correction_proof") or {}).get("lineage", []))
             from . import legacy

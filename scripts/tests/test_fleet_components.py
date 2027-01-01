@@ -85,7 +85,7 @@ class Components(unittest.TestCase):
         c.case.start()
         return c.case.root
 
-    def settle(self, order, root, *, reject=False, message="Ready for checks"):
+    def settle(self, order, root, *, reject=False, message="Ready for checks", report=None):
         """Obtain both distinct terminal answers and their sealed receipts."""
         h, c = self.h, self.c
         worker = h.state(order)["attempts"][-1]["agent_id"]
@@ -100,9 +100,9 @@ class Components(unittest.TestCase):
         suite.receipt = h.root / (order + ".evidence.json")
         suite.commit, suite.writer, c.case.worker = rev, order, worker
         with patch.object(h, "cwd", root):
-            qa = c.checked("QA", "reject" if reject else "pass")
+            qa = c.checked("QA", "reject" if reject else "pass", report=report)
             qa_id = c.reviewed[0]
-            aud = c.checked("AUD")
+            aud = c.checked("AUD", report=report)
             self.assertEqual(len({c.lead, worker, qa_id, c.reviewed[0]}), 4)
         return dict(writer=str(suite.receipt), checks=[str(qa), str(aud)])
 

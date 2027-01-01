@@ -573,6 +573,7 @@ def resolve_direct(
     *,
     unavailable_accounts: tuple[str, ...] = (),
     excluded_vendors: tuple[str, ...] = (),
+    excluded_routes: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> Document:
     """Propose a live route for a new single-seat assignment without dispatch."""
     try:
@@ -584,6 +585,10 @@ def resolve_direct(
         digest = hashlib.sha256(policy_bytes).hexdigest()
         observed_at = datetime.now(timezone.utc).replace(microsecond=0)
         routes = _routes(policy, host, unavailable, excluded)
+        if excluded_routes:
+            # Withhold only the affected provider/model/account across all efforts.
+            routes = {key: value for key, value in routes.items()
+                      if (value[0], key[1], key[0]) not in excluded_routes}
         if not routes:
             raise DirectRouteError(
                 "No configured route has verified native capabilities."

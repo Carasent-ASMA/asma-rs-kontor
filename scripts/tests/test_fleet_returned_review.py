@@ -2,7 +2,7 @@
 import unittest
 
 import test_fleet_handoff_progress as progress
-from kontor_fleet import delivery, guidance
+from kontor_fleet import delivery, guidance, watcher
 
 
 class ReturnedReview(unittest.TestCase):
@@ -73,10 +73,20 @@ class ReturnedReview(unittest.TestCase):
         c.restart()
         self.assertEqual(c.case.charges(), 2)
 
+    def test_stop_with_no_handoff_retires_the_settled_watch(self):
+        c = self.returned("stop", audit=False)
+        with delivery._snapshot(c.h.project) as db:
+            self.assertEqual(db.execute("SELECT notice FROM recovery_events").fetchall(), [("local",)])
+        self.assertEqual(c.restart(), [])
+        self.assertFalse(watcher.pending(c.h.project))
+        self.assertEqual(c.history()["results"], 2)
+        self.assertEqual(c.case.charges(), 2)
+
     def test_no_audit_due(self):
         c = self.returned("pause", audit=False)
         c.g.tap("resume")
-        c.restart()
+        row, = c.restart()
+        self.assertEqual(row["recovery"]["reason"], "review_settled")
         self.assertEqual(c.case.charges(), 2)
         self.assertFalse(list(c.placed("AUD", c.s.commit)))
 
@@ -95,7 +105,7 @@ class ReturnedReview(unittest.TestCase):
         c.correct_value(correction, 1, record=False)
         c.w.observe_review = True
         c.expect_recheck()
-        rows = c.record_service_review(4, retained=True, pending_writer=True)
+        rows = c.record_service_review(4, retained=True, pending_writer=True, report=c.verify_value)
         wait, = [r for r in rows if r.get("reason") == "writer_unsettled"]
         self.assertEqual((wait["owner"], wait["task"]), (c.g.lead, "SYN-2"))
         self.assertFalse(list(c.placed("AUD", c.s.commit)))

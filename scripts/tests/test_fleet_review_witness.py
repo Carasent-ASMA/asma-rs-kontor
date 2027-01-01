@@ -294,6 +294,26 @@ class NativeEvent(unittest.TestCase):
                 if(mode==="stopped") this.send({type:"turn_canceled",provider,turnId:work.turnId});
                 if(mode==="interleaved") this.send({type:"timeline",provider,item:{type:"user_message"}});
                 const event=events[0].payload.event;
+                if(mode.startsWith("paired")) {
+                  for (const {item, turnId} of page.entries.slice(3)) {
+                    if(item.type!=="tool_call") continue;
+                    if(mode.startsWith("paired-shell-") && item.detail?.type==="shell") {
+                      const command=mode==="paired-shell-changed" ? "git diff" : "";
+                      const name=mode==="paired-shell-name" ? "other" : item.name;
+                      this.send({type:"timeline",provider,turnId,item:{...item,name,status:"running",error:null,
+                                 detail:{...item.detail,command}}});
+                      if(mode==="paired-shell-empty") {
+                        this.send({type:"timeline",provider,turnId,item});
+                        continue;
+                      }
+                    }
+                    this.send({type:"timeline",provider,turnId:mode==="paired-absent" ? undefined : turnId,
+                               item:{...item,status:"running",error:null}});
+                    if(mode==="paired-missing") break;
+                    this.send({type:"timeline",provider,turnId,item});
+                    if(mode==="paired-conflict") this.send({type:"timeline",provider,turnId,item:{...item,status:"failed"}});
+                  }
+                }
                 if(mode==="fast"){this.send(event);return page;}
                 setTimeout(()=>this.send(event),10);
                 return before;
@@ -333,6 +353,10 @@ class NativeEvent(unittest.TestCase):
 
         def setup(doc):
             doc["mode"] = mode
+            if mode.startswith("paired"):
+                for key in ("before", "page"):
+                    for index, entry in enumerate(doc[key]["entries"]):
+                        entry["timestamp"] = f"2020-01-01T00:00:{index:02}.000Z"
             if mode == "parallel":
                 page = doc["page"]
                 first, second, tail = page["entries"][-3:]
@@ -350,6 +374,12 @@ class NativeEvent(unittest.TestCase):
             page = doc["initial"] = deepcopy(doc["page"])
             page["entries"] = page["entries"][:2]
             page["window"].update(maxSeq=2, nextSeq=3)
+            if mode in ("auto-close", "auto-close-zero", "broken-close"):
+                reason = "finished" if mode.startswith("auto-close") else "interrupted"
+                for agent in (doc["page"]["agent"], doc["agent"]):
+                    agent.update(status="closed", attentionReason=reason)
+                    if mode == "auto-close-zero":
+                        agent["backgroundWork"] = {"count": 0}
         if command is not None:
             row.update(status="completed", error=None, detail=dict(type="shell", command=command, output="done"))
         if failure_row is not None:
@@ -359,7 +389,7 @@ class NativeEvent(unittest.TestCase):
         if cleanup:
             activity.append(dict(later, callId="cleanup", metadata=dict(status="completed", exit=0),
                                  detail=dict(type="shell", command=cleanup)))
-        if mode == "compacted":
+        if mode in ("compacted", "paired-compacted"):
             activity.extend(dict(type="compaction", status=s) for s in ("loading", "completed"))
         native.NativeReply.write(self.case, *activity, native.answer("Review\n"+verdict), stream=setup)
         self.rows = [dispatch._parent_input(r, case.attempt["parent_input"]["owner"])
@@ -520,12 +550,116 @@ class NativeEvent(unittest.TestCase):
             return dispatch.reply._review_activity([{}, {}, {}, item], "opencode", delivery=token)
 
         self.assertFalse(activity(row)[1])
+        mcp = dict(row, mcp=dict(server="paseo", tool="get_agent_activity"))
+        self.observed = self.event("opencode", "ordinary", failure_row=mcp)
+        self.assertEqual(self.scan(closed=True)[0]["status"], "reply_observed")
+        self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "review_unconfirmed")
+        with self.assertRaises(ValueError):
+            dispatch.reply._review_activity([{}, {}, {}, mcp, dict(mcp, callId="second")], "opencode", delivery=token)
+        for changed in (dict(mcp=dict(server="other", tool="get_agent_activity")),
+                        dict(metadata=dict(paseoTool="get_agent_activity", toolCalls=[dict(tool="send_agent_message")])),
+                        dict(mcp=dict(server="paseo", tool="send_agent_message")),
+                        dict(metadata=dict(paseoTool="get_agent_activity", truncated=True)),
+                        dict(detail=dict(detail, input=dict(agentId=target, message="send"))),
+                        dict(detail=dict(detail, output=detail["output"][:-1]+', "agentId":"other"}'))):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                activity(dict(mcp, **changed))
         for wrong in (dict(name="paseo_send_agent_message"), dict(metadata={}), dict(status="running"),
                       dict(detail=dict(detail, output=json.dumps(dict(agentId="other")))),
                       dict(detail=dict(detail, output="{}")), dict(error={"message": "failed"}),
                       dict(detail=dict(detail, input=dict(agentId="different")))):
             with self.subTest(change=wrong), self.assertRaises(ValueError):
                 activity(dict(row, **wrong))
+
+    def test_auto_close_during_terminal_read_preserves_complete_event_only(self):
+        self.observed = self.event("claude", "auto-close", verdict="REJECT")
+        self.assertTrue(self.observed)
+        receipt, state = self.scan(closed=True)
+        self.assertEqual(receipt["status"], "reply_observed")
+        facts = dict(verdict="reject", answer="Review\nREJECT")
+        lifecycle.verify_reply(state, self.case.attempt, facts)
+        self.assertEqual(self.scan(closed=True)[1]["reply_proof"], state["reply_proof"])
+        self.assertFalse(self.event("claude", "broken-close", verdict="PASS"))
+
+    def test_zero_total_is_a_complete_inventory(self):
+        self.observed = self.event("claude", "ordinary", verdict="REJECT")
+        path = self.case.cli / "page.json"
+        doc = json.loads(path.read_text())
+        for agent in (doc["agent"], doc["page"]["agent"]):
+            agent["backgroundWork"] = {"count": 0}
+        path.write_text(json.dumps(doc))
+        result, state = self.scan(closed=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertIn("reply_proof", state)
+
+    def test_compact_zero_inventory_during_automatic_close(self):
+        self.observed = self.event("claude", "auto-close-zero", verdict="REJECT")
+        self.assertTrue(self.observed)
+        result, state = self.scan(closed=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertIn("reply_proof", state)
+
+    def test_no_guess_at_background_count(self):
+        self.observed = self.event("claude", "ordinary", verdict="REJECT")
+        path = self.case.cli / "page.json"
+        original = json.loads(path.read_text())
+        for missing in (None, {}, {"count": 1}, {"count": None}, {"count": 0, "runningCount": None},
+                        {"count": 0, "heartbeatCount": 1}, {"count": 0, "runningCount": 1},
+                        {"runningCount": 1}, {"runningCount": 0, "count": 1}):
+            doc = deepcopy(original)
+            for agent in (doc["agent"], doc["page"]["agent"]):
+                agent["backgroundWork"] = missing
+            path.write_text(json.dumps(doc))
+            for witnessed in (True, False):
+                with self.subTest(inventory=missing, witnessed=witnessed):
+                    result, state = self.scan(closed=True, witnessed=witnessed)
+                    self.assertEqual(result["status"], "history_unconfirmed")
+                    self.assertNotIn("reply_proof", state)
+                    self.assertNotIn("review_end", state)
+
+    @patch.object(review_processes, "_starts", return_value=({1: 100}, {}, set()))
+    @patch.object(review_processes.sys, "platform", "darwin")
+    def test_paired_terminal_results_survive_compaction_without_erasing_failures(self, starts):
+        from test_fleet_intermediate_tools import failure
+
+        missing = dict(failure(), name="Read", detail=dict(type="read"))
+        missing["error"]["content"] = "File does not exist."
+        calls = []
+        for code in (2, 1):
+            row = failure()
+            row.update(callId=f"exit-{code}", detail=dict(type="shell", command="git diff --quiet A B"))
+            row["error"].update(content=f"Exit code {code}", tool_use_id=row["callId"])
+            calls.append(row)
+        calls.extend(dict(type="tool_call", name="Bash", callId=f"compare-{index}", status="completed",
+                          error=None, detail=dict(type="shell", command="diff <(git show HEAD:a) <(git show HEAD:b)",
+                                                  output="done")) for index in range(12))
+        report = "\n".join(f"Finding {n}: preserve evidence" for n in range(1, 7)) + "\nREJECT"
+        self.observed = self.event("claude", "paired-compacted", verdict=report, failure_row=missing, extra=calls)
+        result, state = self.scan(closed=True)
+        self.assertEqual(result["status"], "review_unconfirmed", result.get("note"))
+        self.assertTrue(state["review_end"]["adverse"])
+        self.assertNotIn("reply_proof", state)
+        lifecycle.verify_reply(state, self.case.attempt, dict(verdict="unconfirmed_reject", answer="Review\n"+report))
+        self.assertEqual(self.scan(closed=True)[1]["review_end"], state["review_end"])
+        self.assertEqual(review_witness.read(json.loads(json.dumps(state))), self.observed)
+        self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
+        starts.return_value = ({1: 100, 2: 1577836808}, {2: 1}, set())
+        self.assertEqual(self.scan(closed=True)[0]["status"], "history_unconfirmed")
+
+    def test_shell_placeholder_needs_a_matching_nonempty_start(self):
+        for provider in ("claude", "opencode"):
+            with self.subTest(provider=provider):
+                event = self.event(provider, "paired-shell-start", verdict="REJECT", command="git status")
+                self.assertTrue(event)
+                self.assertIn("reviewCalls", event)
+        for mode in ("paired-shell-name", "paired-shell-changed", "paired-shell-empty"):
+            with self.subTest(mode=mode):
+                self.assertFalse(self.event("claude", mode, verdict="REJECT", command="git status"))
+
+    def test_paired_tool_must_settle_once_on_its_own_turn(self):
+        for mode in ("paired-missing", "paired-conflict", "paired-absent"):
+            with self.subTest(mode=mode):
+                self.assertFalse(self.event("claude", mode, verdict="REJECT", command="git status"))
 
     def test_opencode_denied_local_request_must_be_exact(self):
         def denied(name, **detail):
@@ -739,6 +873,22 @@ class NativeEvent(unittest.TestCase):
                             lifecycle.verify_reply(state, self.case.attempt, facts)
                 self.observed["last"] = "a" * 64
                 self.assertEqual(self.scan(closed=True)[0]["status"], "history_unconfirmed")
+
+    def test_no_terminal_credit_for_unconfirmed_written_pass(self):
+        self.event("claude", "ordinary", verdict="PASS")
+        result, state = self.scan(closed=True, witnessed=False)
+        self.assertEqual(result["status"], "review_unconfirmed")
+        self.assertNotIn("reply_proof", state)
+        end = state["review_end"]
+        self.assertNotIn("terminal_event_sha256", end)
+        self.assertNotIn("terminal_commit_sha256", end)
+        review = state["delivery"]["review"]
+        if not dispatch.reply.clean_pass(end):
+            with self.assertRaises(ValueError):
+                lifecycle.verify_reply(state, self.case.attempt,
+                                       dict(role=review["role"], revision=review["revision"],
+                                            verdict="pass", answer="Review\nPASS"))
+        lifecycle.verify_reply(state, self.case.attempt, dict(verdict="unconfirmed", answer="Review\nPASS"))
 
     def test_missing_event_hold_is_inconclusive_only(self):
         self.event("claude", "ordinary", verdict="HOLD")

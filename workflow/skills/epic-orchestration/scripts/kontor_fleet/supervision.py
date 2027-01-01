@@ -331,6 +331,21 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
     return False
 
 
+def _retire_stopped_review(project, goal, state, request, done, reason):
+    """A terminal stop leaves the receipt local. Preserve any uncertain send."""
+    token = state["delivery"]
+    # Serialize retirement with a new Start or a reopened Goal.
+    with owner(project, "publish-" + token["id"]) as held:
+        if not held:
+            return
+        delivery._read(token["id"], expected=token.get("terms_hash"), envelope=True, publisher_status=reason)
+        with guidance._history(project, wait=False) as db:
+            if (recovery_events.settlement(db, goal) == done and recovery_events.settled_review(db, state)
+                    and not db.execute("SELECT 1 FROM recovery_events WHERE goal=? AND notice='reserved'",
+                                       (goal,)).fetchone()):
+                withdraw(db, goal, expected=request)
+
+
 def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None,
           enroll=None):
     """Observe orphan orders and advance only already delegated, currently authorised handoffs."""
@@ -438,7 +453,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         results.append(dict(goal_id=goal, status="independent_check"))
                         continue
                     if done and not pending_review(db, goal) and (
-                        not durable or done[0] == "verified" or not db.execute(
+                        not durable or (done[0] == "verified" and not recovery_events.settled_review(db, state))
+                        or not db.execute(
                             "SELECT 1 FROM slots WHERE slot=? AND goal=?", (state["slot"], goal)
                         ).fetchone()
                     ):
@@ -506,6 +522,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                             with guidance._history(project, wait=False) as db:
                                 if recovery_events.settlement(db, goal) == done:
                                     withdraw(db, goal, expected=request)
+                        elif (done and done[0] == "verified" and status == "terminal"
+                              and item["recovery"]["notice"] == "local"):
+                            _retire_stopped_review(project, goal, state, request, done, decision["reason"])
                         continue
 
                 sealed_parent = (

@@ -150,7 +150,20 @@ class StartingFailure(unittest.TestCase):
                      reproduction="Inspect the revision", cause="Missing update",
                      related="Check dependent pins", test="Verify contract",
                      before="Absent", after="Present")
-        current = x.settle("repair", h.cwd, message="Correction proof: "+json.dumps(proof))
+
+        def recheck(check):
+            pending = check["delivery"]["review_findings"]
+            key, = pending
+            self.assertEqual(pending[key]["source"], report)
+            expected = case.module_head()
+            self.assertEqual(h.git_at(x.cli, "show", fresh + ":pin"), expected)
+            output = h.git_at(x.cli, "show", fresh + ":.agents/skills/check/SKILL.md")
+            self.assertEqual(output, "generated " + expected)
+            checks = {key: dict(outcome="fixed", check="Read pin and generated skill at " + fresh,
+                                observed="Both reference the corrected module " + expected)}
+            return "Review dispositions: " + json.dumps(checks) + "\nPASS"
+
+        current = x.settle("repair", h.cwd, message="Correction proof: "+json.dumps(proof), report=recheck)
         with self.assertRaises(ValueError):
             x.publish("cli", case.module["checks"] + previous["checks"])
         checks = case.module["checks"] + current["checks"]

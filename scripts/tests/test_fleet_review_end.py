@@ -781,7 +781,7 @@ class ReviewEnd(unittest.TestCase):
         work = "00000000-0000-4000-8000-000000000054"
         ready = "00000000-0000-4000-8000-000000000053"
         prompt = "Reconcile the previous report and check again."
-        watch = dict(parent=PARENT, parent_proof="a" * 64)
+        watch = dict(goal_id=goal, parent=PARENT, parent_proof="a" * 64)
         self.a["info"]["Id"] = worker
         self.labels["operation"] = self.a["seat"]["labels"]["operation"] = goal
         self.inputs = [
@@ -813,6 +813,21 @@ class ReviewEnd(unittest.TestCase):
             delivery=dict(self.state["delivery"], goal=goal, review=successor),
         )
         del state["review_end"]
+        # The original fixture predates indexed receipts. Supply its exact
+        # evidence via the supported numbered link in the disposable bundle.
+        links = self.cli / "links"
+        links.mkdir(exist_ok=True)
+        (links / "0001").symlink_to("../evidence")
+        with guidance._history("test") as db:
+            note, pending = lifecycle.review_context(db, successor, self.cli)
+        self.assertIn("Report", note)
+        self.assertEqual(len(pending), int(payload["answer"].endswith("HOLD")))
+        state["delivery"]["review_findings"] = pending
+        answer = "Reconciled\nPASS"
+        if pending:
+            checks = {key: dict(outcome="not_a_finding", check="Read the prior heading",
+                                observed="The header states no defect") for key in pending}
+            answer = "Review dispositions: " + json.dumps(checks) + "\n" + answer
         sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
         sdk.write_text(
             sdk.read_text().replace(
@@ -830,7 +845,7 @@ class ReviewEnd(unittest.TestCase):
             },""",
             )
         )
-        native.NativeReply.write(self, success(), native.answer("Reconciled\nPASS"))
+        native.NativeReply.write(self, success(), native.answer(answer))
         rows = [
             dispatch._parent_input(r, PARENT) if reply.peer(r) else r
             for r in self.a["rows"]
@@ -899,7 +914,7 @@ class ReviewEnd(unittest.TestCase):
             executor=worker,
             outcome="verified",
         )
-        payload = dict(payload, answer="Reconciled\nPASS", verdict="pass")
+        payload = dict(payload, answer=answer, verdict="pass")
         request.write_text(json.dumps(dict(fields, evidence_path=str(path))))
         path.write_text(json.dumps(dict(fields, evidence=payload)))
         self.assertTrue(guidance.record(self.cli, request)["recorded"])
