@@ -505,6 +505,7 @@ def _swe_bundle_metadata(place: dict, digest: str, *, resume: bool) -> dict[str,
         place["commit"],
         digest,
         resume=resume,
+        repair=place if "correction" in place else None,
     )
 
 
@@ -588,6 +589,7 @@ def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
             timeout=_CHECKOUT_SECONDS,
             allow_work_changes=resume,
             baseline=baseline,
+            repair=place if intent else None,
         )
         return {
             key: identity[key] for key in ("branch", "ref", "root", "git_dir")

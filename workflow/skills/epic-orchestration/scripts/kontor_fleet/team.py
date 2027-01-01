@@ -452,9 +452,15 @@ def pending(db, identity, task, assignment, revision):
         ceiling = pin["ceiling"]
     else:
         if pin:
-            from . import prior_writer
-            d._require(prior_writer.follows(db, pin, state.get("correction_proof"))
-                       and d._utc(token["ceiling"]) <= d._utc(pin["ceiling"]), "checkpoint_mismatch")
+            from . import prior_writer, successor
+            if link := token.get("follows"):
+                d._require(link["prior"] == pin["assignment"], "checkpoint_mismatch")
+                prior_writer.original(db, pin)
+                successor.ancestors(db, token)
+            else:
+                d._require(prior_writer.follows(db, pin, state.get("correction_proof")),
+                           "checkpoint_mismatch")
+            d._require(d._utc(token["ceiling"]) <= d._utc(pin["ceiling"]), "checkpoint_mismatch")
         d._require(
             token.get("id") == identity
             and token.get("task") == task

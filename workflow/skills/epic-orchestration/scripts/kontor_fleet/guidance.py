@@ -1070,6 +1070,11 @@ def record(config_dir: Path, result: Path) -> dict:
         from . import team
 
         initial = team.witness(config_dir, project, identity)
+    prepared = None
+    if outcome == "verified" and "original_evidence_hash" not in fields and "revision" in payload:
+        from . import integration
+
+        prepared = integration.prepare_result(project, identity, payload)
     live_verifier = delegated = None
     if (outcome == "verified" and "confirmation_review" in payload
             and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
@@ -1125,7 +1130,7 @@ def record(config_dir: Path, result: Path) -> dict:
                     from . import lifecycle, team
 
                     team.require_initial(db, state, fields, payload, initial, project=project)
-                    lifecycle.writer_result(state, payload, db=db)
+                    lifecycle.writer_result(state, payload, db=db, prepared=prepared)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)

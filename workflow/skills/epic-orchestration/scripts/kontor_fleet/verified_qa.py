@@ -830,7 +830,8 @@ def _swe_workspace(
     return workspace
 
 
-def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None, *, resume: bool = False, role: str = "SWE") -> dict[str, str]:
+def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None, *,
+                 resume: bool = False, role: str = "SWE", repair: dict | None = None) -> dict[str, str]:
     """Check both pinned instruction trees for a writer or a read-only architect."""
     if role not in ("SWE", "LSA") or (role == "LSA" and resume):
         raise ValueError("Unsupported instruction role or writer resume.")
@@ -921,7 +922,7 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
         if not resume:
             raise ValueError(f"Verified {role} target checkout is not at the pinned commit.")
         writer_checkout(checkout_path, commit, allow_work_changes=True,
-                        baseline=metadata.get("Instruction-Baseline-Commit") or commit)
+                        baseline=metadata.get("Instruction-Baseline-Commit") or commit, repair=repair)
     manifest_ref = f"{commit}:.github/agentic-config.lock.json"
     has_manifest = _swe_git_ok(checkout_path, "cat-file", "-e", manifest_ref)
     if (metadata["Layout"] == "materialized") != has_manifest:
@@ -1003,6 +1004,10 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
     return metadata
 
 
+class _InstructionDrift(ValueError):
+    """Only this refusal can be checked against an approved integration."""
+
+
 def writer_checkout(
     cwd: Path,
     commit: str,
@@ -1012,13 +1017,15 @@ def writer_checkout(
     baseline: str | None = None,
     integrated_base: str | None = None,
     generated: dict[str, str] | None = None,
+    repair: dict | None = None,
 ) -> dict[str, str]:
     """Validate the SWE writer's linked checkout and instruction custody.
 
     Strict mode requires a clean exact commit. Same-goal resumption
     (allow_work_changes) permits regular non-instruction writer changes and
-    descendant commits, but refuses every instruction change in the index,
-    worktree or committed history between the pinned baseline and HEAD.
+    descendant commits. Committed instruction changes before a correction
+    require a separate, exact integration proof. Later changes and every
+    instruction change in the index and worktree remain forbidden.
     """
     if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
         raise ValueError("Verified SWE requires an exact lowercase commit.")
@@ -1206,14 +1213,17 @@ def writer_checkout(
         root, "merge-base", "--is-ancestor", base, commit, timeout=timeout
     ):
         raise ValueError("Checkout or branch changed.")
-    if base != head:
+    live_head = head
+
+    def check_history(base, head, integrated_base=None, generated=None):
+        if base == head:
+            return
+        if not _swe_git_ok(root, "merge-base", "--is-ancestor", base, head, timeout=timeout):
+            raise ValueError("Checkout or branch changed.")
         base_tree = guarded_tree(base)
-        head_tree = current_tree
-        # Settlement only. Never relax live writer or resume custody.
+        head_tree = current_tree if head == live_head else guarded_tree(head)
         expected = dict(base_tree)
         if integrated_base or generated:
-            if allow_work_changes:
-                raise ValueError("Require a clean integration checkout.")
             if integrated_base:
                 if not _COMMIT.fullmatch(integrated_base) or not _swe_git_ok(
                     root, "merge-base", "--is-ancestor", integrated_base,
@@ -1229,7 +1239,31 @@ def writer_checkout(
                             expected[path] = upstream[path]
                         else:
                             expected.pop(path, None)
+            # The project renderer attests the complete inventory of each
+            # mirrored group. Only matching groups present on both sides
+            # can remove retired outputs. Local skills stay protected.
+            if generated:
+                mirrors = (".agents/skills/", ".github/skills/")
+                groups = [{path[len(prefix):].split("/")[0] for path in generated
+                           if path.startswith(prefix) and "/" in path[len(prefix):]}
+                          for prefix in mirrors]
+                for group in groups[0] & groups[1]:
+                    prefixes = tuple(prefix + group + "/" for prefix in mirrors)
+                    for path in expected.keys() - generated.keys():
+                        if path.startswith(prefixes):
+                            del expected[path]
             for path, blob in (generated or {}).items():
+                if path == "AGENTS.md":
+                    # The catalog renderer checks the workflow prefix only.
+                    # Preserve the reviewed project section byte for byte.
+                    marker = b"<!-- template-part: project -->"
+                    prior = expected.get(path)
+                    if prior is None or prior[0] != "100644":
+                        raise _InstructionDrift("Instruction history drift in target checkout: AGENTS.md")
+                    before = git("cat-file", "blob", prior[2]).split(marker)
+                    after = git("cat-file", "blob", blob).split(marker)
+                    if len(before) != 2 or len(after) != 2 or before[1] != after[1]:
+                        raise _InstructionDrift("Instruction history drift in target checkout: AGENTS.md")
                 if _swe_instruction_path(path):
                     expected[path] = ("100644", "blob", blob)
         if head_tree != expected:
@@ -1238,7 +1272,7 @@ def writer_checkout(
                 for path in set(head_tree) | set(expected)
                 if head_tree.get(path) != expected.get(path)
             )
-            raise ValueError(
+            raise _InstructionDrift(
                 "Instruction history drift in target checkout: "
                 + (changed[0] if changed else "guarded")
             )
@@ -1255,16 +1289,40 @@ def writer_checkout(
             if revision == head:
                 continue
             tree = guarded_tree(revision)
+            # Permit the exact tracked instructions once the integration
+            # commit is actually in this intermediate revision's ancestry.
+            if (integrated_base and tree == upstream
+                    and _swe_git_ok(root, "merge-base", "--is-ancestor",
+                                    integrated_base, revision, timeout=timeout)):
+                continue
             if tree != base_tree:
                 changed = sorted(
                     path
                     for path in set(tree) | set(base_tree)
                     if tree.get(path) != base_tree.get(path)
                 )
-                raise ValueError(
+                raise _InstructionDrift(
                     "Instruction history drift in target checkout: "
                     + (changed[0] if changed else "guarded")
                 )
+    if allow_work_changes and (integrated_base or generated):
+        raise ValueError("Require a clean integration checkout.")
+    try:
+        check_history(base, head, integrated_base, generated)
+    except _InstructionDrift:
+        # Recheck each completed interval against its own authenticated inputs.
+        # No current work or unrecorded intermediate commit inherits an allowance.
+        if (not repair or not repair.get("delivery_id") or base == commit
+                or repair.get("cwd") != str(root) or repair.get("commit") != commit):
+            raise
+        from . import successor
+        start = base
+        for end, upstream, outputs in successor.instruction_history(repair, base):
+            check_history(start, end, upstream, outputs)
+            start = end
+        if start != commit:
+            raise
+        check_history(commit, head)
     try:
         ref = git("symbolic-ref", "-q", "HEAD").decode().strip()
     except ValueError:

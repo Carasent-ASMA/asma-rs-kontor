@@ -283,7 +283,8 @@ def _writer(db, identity, task, *, reassessed=None, component=None, skip=None):
         d._require(row, "writer_unsettled")
         state = json.loads(row[2])
         if guidance._hash(state) == prior["state"]:
-            d._require(not rows.fetchone() and state["attempts"][-1]["assignment_id"] == prior["assignment"],
+            d._require(state["attempts"][-1]["assignment_id"] == prior["assignment"]
+                       and all(_settled_unsent(db, goal, json.loads(raw)) for goal, raw in rows),
                        "writer_unsettled")
             rows = [row[1:]]
         else:
@@ -365,7 +366,7 @@ def _writer_checkout(root, revision, state, *, base=None, outputs=None):
     d._require(status == hashlib.sha256(b"").hexdigest(), "checkout_changed")
 
 
-def writer_result(state, payload, *, db=None):
+def writer_result(state, payload, *, db=None, prepared=None):
     """Check a new writer success before it becomes an immutable final result."""
     from . import legacy
 
@@ -387,7 +388,11 @@ def writer_result(state, payload, *, db=None):
                     reconciliation._git(root, "merge-base", "--is-ancestor", ancestor, revision)
             outputs = {}
             if integration.current(record, task, component).get("dependencies"):
-                seal, outputs = integration.combination(db, token["id"], record, task, component, revision)
+                d._require(prepared, "combination_changed")
+                seal, outputs = prepared
+                d._require(guidance._hash(outputs) == seal["generated"], "combination_changed")
+                integration.combination(db, token["id"], record, task, component,
+                                        revision, prepared=seal)
                 if base:
                     d._require(token["follows"]["inputs"] == seal["inputs"], "combination_changed")
             _writer_checkout(root, revision, state, base=base, outputs=outputs)
@@ -669,8 +674,10 @@ def fence(db, identity, task, goal, review):
     assignment, digest, agent, ceiling, slot = _writer(db, identity, task, component=component)
     record = d._read(identity, envelope=True)
     if integration.current(record, task, component).get("dependencies"):
-        seal, _ = integration.combination(db, identity, record, task, component, review["revision"])
-        d._require(review.get("combination") == seal, "combination_changed")
+        # The anchor was prepared by the verified reader, never from the placement.
+        d._require(review.get("combination"), "combination_changed")
+        integration.combination(db, identity, record, task, component, review["revision"],
+                                prepared=review["combination"])
     d._require(agent == review["builder"] and slot == review["slot"]
                and (assignment, digest, ceiling) == (review["writer"], review["evidence"], review["ceiling"])
                and child_id(identity, review) == goal, "checkpoint_mismatch")

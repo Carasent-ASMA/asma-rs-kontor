@@ -421,7 +421,7 @@ def fence(db, project, state):
             if part:
                 _require(part["checkout"] == token.get("checkout"), "checkout_changed")
             if "follows" in token:
-                successor.fence(db, token)
+                successor.fence(db, token, state.get("correction_proof"))
             if "follows" not in token and not token.get("component") and (
                     pin := (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(task)):
                 from . import prior_writer
@@ -533,11 +533,19 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
                  and fields["role"] in ("SWE", "DEV"), "checkpoint_mismatch")
         token = dict(id=place["delivery_id"], task=name, goal=fields["goal_id"],
                      ceiling=place["expires_at"], component=place.get("component"))
-        child["follows"] = successor.prepare(db, record, token, place["follows"],
-                                             Path(place["cwd"]), place["commit"])
+        child["follows"] = successor.prepare(
+            db, record, token, place["follows"], Path(place["cwd"]), place["commit"],
+            reserved=bool(reserved and reserved.get("follows")))
         child["baseline"] = place["commit"]
         child.pop("brief_hash", None)
         return child
+    if extension and db and intent and "checkpoint_path" not in intent:
+        from . import successor
+        token = dict(id=place["delivery_id"], task=name, ceiling=place["expires_at"],
+                     component=place.get("component"))
+        if link := successor.correction(db, record, token, intent):
+            child.update(baseline=link["commit"], follows=link)
+            return child
     if not place.get("component") and (pin := (extension or {}).get("prior_writers", {}).get(name)):
         _require(any(item.get("assignment_id") == pin["assignment"]
                      and item.get("rejected_commit") == pin["revision"]
@@ -626,7 +634,7 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
             if target := place.get("verification_of"):
                 from . import delegation
                 delegation._target(db, target, place, watch["parent"], None, watch)
-    elif "follows" in place:
+    elif "follows" in place or "correction" in place:
         with _reader(project, False) as db:
             terms = task_terms(place, fields=fields, db=db, reserved=prior)
     else:
