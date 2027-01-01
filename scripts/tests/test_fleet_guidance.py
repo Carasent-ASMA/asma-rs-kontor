@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -1015,6 +1016,21 @@ class GuidanceTests(unittest.TestCase):
                 self.prepare("one")
         self.override = {}
         self.assertEqual(self.prepare("one", brief="Modified")["sample_count"], 0)
+
+    def test_optional_tooling_lstat_io_error_is_preserved_and_absent_is_allowed(self):
+        self.assertEqual(guidance._config(self.root, include_settings=True)[1], {})
+        target = self.root / "orchestration/tooling.yml"
+        real = os.lstat
+
+        def failing(path, *args, **kwargs):
+            if not isinstance(path, int) and os.fspath(path) == str(target):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+            return real(path, *args, **kwargs)
+
+        with patch("os.lstat", failing), self.assertRaises(OSError) as raised:
+            guidance._config(self.root, include_settings=True)
+        self.assertEqual(raised.exception.errno, errno.EIO)
+        self.assertIn(str(target), str(raised.exception))
 
     def test_refuse_invalid_or_ambiguous_provenance(self):
         for text in (

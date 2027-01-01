@@ -72,7 +72,7 @@ pub fn write_config(folder: &Path, project: &str) {
 
 pub fn workspace_config(project_key: &str, site: &str, extra: &str) -> String {
     format!(
-        "  key: {project_key}\n  tracker:\n    kind: jira\n    site: '{site}'\n    project_key: {project_key}\n{extra}"
+        "  key: {project_key}\n  resource_roots:\n    project: example-org/example-project\n  tracker:\n    kind: jira\n    site: '{site}'\n    project_key: {project_key}\n{extra}"
     )
 }
 

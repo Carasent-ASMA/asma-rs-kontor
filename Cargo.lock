@@ -2752,6 +2752,7 @@ dependencies = [
  "clap_complete",
  "futures",
  "kontor-api",
+ "kontor-config",
  "kontor-core",
  "kontor-daemon",
  "kontor-fleet",
@@ -2774,6 +2775,19 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "kontor-config"
+version = "0.4.1"
+dependencies = [
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.0",
+ "tempfile",
 ]
 
 [[package]]

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -19,7 +21,15 @@ sys.path.insert(0, str(ROOT / "workflow/skills/epic-orchestration/scripts"))
 from kontor_fleet import direct, dispatch, guidance, tracking, watcher  # noqa: E402
 from kontor_fleet.__main__ import main  # noqa: E402
 from kontor_fleet.project import Project  # noqa: E402
-from test_fleet_project import configure  # noqa: E402
+from test_fleet_project import (  # noqa: E402
+    _local_state,
+    _os_error_at,
+    _pending_world,
+    _remove_local_pin,
+    assert_private_local_pin,
+    configure,
+    fixed_umask,
+)
 
 BINDING = "team/example/make"
 
@@ -721,7 +731,7 @@ def test_override_show_and_dispatch_never_move_the_machine_selection(world, monk
     assert machine.selected() == pin and sorted(machine.history.iterdir()) == history
 
 
-def test_machine_show_promotes_an_edit_like_the_thin_layer(world, monkeypatch, capsys):
+def test_machine_show_only_promotes_an_edit_with_sync(world, monkeypatch, capsys):
     _, folder, machine, old = world
     fleet = folder / "orchestration/fleet.yml"
     fleet.write_bytes(fleet.read_bytes() + b"# machine edit\n")
@@ -729,6 +739,10 @@ def test_machine_show_promotes_an_edit_like_the_thin_layer(world, monkeypatch, c
     assert code == 0
     shown = json.loads(out)
     assert shown["source"] == "local" and shown["config_dir"] == str(machine.selected())
+    assert shown["config_dir"] == str(old)
+    code, out, _ = invoke(monkeypatch, capsys, "--config-dir", str(folder), "show", "--sync")
+    assert code == 0
+    shown = json.loads(out)
     assert shown["config_dir"] != str(old)
     assert shown["policy_hash"] == sha((machine.selected() / "orchestration/fleet.yml").read_bytes())
 
@@ -1091,3 +1105,944 @@ def test_refusal_reason_does_not_echo_parser_text():
     reason = _reason(direct.yaml.YAMLError("SECRET-PARSER-TEXT"))
     assert reason == "Invalid YAML configuration."
     assert "SECRET-PARSER-TEXT" not in reason
+
+
+def _alias_world(tmp_path, monkeypatch, variant, *, watcher_label=None):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal, alias = _legacy_alias(root, variant)
+    write_host(normal)
+    if watcher_label is not None:
+        write_watcher(normal, label=watcher_label)
+    machine = Project(normal)
+    pin = machine.bind()
+    return root, normal, alias, machine, pin
+
+
+def _selected_alias_invoke(monkeypatch, capsys, selector, alias, *args):
+    if selector == "environment":
+        monkeypatch.setenv("KONTOR_CONFIG_DIR", str(alias))
+        return invoke(monkeypatch, capsys, *args)
+    monkeypatch.delenv("KONTOR_CONFIG_DIR", raising=False)
+    return invoke(monkeypatch, capsys, "--config-dir", str(alias), *args)
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+@pytest.mark.parametrize("variant", ["leaf", "parent", "composed", "decomposed", "volume"])
+def test_registered_alias_show_retained_and_sync_use_machine_selection(
+    tmp_path, monkeypatch, capsys, selector, variant
+):
+    _, normal, alias, machine, pin = _alias_world(tmp_path, monkeypatch, variant)
+    before = tree(machine.state)
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["source"] == "local"
+    assert shown["config_dir"] == str(pin)
+    assert shown["snapshot"] == pin.name
+    assert tree(machine.state) == before
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show", "--pin", pin.name
+    )
+    assert code == 0, err
+    retained = json.loads(out)
+    assert retained["config_dir"] == str(pin)
+    assert retained["snapshot"] == pin.name
+    assert tree(machine.state) == before
+
+    (normal / "pending.yml").write_text("pending: true\n")
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show"
+    )
+    assert code == 0, err
+    assert json.loads(out)["snapshot"] == pin.name
+    assert tree(machine.state) == before
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show", "--sync"
+    )
+    assert code == 0, err
+    refreshed = json.loads(out)
+    assert refreshed["source"] == "local"
+    assert refreshed["snapshot"] != pin.name
+    assert refreshed["config_dir"] == str(machine.selected())
+    assert refreshed["snapshot"] == machine.selected().name
+    assert refreshed["policy_hash"] == sha(
+        (machine.selected() / "orchestration/fleet.yml").read_bytes()
+    )
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+@pytest.mark.parametrize("variant", ["leaf", "parent", "composed", "decomposed", "volume"])
+def test_registered_alias_dispatch_tick_and_recover_route_to_owner(
+    tmp_path, monkeypatch, capsys, selector, variant
+):
+    root, normal, alias, machine, pin = _alias_world(
+        tmp_path, monkeypatch, variant, watcher_label="example.watcher"
+    )
+    assignment, placement = inputs(root)
+    dispatched = []
+
+    def observe(path, host, binding, assignment_path, placement_path, unavailable, excluded, check, **kwargs):
+        dispatched.append((path, host, binding, assignment_path, placement_path, kwargs))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(dispatch, "dispatch", observe)
+    for observe_only in (False, True):
+        command = ["dispatch", "--binding-key", BINDING,
+                   "--assignment", str(assignment), "--placement", str(placement)]
+        if observe_only:
+            command.append("--observe")
+        code, out, err = _selected_alias_invoke(
+            monkeypatch, capsys, selector, alias, *command
+        )
+        assert code == 0, err
+        assert dispatched[-1][0] == pin
+        assert dispatched[-1][5]["observe"] is observe_only
+        answer = json.loads(out)
+        assert answer["config_dir"] == str(pin)
+        assert answer["snapshot"] == pin.name
+        assert machine.selected() == pin
+
+    ticks = []
+    monkeypatch.setattr(
+        watcher.Watcher,
+        "tick",
+        lambda self: ticks.append(
+            (self.tracker.config, self.standing.label, self.standing.config, self.schema)
+        ) or [],
+    )
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "tick"
+    )
+    assert code == 0, err
+    assert json.loads(out) == []
+    assert ticks[-1] == (
+        machine.config, "example.watcher", machine.config, watcher._SCHEMA
+    )
+
+    recovered = []
+
+    def recover(self, selected, digest):
+        recovered.append(
+            (
+                self.tracker.config,
+                self.standing.label,
+                self.standing.config,
+                selected,
+                digest,
+            )
+        )
+        return []
+
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    digest = "a" * 64
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "recover", "--digest", digest
+    )
+    assert code == 0, err
+    assert recovered[-1] == (
+        machine.config,
+        "example.watcher",
+        machine.config,
+        pin,
+        digest,
+    )
+
+    authorized = []
+
+    def authorize(self, selected, standing, bindings):
+        authorized.append(
+            (self.tracker.config, self.standing.label, selected, standing, bindings)
+        )
+        return {"digest": "c" * 64}
+
+    monkeypatch.setattr(watcher.Watcher, "authorize", authorize)
+    code, out, err = _selected_alias_invoke(
+        monkeypatch,
+        capsys,
+        selector,
+        alias,
+        "authorize-recovery",
+        "--standing-sha256",
+        "b" * 64,
+        "--binding-key",
+        BINDING,
+    )
+    assert code == 0, err
+    assert authorized[-1] == (
+        machine.config,
+        "example.watcher",
+        pin,
+        "b" * 64,
+        (BINDING,),
+    )
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+def test_registered_alias_controls_refuse_links_malformed_and_unregistered(
+    tmp_path, monkeypatch, capsys, selector
+):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal = configure(root / "Work/config", "ONE").resolve()
+    write_host(normal)
+    machine = Project(normal)
+    pin = machine.bind()
+    before = tree(machine.state)
+
+    link = root / "linked-config"
+    link.symlink_to(normal, target_is_directory=True)
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, link, "show"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "link" in err.lower()
+    assert tree(machine.state) == before
+
+    missing = root / "missing/config"
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, missing, "show"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert tree(machine.state) == before
+
+    original = machine.record.read_bytes()
+    machine.record.write_text("{broken")
+    machine.record.chmod(0o600)
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, normal, "show"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "unreadable" in err.lower()
+    assert str(machine.record) in err
+    assert machine.record.read_bytes() == b"{broken"
+    machine.record.write_bytes(original)
+    machine.record.chmod(0o600)
+
+    copy = root / "copy"
+    shutil.copytree(machine.config, copy)
+    copy_alias = copy.with_name("COPY")
+    if not copy_alias.exists() or not copy_alias.samefile(copy):
+        copy_alias = copy
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, copy_alias, "show"
+    )
+    assert code == 0
+    shown = json.loads(out)
+    assert shown["source"] == "override"
+    assert Path(shown["config_dir"]).samefile(copy)
+    assert machine.selected() == pin and tree(machine.state) == before
+
+    other = configure(root / "Other/config", "TWO").resolve()
+    other_alias = other.with_name("CONFIG")
+    if not other_alias.exists() or not other_alias.samefile(other):
+        other_alias = other
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, other_alias, "show"
+    )
+    assert code == 0 and json.loads(out)["source"] == "override"
+    assert machine.selected() == pin and tree(machine.state) == before
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, other_alias, "show", "--sync"
+    )
+    assert code == 0 and json.loads(out)["source"] == "override"
+    assert machine.selected() == pin and tree(machine.state) == before
+
+
+@pytest.mark.parametrize("variant", ["leaf", "composed", "decomposed"])
+def test_registered_alias_selects_its_own_owner_not_another_project(
+    tmp_path, monkeypatch, capsys, variant
+):
+    from test_fleet_registration import _legacy_alias
+
+    root, normal, alias, machine, pin = _alias_world(tmp_path, monkeypatch, variant)
+    other_root = root / "other"
+    other_root.mkdir()
+    other_normal, other_alias = _legacy_alias(other_root, variant, "TWO")
+    write_host(other_normal)
+    other = Project(other_normal)
+    other_pin = other.bind()
+    first_before = tree(machine.state)
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, "flag", other_alias, "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["project"] == other.identity
+    assert shown["snapshot"] == other_pin.name
+    assert shown["config_dir"] == str(other_pin)
+    assert tree(machine.state) == first_before
+    assert machine.selected() == pin and other.selected() == other_pin
+
+
+def _state_alias_world(tmp_path, monkeypatch, variant):
+    from test_fleet_registration import _state_alias
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    config = configure(root / "Work/config", "ONE").resolve()
+    write_host(config)
+    write_watcher(config, label="example.watcher")
+    machine = Project(config)
+    pin = machine.bind()
+    settings = machine.state / "defaults.json"
+    settings.write_text('{"schema_version": 1}\n')
+    settings.chmod(0o600)
+    return root, normal, alias, config, machine, pin
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+def test_target_recognises_retained_snapshot_typed_in_physical_alias(
+    tmp_path, monkeypatch, capsys, variant
+):
+    from kontor_fleet.__main__ import _target
+    from test_fleet_registration import _state_alias
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(normal))
+    config = configure(root / "Work/config", "ONE").resolve()
+    write_host(config)
+    machine = Project(config)
+    pin = machine.bind()
+    typed = alias / pin.relative_to(normal)
+    if typed == pin or not typed.exists() or not typed.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    record_before = machine.record.read_bytes()
+    selector_before = machine.selector.read_bytes()
+    config_before = tree(machine.config)
+    state_before = tree(machine.state)
+    owner, own, folder = _target(typed)
+    assert owner is not None and not own
+    expected = owner.retained(pin.name)
+    assert folder == expected and folder.samefile(pin)
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(typed), "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["source"] == "override" and shown["config_dir"] == str(expected)
+    assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+    assert machine.record.read_bytes() == record_before
+    assert machine.selector.read_bytes() == selector_before
+    assert tree(machine.config) == config_before
+    assert tree(machine.state) == state_before
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+@pytest.mark.parametrize("snapshot_spelling", ["alias", "canonical"])
+def test_state_root_alias_recognises_snapshot_owner_and_routes_recover_and_dispatch(
+    tmp_path, monkeypatch, capsys, variant, snapshot_spelling
+):
+    from kontor_fleet.__main__ import _target
+
+    root, normal, alias_root, config, machine, pin = _state_alias_world(
+        tmp_path, monkeypatch, variant
+    )
+    record_before = machine.record.read_bytes()
+    selector_before = machine.selector.read_bytes()
+    config_before = tree(machine.config)
+    state_before = tree(machine.state)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias_root))
+    typed = alias_root / pin.relative_to(normal) if snapshot_spelling == "alias" else pin
+    if snapshot_spelling == "alias":
+        assert typed != pin and typed.samefile(pin)
+    owner, own, folder = _target(typed)
+    assert owner is not None and not own
+    expected = owner.retained(pin.name)
+    assert folder == expected and folder.samefile(pin)
+    assert owner.state == alias_root / "kontor/projects" / machine.identity
+    assert owner.selector == alias_root / "kontor/projects" / machine.identity / "selected"
+    assert owner.record.samefile(machine.record)
+    assert owner.selector.samefile(machine.selector)
+    assert owner.config == config
+
+    for _ in range(2):
+        code, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(typed), "show"
+        )
+        assert code == 0, err
+        shown = json.loads(out)
+        assert shown["source"] == "override"
+        assert shown["config_dir"] == str(expected) and shown["project"] == machine.identity
+        assert shown["snapshot"] is None
+        assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+        assert _target(typed)[2] == expected
+    assert tree(machine.config) == config_before
+    assert tree(machine.state) == state_before
+
+    recovered = []
+
+    def recover(self, selected, digest):
+        recovered.append(
+            (
+                self.tracker.config,
+                self.tracker.selector,
+                self.standing.label,
+                self.schema,
+                selected,
+                digest,
+            )
+        )
+        return [{"status": "ok"}]
+
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    digest = "a" * 64
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(typed), "recover", "--digest", digest
+    )
+    assert code == 0, err
+    assert json.loads(out) == [{"status": "ok"}]
+    trained_config, trained_selector, label, schema, selected, got = recovered[-1]
+    assert trained_config == config and trained_selector.samefile(machine.selector)
+    assert label == "example.watcher" and got == digest
+    assert selected == expected and selected.samefile(pin)
+    assert tree(machine.config) == config_before
+    assert tree(machine.state) == state_before
+
+    assignment, placement = inputs(root)
+    delivered = []
+
+    def observe(
+        selected_path, host, binding, assignment_path, placement_path,
+        unavailable, excluded, check, **kwargs
+    ):
+        delivered.append((selected_path, host, binding, kwargs))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(dispatch, "dispatch", observe)
+    code, out, err = invoke(
+        monkeypatch,
+        capsys,
+        "--config-dir",
+        str(typed),
+        "dispatch",
+        "--binding-key",
+        BINDING,
+        "--assignment",
+        str(assignment),
+        "--placement",
+        str(placement),
+        "--no-supervise",
+    )
+    assert code == 0, err
+    selected_path, host, binding, kwargs = delivered[-1]
+    assert selected_path == expected and selected_path.samefile(pin)
+    assert host == config / "host.yml"
+    assert binding == BINDING and not kwargs["supervise"]
+    answer = json.loads(out)
+    assert answer["snapshot"] == pin.name and answer["config_dir"] == str(expected)
+    assert tree(machine.config) == config_before
+    assert tree(machine.state) == state_before
+    assert machine.record.read_bytes() == record_before
+    assert machine.selector.read_bytes() == selector_before
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+@pytest.mark.parametrize("variant", ["normal", "case", "volume", "composed", "decomposed"])
+def test_explicit_snapshot_flag_env_routes_older_and_current_without_writes(
+    tmp_path, monkeypatch, capsys, selector, variant
+):
+    from kontor_fleet.__main__ import _target
+    from test_fleet_registration import _state_alias
+
+    root = tmp_path.resolve()
+    normal, alias = _state_alias(root, variant)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias))
+    config = configure(root / "Work/config", "ONE").resolve()
+    write_host(config)
+    write_watcher(config, label="example.watcher")
+    machine = Project(config)
+    prior = machine.bind()
+    fleet = config / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# changed settings\n")
+    current = machine.current(force=True)
+    assert current != prior
+    defaults = machine.state / "defaults.json"
+    defaults.write_text('{"schema_version": 1, "setting": true}\n')
+    defaults.chmod(0o600)
+    record_before = machine.record.read_bytes()
+    selector_before = machine.selector.read_bytes()
+    host_before = (config / "host.yml").read_bytes()
+    tooling_before = (config / "orchestration/tooling.yml").read_bytes()
+    config_before = tree(config)
+    state_before = tree(machine.state)
+    assignment, placement = inputs(root)
+    recovered, delivered = [], []
+
+    def recover(self, selected, digest):
+        recovered.append((self.tracker.config, self.standing.label, selected, digest))
+        return [{"status": "ok"}]
+
+    def observe(
+        selected_path, host, binding, assignment_path, placement_path,
+        unavailable, excluded, check, **kwargs
+    ):
+        delivered.append((selected_path, host, binding, kwargs))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    monkeypatch.setattr(dispatch, "dispatch", observe)
+    for pin in (prior, current):
+        expected = Project(config).retained(pin.name)
+        assert expected.samefile(pin)
+        explicit_paths = [pin]
+        if alias != normal or pin == prior:
+            canonical = normal / pin.relative_to(alias)
+            if canonical != pin:
+                explicit_paths.append(canonical)
+        for explicit in explicit_paths:
+            assert explicit.exists() and explicit.samefile(pin)
+            owner, own, folder = _target(explicit)
+            assert owner is not None and not own
+            assert folder == expected and folder.samefile(pin)
+            for _ in range(2):
+                code, out, err = _selected_alias_invoke(
+                    monkeypatch, capsys, selector, explicit, "show"
+                )
+                assert code == 0, err
+                shown = json.loads(out)
+                assert shown["source"] == "override"
+                assert shown["config_dir"] == str(expected)
+                assert shown["snapshot"] is None
+                assert shown["policy_hash"] == sha(
+                    (expected / "orchestration/fleet.yml").read_bytes()
+                )
+                assert _target(explicit)[2] == expected
+            code, out, err = _selected_alias_invoke(
+                monkeypatch, capsys, selector, explicit, "recover",
+                "--digest", "d" * 64,
+            )
+            assert code == 0, err
+            assert json.loads(out) == [{"status": "ok"}]
+            assert recovered[-1] == (config, "example.watcher", expected, "d" * 64)
+            assert recovered[-1][2] == expected and recovered[-1][2].samefile(pin)
+            code, out, err = _selected_alias_invoke(
+                monkeypatch, capsys, selector, explicit, "dispatch",
+                "--binding-key", BINDING,
+                "--assignment", str(assignment),
+                "--placement", str(placement),
+                "--no-supervise",
+            )
+            assert code == 0, err
+            selected_path, host, binding, kwargs = delivered[-1]
+            assert selected_path == expected and selected_path.samefile(pin)
+            assert host == config / "host.yml"
+            assert binding == BINDING and not kwargs["supervise"]
+            answer = json.loads(out)
+            assert answer["snapshot"] == pin.name and answer["config_dir"] == str(expected)
+            assert machine.record.read_bytes() == record_before
+            assert machine.selector.read_bytes() == selector_before
+            assert (config / "host.yml").read_bytes() == host_before
+            assert (config / "orchestration/tooling.yml").read_bytes() == tooling_before
+            assert defaults.read_bytes() == b'{"schema_version": 1, "setting": true}\n'
+            assert tree(config) == config_before
+            assert tree(machine.state) == state_before
+    assert machine.bind() == current
+    assert machine.selected() == current
+    assert machine.record.read_bytes() == record_before
+    assert machine.selector.read_bytes() == selector_before
+    assert tree(config) == config_before
+    assert tree(machine.state) == state_before
+
+
+@pytest.mark.parametrize("variant", ["case", "volume", "composed", "decomposed"])
+def test_selection_changed_compares_snapshot_paths_physically(
+    tmp_path, monkeypatch, variant
+):
+    from kontor_fleet.__main__ import _selection_changed
+
+    root, normal, alias_root, _, machine, pin = _state_alias_world(
+        tmp_path, monkeypatch, variant
+    )
+    typed = alias_root / pin.relative_to(normal)
+    if not typed.exists() or not typed.samefile(pin):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    assert _selection_changed(machine, typed) is False
+    assert _selection_changed(machine, pin) is False
+
+
+def _interrupt_pending(project, monkeypatch, *, shared=None, rebind=False):
+    real_replace = os.replace
+
+    def fail_selector(source, target, *args, **kwargs):
+        if Path(target).name == "selected":
+            raise OSError(28, "No space left on device")
+        return real_replace(source, target, *args, **kwargs)
+
+    from kontor_fleet.project import SelectionError
+
+    with monkeypatch.context() as local:
+        local.setattr(os, "replace", fail_selector)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind(shared=shared, rebind=rebind)
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("command", ["bind", "rebind", "sync"])
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+def test_local_pending_missing_rebuilds_on_explicit_commands_under_umask(
+    tmp_path, monkeypatch, capsys, kind, command, mask
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    folder = configure(root / "one/configs", "ONE").resolve()
+    machine = Project(folder)
+    shared = root / "shared.yml"
+    old = None
+    if kind == "enrolled-rebind":
+        old = machine.bind()
+        shared.write_bytes((folder / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_pending(machine, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_pending(machine, monkeypatch)
+    record = json.loads(machine.record.read_text())
+    digest = record["pending_snapshot"]
+    pin = machine.history / digest
+    assert_private_local_pin(pin)
+    old_selector = machine.selector.read_bytes() if machine.selector.exists() else None
+    _remove_local_pin(pin)
+    assert not pin.exists()
+    if kind == "enrolled-rebind":
+        args = {
+            "bind": ("bind", "--shared-fleet", str(shared)),
+            "rebind": ("bind", "--shared-fleet", str(shared), "--rebind"),
+            "sync": ("show", "--sync"),
+        }[command]
+    else:
+        args = {
+            "bind": ("bind",),
+            "rebind": ("bind", "--rebind"),
+            "sync": ("show", "--sync"),
+        }[command]
+    with fixed_umask(mask):
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), *args)
+        assert code == 0, (out, err)
+        shown = json.loads(out)
+        assert shown["config_dir"] == str(pin) and shown["snapshot"] == pin.name
+        assert_private_local_pin(pin)
+        if old is not None:
+            assert machine.retained(old.name) == old
+            assert_private_local_pin(old)
+            if command == "bind":
+                assert old_selector is not None
+    record_after = json.loads(machine.record.read_text())
+    assert "pending_snapshot" not in record_after
+    assert record_after == {k: v for k, v in record.items() if k != "pending_snapshot"}
+    assert machine.selector.read_text() == f"{pin}\n"
+    assert sorted(machine.history.iterdir()) == sorted(
+        [old, pin] if old is not None else [pin]
+    )
+    if old is not None and command != "bind":
+        assert machine.selector.read_bytes() != old_selector
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+def test_pending_missing_read_only_override_and_other_project_stay_unrepaired(
+    tmp_path, monkeypatch, capsys, kind
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    folder = configure(root / "one/configs", "ONE").resolve()
+    write_host(folder)
+    machine = Project(folder)
+    other = Project(configure(root / "two/configs", "TWO").resolve())
+    other_pin = other.bind()
+    other_before = tree(other.state)
+    old = None
+    shared = root / "shared.yml"
+    if kind == "enrolled-rebind":
+        old = machine.bind()
+        shared.write_bytes((folder / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_pending(machine, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_pending(machine, monkeypatch)
+    record_bytes = machine.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = machine.history / digest
+    old_selector = machine.selector.read_bytes() if machine.selector.exists() else None
+    _remove_local_pin(pin)
+    before = tree(machine.state)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), "show")
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "Missing saved snapshot" in err
+    assert tree(machine.state) == before
+    if old is not None:
+        code, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(folder), "show", "--pin", old.name
+        )
+        assert code == 0, (out, err)
+        assert json.loads(out)["snapshot"] == old.name
+        assert machine.retained(old.name) == old
+        assert tree(machine.state) == before
+        for argv in (
+            ("--config-dir", str(old), "show"),
+            ("--config-dir", str(old), "show", "--sync"),
+        ):
+            code, out, err = invoke(monkeypatch, capsys, *argv)
+            assert code == 0, (out, err)
+            shown = json.loads(out)
+            assert shown["source"] == "override"
+            assert shown["config_dir"] == str(old) and shown["snapshot"] is None
+            assert tree(machine.state) == before
+    assert other.bind() == other_pin
+    assert other.selected() == other_pin
+    assert tree(other.state) == other_before
+    assert machine.record.read_bytes() == record_bytes
+    assert not pin.exists()
+    if old_selector is None:
+        assert not machine.selector.exists()
+    else:
+        assert machine.selector.read_bytes() == old_selector
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+def test_pending_missing_changed_source_commands_hold_without_writes(
+    tmp_path, monkeypatch, capsys, kind
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    folder = configure(root / "one/configs", "ONE").resolve()
+    write_host(folder)
+    machine = Project(folder)
+    shared = root / "shared.yml"
+    if kind == "enrolled-rebind":
+        machine.bind()
+        shared.write_bytes((folder / "orchestration/fleet.yml").read_bytes() + b"\n# shared\n")
+        _interrupt_pending(machine, monkeypatch, shared=shared, rebind=True)
+    else:
+        _interrupt_pending(machine, monkeypatch)
+    record_bytes = machine.record.read_bytes()
+    digest = json.loads(record_bytes)["pending_snapshot"]
+    pin = machine.history / digest
+    _remove_local_pin(pin)
+    if kind == "enrolled-rebind":
+        shared_backup = shared.read_bytes()
+        shared.write_bytes(shared_backup + b"\n# changed\n")
+        attempts = (
+            ("bind", "--shared-fleet", str(shared)),
+            ("bind", "--shared-fleet", str(shared), "--rebind"),
+            ("show", "--sync"),
+        )
+    else:
+        fleet = folder / "orchestration/fleet.yml"
+        fleet_backup = fleet.read_bytes()
+        fleet.write_bytes(fleet_backup + b"\n# changed\n")
+        attempts = (("bind",), ("bind", "--rebind"), ("show", "--sync"))
+    before = tree(machine.state)
+    for argv in attempts:
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), *argv)
+        assert code == 1 and json.loads(out)["status"] == "held"
+        assert "changed" in err or "interrupted" in err
+        assert tree(machine.state) == before
+    assert machine.record.read_bytes() == record_bytes
+    assert not pin.exists()
+    if kind == "enrolled-rebind":
+        shared.write_bytes(shared_backup)
+    else:
+        fleet.write_bytes(fleet_backup)
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(folder), "show", "--sync"
+    )
+    assert code == 0, (out, err)
+    assert json.loads(out)["snapshot"] == digest
+    assert_private_local_pin(pin)
+    assert "pending_snapshot" not in json.loads(machine.record.read_text())
+
+
+@pytest.mark.parametrize("kind", ["first-bind", "enrolled-rebind"])
+@pytest.mark.parametrize("profile", ["healthy", "empty"])
+@pytest.mark.parametrize("op", ["bind", "sync"])
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_pending_pin_lstat_cli_keeps_real_error_without_advice(
+    tmp_path, monkeypatch, capsys, kind, profile, op, code, persistent
+):
+    world = _pending_world(tmp_path, monkeypatch, kind, profile)
+    before = _local_state(world.state)
+    if op == "sync":
+        args = ("--config-dir", str(world.config), "show", "--sync")
+    elif world.shared is not None:
+        args = (
+            "--config-dir",
+            str(world.config),
+            "bind",
+            "--shared-fleet",
+            str(world.shared),
+            "--rebind",
+        )
+    else:
+        args = ("--config-dir", str(world.config), "bind")
+    hits = []
+    real_lstat = Path.lstat
+
+    def fail_lstat(self):
+        if self == world.pin:
+            hits.append(1)
+            if persistent or len(hits) == 1:
+                raise OSError(code, os.strerror(code), str(self))
+        return real_lstat(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "lstat", fail_lstat)
+        for _ in range(2 if persistent else 1):
+            code_seen, out, err = invoke(monkeypatch, capsys, *args)
+            assert code_seen == 1 and json.loads(out)["status"] == "held"
+            assert os.strerror(code) in err
+            assert "move it aside" not in err
+            assert "Invalid configuration history" not in err
+            assert _local_state(world.state) == before
+    assert hits
+    code_seen, out, err = invoke(monkeypatch, capsys, *args)
+    if profile == "healthy":
+        assert code_seen == 0, (out, err)
+        assert "pending_snapshot" not in json.loads(world.project.record.read_text())
+        assert_private_local_pin(world.pin)
+    else:
+        assert code_seen == 1 and "move it aside" in err
+        assert _local_state(world.state) == before
+
+
+@pytest.mark.parametrize("state", ["published", "pending"])
+@pytest.mark.parametrize(
+    "call, relative",
+    [
+        ("stat", None),
+        ("stat", "orchestration/fleet.yml"),
+        ("lstat", "orchestration/tooling.yml"),
+        ("scandir", "orchestration/extra"),
+    ],
+    ids=["stat-snapshot", "stat-fleet", "lstat-optional-tooling", "scandir-nested"],
+)
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_cli_snapshot_inspection_errors_preserve_path_and_selection(
+    tmp_path, monkeypatch, capsys, state, call, relative, code
+):
+    if state == "published":
+        root = tmp_path.resolve()
+        state_root = root / "state"
+        state_root.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_root))
+        config = configure(root / "config", "ONE")
+        extra = config / "orchestration/extra"
+        extra.mkdir(parents=True)
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        project = Project(config)
+        pin = project.bind()
+    else:
+        world = _pending_world(tmp_path, monkeypatch, "first-bind", nested=True)
+        project, pin = world.project, world.pin
+    target = pin / relative if relative else pin
+    record_before = project.record.read_bytes()
+    selector_before = (
+        project.selector.read_bytes() if os.path.lexists(project.selector) else None
+    )
+    history_before = sorted(path.name for path in project.history.iterdir())
+    with _os_error_at(monkeypatch, call, target, code) as hits:
+        for args in (
+            ("--config-dir", str(project.config), "show"),
+            ("--config-dir", str(project.config), "show", "--sync"),
+        ):
+            code_seen, out, err = invoke(monkeypatch, capsys, *args)
+            assert code_seen == 1 and json.loads(out)["status"] == "held"
+            assert os.strerror(code) in err
+            assert str(target) in err
+            assert "move it aside" not in err
+            assert "Invalid configuration history" not in err
+            assert project.record.read_bytes() == record_before
+            assert (
+                project.selector.read_bytes()
+                if os.path.lexists(project.selector)
+                else None
+            ) == selector_before
+            assert sorted(path.name for path in project.history.iterdir()) == history_before
+        assert hits
+    code_seen, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(project.config), "show", "--sync"
+    )
+    assert code_seen == 0, (out, err)
+    assert json.loads(out)["snapshot"] == pin.name
+    assert project.selected() == pin
+    assert "pending_snapshot" not in json.loads(project.record.read_text())
+
+
+@pytest.mark.parametrize("op", ["bind", "sync"])
+def test_cli_unreadable_nested_configuration_refuses_incomplete_publication(
+    tmp_path, monkeypatch, capsys, op
+):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    extra = config / "orchestration/extra"
+    if op == "bind":
+        extra.mkdir()
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+        first = None
+    else:
+        first = project.bind()
+        record_before = project.record.read_bytes()
+        selector_before = project.selector.read_bytes()
+        history_before = sorted(path.name for path in project.history.iterdir())
+        extra.mkdir()
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+    original_mode = stat.S_IMODE(extra.lstat().st_mode)
+    extra.chmod(0o000)
+    try:
+        args = (
+            ("--config-dir", str(config), "bind")
+            if op == "bind"
+            else ("--config-dir", str(config), "show", "--sync")
+        )
+        code_seen, out, err = invoke(monkeypatch, capsys, *args)
+    finally:
+        extra.chmod(original_mode)
+    assert code_seen == 1 and json.loads(out)["status"] == "held"
+    assert os.strerror(errno.EACCES) in err
+    assert str(extra) in err
+    assert "move it aside" not in err
+    assert "Invalid configuration history" not in err
+    if op == "bind":
+        assert not project.record.exists()
+        assert not os.path.lexists(project.selector)
+        assert not any(path.is_file() for path in state.rglob("*"))
+    else:
+        assert project.record.read_bytes() == record_before
+        assert project.selector.read_bytes() == selector_before
+        assert sorted(path.name for path in project.history.iterdir()) == history_before
+        assert project.selected() == first
+    if op == "bind":
+        code_seen, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(config), "bind"
+        )
+    else:
+        code_seen, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(config), "show", "--sync"
+        )
+    assert code_seen == 0, (out, err)
+    shown = json.loads(out)
+    pin = Path(shown["config_dir"])
+    if op == "sync":
+        assert pin != first
+    assert (pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert project.selected() == pin
+    assert "pending_snapshot" not in json.loads(project.record.read_text())

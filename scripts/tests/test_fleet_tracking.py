@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -16,7 +19,7 @@ sys.path.insert(
         / "workflow/skills/epic-orchestration/scripts"
     ),
 )
-from kontor_fleet import tracking  # noqa: E402
+from kontor_fleet import tracking, watcher  # noqa: E402
 from kontor_fleet.release import FILES  # noqa: E402
 
 
@@ -184,6 +187,69 @@ def test_published_source_rejects_a_worktree_an_old_tip_or_local_changes(
     _policy(fresh).write_text("edited: true\n")
     with pytest.raises(tracking.SelectionError, match="modified"):
         tracker.published_source(fresh)
+
+
+def test_tracked_selection_directory_flush_failure_is_active_and_repeat_reflushes(
+    world, monkeypatch
+):
+    tracker, upstream, repo, pin = world
+    _policy(upstream / "config").write_text("version: 2\n")
+    _git(upstream, "commit", "-qam", "second policy")
+    real_fsync = os.fsync
+    fired = False
+
+    def fail_directory_flush(fd):
+        nonlocal fired
+        if (
+            not fired
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and tracker.selector.exists()
+            and tracker.selector.read_text().strip() != str(pin)
+        ):
+            fired = True
+            raise OSError(errno.EIO, "injected selector directory flush")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fail_directory_flush)
+        with pytest.raises(tracking.SelectionPublished) as raised:
+            tracker.refresh(pin, force=True)
+    assert fired
+    assert "selector" in str(raised.value) and "confirm" in str(raised.value)
+    assert "Repeat the binding command" not in str(raised.value)
+    latest = Path(tracker.selector.read_text().strip())
+    assert latest != pin
+    calls = []
+
+    def spy_fsync(fd):
+        calls.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", spy_fsync)
+        assert tracker.refresh(latest, force=True) == latest
+    assert calls == ([True] if os.name == "posix" else [])
+
+
+def test_tracked_watcher_git_origin_compares_snapshot_paths_physically(world):
+    tracker, upstream, repo, pin = world
+    parent = pin.parent.parent
+    alias_parent = parent.with_name(parent.name.upper())
+    alias = alias_parent / "releases" / pin.name
+    if alias == pin or not alias.exists() or not alias.samefile(pin):
+        pytest.skip("filesystem does not expose the case alias")
+    job = watcher.Watcher(
+        tracker,
+        lambda: (_ for _ in ()).throw(AssertionError("standing must not be read")),
+        schema="example/supervision@1",
+    )
+    origin = tracker.bound_profile(tracker._root())["origin"]
+    assert job._git_origin(alias, retained=False) == origin
+    tracking.write_selection(tracker.selector, alias)
+    try:
+        assert job._git_origin(pin, retained=False) == origin
+    finally:
+        tracking.write_selection(tracker.selector, pin)
 
 
 @pytest.mark.parametrize("change", ["expired", "selector", "permissions", "tip"])

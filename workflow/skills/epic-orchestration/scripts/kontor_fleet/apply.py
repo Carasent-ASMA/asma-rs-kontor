@@ -24,7 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import direct, guidance, replica, tracking, watcher
-from .project import Project, _digest, _read_local, _regular, _yaml
+from .project import (
+    Project,
+    _digest,
+    _read_local,
+    _regular,
+    _same_folder,
+    _yaml,
+    physical_folder,
+)
 
 _FLEET = Path("orchestration/fleet.yml")
 _ENTRY = Path("orchestration/orchestration.yml")
@@ -60,6 +68,25 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _service_folder(folder: Path) -> Path:
+    """Resolve machine aliases in the parent, keeping the named folder a real leaf."""
+    if not folder.is_absolute():
+        raise ApplyError(
+            "The service --config-dir must name an absolute directory path without links."
+        )
+    if folder.name in ("", ".", ".."):
+        raise ApplyError(
+            "The service --config-dir must name an existing absolute directory without links."
+        )
+    try:
+        parent = folder.parent.resolve(strict=True)
+        return physical_folder(parent / folder.name)
+    except (OSError, ValueError, RuntimeError):
+        raise ApplyError(
+            "The service --config-dir must name an existing absolute directory without links."
+        ) from None
+
+
 @dataclass(frozen=True)
 class Service:
     """The running local Kontor job, read from launchd and never from a guess."""
@@ -90,7 +117,7 @@ class Service:
             target,
             daemon[0].with_name("kontor"),
             Path(option("--state-root")).resolve(strict=True),
-            Path(option("--config-dir")).resolve(strict=True),
+            _service_folder(Path(option("--config-dir"))),
             f"http://127.0.0.1:{int(option('--port'))}",
         )
 
@@ -643,13 +670,20 @@ def prepare(config: Path) -> Plan:
         profile["source"] == "local" and "shared_fleet" not in profile,
         "This project follows another fleet source. Change the fleet there.",
     )
+    try:
+        project.check_pending()
+    except (ValueError, OSError) as reason:
+        raise ApplyError(_reason(reason)) from None
     files, folder = _load(project.config), _read_local(project.config, None)
     _require(_FLEET in files and _HOST in files and _ENTRY in files,
              "The folder needs fleet.yml, orchestration.yml and host.yml.")
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = Service.read(guidance._text(labels.get("daemon")))
-    _require(service.folder != project.config, "The service must keep its own copy of the fleet.")
+    _require(
+        not _same_folder(service.folder, project.config),
+        "The service must keep its own copy of the fleet.",
+    )
     copies = _load(service.folder)
     removed = [str(name) for name in _DESK if name in copies and name not in files]
     _require(
@@ -715,8 +749,14 @@ def prepare(config: Path) -> Plan:
         raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
     if moved:
         # Work from an earlier version reads the service's file by its path.
-        blocked = [job["goal_id"] for job in _open_jobs(project.identity)
-                   if Path(job["host"]).resolve() in (service.folder / _HOST, project.config / _HOST)]
+        blocked = [
+            job["goal_id"]
+            for job in _open_jobs(project.identity)
+            if any(
+                _same_folder(Path(job["host"]), candidate)
+                for candidate in (service.folder / _HOST, project.config / _HOST)
+            )
+        ]
         _require(not blocked, "Wait for these older jobs, they still read the accounts file: "
                  + ", ".join(sorted(blocked)))
     before, after = _chains(_yaml(running)), _chains(_yaml(files[_FLEET]))
@@ -805,21 +845,27 @@ def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
         elif now != old:
             later.append(str(name))
     broken = False
+    published = False
     try:
         plan.project.current(force=True, _locked=locked)
         now = _read_local(plan.project.config, None)
         later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
                   if name not in managed and now.get(name) != plan.folder.get(name)]
+    except tracking.SelectionPublished:
+        published = True
     except Exception:  # Kontor is back, so a later mistake in the folder is only reported.
         broken = True
     text = ["The previous fleet is back in Kontor."]
     if later:
         text.append("These files changed again during the update and stay as they are now: "
                     f"{', '.join(later)}. New work follows them.")
-    if broken:
+    if published:
+        text.append("The configuration folder has been restored, but its project selector "
+                    "could not be confirmed on disk. Run the same command again to retry.")
+    elif broken:
         text.append("The configuration folder has another mistake and cannot be selected. "
                     "Correct it and run again.")
-    if not later and not broken:
+    if not later and not broken and not published:
         text.append("The configuration folder is back too.")
     return " ".join([*text, f"Your edits are in {aside}"])
 
@@ -835,6 +881,10 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             plan.current() and _load(plan.service.folder) == plan.copies,
             "The files changed after the check. Run it again.",
         )
+        try:
+            plan.project.recover_pending(_locked=locked)
+        except (ValueError, OSError) as reason:
+            raise ApplyError(_reason(reason)) from None
         try:
             _, active = _target(plan.service, plan.realm).current()
         except replica._Hold as reason:
@@ -859,21 +909,26 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             pin = plan.project.current(force=True, _locked=locked)
             _require(pin.name == plan.snapshot, "The files changed during the update.")
         except BaseException as reason:
+            reason_text = (
+                "The new selection could not be confirmed on disk."
+                if isinstance(reason, tracking.SelectionPublished)
+                else _reason(reason)
+            )
             try:
                 with _ignore_stops():
                     outcome = _undo(plan, restarted=restarted, locked=locked)
             except BaseException as failure:
                 raise ApplyError(
-                    f"{_reason(reason)} The previous fleet could NOT be restored: "
+                    f"{reason_text} The previous fleet could NOT be restored: "
                     f"{_reason(failure)} Run the same command again to see what is active."
                 ) from None
-            raise ApplyError(f"{_reason(reason)} {outcome}") from None
+            raise ApplyError(f"{reason_text} {outcome}") from None
     return dict(status="applied", snapshot=pin.name, policy_hash=_sha(plan.files[_FLEET]),
                 roles=len(plan.roles), restarted=plan.restart)
 
 
 def _reason(error: BaseException) -> str:
-    """Return a short refusal reason without host values, paths or secrets."""
+    """Return a short refusal reason without host values or secrets."""
     if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
                           guidance.GuidanceError)):
         return str(error)
@@ -883,7 +938,10 @@ def _reason(error: BaseException) -> str:
             return text
         return "The operation was refused."
     if isinstance(error, OSError):
-        return error.strerror or "The operating system refused the operation."
+        text = error.strerror or "The operating system refused the operation."
+        if error.filename is not None:
+            return f"{text}: {error.filename}"
+        return text
     if isinstance(error, sqlite3.Error):
         return "The local record could not be read or written."
     if isinstance(error, direct.yaml.YAMLError):
