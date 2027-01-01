@@ -21,6 +21,7 @@ import { SidebarFailureBoundary } from "./sidebar-failure";
 import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type HandOffTarget, type SessionNavigation } from "./session-actions";
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
+import { useWorkspaceDirectory } from "./use-workspace-directory";
 import { CONTROL_HEIGHT } from "./page-controls";
 import { outlineFrame } from "./session-status-ink";
 
@@ -114,6 +115,14 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
   onViewLayout?: (width: number, height: number) => void;
 }) {
   const directory = useSessionDirectory({ hostId, hostStatus, claimOwner: false });
+  const workspaceDirectory = useWorkspaceDirectory(hostId, hostStatus === "online");
+  const projectionWorkspaces = useMemo(() => workspaceDirectory.entries.map((workspace) => ({
+    id: workspace.id, name: workspace.title ?? workspace.name, projectKey: workspace.projectId,
+    projectName: workspace.projectCustomName ?? workspace.projectDisplayName,
+  })), [workspaceDirectory.entries]);
+  const projectionProjects = useMemo(() => workspaceDirectory.projects.map((project) => ({
+    id: project.projectId, name: project.projectCustomName ?? project.projectDisplayName,
+  })), [workspaceDirectory.projects]);
   const toast = useToast();
   const root = useRef<View | null>(null);
   const trigger = useRef<View | null>(null);
@@ -137,6 +146,7 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
   };
   const { header, body, footer, overlay } = useStartSwitch({
     sidebar: true, root, rootSize: size, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: size.height,
+    workspaces: projectionWorkspaces, projects: projectionProjects, treeMode: "paseo",
     currentId: shownId,
     initialScope: active.workspace?.hostId === hostId ? { workspaceId: active.workspace.id } : {},
     onOpen: (entry) => {

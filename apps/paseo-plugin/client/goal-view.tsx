@@ -101,7 +101,7 @@ export function GoalForm({ readLimits, goal = EMPTY, colors, starts = false, bus
       <TextInput accessibilityLabel="Short name" value={name} onChangeText={setName} maxLength={48} style={field(colors)} /></View>
     <View style={{ gap: 4 }}>{label("What must be true at the end?")}
       <TextInput accessibilityLabel="Result" value={result} onChangeText={setResult} multiline style={{ ...field(colors), minHeight: 100, maxHeight: 200, textAlignVertical: "top" }} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "right" }}>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, textAlign: "right" }}>
         {`${words.toLocaleString("en-US")}${maxWords ? " / " + maxWords.toLocaleString("en-US") : ""} words`}
       </Text></View>
     <Disclosure small colors={colors} label={`Team may: ${may({ merge, release })} · ${kind === "none" ? "No limit" : kind === "runs" ? `At most ${runsText(runs)}` : `Until ${until}`}`}>

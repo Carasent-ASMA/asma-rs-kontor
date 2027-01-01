@@ -8,7 +8,7 @@ import { contributeCapacity } from "./server/ai-capacity";
 import { contributeHostMonitor } from "./server/host-monitor/contribute";
 import { contribute, contributePlacement } from "./server/hooks";
 import { readFloor, reportFloor } from "./server/floor";
-import { organizationSettings } from "./shared/organization";
+import { organizationFoldersSettings, organizationSettings } from "./shared/organization";
 import { keyboardSettings } from "./shared/keyboard";
 import { teamsSourceBindings } from "./shared/teams-source-bindings";
 import { createTeamsSourceAdapter } from "./server/teams-source-adapter";
@@ -19,6 +19,11 @@ import { contributeSessionQuestions } from "./server/session-questions";
 import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
 import { resolvePaseoHomeAuthority } from "./server/scoped-permission-goals";
 import { contributeSessionCreate } from "./server/session-create";
+import { contributeDeskSetup } from "./server/desk-setup-service";
+import { contributePlacementReconciliation } from "./server/placement-reconciliation";
+import { contributeWorkstreamAssignment } from "./server/workstream-assignment-service";
+import { createInstalledWorkstreamRegistryOwner } from "./server/workstream-registry-owner";
+import type { WorkstreamRegistryOwner } from "./shared/workstream-assignment";
 import { contributeSessionPage } from "./server/session-page";
 import { contributeSessionSubagents } from "./server/session-subagents";
 import { contributeSessionRename } from "./server/session-rename";
@@ -38,7 +43,11 @@ import { contributeWorkCatalog } from "./server/work-catalog";
 import { contributeGoalOperations, type GoalOperationAuthority } from "./server/goal-operations";
 
 /** Capabilities only trusted composition code can supply; no file, label, environment value or request can. */
-export type TrustedCapabilities = { readonly goalOperations?: GoalOperationAuthority };
+export type TrustedCapabilities = {
+  readonly goalOperations?: GoalOperationAuthority;
+  /** A configured registry owner that applies or queues an explicitly approved new workstream proposal. */
+  readonly workstreamRegistryOwner?: WorkstreamRegistryOwner;
+};
 
 /** The installed entry: the host passes one argument, so every trusted capability is absent and inert. */
 export default function plugin(server: PluginServerContext): () => void {
@@ -60,6 +69,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   const settings = server.registerSettings(organizationSettings);
+  server.registerSettings(organizationFoldersSettings);
   server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
   contributeSessionPage(server);
   contributeSessionSubagents(server);
@@ -80,6 +90,14 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   });
   contributeSessionPromotion(server);
   const sessionConfig = readConfig();
+  const stopDeskSetup = contributeDeskSetup(server, sessionConfig);
+  const stopPlacementReconciliation = contributePlacementReconciliation(server);
+  // The installed entry always has the operator-owned registry authority available. Trusted
+  // composition may still supply a different owner; the default file-backed owner reads only
+  // operator paths, verifies approvals from the operator file and applies into its own overlay.
+  const stopWorkstreamAssignment = contributeWorkstreamAssignment(server, {
+    owner: trusted.workstreamRegistryOwner ?? createInstalledWorkstreamRegistryOwner(),
+  });
   contributeSessionRename(server, sessionConfig);
   const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
   const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);
@@ -109,5 +127,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); goals.stop(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopDeskSetup(); stopPlacementReconciliation(); stopWorkstreamAssignment(); stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); goals.stop(); stopHostMonitor(); stopGoalOperations(); };
 }

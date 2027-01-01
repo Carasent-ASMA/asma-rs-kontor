@@ -149,6 +149,7 @@ import { hideNotices, NoticeAction, NoticesButton, noticesHidden, NoticeTray, pr
 import { useSessionAvailability } from "./use-session-availability";
 import { outlineFrame, textPrimary } from "./session-status-ink";
 import { PendingQuestionsButton, SessionQuestionsSheet, pendingPermissionTotal, useSessionQuestions } from "./session-questions";
+import { SESSION_CLEANUP_OPEN_TEST_ID, SessionCleanupSheet } from "./session-cleanup";
 
 type ThemeColors = PluginTheme["colors"];
 /** A tree row, or a flat match while a search, state or task filter is on. */
@@ -455,6 +456,7 @@ const SCOPE_CHOICES: readonly { readonly id: string | null; readonly label: stri
 ];
 const GROUPINGS: readonly { readonly id: SessionGrouping; readonly label: string }[] = [
   { id: "hierarchy", label: "Desks & workstreams" },
+  { id: "folders", label: "Kontor folders" },
   { id: "placement", label: "Desks & workspaces" },
   { id: "role", label: "Role" },
 ];
@@ -1454,7 +1456,7 @@ type SessionsScreenProps = PluginScreenProps & {
   planSources?: Readonly<Record<string, readonly string[]>>;
   onEpicTab?: (tab: "Plan" | "Board" | "Graph", epicKey: string, sourceId: string | null) => void;
 };
-export function SessionsScreen({ host, layout, navigation, theme, directory, organization, folder, projectId = null, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, planMappings, workstreamRegistry, workstreamSources = [], workstreamReads = {}, workstreamNote, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
+export function SessionsScreen({ host, layout, navigation, theme, directory, organization, folder, projectId = null, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, planMappings, workstreamRegistry, workstreamSources = [], workstreamReads = {}, workstreamNote, responsibility = null, retirement, onNewLead, params }: SessionsScreenProps) {
   const colors = theme.colors;
   const compact = layout.compact;
   const [mobileFilterScope, setMobileFilterScope] = useState<string | null>(null);
@@ -1534,6 +1536,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const [orderSelection, setOrderSelection] = useState<string | null>(null);
   const [optionMenu, setOptionMenu] = useState<"grouping" | "sort" | "person" | "workingAs" | null>(null);
   const [rootSize, setRootSize] = useState({ width: 0, height: 0 });
+  const [cleanupOpen, setCleanupOpen] = useState(() => params?.sheet === "cleanup");
   // Where the list starts in the root column (R38 F3): the floor's short-root cap is measured, not assumed.
   const [listTop, setListTop] = useState(0);
   const rootRef = useRef<View | null>(null);
@@ -2134,7 +2137,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const leafOrder = useMemo(() => explicitLeafOrder(scoped, sort, sortDirection)
     ?? (view.status === "recent" ? new Map(recentIds.map((id, index) => [id, index]))
       : view.status === "archived" ? new Map(byArchiveTime(scoped).map((entry, index) => [entry.id, index])) : undefined), [scoped, sort, sortDirection, view.status, recentIds]);
-  const tree = useMemo(() => relateSplitProjects(buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping, workspaces: scopedWorkspaces, projects: scopedProjects, leafOrder, byWorkstream: streams !== null, labelsComplete: state.labelsComplete === true }), projectRoots), [scoped, preferences, mappings, grouping, scopedWorkspaces, scopedProjects, projectRoots, leafOrder, streams, state.labelsComplete]);
+  const tree = useMemo(() => relateSplitProjects(buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping, treeMode: "kontor", workspaces: scopedWorkspaces, projects: scopedProjects, leafOrder, byWorkstream: streams !== null, labelsComplete: state.labelsComplete === true }), projectRoots), [scoped, preferences, mappings, grouping, scopedWorkspaces, scopedProjects, projectRoots, leafOrder, streams, state.labelsComplete]);
   const flatTree = useMemo(() => buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping: "flat" }), [scoped, preferences, mappings]);
   const tokens = useMemo(() => view.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [view.query]);
   const task = view.task ?? null;
@@ -2171,8 +2174,14 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // All work with no workstream or assignment choice keeps empty workspaces; other scopes keep only groups holding sessions.
   const treeEligible = useCallback((entry: DirectoryEntry) => eligible(entry)
     && (view.status !== "current" || matchesStatus(entry, "current", favorites)), [eligible, view.status, favorites]);
+  // Fixed Kontor folders are kept only in unfiltered All work; search, status, task, scope and
+  // assignment filters keep only branches holding a match.
+  const folderRootKept = useCallback((group: OrganizationGroup) => grouping === "folders" && group.kind === "project" && group.alwaysVisible === true
+    && shortcut === null && streams === null && view.epic == null && assignment === "any" && work === "all"
+    && view.status === "all" && view.query.trim() === "" && task === null,
+    [grouping, shortcut, streams, view.epic, assignment, work, view.status, view.query, task]);
   const contextTree = useMemo(() => filterOrganizationTree(tree, treeEligible,
-    (group) => streams === null && work === "all" && assignment === "any" && scopeKeepsGroup(group, shortcut, mappings), treeEligible), [tree, treeEligible, shortcut, streams, work, assignment, mappings]);
+    (group) => streams === null && work === "all" && assignment === "any" && (scopeKeepsGroup(group, shortcut, mappings) || folderRootKept(group)), treeEligible), [tree, treeEligible, shortcut, streams, work, assignment, mappings, folderRootKept]);
   const linked = useMemo(() => task ? new Set(taskSessions(countScope, task).map(({ entry }) => entry.id)) : null, [countScope, task]);
   // Matches before the state filter, so each state chip counts what choosing it would show.
   const countCandidates = useMemo(() => countScope.filter((entry) => eligible(entry) && (linked === null || linked.has(entry.id))
@@ -2200,8 +2209,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const sessionNarrowing = tokens.length > 0 || !!task || (view.status !== "all" && view.status !== "current")
     || streams !== null || view.epic != null || assignment !== "any";
   const filtered = useMemo(() => filterOrganizationTree(tree, (entry) => matchingIds.has(entry.id),
-    (group) => !sessionNarrowing && work === "all" && scopeKeepsGroup(group, shortcut, mappings), (entry) => matchingIds.has(entry.id)),
-    [tree, matchingIds, sessionNarrowing, work, shortcut, mappings]);
+    (group) => !sessionNarrowing && work === "all" && (scopeKeepsGroup(group, shortcut, mappings) || folderRootKept(group)), (entry) => matchingIds.has(entry.id)),
+    [tree, matchingIds, sessionNarrowing, work, shortcut, mappings, folderRootKept]);
   const epicChoices = useMemo(() => epicScopeChoices(scoped, mappings), [scoped, mappings]);
   const narrowed = tokens.length > 0 || view.status !== "all" || !!task || shortcut !== null || streams !== null || view.epic != null || work !== "all" || assignment !== "any";
   const arrangeEnabled = arranging && !narrowed && !editsDisabled && sort === "current";
@@ -2266,11 +2275,13 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const [groupToggles, setGroupToggles] = useState<{ key: string; values: Readonly<Record<string, boolean>> }>({ key: "", values: {} });
   const matchingExpansion = useMemo(() => expandMatches ? { ...Object.fromEntries(allGroupKeys(filtered).map((key) => [key, true])), ...(groupToggles.key === groupFilterKey ? groupToggles.values : {}) } : {}, [expandMatches, filtered, groupToggles, groupFilterKey]);
   const treeExpanded = useMemo(() => peekAncestors ? { ...expanded, ...Object.fromEntries(peekAncestors.map((key) => [key, true])), ...peekToggles } : { ...expanded, ...matchingExpansion }, [expanded, peekAncestors, peekToggles, matchingExpansion]);
+  const foldersLarge = grouping === "folders" && scoped.length > 200;
+  const treeDefaultExpanded = useCallback((group: OrganizationGroup) => foldersLarge && group.depth === 0 ? false : defaultGroupExpanded(group), [foldersLarge]);
   const rows: readonly ListRow[] = useMemo(() => {
     if (resultMode && !peek) return arrangeEnabled ? flattenOrganizationTree(flatTree, {}, true) : results.map((entry) => ({ kind: "result" as const, entry }));
-    return flattenOrganizationTree(peek ? contextTree : filtered, treeExpanded, false, defaultGroupExpanded);
+    return flattenOrganizationTree(peek ? contextTree : filtered, treeExpanded, false, treeDefaultExpanded);
   },
-    [resultMode, peek, arrangeEnabled, flatTree, results, contextTree, filtered, treeExpanded]);
+    [resultMode, peek, arrangeEnabled, flatTree, results, contextTree, filtered, treeExpanded, treeDefaultExpanded]);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   rowLayout.renderRows(rows);
@@ -3380,6 +3391,11 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         unavailable: !canStart ? "Selection waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Archived sessions are not selected for archive." : null,
         perform: bulkSelection.start }]} /> : null}
       <SessionLayoutControl value={sessionLayout} colors={colors} onChange={chooseLayout} />
+      {/* A reachable, read-only cleanup investigation: it opens a report and never archives or edits. */}
+      <View testID={SESSION_CLEANUP_OPEN_TEST_ID}>
+        <Action colors={colors} label="Cleanup review" accessibilityLabel="Review cleanup (read-only)" small={compact}
+          onPress={() => setCleanupOpen(true)} />
+      </View>
       {compact ? noticesTrigger(allNotices, noticesHide) : null}
     </View>
   </View>;
@@ -3530,15 +3546,19 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           if (item.kind === "result") return pulseRow;
           const key = listRowKey(item);
           if (item.kind === "empty") return <OrganizationRowView row={item} colors={colors} compact={compact} disabled arranging={false} selected={false} favorite={false} onToggle={() => undefined} onMove={() => undefined} onSelect={() => undefined} />;
-          const epic = item.kind === "group" && item.group.kind === "epic" ? item.group.epic : null;
+          if (item.kind === "reference") return <OrganizationRowView row={item} colors={colors} compact={compact} disabled arranging={false} selected={false} favorite={false}
+            onOpenReference={() => openOrSelect(item.entry)} onToggle={() => undefined} onMove={() => undefined} onSelect={() => undefined} />;
+          const epic = item.kind === "group" && (item.group.kind === "epic" || (item.group.kind === "project" && item.group.epic !== null)) ? item.group.epic : null;
           const plans = epic ? planSources?.[epic.toLocaleUpperCase()] ?? [] : [];
           const actions = epic && onEpicTab && plans.length > 0 ? (["Plan", "Board", "Graph"] as const).map((tab) => <Action key={tab} small={!compact} colors={colors} label={tab}
             accessibilityLabel={`${tab} for ${epic}${plans.length > 1 ? `, choose among ${plans.length} configured plans` : ""}`} onPress={() => onEpicTab(tab, epic, plans.length === 1 ? plans[0]! : null)} />) : undefined;
           // The row menu owns favorites, Details and Archive, so the tree adds only its indent, guides and arrange handle.
           // R1: the badge's not-live condition is the same state.live the session rows' provider
           // below carries — NOT the banner (a catalog fallback has no banner and still mutes).
+          // The Kontor folder projection states common freshness once in the header; its row badges do
+          // not repeat "Last known", while a row's own exception note still stays on the row.
           return <OrganizationRowView row={item} colors={colors} compact={compact} contextual={peek !== null} disabled={editsDisabled} arranging={arrangeEnabled} selected={orderSelection === key}
-            favorite={item.kind === "session" && favorites.includes(item.entry.id)} stale={!state.live} actions={actions}
+            favorite={item.kind === "session" && favorites.includes(item.entry.id)} stale={!state.live} showLastKnown={grouping !== "folders"} actions={actions}
             onToggle={() => toggleGroup(item)}
             onSelect={() => setOrderSelection(orderSelection === key ? null : key)}
             onMove={(distance) => moveRow(item, distance)}>
@@ -3606,6 +3626,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         }}
         onFinished={(summary) => toast.show(summary)} /> : null}
       {questions.open ? <SessionQuestionsSheet questions={questions} colors={colors} /> : null}
+      {cleanupOpen ? <SessionCleanupSheet colors={colors} onClose={() => setCleanupOpen(false)} /> : null}
       {recoveryOpen ? <ArchiveRecoverySheet recovery={{ ...recovery, items: recovery.attention }} root={rootRef} rootSize={rootSize} colors={colors} compact={compact}
         canRefresh={hostOnline && lifecycleIdle} hostOnline={hostOnline} onOpen={openRecovered} onHide={hideRecovered} onClose={closeRecovery} /> : null}
     </View>

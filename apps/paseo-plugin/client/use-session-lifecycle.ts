@@ -200,6 +200,12 @@ export type SessionProjectionHookInput = {
   readonly enabled?: boolean;
 };
 
+function workstreamDetail(workstream: PromotionListEntry["workstream"]): string {
+  if (!workstream) return "";
+  const mapped = workstream.workstream ? `: ${workstream.workstream}${workstream.name ? ` (${workstream.name})` : ""}` : workstream.message ? `: ${workstream.message}` : "";
+  return ` · Workstream ${workstream.status}${mapped}`;
+}
+
 /**
  * Read-only retention projection over the existing native directory, configured source reads and the existing
  * archive receipt read. It never mounts the action hook and never calls preview, execute, reconcile, resume,
@@ -333,7 +339,7 @@ export function useSessionRetirementProjection(hostId: string, input: SessionPro
         return { agentId: entry.id, epic: record.epic, native: { workspaceId: entry.workspaceId ?? "", workspace: entry.workspaceName ?? "",
             title: entry.title, observedAt: entry.updatedAt, revision: entry.updatedAt }, logical: record.logical,
           source: { id: `promotion:${record.requestId}`, kind: "promotion" as const,
-            detail: `${record.state} promotion record: ${validation.message}`, observedAt: record.updatedAt, revision: record.logical.bindingRevision,
+            detail: `${record.state} promotion record: ${validation.message}${workstreamDetail(entryRecord.workstream)}`, observedAt: record.updatedAt, revision: record.logical.bindingRevision,
             fresh: "unknown" as const } };
       }
       const localProblem = (() => {
@@ -352,7 +358,7 @@ export function useSessionRetirementProjection(hostId: string, input: SessionPro
       return { agentId: entry.id, epic: record.epic, native: { workspaceId: entry.workspaceId ?? "", workspace: entry.workspaceName ?? "",
           title: entry.title, observedAt: entry.updatedAt, revision: entry.updatedAt }, logical: record.logical,
         source: { id: `promotion:${record.requestId}`, kind: "promotion" as const,
-        detail: `${record.state} promotion record: ${localProblem ?? validation.message}${coverage}`, observedAt: record.updatedAt, revision: record.logical.bindingRevision,
+        detail: `${record.state} promotion record: ${localProblem ?? validation.message}${workstreamDetail(entryRecord.workstream)}${coverage}`, observedAt: record.updatedAt, revision: record.logical.bindingRevision,
         fresh } };
     };
     const projections = new Map<string, SessionProjection>();

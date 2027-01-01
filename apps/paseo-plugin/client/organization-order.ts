@@ -5,7 +5,12 @@ export function sessionSeparated(next: OrganizationRow | { readonly kind: "resul
   return next !== undefined && !(next.kind === "group" && next.depth === 0);
 }
 
-export function rowKey(row: OrganizationRow): string { return row.kind === "group" ? row.group.key : row.kind === "empty" ? `${row.parentKey}/empty` : sessionKey(row.entry.id); }
+export function rowKey(row: OrganizationRow): string {
+  return row.kind === "group" ? row.group.key
+    : row.kind === "empty" ? `${row.parentKey}/empty`
+      : row.kind === "reference" ? `reference:${row.referenceKey}`
+        : sessionKey(row.entry.id);
+}
 export function siblingKeys(groups: readonly OrganizationGroup[], parentKey: string): string[] {
   if (parentKey === "root") return groups.map((group) => group.key);
   // Role headers are top-level rows under a parent key that has no row of its own.

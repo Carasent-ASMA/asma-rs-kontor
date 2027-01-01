@@ -1,13 +1,16 @@
 import { selectedIssue } from "./project-identity";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { asmaJiraSearch, builtinPrompts, createStateRoot, createSwitchFile, createSwitchProblem, effectivePersonaVersion, installedPrompts, personaRevision, personaVersion, serial as sessionSerial, type JiraSearch, type PromptReader } from "./session-create";
 import type { PromptCatalog } from "./session-prompts";
 import { canonicalBindingProblem, discoverCanonical, placement, readRecord, records, revisionPin, type Discovery } from "./session-canonical";
-import { readPromotion, readPromotionList, promoteSession, type NativePromotionPlacement, type PromotionListEntry, type PromotionOutcome, type PromotionRecord, type PromoteSessionInput, promotionRecordSchema, promotionOutcomeSchema, logicalPromotionPlacementSchema } from "../shared/session-promotion";
+import { readPromotion, readPromotionList, promoteSession, type NativePromotionPlacement, type PromotionListEntry, type PromotionOutcome, type PromotionRecord, type PromotionWorkstreamSummary, type PromoteSessionInput, promotionRecordSchema, promotionOutcomeSchema, logicalPromotionPlacementSchema } from "../shared/session-promotion";
+import { createRootWorkstreamResolver, type RootWorkstreamInput, type RootWorkstreamResolution } from "./workstream-assignment-service";
+import { createWorkstreamResolution, readCreateWorkstreamResolution, writeCreateWorkstreamResolution } from "./create-workstream-resolution";
+import type { CreateWorkstreamResolution } from "../shared/workstream-assignment";
 import { TITLE_SEPARATOR, type JiraIssue } from "../shared/session-create";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
@@ -90,13 +93,27 @@ async function writeRecord(root: string, record: PromotionRecord): Promise<void>
   await rename(temporary, path);
 }
 
-function outcome(record: PromotionRecord): PromotionOutcome {
+/** Resolution sidecars sit beside creation sidecars in production, or inside an injected standalone root. */
+function promotionResolutionRoot(root: string): string {
+  return basename(root) === "session-create-v1" ? join(dirname(root), "workstream-resolutions-v1") : join(root, "workstream-resolutions-v1");
+}
+
+function workstreamSummary(resolution: CreateWorkstreamResolution | null): PromotionWorkstreamSummary | null {
+  if (!resolution) return null;
+  return {
+    status: resolution.status, workstream: resolution.workstream, name: resolution.name,
+    source: resolution.source, message: resolution.message,
+  };
+}
+
+function outcome(record: PromotionRecord, workstream?: PromotionWorkstreamSummary | null): PromotionOutcome {
   const state = record.state === "promoted" ? "promoted" : record.state === "handoff" ? "handoff" : "unknown";
   return promotionOutcomeSchema.parse({
     requestId: record.requestId, state, agentId: record.agentId, epic: record.epic,
     canonicalAgentId: record.canonicalAgentId, native: record.native, logical: record.logical,
     summarySha256: record.summarySha256, summaryRevision: record.summaryRevision, acknowledgement: record.acknowledgement,
     message: record.message, checkedAt: now(),
+    ...(workstream ? { workstream } : {}),
   });
 }
 
@@ -160,7 +177,25 @@ function handoffPrompt(source: SourceState, input: PromoteSessionInput, summary:
 }
 
 export function createPromotionService(client: PromotionClient, root: string, switchFile = createSwitchFile(), jira: JiraSearch = asmaJiraSearch,
-  readPrompts: PromptReader = builtinPrompts) {
+  readPrompts: PromptReader = builtinPrompts,
+  resolveWorkstream: (input: RootWorkstreamInput) => Promise<RootWorkstreamResolution> = createRootWorkstreamResolver()) {
+  const resolutionRoot = promotionResolutionRoot(root);
+  const resolutionFor = (requestId: string) => readCreateWorkstreamResolution(resolutionRoot, requestId);
+  async function recordWorkstream(requestId: string, epic: string): Promise<PromotionWorkstreamSummary | null> {
+    // Workstream matching is advisory: any resolver failure is recorded as unmatched and never
+    // blocks or rolls back the promotion; it is never written as a session label.
+    let resolution: CreateWorkstreamResolution;
+    try {
+      const resolved = await resolveWorkstream({ key: epic, kind: "epic" });
+      resolution = createWorkstreamResolution({ requestId, rootKey: epic, rootKind: "epic", parentKey: null }, resolved.match);
+    } catch (error) {
+      resolution = createWorkstreamResolution({ requestId, rootKey: epic, rootKind: "epic", parentKey: null }, {
+        status: "unmatched", reason: `Workstream matching failed: ${errorText(error)}`, suggestion: null,
+      });
+    }
+    await writeCreateWorkstreamResolution(resolutionRoot, resolution).catch(() => {});
+    return workstreamSummary(resolution);
+  }
   async function promote(input: PromoteSessionInput): Promise<PromotionOutcome> {
     return sessionSerial(async () => {
       try {
@@ -168,14 +203,14 @@ export function createPromotionService(client: PromotionClient, root: string, sw
         const earlier = await readRecord(root, input.requestId);
         const summaryMatches = !earlier || earlier.branch !== "handoff" || (input.summary !== undefined
           && earlier.summaryRevision === input.summary.revision && earlier.summarySha256 === createHash("sha256").update(input.summary.text).digest("hex"));
-        if (earlier) return earlier.agentId === input.agentId && earlier.epic === input.epic && summaryMatches ? outcome(earlier) : refused(input, "This request id is already recorded for another session, epic or summary payload.");
+        if (earlier) return earlier.agentId === input.agentId && earlier.epic === input.epic && summaryMatches ? outcome(earlier, workstreamSummary(await resolutionFor(earlier.requestId))) : refused(input, "This request id is already recorded for another session, epic or summary payload.");
         const prior = (await records(root)).filter((entry) => entry.agentId === input.agentId).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)).at(-1);
         if (prior) {
           const sameSummary = prior.branch !== "handoff" || (input.summary !== undefined
             && prior.summaryRevision === input.summary.revision && prior.summarySha256 === createHash("sha256").update(input.summary.text).digest("hex"));
           if (prior.epic !== input.epic) return refused(input, `This session already has a promotion record for ${prior.epic}; it cannot be rebound to ${input.epic}.`);
           if (!sameSummary) return refused(input, "This session already handed a different summary to the canonical lead; a new request cannot replace that record.");
-          return outcome(prior);
+          return outcome(prior, workstreamSummary(await resolutionFor(prior.requestId)));
         }
         const switched = createSwitchProblem(switchFile);
         if (switched) return refused(input, switched);
@@ -201,6 +236,7 @@ export function createPromotionService(client: PromotionClient, root: string, sw
           const drift = sourceBindingProblem(before, source, input.epic);
           if (drift) return refused(input, drift);
           const summarySha256 = createHash("sha256").update(input.summary.text).digest("hex");
+          const workstream = await recordWorkstream(input.requestId, input.epic);
           const pending = recordFor(input, source, "handoff", "promoting", found.agent.id, summarySha256, input.summary.revision, "unknown", "Handoff intent recorded; awaiting the exact receiver acknowledgement.");
           await writeRecord(root, pending);
           let acknowledgement: PromotionRecord["acknowledgement"] = "unknown";
@@ -217,12 +253,13 @@ export function createPromotionService(client: PromotionClient, root: string, sw
             message: state === "handoff" ? "Handoff delivered to the exact existing canonical LSA and its exact-revision acknowledgement was read; source release remains an operator decision."
               : "Handoff delivery or its exact-revision acknowledgement is unconfirmed. Do not resend; reconcile the recorded intent first." };
           await writeRecord(root, final);
-          return outcome(final);
+          return outcome(final, workstream);
         }
         if (source.legacy) return refused(input, "This session carries a legacy fixed ADHOC persona. Supported same-ID instruction refresh is unavailable, so it cannot become a new canonical lead; report the legacy gap.");
         const before = await placement(client, input.agentId).catch(() => null);
         const drift = sourceBindingProblem(before, source, input.epic);
         if (drift) return refused(input, drift);
+        const workstream = await recordWorkstream(input.requestId, input.epic);
         const pending = recordFor(input, source, "promote", "promoting", input.agentId, null, null, "not-required", "Promotion intent recorded; binding context is being delivered.");
         await writeRecord(root, pending);
         let delivered = false;
@@ -233,7 +270,7 @@ export function createPromotionService(client: PromotionClient, root: string, sw
           message: delivered ? "Promoted in place: the native ADHOC origin is retained and the logical epic LSA binding is recorded; no native move or replacement was claimed."
             : "Binding context delivery is unconfirmed. Do not resend; reconcile the recorded intent first." };
         await writeRecord(root, final);
-        return outcome(final);
+        return outcome(final, workstream);
       } catch (error) {
         return { requestId: input.requestId, state: "unknown", agentId: input.agentId, epic: input.epic, canonicalAgentId: null, native: null, logical: null,
           summarySha256: null, summaryRevision: null, acknowledgement: "unknown", message: `Promotion state is unreadable or the host read failed: ${errorText(error)}. Do not retry blindly.`, checkedAt: now() };
@@ -251,13 +288,14 @@ export function createPromotionService(client: PromotionClient, root: string, sw
   async function list(): Promise<PromotionListEntry[]> {
     const all = await records(root);
     return Promise.all(all.map(async (record): Promise<PromotionListEntry> => {
-      if (record.state !== "promoted" && record.state !== "handoff") return { record, validation: { state: "unknown", message: "The promotion is not a settled canonical binding.", revision: null } };
+      const workstream = workstreamSummary(await resolutionFor(record.requestId));
+      if (record.state !== "promoted" && record.state !== "handoff") return { record, validation: { state: "unknown", message: "The promotion is not a settled canonical binding.", revision: null }, ...(workstream ? { workstream } : {}) };
       const owner = record.state === "promoted" ? record.agentId : record.canonicalAgentId;
-      if (!owner) return { record, validation: { state: "unknown", message: "The record names no canonical owner.", revision: null } };
+      if (!owner) return { record, validation: { state: "unknown", message: "The record names no canonical owner.", revision: null }, ...(workstream ? { workstream } : {}) };
       const current = await placement(client, owner).catch(() => null);
       const problem = current ? await canonicalBindingProblem(client, root, record.epic, owner) : "The canonical owner is unreadable.";
       return { record, validation: problem ? { state: "stale", message: problem, revision: current?.agent.updatedAt ?? null }
-        : { state: "current", message: "The canonical binding matches its exact native owner evidence.", revision: current?.agent.updatedAt ?? null } };
+        : { state: "current", message: "The canonical binding matches its exact native owner evidence.", revision: current?.agent.updatedAt ?? null }, ...(workstream ? { workstream } : {}) };
     }));
   }
 

@@ -14,7 +14,7 @@ export type Scenario = {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
-  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "archived" | "integration" | "recovery" | "captured" | "separate-work" | "subagents";
+  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "archived" | "integration" | "recovery" | "captured" | "separate-work" | "subagents" | "folders";
   readonly sources: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
@@ -31,8 +31,8 @@ export type Scenario = {
     readonly status?: "error" | "needs_input" | "running" | "attention" | "earlier_error" | "archived";
     /** Grouping chosen in this Sessions view (kept in memory, not saved). */
     readonly grouping?: SessionGrouping;
-    /** A Kontor screen param the first screen opens with, such as the start-or-switch sheet. */
-    readonly sheet?: "switch";
+    /** A Kontor screen param the first screen opens with, such as the start-or-switch or cleanup review sheet. */
+    readonly sheet?: "switch" | "cleanup";
     /** Initial Overview selection for the synthetic Tokenomics stage scenario. */
     readonly tokenomicsUsage?: Partial<TokenomicsQuery["usage"]>;
   };
@@ -123,5 +123,9 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "subagents", title: "Working subagents in the row", summary: "Fictional sessions with every kind of work beside their own turn: subagents only, with a background task, under an idle session, waiting work without a spinner, a working child session and one whose subagents are not reported.", inventory: "subagents", sources: false, start: { tab: "Sessions", grouping: "flat" } },
   { id: "teams", title: "Teams in a lead chat", summary: "Five synthetic placements and 19 specialists in the plugin’s Teams view. Open a chat or review a decision. All changes stay in this page.", inventory: "none", sources: false },
   { id: "goal", title: "Goal in a chat", summary: "One approved goal per lead chat: the same chip above the message box on phone and desktop, drawn with the plugin's own goal view in a synthetic Paseo chat. The row at the top changes the status. Add &goal= and &open=1 to link one view.", inventory: "none", sources: false },
+  { id: "kontor-folders", title: "Kontor folders (synthetic)", summary: "SYNTHETIC sessions in the shared Kontor folder projection: Adam conversations for proven LSA/TPM/ADAM leads, Tickets and epic projects with ticket workspaces, shared Advisors/Committees/Investigations per owner, PR Review Reviews/Specialists, PR Keeper Follow-ups, unanimous workstream wrappers, duplicate titles and preserved unresolved reasons. Archived rows remain reachable through the native Archived filter.", inventory: "folders", sources: false, settings: { grouping: "folders", layout: "grouped" }, start: { tab: "Sessions", grouping: "folders" } },
+  { id: "kontor-folders-sidebar", title: "Kontor folders: Paseo sidebar", summary: "The same SYNTHETIC folder fixture in the supported kontor-sidebar contribution. It shares the folders without Kontor-only workstream wrappers or lead references, and keeps search, order and filters.", inventory: "folders", sources: false, settings: { grouping: "folders", layout: "grouped" }, start: { sheet: "switch" } },
+  { id: "kontor-folders-archived", title: "Kontor folders: archived", summary: "The SYNTHETIC folder fixture with the native Archived filter chosen, showing archived rows are still accessible inside their own folders.", inventory: "folders", sources: false, settings: { grouping: "folders", layout: "grouped" }, start: { tab: "Sessions", status: "archived", grouping: "folders" } },
+  { id: "kontor-folders-cleanup", title: "Kontor folders: cleanup review", summary: "The same SYNTHETIC folder fixture with the reachable read-only cleanup investigation open in Sessions. Recommendations and protected rows show reasons, evidence and uncertainty; nothing is archived, edited or relabelled.", inventory: "folders", sources: false, settings: { grouping: "folders", layout: "grouped" }, start: { tab: "Sessions", sheet: "cleanup" } },
   { id: "separate-work", title: "Separate work card", summary: "The real topic-offer card and Separate-work time setting in a synthetic LSA lead chat. State buttons change page memory only; no Paseo host, session or setting is real.", inventory: "separate-work", sources: false, start: { agentId: "agt_lsa_separate_work" } },
 ];

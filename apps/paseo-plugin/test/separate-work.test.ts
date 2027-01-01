@@ -365,7 +365,7 @@ describe("separate work offers", () => {
     await f.complete();
     const keyed = await fixture({ labels: { epic: "ASMA-123", "title.auto": "LSA • ADHOC • KEYED CHAT" } });
     const result = await keyed.open({ labels: { ...keyed.source.labels, ticket: "ASMA-124" } });
-    expect(result.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa", "archive_finished_roles"]);
+    expect(result.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa", "archive_finished_roles", "team_placement"]);
     const prompt = result.appendSystemPrompt.join("\n");
     expect(prompt).toContain("--side-work");
     expect(prompt).toContain("A long discussion, a plan or a large request alone is no reason to split a chat.");

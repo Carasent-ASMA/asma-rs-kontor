@@ -8,7 +8,11 @@ export function parsePromotionArguments(args: string): { epic: string; revision:
   return { epic: text.slice(0, first).trim(), revision: text.slice(first + 1, second).trim(), summary: text.slice(second + 1).trim() };
 }
 
-const resultText = (outcome: PromotionOutcome) => `Promotion ${outcome.state}${outcome.epic ? ` for ${outcome.epic}` : ""}: ${outcome.message}`;
+const resultText = (outcome: PromotionOutcome) => {
+  const workstream = outcome.workstream;
+  const mapping = workstream ? ` Workstream ${workstream.status}${workstream.workstream ? `: ${workstream.workstream}${workstream.name ? ` (${workstream.name})` : ""}` : workstream.message ? `: ${workstream.message}` : ""}.` : "";
+  return `Promotion ${outcome.state}${outcome.epic ? ` for ${outcome.epic}` : ""}: ${outcome.message}${mapping}`;
+};
 
 /** `/promote-adhoc <epic> <revision> <summary>` is the runtime caller for same-session promotion. */
 export function contributePromotionCommand(client: PluginClientContext): void {
