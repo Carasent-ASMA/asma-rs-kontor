@@ -7702,8 +7702,12 @@ def _dispatch(
                                                         attempts=[prospective]))
                 if allow_correction:
                     try:
-                        native_reuse = _settled(project, state, seat, pin, owner, goal,
-                                                verified_only=role == "SWE")
+                        if role == "SWE":
+                            native_reuse = _settled(project, state, seat, pin, owner, goal,
+                                                    verified_only=True)
+                        else:
+                            _settled(project, state, seat, pin, owner, goal)
+                            native_reuse = False
                     except DispatchError as error:
                         if (
                             role in ("QA", "AUD") and seat.get("status") == "idle"
