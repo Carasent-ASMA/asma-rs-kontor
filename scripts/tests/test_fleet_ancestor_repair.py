@@ -177,11 +177,14 @@ class LateCounterexample(unittest.TestCase):
             message = "Correction proof: "+json.dumps(proof)
         def recheck(check):
             pending = check["delivery"]["review_findings"]
-            key, = pending
-            self.assertEqual(pending[key]["source"], digest)
+            sources = {digest}
+            if "correction_proof" in state and "reassessment" not in json.loads(
+                    (h.root / "integrate.evidence.json").read_bytes())["evidence"]:
+                sources.add(self.failed)
+            self.assertEqual({item["source"] for item in pending.values()}, sources)
             self.assertEqual(h.git_at(h.cwd, "show", rev + ":change"), "new verified fix")
             checked = {key: dict(outcome="fixed", check="Read change at " + rev,
-                                 observed="The replacement contains new verified fix.")}
+                                 observed="The replacement contains new verified fix.") for key in pending}
             return "Review dispositions: " + json.dumps(checked) + "\nPASS"
 
         fresh = x.settle(goal, h.cwd, message=message, report=recheck)

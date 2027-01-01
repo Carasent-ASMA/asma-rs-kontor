@@ -27,13 +27,13 @@ class InputAncestry(unittest.TestCase):
         checked = case.c.checked
         files = None
 
-        def late_reject(role, verdict="pass"):
+        def late_reject(role, verdict="pass", **options):
             nonlocal files
             if role == "QA":
                 files = x.files("integrate", "cli", follows=first)
                 case.interrupt(files)
-                return checked(role, "reject")
-            return checked(role, verdict)
+                return checked(role, "reject", **options)
+            return checked(role, verdict, **options)
 
         with patch.object(case.c, "checked", late_reject):
             case.move_module(case.module, "derived")
@@ -156,7 +156,17 @@ class InputAncestry(unittest.TestCase):
             case.repair_module("derived")
             fixed = h.state("fixed")
         else:
-            case.move_module(case.module, "replacement")
+            def recheck(check):
+                pending = check["delivery"]["review_findings"]
+                key, = pending
+                self.assertEqual(pending[key]["source"], finding[fields["assignment_id"]])
+                revision = case.module_head()
+                self.assertEqual(h.git_at(h.cwd, "show", revision + ":replacement"), "upstream replacement")
+                observed = dict(outcome="fixed", check="Read replacement at " + revision,
+                                observed="The derived module includes the upstream replacement.")
+                return "Review dispositions: " + json.dumps({key: observed}) + "\nPASS"
+
+            case.move_module(case.module, "replacement", report=recheck)
             fixed = h.state("replacement")
             self.assertEqual(fixed["delivery"]["follows"]["reassessments"], finding)
         with delivery._snapshot(h.project) as db:

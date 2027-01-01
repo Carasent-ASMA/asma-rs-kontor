@@ -1348,9 +1348,11 @@ unstructured report, a different reviewer can classify a neutral line as
 apply to declared findings, even when their identifiers are malformed.
 
 A confirmed rejection still counts when recorded as failed. A successor
-must also check counterexamples against earlier tasks. Each carries its
-original assignment and receipt digest. Keep private receipt contents
-local. A bare PASS cannot settle an open objection.
+must check failures on the corrected task itself and counterexamples
+against earlier tasks. Each carries its original assignment and receipt
+digest. A later objection without answer text still requires a decision.
+Keep private receipt contents local. A bare PASS cannot settle an open
+objection.
 
 New review orders bind the set of findings even if it is empty. For
 orders reserved before this upgrade, a PASS requires authenticated

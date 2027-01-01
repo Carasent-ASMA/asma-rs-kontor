@@ -71,9 +71,24 @@ class IntegrationRepair:
         else:
             h.git_at(h.cwd, "merge", "-q", "--no-edit", self.proof["base"])
 
+        def recheck(check):
+            pending = check["delivery"]["review_findings"]
+            key, = pending
+            self.assertEqual(pending[key]["source"], digest)
+            expected = self.module_head()
+            self.assertEqual(h.git_at(x.cli, "show", rev + ":pin"), expected)
+            self.assertEqual(h.git_at(x.cli, "show", rev + ":.agents/skills/check/SKILL.md"),
+                             "generated " + expected)
+            if not adverse_input:
+                self.assertEqual(h.git_at(x.cli, "show", rev + ":change"), "v2")
+            checked = {key: dict(outcome="fixed", check="Read the pin and generated skill at " + rev,
+                                 observed="Both match the module revision " + expected)}
+            return "Review dispositions: " + json.dumps(checked) + "\nPASS"
+
         def settle(order, *, reject=False, message="Ready for checks"):
             if not adopted:
-                return x.settle(order, h.cwd, reject=reject, message=message)
+                report = recheck if order == "repair" and failed else None
+                return x.settle(order, h.cwd, reject=reject, message=message, report=report)
             attempt = h.state(order)["attempts"][-1]
             c.case.worker = attempt["agent_id"]
             h.world.process_requests()
@@ -438,14 +453,14 @@ class Refresh(IntegrationRepair, unittest.TestCase):
         self.h.git_at(self.x.src, "update-ref", "refs/remotes/origin/main",
                       self.module_head())
 
-    def move_module(self, previous, order="api"):
+    def move_module(self, previous, order="api", *, report=None):
         x, h = self.x, self.h
         with patch.object(h, "cwd", x.roots["module"]):
             upstream = x.advance(order)
             files = x.files(order, follows=dict(previous, base=upstream))
             self.assertEqual(h.deliver(*files)["status"], "accepted")
             h.git_at(h.cwd, "merge", "-q", "--no-edit", upstream)
-            self.module = x.settle(order, h.cwd)
+            self.module = x.settle(order, h.cwd, report=report)
             self.publish_module()
         return self.module
 
@@ -732,7 +747,16 @@ class Refresh(IntegrationRepair, unittest.TestCase):
                          reproduction="Inspect the revision", cause="Missing update",
                          related="Check dependent pins", test="Verify contract",
                          before="Absent", after="Present")
-            self.module = x.settle("fixed", h.cwd, message="Correction proof: "+json.dumps(proof))
+            def recheck(check):
+                pending = check["delivery"]["review_findings"]
+                previous = json.loads(adverse.read_bytes())["evidence"].get("reports", {})
+                self.assertEqual({v["source"] for v in pending.values()}, {digest, *previous.values()})
+                self.assertEqual(h.git_at(h.cwd, "show", rev + ":fixed"), "updated contract")
+                observed = dict(outcome="fixed", check="Read fixed at " + rev,
+                                observed="The module contains the updated contract.")
+                return "Review dispositions: " + json.dumps(dict.fromkeys(pending, observed)) + "\nPASS"
+
+            self.module = x.settle("fixed", h.cwd, message="Correction proof: "+json.dumps(proof), report=recheck)
             self.publish_module()
         return self.module
 

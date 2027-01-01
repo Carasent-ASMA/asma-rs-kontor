@@ -14,7 +14,7 @@ def _exists(db, table):
 
 
 def retain_review(db, state, fields):
-    """Use the handoff receipt index for non-verdict review reports too. Never schedule an action."""
+    """Use the handoff receipt index for failures and non-verdict reports. Never schedule an action."""
     from . import reply
 
     token = state["delivery"]
@@ -25,11 +25,12 @@ def retain_review(db, state, fields):
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
         assignment_id TEXT PRIMARY KEY, writer TEXT NOT NULL, request TEXT NOT NULL,
         evidence TEXT NOT NULL, adverse TEXT, action TEXT)""")
+    writer = token.get("review", {}).get("writer", fields["assignment_id"])
     db.execute("""INSERT OR IGNORE INTO delivery_receipts
         (assignment_id,writer,request,evidence) VALUES (?,?,?,?)""",
-               (fields["assignment_id"], token["review"]["writer"], json.dumps(request), fields["evidence_path"]))
+               (fields["assignment_id"], writer, json.dumps(request), fields["evidence_path"]))
     d._require(db.execute("SELECT writer,evidence FROM delivery_receipts WHERE assignment_id=?",
-                          (fields["assignment_id"],)).fetchone() == (token["review"]["writer"], fields["evidence_path"]),
+                          (fields["assignment_id"],)).fetchone() == (writer, fields["evidence_path"]),
                "checkpoint_mismatch")
 
 
@@ -74,16 +75,19 @@ def capture_route(db, review, route):
             raise d.Hold("review_capture", "Use an independent working capture route for this review.")
 
 
+def _lineage(db, review):
+    row = db.execute("SELECT body FROM dispatch JOIN pins ON goal=goal_id WHERE assignment_id=?",
+                     (review["writer"],)).fetchone()
+    return (json.loads(row[0]).get("correction_proof") or {}).get("lineage", []) if row else []
+
+
 def _reports(db, review):
     """Include the earlier checks of a corrected writer, even when the reviewer role changes."""
     seen = set()
     for key, state in _predecessors(db, review):
         seen.add(key)
         yield key, state
-    row = db.execute("SELECT body FROM dispatch JOIN pins ON goal=goal_id WHERE assignment_id=?",
-                     (review["writer"],)).fetchone()
-    lineage = (json.loads(row[0]).get("correction_proof") or {}).get("lineage", []) if row else []
-    for writer, *_ in lineage:
+    for writer, *_ in _lineage(db, review):
         for key, body, outcome in db.execute("""
             SELECT p.assignment_id,d.body,r.outcome FROM dispatch d JOIN pins p ON d.goal=p.goal_id
             JOIN results r USING(assignment_id) WHERE json_extract(d.body,'$.delivery.review.writer')=?
@@ -154,7 +158,13 @@ def obligations(db, review, bundle):
         for adverse, sha in enumerate((digest, late[1]) if late else (digest,)):
             doc = _receipt(db, bundle, key, sha, late=adverse)
             payload = doc["evidence"]
-            answer = guidance._text(payload.get("answer"))
+            # Only the original reply is required to carry sealed answer text.
+            # A reassessment without prose still binds a digest and an objection.
+            answer = payload.get("answer")
+            if not adverse:
+                answer = guidance._text(answer)
+            elif not isinstance(answer, str):
+                answer = ""
             d._require(doc["assignment_id"] == key and doc["executor"] == agent and doc["verifier"] != agent
                        and payload["revision"] == original["revision"] and payload["role"] == original["role"],
                        "checkpoint_mismatch")
@@ -162,7 +172,8 @@ def obligations(db, review, bundle):
                 proof = state.get("review_end") or state.get("reply_proof") or {}
                 d._require(hashlib.sha256(answer.encode()).hexdigest() == proof.get("result_sha256"), "checkpoint_mismatch")
             else:
-                d._require(doc["original_evidence_hash"] == digest and payload["verdict"] == "reject", "checkpoint_mismatch")
+                d._require(doc["original_evidence_hash"] == digest and payload["verdict"] == "reject"
+                           and doc["outcome"] == "failed", "checkpoint_mismatch")
             declared = quality._line(answer, "Review data: ").get("findings")
             if payload["verdict"] == "pass" and not declared:
                 continue
@@ -179,11 +190,17 @@ def obligations(db, review, bundle):
                 code = guidance._hash([key, sha, item])[:20]
                 d._require(code not in pending)
                 keys[code] = item
-                pending[code] = dict(reviewer=agent, source=sha, changed=review["revision"] != original["revision"])
+                pending[code] = dict(reviewer=doc["verifier"] if adverse else agent, source=sha,
+                                     changed=review["revision"] != original["revision"])
                 if prose:
                     pending[code]["prose"] = True
             reports.append(dict(assignment=key, sha256=sha, revision=original["revision"], findings=keys, answer=answer))
     _ancestor_objections(db, review, bundle, reports, pending)
+    covered = {item["source"] for item in pending.values()}
+    for key, sha, late in _failures(db, review, covered):
+        objection = _receipt(db, bundle, key, sha, late=late)
+        d._require(objection["assignment_id"] == key and objection["outcome"] == "failed", "checkpoint_mismatch")
+        _objection(review, reports, pending, objection, sha, objection["evidence"].get("revision"))
     return reports, pending
 
 
@@ -219,16 +236,54 @@ def _ancestor_objections(db, review, bundle, reports, pending):
         d._require(prior["assignment_id"] == key == objection["assignment_id"]
                    and objection["original_evidence_hash"] == row[0] and objection["outcome"] == "failed"
                    and prior["executor"] == objection["executor"], "checkpoint_mismatch")
-        revision = prior["evidence"]["revision"]
-        answer = objection["evidence"].get("answer")
-        items = _items(answer) if isinstance(answer, str) else []
-        keys = {}
-        for item, _ in items or [("counterexample", False)]:
-            code = guidance._hash([key, sha, item])[:20]
-            d._require(code not in pending)
-            keys[code] = item
-            pending[code] = dict(reviewer=objection["verifier"], source=sha, changed=review["revision"] != revision)
-        reports.append(dict(assignment=key, sha256=sha, revision=revision, findings=keys))
+        _objection(review, reports, pending, objection, sha, prior["evidence"]["revision"])
+
+
+def _objection(review, reports, pending, objection, sha, revision):
+    key = objection["assignment_id"]
+    answer = objection["evidence"].get("answer")
+    items = _items(answer) if isinstance(answer, str) else []
+    keys = {}
+    for item, _ in items or [("counterexample", False)]:
+        code = guidance._hash([key, sha, item])[:20]
+        d._require(code not in pending)
+        keys[code] = item
+        pending[code] = dict(reviewer=objection["verifier"], source=sha,
+                             changed=bool(revision and review["revision"] != revision))
+    reports.append(dict(assignment=key, sha256=sha, revision=revision, findings=keys))
+
+
+def _failures(db, review, covered):
+    """Keep the writer's own failure unless its entire payload names a covered report."""
+    for key, goal, sha in _lineage(db, review):
+        row = db.execute("""SELECT r.outcome, r.evidence_hash, a.original_evidence_hash, a.evidence_hash,
+                                   coalesce(a.payload_hash, r.payload_hash)
+                            FROM pins p JOIN results r USING(assignment_id)
+                            LEFT JOIN reassessments a USING(assignment_id)
+                            WHERE p.assignment_id=? AND p.goal_id=?""", (key, goal)).fetchone()
+        d._require(row and (row[:4] == ("failed", sha, None, None) or
+                           row[:4] == ("verified", row[1], row[1], sha)), "checkpoint_mismatch")
+        linked = db.execute("""SELECT d.body, r.evidence_hash, r.outcome FROM dispatch d
+                               JOIN pins p ON d.goal=p.goal_id JOIN results r USING(assignment_id)
+                               WHERE json_extract(d.body,'$.delivery.review.writer')=?
+                               AND p.assignment_id=json_extract(d.body,'$.attempts[#-1].assignment_id')""", (key,))
+        for raw, digest, result in linked:
+            state = json.loads(raw)
+            revision = state["delivery"]["review"]["revision"]
+            proof = state.get("review_end") or state.get("reply_proof") or {}
+            # A bare rejection has no item IDs but is already a quoted report.
+            adverse = digest in covered or proof.get("result_sha256") == hashlib.sha256(b"REJECT").hexdigest()
+            if adverse and _has_report(state, result) and row[4] == guidance._hash(dict(revision=revision, audit=digest)):
+                break
+        else:
+            if review.get("reassessments"):
+                correction = db.execute("""SELECT json_extract(body,'$.correction_proof.rejected_commit')
+                                          FROM dispatch WHERE json_extract(body,'$.correction_proof.failed_assignment_id')=?
+                                          AND json_extract(body,'$.correction_proof.evidence')=?""", (key, sha))
+                if any(row[4] == guidance._hash(dict(revision=rev, reassessment=value))
+                       for rev, in correction for value in review["reassessments"].values() if value in covered):
+                    continue
+            yield key, sha, row[0] == "verified"
 
 
 def current(db, token):
@@ -247,6 +302,8 @@ def current(db, token):
     known = {item["source"] for item in token.get("review_findings", {}).values()}
     try:
         ancestors = _ancestor_sources(db, token["review"])
+        if any(sha not in known for _, sha, _ in _failures(db, token["review"], known)):
+            raise guidance.GuidanceError("A writer failure needs a fresh independent review.")
     except d.Hold as error:
         raise guidance.GuidanceError("Reconcile the ancestor evidence before passing.") from error
     if not known.issuperset(ancestors.values()):

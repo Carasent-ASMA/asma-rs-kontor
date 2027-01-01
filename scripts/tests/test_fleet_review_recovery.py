@@ -164,12 +164,24 @@ def test_reviewer_receives_predecessor_report_under_the_original_charge(silent):
     finally:
         case.doCleanups()
 
+def _corrected(db, review, path):
+    # The admitted failure only points to the earlier independent report.
+    key = review["writer"]
+    evidence = dict(revision=review["revision"], audit=hashlib.sha256(path.read_bytes()).hexdigest())
+    digest = guidance._hash(dict(assignment_id=key, outcome="failed", evidence=evidence))
+    db.execute("ALTER TABLE results ADD COLUMN payload_hash")
+    db.execute("ALTER TABLE reassessments ADD COLUMN payload_hash")
+    db.execute("INSERT INTO results VALUES (?,?,?,?)", (key, "failed", digest, guidance._hash(evidence)))
+    db.execute("INSERT INTO pins VALUES (?, 'before')", (key,))
+    return dict(correction_proof=dict(lineage=[[key, "before", digest]]))
+
+
 def test_verified_fix_after_correction_and_late_objection(earlier):
     db, state, path, review = earlier
     original = review["predecessor"]
     lifecycle.retain_review(db, state, dict(assignment_id=original, evidence_path=str(path)))
     assigned = dict(revision="c"*40, writer="d"*64, role="AUD", builder="builder")
-    writer = dict(correction_proof=dict(lineage=[[review["writer"], "before", "proof"]]))
+    writer = _corrected(db, review, path)
     db.execute("INSERT INTO dispatch VALUES ('corrected',?)", (json.dumps(writer),))
     db.execute("INSERT INTO pins VALUES (?, 'corrected')", (assigned["writer"],))
     _, pending = lifecycle.review_context(db, assigned, path.parent)
@@ -197,7 +209,7 @@ def test_verified_fix_after_correction_and_late_objection(earlier):
     doc.update(outcome="failed", original_evidence_hash=prior)
     doc["evidence"].update(verdict="reject", answer="Reset via keyboard loses the value.\nREJECT")
     extra.write_text(json.dumps(doc))
-    db.execute("INSERT INTO reassessments VALUES (?,?,?)", (original, prior, hashlib.sha256(extra.read_bytes()).hexdigest()))
+    db.execute("INSERT INTO reassessments VALUES (?,?,?,NULL)", (original, prior, hashlib.sha256(extra.read_bytes()).hexdigest()))
     db.execute("UPDATE delivery_receipts SET adverse=?", (str(extra),))
     note, now = lifecycle.review_context(db, assigned, path.parent)
     assert len(now)==5 and "keyboard" in note
@@ -273,7 +285,7 @@ def test_failed_outcome_preserves_a_confirmed_rejection(earlier, corrected):
     db.execute("UPDATE results SET outcome='failed', evidence_hash=? WHERE assignment_id=?", (digest, key))
     lifecycle.retain_review(db, state, dict(assignment_id=key, evidence_path=str(path)))
     if corrected:
-        writer = dict(correction_proof=dict(lineage=[[review["writer"], "before", "proof"]]))
+        writer = _corrected(db, review, path)
         review = dict(revision="c"*40, writer="d"*64, role="AUD", builder="builder")
         db.execute("INSERT INTO dispatch VALUES ('fixed',?)", (json.dumps(writer),))
         db.execute("INSERT INTO pins VALUES (?, 'fixed')", (review["writer"],))
@@ -342,19 +354,37 @@ def test_declared_findings_cannot_be_dismissed_as_context(earlier, code):
         lifecycle.dispositions(pending, dict(agent_id="independent"), "Review dispositions: " + json.dumps(checks) + "\nPASS")
 
 
-def test_bare_late_rejection_is_still_an_obligation(earlier):
+@pytest.mark.parametrize("answer", ["REJECT", None, " "], ids=["bare", "absent", "blank"])
+def test_bare_late_rejection_is_still_an_obligation(earlier, answer):
     db, state, path, review = earlier
     original = review["predecessor"]
     lifecycle.retain_review(db, state, dict(assignment_id=original, evidence_path=str(path)))
+    prior = json.loads(path.read_text())
+    prior.update(outcome="verified")
+    prior["evidence"].update(answer="PASS", verdict="pass")
+    path.write_text(json.dumps(prior))
+    state["review_end"].update(adverse=False, result_sha256=hashlib.sha256(b"PASS").hexdigest())
+    db.execute("UPDATE dispatch SET body=?", (json.dumps(state),))
     before = hashlib.sha256(path.read_bytes()).hexdigest()
+    db.execute("UPDATE results SET evidence_hash=?, outcome='verified'", (before,))
     late = path.parent / "newer.json"
     doc = json.loads(path.read_text())
     doc.update(outcome="failed", original_evidence_hash=before)
-    doc["evidence"].update(answer="REJECT", verdict="reject")
+    doc["evidence"].update(answer=answer, verdict="reject")
+    if answer is None:
+        del doc["evidence"]["answer"]
     late.write_text(json.dumps(doc))
     digest = hashlib.sha256(late.read_bytes()).hexdigest()
     db.execute("INSERT INTO reassessments VALUES (?,?,?)", (original, before, digest))
     db.execute("UPDATE delivery_receipts SET adverse=? WHERE assignment_id=?", (str(late), original))
     _, pending = lifecycle.review_context(db, review, path.parent)
-    assert [item["source"] for item in pending.values()].count(digest) == 1
+    key, = pending
+    assert pending[key]["source"] == digest
+    check = {key: dict(outcome="refuted", check="Reset using keyboard", observed="Selection cleared")}
+    reply = "Review dispositions: " + json.dumps(check) + "\nPASS"
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, dict(agent_id="other"), "PASS")
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, dict(agent_id=doc["verifier"]), reply)
+    lifecycle.dispositions(pending, dict(agent_id="other"), reply)
     review_history.current(db, dict(review=review, review_findings=pending))
