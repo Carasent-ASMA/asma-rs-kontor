@@ -59,6 +59,14 @@ chains:
     - [deepseek-flash@max]
     - [muse-ember@max]
 
+# Example purposes only. Choose the actual roles and chains in this file.
+# Basic pairs a writer with independent QA for bounded work.
+# Standard adds scoping and independent audit where required.
+# High-stakes covers complex changes or risks such as permissions.
+# Optional advice for the existing team below, keyed by its exact ID.
+# team_descriptions:
+#   01936f5a-0000-7000-8000-000000000001: Shared infrastructure and permissions
+
 # Bindings name chains. Replace the team, committee, advisor and leadership
 # ids with the ids the project publishes; leadership keys name a pinned Core
 # Team revision hash, not a role code.

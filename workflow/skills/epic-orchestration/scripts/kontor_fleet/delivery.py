@@ -53,7 +53,15 @@ _CONDITION = {
     "review_unconfirmed": "independent_review_verified",
     "checkout_owner_changed": "original_writer_verified",
     "checkout_occupied": "writer_settled",
+    "seat_occupied": "original_seat_released",
+    "goal_limit": "approved_limit_available",
     "checkout_changed": "pinned_revision_verified",
+    "checkpoint_mismatch": "original_checkpoint_digest_verified",
+    "watch_changed": "matching_grant_and_owner_verified",
+    "strategy_required": "independent_design_challenge_and_plan",
+    "writer_unsettled": "original_writer_result_verified",
+    "existing_lineage": "prior_order_reconciled",
+    "review_budget": "funded_correction_and_recheck",
     "transfer_not_delegated": "original_worker_eligible",
     "invalid_placement": "valid_placement",
     "standalone_disposition_required": "trusted_operator_disposition",
@@ -91,6 +99,10 @@ class Hold(ValueError):
 
 
 _ADVICE = {
+    "checkpoint_mismatch": "Restore the exact private receipt and pinned revision before continuing.",
+    "watch_changed": "Recheck the current delegation against the approved owner, grant and host.",
+    "strategy_required": "Use the existing correction history to obtain the required independent advice.",
+    "review_budget": "Keep enough of the approved limit to finish the work and its independent checks.",
     "publisher_busy": "Kontor is updating this goal. Recheck its status and retry the same operation.",
     "revoked": "The delivery was revoked. Keep it stopped and report the revocation to the operator.",
     "cancelled": "The delivery was cancelled. Keep it stopped and report the cancellation to the operator.",
@@ -221,6 +233,8 @@ def _read(identity, *, expected=None, envelope=False, publisher_status=None):
         if "lifecycle" in record:
             _require(delegated)
             lifecycle.validate(terms, record["lifecycle"])
+            for proof in record["lifecycle"].get("transfers", {}).values():
+                _require(proof["version"] in record.get("versions", []), "goal_changed")
         return record if envelope else terms
     except Hold:
         raise
@@ -516,7 +530,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         from . import verified_qa
 
         role = fields["role"]
-        spec = (extension or {}).get("reviewers", {}).get(role)
+        spec = lifecycle.reviewers(extension or {}, name).get(role)
         _require(spec and verified_qa.bundle_role(place) == role and "correction" not in place
                  and ("pending_writer" in place or Path(place["writer_receipt"]).is_absolute()), "review_not_delegated")
         verified_qa.require_pin(place)
@@ -524,7 +538,9 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
             from . import team
             _require(role == "QA" and "writer_receipt" not in place and reassessed is None)
             review = team.pending(db, place["delivery_id"], name, place["pending_writer"], place["commit"])
-            child.update(extension["initial_qa"][name])
+            _require(review.get("component") == place.get("component"), "checkpoint_mismatch")
+            if not review.get("handover"):
+                child.update(extension["initial_qa"][name])
         else:
             review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
                                       place["writer_receipt"], reassessed=reassessed,
@@ -711,8 +727,12 @@ def check_notice(project, goal, state, request):
         # An order from before a renewed session keeps the enrollment it was reserved with. It is checked below.
         if "parent_proof" in extension and guidance._hash(extension) == token["lifecycle"]:
             _require(request["parent_proof"] == extension["parent_proof"])
+    previous = None
+    if "lifecycle" in token and extension.get("transfers"):
+        previous = lifecycle.previous_team(_read(token["id"], envelope=True), token)
     if "review" in token:
-        spec = lifecycle.extension(token["id"], expected=token["lifecycle"])["reviewers"][token["review"]["role"]]
+        roster = previous["reviewers"] if previous else lifecycle.reviewers(extension, token["task"])
+        spec = roster[token["review"]["role"]]
         terms = dict(terms, binding=spec["binding"])
     elif "tasks" in terms:
         name = state["delivery"]["task"]
@@ -721,7 +741,7 @@ def check_notice(project, goal, state, request):
             token = state["delivery"]
             _require(name in lifecycle.extension(token["id"], expected=token["lifecycle"])["planned"])
             source, = terms["tasks"].values()
-        terms = dict(terms, binding=source["binding"])
+        terms = dict(terms, binding=(previous or source)["binding"])
     _require(terms["owner"] == request["parent"] and terms["grant"] == request["grant"]
              and terms["binding"] == request["binding"]
              and state["watch_intent"] == guidance._hash(request))
@@ -858,12 +878,14 @@ def reserve(db, project, goal, state, phase):
     if "tasks" in terms:
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
+        if extension and extension.get("transfers"):
+            _require(not lifecycle.previous_team(_read(token["id"], envelope=True), token), "task_fixed")
         check_challenge(db, terms, extension, token["task"])
         from . import quality
         quality.independent(extension, token, _effective(state))
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
-            lifecycle.check_route(extension["reviewers"][review["role"]], _effective(state))
+            lifecycle.check_route(lifecycle.reviewers(extension, token["task"])[review["role"]], _effective(state))
         else:
             check_route(terms, _effective(state))
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_spend (
@@ -1080,7 +1102,7 @@ def preflight(config_dir, binding, assignment, placement, *, route=None):
         if route is not None and "delivery_id" in place:
             actual = dict(route, mode=settings["modes"][route["provider"]])
             if fields["role"] in lifecycle.OPERATIONS:
-                spec = lifecycle.extension(place["delivery_id"])["reviewers"][fields["role"]]
+                spec = lifecycle.reviewers(lifecycle.extension(place["delivery_id"]), place["task"])[fields["role"]]
                 lifecycle.check_route(spec, actual)
                 with _snapshot(project) as db:
                     _require(lifecycle.contributors(db, config_dir, place["delivery_id"], place["task"])

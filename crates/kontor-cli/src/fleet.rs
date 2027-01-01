@@ -179,6 +179,11 @@ const COMMANDS: &[CommandSpec] = &[
         about: "Report the effective project configuration and policy hash.",
         options: &[
             flag("sync", "sync", "Fetch and reconcile replicas"),
+            flag(
+                "teams",
+                "teams",
+                "Inspect the selected team bindings and model order",
+            ),
             value("pin", "pin", "DIGEST", "Inspect a historical snapshot"),
             hint(
                 value("worktree", "worktree", "PATH", "Check a config override"),

@@ -2975,6 +2975,30 @@ example at startup does not activate it.
 > **Status:** merged in PR #271 (`7ffd650d`, ASMA-8255). The committed example is
 > a parseable schema-version-2 policy, not a record of any realm's live file.
 
+### Team choices in the selected project
+
+Run `kontor fleet show --teams` to inspect the selected snapshot's watched
+team bindings, roles and ordered model chains. The report is advisory.
+It grants no execution rights. Use the normal project selection and
+activation process before checking a changed policy.
+
+The optional `team_descriptions` mapping in `fleet.yml` takes exact team
+IDs already present in `bindings`. Give each a single, nonblank line of
+up to 240 characters. Keep credentials, addresses and local paths out of
+descriptions. For example, a project with `team/mobile/implement` can use
+
+```yaml
+team_descriptions:
+  mobile: Mobile app behaviour and accessibility
+```
+
+The lead may choose any eligible team based on the evidence, risk and
+available capacity. A description never changes roles, chain order or
+ownership. Editing it changes the policy hash. Update the CLI, daemon,
+publisher and workflow readers together before using the field. Older
+strict readers can refuse it. Keep compatible readers for all retained
+snapshots and plans during recovery.
+
 ### File rules
 
 - Configured startup resolves the selected `orchestration/fleet.yml` reference

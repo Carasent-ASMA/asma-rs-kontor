@@ -572,6 +572,13 @@ try {
   };
   const parent=operation?.parentInput;
   function checkParent(a) {
+    if (parent?.launch || operation?.step==="ready" && operation.launch) {
+      const origin=parent?.launch ? parent : operation;
+      if (!origin.supervisor || !origin.owner || a?.parentAgentId!=null ||
+          a?.labels?.["paseo.parent-agent-id"]!=null || a.labels?.["paseo.parent-server-id"]!=null ||
+          a.labels?.["kontor.delivery-owner"]!==origin.owner || a.labels?.attempt!==origin.launch) throw Error();
+      return;
+    }
     if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
         // Paseo addresses a missing parent server label to this daemon.
         (Object.hasOwn(a.labels,"paseo.parent-server-id") &&
@@ -590,7 +597,8 @@ try {
     // reservation. Keep page.source as the native provider-switch tail.
     const probeCall="paseo-agent-message:"+parent.probe;
     let part=page;
-    while (part.hasOlder===true && !part.entries.some(e=>e.item.callId===probeCall)) {
+    while (part.hasOlder===true && !part.entries.some(e=>parent.supervisor ?
+          e.item.messageId===parent.probe : e.item.callId===probeCall)) {
       const cursor=part.startCursor;
       if (raw.length>=64000 || page.direction!=="tail" || page.agentId!==id ||
           !cursor || cursor.epoch!==page.epoch || !Number.isSafeInteger(cursor.seq) ||
@@ -671,12 +679,21 @@ try {
     if (start>0) raw=raw.slice(start);
     // Keep native turn and source ranges. A peer has no clientMessageId and
     // cannot establish a committed reply just by delivering a message.
+    const reservations=new Set();
     const entries=raw.map(e=>{
       const i=e.item, m=i.agentMessage;
+      if (parent.supervisor && [parent.probe,parent.id].includes(i.messageId)) {
+        if (reservations.has(i.messageId)) throw Error();
+        reservations.add(i.messageId);
+        if (i.type!=="user_message" || m!==undefined || i.images?.length ||
+            i.callId!=null || e.rejected || typeof i.text!=="string" || !i.text.trim()) throw Error();
+        return {...e,item:{type:"parent_input",messageId:i.messageId,text:i.text} };
+      }
       if (m===undefined && i.name!=="agent_message" &&
           !i.callId?.startsWith("paseo-agent-message:")) return e;
       const match=/^paseo-agent-message:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(i.callId);
-      if (!match || e.rejected || i.type!=="tool_call" || i.name!=="agent_message" ||
+      if (!match || parent.supervisor && [parent.probe,parent.id].includes(match[1]) ||
+          e.rejected || i.type!=="tool_call" || i.name!=="agent_message" ||
           i.status!=="completed" || i.error!=null || m?.event!=="message" ||
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
@@ -960,8 +977,10 @@ try {
     console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
-  } else if (operation?.step==="receive") {
-    if (!parent || process.env.PASEO_AGENT_ID!==id || parent.owner===id) throw Error();
+  } else if (operation?.step==="receive" || operation?.step==="reconcile") {
+    const observing=operation.step==="reconcile";
+    if (!parent || parent.owner===id ||
+        (observing ? process.env.PASEO_AGENT_ID!=null : process.env.PASEO_AGENT_ID!==id)) throw Error();
     const page=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
     const a=page.agent, sid=a?.persistence?.sessionId, inputs=page.entries.filter(isInput);
     const now=await readDaemonInstance(home);
@@ -1117,7 +1136,7 @@ try {
       named(a.runtimeInfo?.sessionId) && a.runtimeInfo?.provider===a.provider &&
       a.runtimeInfo?.model===a.model &&
       Object.entries(labels).every(([k,v])=>a.labels?.[k]===v) &&
-      process.env.PASEO_AGENT_ID===owner;
+      (operation.supervisor ? process.env.PASEO_AGENT_ID==null : process.env.PASEO_AGENT_ID===owner);
     async function inspectReady() {
       if (!named(id) || !named(owner) || !named(text) || !named(titleHash) ||
           !/^[a-f0-9]{64}$/.test(titleHash) || !labels || typeof labels!=="object" ||
@@ -1138,9 +1157,13 @@ try {
       if (hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
           seat?.updatedAt!==page.agent?.updatedAt || seat?.status!==page.agent?.status ||
           (seat?.attentionReason??null)!==(page.agent?.attentionReason??null) ||
-          seat?.labels?.["paseo.parent-agent-id"]!==owner ||
+          (!operation.launch && seat?.labels?.["paseo.parent-agent-id"]!==owner) ||
           (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
            seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      if (operation.launch) {
+        checkParent(seat);
+        checkParent(page.agent);
+      }
       const usable=matches(seat) && matches(page.agent);
       const blocked=matches(seat,false) && matches(page.agent,false) &&
         (!!seat?.lastError || !!seat?.providerUnavailable) &&
@@ -1208,10 +1231,12 @@ try {
         started=e.turnId;
       } else if (e.type==="timeline") {
         const i=e.item;
-        if (enrolling && !armed && !received && i?.type==="tool_call" &&
-            i.name==="agent_message" && i.callId==="paseo-agent-message:"+input &&
+        if (enrolling && !armed && !received && (parent.supervisor ?
+            i?.type==="user_message" && i.messageId===input && !i.images?.length &&
+            i.agentMessage===undefined && i.callId==null && typeof i.text==="string" && hash(i.text)===prompt :
+            i?.type==="tool_call" && i.name==="agent_message" && i.callId==="paseo-agent-message:"+input &&
             i.agentMessage?.sender?.id===parent.owner && i.agentMessage?.event==="message" &&
-            hash(i.agentMessage.text)===prompt) {
+            hash(i.agentMessage.text)===prompt)) {
           received=true;
           return;
         }
@@ -2142,7 +2167,8 @@ try {
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
       if (parent && messageId===parent.id &&
-          (process.env.PASEO_AGENT_ID!==parent.owner || priorInput!==parent.probe ||
+          ((parent.supervisor ? process.env.PASEO_AGENT_ID!=null : process.env.PASEO_AGENT_ID!==parent.owner)
+           || priorInput!==parent.probe ||
            last.text.trim()!=="READY" || entries.filter(isInput).length!==1 ||
            entries.some(e=>!["parent_input","reasoning","assistant_message"].includes(e.item.type))))
         throw Error();
@@ -2340,8 +2366,14 @@ def _client(attempt):
 
 def _with_parent(attempt, operation):
     if parent := attempt.get("parent_input"):
-        return {**(operation or {"step": "session"}),
-                "parentInput": dict(parent, probe=attempt["ready_id"])}
+        identity = dict(parent, probe=attempt["ready_id"])
+        if attempt.get("supervisor_input"):
+            identity["supervisor"] = True
+            if "correction" not in attempt:
+                identity["launch"] = attempt["nonce"]
+            elif launch := attempt.get("supervisor_launch"):
+                identity["launch"] = launch
+        return {**(operation or {"step": "session"}), "parentInput": identity}
     return operation
 
 

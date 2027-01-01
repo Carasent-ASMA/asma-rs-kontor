@@ -346,3 +346,21 @@ fn unavailable_routes_stay_blocked_without_a_native_fallback() {
     assert_eq!(blocked["native_actuation_authorized"], false);
     assert_eq!(files(root.path()), before);
 }
+
+#[test]
+fn advisory_team_text_changes_the_capture_but_not_the_selected_role() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = selected_folder(root.path());
+    let before = preview(&folder, &input());
+    let path = folder.join("orchestration/fleet.yml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let policy = format!(
+        "{original}\nteam_descriptions:\n  01936f5a-0000-7000-8000-000000000001: Prefer review work\n"
+    );
+    std::fs::write(&path, &policy).unwrap();
+    let after = preview(&folder, &input());
+    assert_ne!(before["capture"], after["capture"]);
+    assert_eq!(before["fleet_binding"], after["fleet_binding"]);
+    assert_eq!(before["fleet"]["selected"], after["fleet"]["selected"]);
+    assert!(!after.to_string().contains("Prefer review work"));
+}

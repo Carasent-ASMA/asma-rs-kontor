@@ -33,7 +33,10 @@ def eligible(state):
         and watch.get("watch") and watch["watch"] == state.get("watch_intent")
         and state["attempts"][0].get("parent_input")
         and state["attempts"][0]["provider"] in reply._REVIEW_PROVIDERS
-        and not {"reuse", "correction"}.intersection(state["attempts"][0])
+        and "reuse" not in state["attempts"][0]
+        and ("correction" not in state["attempts"][0]
+             or (state["attempts"][0].get("supervisor_input") is True
+                 and not state["attempts"][0]["correction"].get("explicit")))
         and not {"review_binding", "review_required", "separation_review", "confirmation_review",
                  "initiator", "checkpoint_proof", "review_end", "reply_proof"}.intersection(state)
     )
@@ -154,6 +157,18 @@ def _persist(project, goal, original, watch, event):
                    (record["revision"], json.dumps(record, sort_keys=True), goal))
 
 
+def _operation(state, labels, deadline):
+    # A returning reviewer keeps its native labels. The new order
+    # must still match the current goal, nonce and registration.
+    attempt, = state["attempts"]
+    recovery = state["recovery"]
+    return dict(
+        step="terminal", switching=False, labels=attempt.get("correction", {}).get("labels", labels),
+        input=attempt["parent_input"]["id"], readySeq=recovery["seq"], prompt=attempt["prompt_hash"],
+        session=recovery["session"], provider=attempt["provider"], model=attempt["model"], deadline=deadline,
+    )
+
+
 def _listen(fd):
     from .__main__ import _target, _watch_owner, watcher_setting
 
@@ -192,12 +207,7 @@ def _listen(fd):
         # send_expiry is the existing proof deadline used by dispatch.retain.
         # The shorter execution lease limits new sends, never passive readback.
         ceiling = min(ceilings, key=datetime.fromisoformat)
-        operation = dict(
-            step="terminal", switching=False, labels=labels, input=parent["id"],
-            readySeq=recovery["seq"], prompt=attempt["prompt_hash"], session=recovery["session"],
-            provider=attempt["provider"], model=attempt["model"],
-            deadline=int(datetime.fromisoformat(ceiling).timestamp() * 1000),
-        )
+        operation = _operation(state, labels, int(datetime.fromisoformat(ceiling).timestamp() * 1000))
 
         def check():
             delivery.check_notice(project, goal, state, watch)

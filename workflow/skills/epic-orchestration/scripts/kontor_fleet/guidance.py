@@ -278,7 +278,12 @@ def policy_content(config_dir, expected):
             return None
         data = direct._reference(config_dir, ref).read_bytes()
         if hashlib.sha256(data).hexdigest() == expected:
-            return _hash(direct._mapping(direct.load_settings(data)))
+            policy = direct._mapping(direct.load_settings(data))
+            direct.team_descriptions(policy)
+            # Raw bytes stay pinned. Only the correction's executable policy comparison
+            # ignores advisory text, just as it ignores comments and mapping order.
+            policy.pop("team_descriptions", None)
+            return _hash(policy)
     except (OSError, ValueError, TypeError, direct.yaml.YAMLError):
         return None
     return None
@@ -622,7 +627,7 @@ def _review_owner() -> str | None:
     return os.environ.get("PASEO_AGENT_ID")
 
 
-def _verify_supervised_result(db, fields, payload, *, replay=False):
+def _verify_supervised_result(db, fields, payload, *, replay=False, observed_rejection=None):
     """A supervised worker may never attest to its own work under an alias."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         return
@@ -688,8 +693,12 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         elif payload["verdict"] != "reject":
             raise GuidanceError("Only a counterexample can reassess a review.")
         owner = review["builder"]
+    mechanical = (review and observed_rejection and observed_rejection == _hash(state)
+                  and not os.environ.get("PASEO_AGENT_ID") and payload["verdict"] == "reject"
+                  and fields["outcome"] == "verified" and verifier == "kontor/observed-rejection@1"
+                  and "original_evidence_hash" not in fields and state.get("reply_proof"))
     if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
-            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
+            or not mechanical and not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
             or verifier in (owner, correction.get("prior_owner"), correction.get("original_agent_id"))):
         raise GuidanceError("Require the assigned worker and an independent native verifier. "
                             "For an existing owner-recorded failure use confirm-failure-v1.")
@@ -736,6 +745,8 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
             )
         except sqlite3.IntegrityError:
             raise GuidanceError("Evidence already recorded for a reassessment.") from None
+    from . import handoff
+    handoff.reassessed(db, fields)
     goal = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (identity,)).fetchone()
     return {
         "assignment_id": identity,
@@ -1033,7 +1044,7 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
         return dict(assignment_id=identity, recovered=prior is None, recorded=False)
 
 
-def record(config_dir: Path, result: Path) -> dict:
+def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
     """Settle once or append an adverse reassessment. Exact retries are no-ops."""
     from . import legacy
 
@@ -1132,7 +1143,8 @@ def record(config_dir: Path, result: Path) -> dict:
             if previous is None:
                 architect.acknowledge(db, witness)
         else:
-            _verify_supervised_result(db, fields, payload, replay=previous is not None)
+            _verify_supervised_result(db, fields, payload, replay=previous is not None,
+                                      observed_rejection=observed_rejection)
         if retirement and previous is None:
             plan_retirement.retain(db, fields, digest, payload, retirement_witness)
         inconclusive_marker = None
@@ -1162,6 +1174,9 @@ def record(config_dir: Path, result: Path) -> dict:
                     # Losing that proof must never suppress a negative receipt.
                     with suppress(OSError, ValueError, RuntimeError, KeyError, TypeError):
                         lifecycle.writer_result(state, payload, db=db, prepared=prepared)
+                if outcome == "verified" and (state.get("delivery") or {}).get("lifecycle"):
+                    from . import handoff
+                    handoff.retain(db, goal, state, fields, payload)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)

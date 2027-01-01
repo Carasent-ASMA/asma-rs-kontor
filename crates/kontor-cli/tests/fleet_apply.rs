@@ -147,6 +147,10 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
     let named = format!("[--config-dir={}]\n", folder.display());
     let cases: Vec<(Vec<&str>, String)> = vec![
         (
+            vec!["fleet", "show", "--teams", "--config-dir"],
+            "[show]\n[--teams]\n".to_owned(),
+        ),
+        (
             vec!["fleet", "show", "--sync", "--config-dir"],
             "[show]\n[--sync]\n".to_owned(),
         ),

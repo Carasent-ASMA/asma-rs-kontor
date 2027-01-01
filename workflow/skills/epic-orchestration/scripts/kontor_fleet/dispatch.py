@@ -892,7 +892,16 @@ def _correction_validate(
     if intent["role"] == "SWE" and intent["operation"] in _REVIEWER_OPERATIONS:
         raise DispatchError("SWE cannot perform an independent reviewer operation.")
     if intent["binding_key"] != binding:
-        raise DispatchError("Correction route binding changed.")
+        # A one-time team transfer changes the live binding only. The failed
+        # assignment still authenticates against its own binding and policy.
+        transfer = None
+        if "delivery_id" in place:
+            record = delivery._read(place["delivery_id"], envelope=True)
+            transfer = record.get("lifecycle", {}).get("transfers", {}).get(place["task"])
+        require(transfer and transfer["binding"] == intent["binding_key"]
+                and transfer["assignment"] == failed_assignment and transfer["revision"] == rejected_commit
+                and record["terms"]["tasks"][place["task"]]["binding"] == binding,
+                "Correction route binding changed.")
     # A supplemental mandate authorizes a new root under today's live policy.
     # _correction_scope still proves the exact old policy via the immutable pin.
     if intent["policy_hash"] != policy_hash and "checkpoint_path" not in intent:
@@ -1207,7 +1216,7 @@ def _restore_parent_link(project, *, goal=None, state=None, worker=None, owner=N
     if len(seats) != 1:
         return None
     labels = direct._mapping(seats[0].get("labels"))
-    if any(k in labels for k in _PARENT_LINK_LABELS):
+    if "kontor.delivery-owner" in labels or any(k in labels for k in _PARENT_LINK_LABELS):
         return None
     try:
         records = _order_records(project, goal, state, worker)
@@ -1712,12 +1721,13 @@ def _original_worker_seat(
     owner: str,
     retry: bool,
     native: bool,
+    launch: str | None = None,
     project: str | None = None,
     goal: str | None = None,
 ) -> tuple[dict, dict, dict[str, str], str, str]:
     """Verify the exact original worker and return its live native evidence."""
     rows = _background("ls", "-a", "-g", "--background")
-    if project and goal:
+    if project and goal and not launch:
         restored = _restore_parent_link(
             project,
             goal=goal,
@@ -1736,6 +1746,11 @@ def _original_worker_seat(
     labels = direct._mapping(seat.get("labels"))
     if not all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items()):
         raise DispatchError("Original engineer labels are ambiguous.")
+    if launch:
+        require(not native and labels.get("attempt") == launch
+                and labels.get("kontor.delivery-owner") == owner
+                and not set(_PARENT_LINK_LABELS).intersection(labels),
+                "Delegated launch or owner changed.")
     if native:
         if any(key.casefold() in {"operation", "attempt"} for key in labels):
             raise DispatchError("Native original engineer carries unsupported assignment labels.")
@@ -1772,7 +1787,7 @@ def _original_worker_seat(
         info.get("Id") == validated["agent_id"]
         and info.get("Archived") is bool(seat.get("archivedAt"))
         and info.get("Status") == status
-        and info.get("ParentAgentId") == owner
+        and info.get("ParentAgentId") == (None if launch else owner)
         and info.get("Cwd") == _session_cwd(place)
         and info.get("PendingPermissions") == []
         and isinstance(info.get("Name"), str)
@@ -1888,7 +1903,7 @@ def _explicit_worker_check(
         "The original engineer is missing.",
     )
     rows = _rows("ls", "-a", "-g", "--background")
-    if project and order_goal:
+    if project and order_goal and not attempt.get("supervisor_launch"):
         restored = _restore_parent_link(
             project,
             goal=order_goal,
@@ -1924,7 +1939,7 @@ def _explicit_worker_check(
     require(
         info.get("Id") == agent_id
         and info.get("Archived") is False
-        and info.get("ParentAgentId") == owner
+        and info.get("ParentAgentId") == (None if attempt.get("supervisor_launch") else owner)
         and info.get("Cwd") == _session_cwd(place)
         and info.get("PendingPermissions") == []
         and isinstance(info.get("Name"), str)
@@ -2755,7 +2770,7 @@ def _pending_digest(db, pending):
 
 def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                       final=False, expected_hints=None, expected_handoff=None, expected_chain=(),
-                      capture=None):
+                      capture=None, readiness=None):
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
@@ -2773,11 +2788,15 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     agents = _matching_workers(place, role)
     require(worker in agents, "Missing current worker history proof.")
     deliveries = {}
+    supervised = {}
     for row in orders.values():
         attempt = row["attempts"][-1]
         message = attempt["accepted_id"]
         require(message not in deliveries, "Duplicate accepted dispatch identity.")
         deliveries[message] = attempt["assignment_id"]
+        if attempt.get("supervisor_input"):
+            supervised[message] = (attempt["agent_id"], attempt["parent_input"]["owner"])
+            supervised[attempt["ready_id"]] = supervised[message]
         if attempt.get("work_key", [role, task]) == [role, task] and attempt["assignment_id"] not in completed:
             require(attempt["agent_id"] in agents, "Missing dispatched worker history proof.")
     timelines = {}
@@ -2873,6 +2892,16 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             provider = None
             for index, item in enumerate(rows):
                 peer = _structured_parent_text(item)
+                if (item.get("type") == "user_message" and not reply.peer(item)
+                        and not item.get("images") and (key := item.get("messageId"))):
+                    if key in supervised:
+                        seat, issuer = supervised[key]
+                        require(agent == seat and issuer == owner, "Delegated worker history changed.")
+                        peer = issuer, guidance._text(item.get("text")), key
+                    elif (agent == _target(validated) and key in reserved and readiness
+                          and key == readiness[0] and _readiness_text(item.get("text"))
+                          and _sha(item["text"]) == readiness[1]):
+                        peer = owner, item["text"], key
                 if peer is None:
                     if item.get("type") == "user_message":
                         message = item.get("messageId")
@@ -3115,6 +3144,12 @@ def _dispatch_predecessor(
     native_shape = bool(
         isinstance(correction, dict) and correction.get("native") is True
     )
+    launch = attempt.get("supervisor_launch")
+    if attempt.get("supervisor_input") and not correction:
+        launch = attempt["nonce"]
+    if launch:
+        require(watch and watch.get("handoff") and row.get("watch_intent") and not os.environ.get("PASEO_AGENT_ID"),
+                "A delegated seat needs its verified supervisor.")
     seat, info, labels, title_hash, _status = _original_worker_seat(
         place,
         validated,
@@ -3122,6 +3157,7 @@ def _dispatch_predecessor(
         owner=owner,
         retry=True,
         native=native_shape,
+        launch=launch,
         project=project,
         goal=validated["failed_goal_id"],
     )
@@ -3172,6 +3208,8 @@ def _dispatch_predecessor(
         "original_expires_at": intent["original_expires_at"],
         "remaining_budget": intent.get("remaining_budget"),
     }
+    if launch:
+        proof["supervisor_launch"] = launch
     if prior and "checkpoint" in prior:
         proof["checkpoint"] = prior["checkpoint"]
     if validated.get("standalone_disposition"):
@@ -3195,6 +3233,7 @@ def _explicit_predecessor(
     watch: dict | None,
     retry: bool,
     reserved_ids: set[str] | None = None,
+    readiness=None,
 ) -> tuple[dict, dict]:
     if bundle_role == "SWE" and validated["intent"]["role"] != "SWE":
         raise DispatchError("Instruction bundle role does not match the correction role.")
@@ -3227,12 +3266,12 @@ def _explicit_predecessor(
             if "checkpoint_path" in validated["intent"]:
                 proof["checkpoint"] = validated["fresh_checkpoint"]
             proof["dispatch_hints"] = _reconcile_orders(
-                project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof)
+                project, place, validated, owner, fields["goal_id"], reserved_ids or set(), capture=proof, readiness=readiness)
         return proof, seat
     with _seat_scope():
         admission = {}
         hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set(),
-                                  capture=admission)
+                                  capture=admission, readiness=readiness)
         proof, seat = _dispatch_predecessor(
             project,
             place,
@@ -3317,7 +3356,8 @@ def _workspace(place: dict) -> None:
     space = ("ASW • " if "lsa_bundle" in place else "TSW • ") + place["task"]
     if "component" in place:
         space += " • " + place["component"]
-    if "pending_writer" in place:
+    if ("pending_writer" in place
+            and place["task"] in delivery.lifecycle.extension(place["delivery_id"]).get("initial_qa", {})):
         space = f"ASW • {place['task']} • INITIAL QA"
     if "verification_of" in place:
         space = f"ASW • {place['task']} • FAILURE VERIFICATION"
@@ -3567,7 +3607,12 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         if state.get("confirmation_findings") and phase in ("placing","sending"):
             confirmation.check_reviews(db, state["confirmation_failure"], goal)
         if phase == "placing" and pins:
+            from . import handoff
             lead_goal.gate(db, state, enrollment or watch)
+            handoff.target(db, goal, state)
+            if not revision:
+                handoff.priority(db, state)
+            handoff.fence(db, state, enrollment or watch, placing=not revision)
             delivery.fence(db, project, state)
             _writer_admission(db, goal, state)
         for persist in pins:
@@ -3643,6 +3688,14 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
                     not supervision.pending_review(db, held[0]),
                     "A pending review holds this checkout.",
                 )
+            review = state.get("delivery", {}).get("review", {})
+            if not revision and review.get("handover"):
+                # A terminal writer keeps its custody until the exact independent
+                # inspection takes over in this same reservation transaction.
+                require(pins and review.get("initial") and review["role"] == "QA"
+                        and db.execute("UPDATE slots SET goal=? WHERE slot=? AND goal=?",
+                                       (goal, state["slot"], review["handover"])).rowcount == 1,
+                        "Original correction is no longer ready for inspection.")
             db.execute(
                 """DELETE FROM slots WHERE slot=? AND goal IN
                 (SELECT goal_id FROM pins JOIN results USING(assignment_id))""",
@@ -3960,6 +4013,8 @@ def _send_ready(place, attempt, check, owner, release):
         expiry = min(expiry, datetime.fromtimestamp(attempt["lease_until"], timezone.utc))
     operation = dict(
         step="ready",
+        supervisor=attempt.get("supervisor_input") is True,
+        launch=attempt.get("supervisor_launch"),
         titleHash=correction["title"],
         labels=correction["labels"],
         owner=owner,
@@ -4070,6 +4125,8 @@ def _vacant(
             require(candidate is None, "Multiple existing seats for this role.")
             candidate = seat
             continue
+        if not ready and role in ("DEV", "SWE") and place.get("delivery_id") and _working(seat):
+            raise delivery.Hold("seat_occupied", "Wait for the current worker to release the seat.")
         require(
             labels.get("role") != role and status == "idle",
             "An existing seat needs reuse or reconciliation.",
@@ -4243,7 +4300,8 @@ def _inspect(
              if correction else info.get("Name") == title)
         and info.get("Cwd") == _session_cwd(place)
         and info.get("Archived") is False
-        and info.get("ParentAgentId") == owner,
+        and info.get("ParentAgentId") == (
+            None if attempt.get("supervisor_input") and (not correction or attempt.get("supervisor_launch")) else owner),
         "Native session mismatch.",
     )
     if "closed" in (seat.get("status"), info.get("Status")):
@@ -4292,9 +4350,10 @@ def _inspect(
         start = next(
             (
                 i for i, row in enumerate(rows)
-                if row.get("type") == "tool_call"
-                and row.get("name") == "agent_message"
-                and row.get("callId") == "paseo-agent-message:" + correction["message_id"]
+                if ((row.get("type") == "user_message" and row.get("messageId") == correction["message_id"])
+                    if attempt.get("supervisor_input") else
+                    (row.get("type") == "tool_call" and row.get("name") == "agent_message"
+                     and row.get("callId") == "paseo-agent-message:" + correction["message_id"]))
             ),
             None,
         )
@@ -4303,7 +4362,7 @@ def _inspect(
     # Only a prospective watched placement can reserve a parent delivery.
     # Never infer a new reservation while reconciling work already sent.
     if (attempt.get("parent_probe") and "ready_id" not in attempt
-            and "parent_input" not in attempt and rows and reply.peer(rows[0])):
+            and "parent_input" not in attempt and rows and (reply.peer(rows[0]) or attempt.get("supervisor_input"))):
         reserved = (correction or {}).get("order_message_id")
         attempt["parent_input"] = dict(
             owner=owner,
@@ -4313,6 +4372,13 @@ def _inspect(
         require(owner and owner == parent["owner"] and not reuse, "Parent changed.")
         # Keep end notices as turn boundaries. They never authorize a proof or a send.
         for index, row in enumerate(rows):
+            if attempt.get("supervisor_input") and index in (0, 2):
+                identity = attempt.get("ready_id", rows[0].get("messageId")) if not index else parent["id"]
+                require(row.get("type") == "user_message" and not reply.peer(row)
+                        and not row.get("images") and identity and row.get("messageId") == identity,
+                        "Unexpected delegated input.")
+                rows[index] = dict(type="parent_input", messageId=identity, text=guidance._text(row.get("text")))
+                continue
             if not reply.peer(row):
                 continue
             if ((retiring_confirmation or retiring_review) and index > 2 and _end_notice(row)
@@ -5884,9 +5950,25 @@ def dispatch(
         if error.fact["reason"] != "ledger_busy":
             raise
         raise guidance.LedgerError(guidance._BUSY_ORDER) from None
+    def refused(reason, parent, proof, grant):
+        if not (candidate.get("delivery_id") and parent and supervise and not side_work):
+            return
+        from . import handoff
+        request = dict(goal_id=goal, config=str(path), host=str(host.absolute()),
+                       assignment=str(assignment.absolute()), placement=str(placement.absolute()),
+                       binding=binding, unavailable=list(unavailable), excluded=list(excluded),
+                       parent=parent, parent_proof=proof, grant=grant)
+        handoff.refused(project, request, fields, candidate, reason)
+
     if "checkpoint_path" in (_correction(candidate) or {}):
         decision = delivery.preflight(path, binding, assignment, placement)
         if decision.get("status") != "ready" and decision.get("reason") != "existing_order":
+            if (decision["reason"] == "checkpoint_mismatch" and candidate.get("delivery_id")
+                    and (parent := os.environ.get("PASEO_AGENT_ID")) and supervise and watch_grant
+                    and binding in _policy(path, binding, fields["role"]).get("watch_bindings", [])):
+                with supervision.owner(project, goal) as acquired:
+                    if acquired and not _has_reservation(project, goal):
+                        refused(decision["reason"], parent, _parent_proof(parent), watch_grant(path, binding))
             raise DispatchError(decision["reason"] + ". " + decision["action"])
     lease = (project, goal)
     with supervision.owner(project, goal) as acquired, _order_status(project, fields, candidate) as deliver:
@@ -5934,6 +6016,8 @@ def dispatch(
         grant = registration(path, binding)
         if agent_new:
             if not grant:
+                if candidate.get("delivery_id") and watch_grant:
+                    refused("missing_grant", parent, _parent_proof(parent), None)
                 raise DispatchError(
                     "Missing watcher grant for supervised dispatch; nothing was started."
                 )
@@ -5943,7 +6027,11 @@ def dispatch(
                 raise DispatchError(
                     "Cannot verify the parent Paseo agent; nothing was started."
                 ) from None
-            _require_clean_checkout(_resolved_place(placement, settings, project=project, role=fields["role"], order=goal))
+            try:
+                _require_clean_checkout(_resolved_place(placement, settings, project=project, role=fields["role"], order=goal))
+            except DispatchError:
+                refused("checkout_changed", parent, parent_proof, grant)
+                raise
             request.update(grant=grant, parent=parent, parent_proof=parent_proof)
         elif grant:
             request["grant"] = grant
@@ -5969,6 +6057,12 @@ def dispatch(
                 review_target=review_target,
                 side_work=side_work,
             )
+        except delivery.Hold as error:
+            reason = error.fact["reason"]
+            if (agent_new and grant and reason in ("goal_limit", "review_budget", "checkout_occupied", "seat_occupied")
+                    and not _has_reservation(project, goal)):
+                refused(reason, parent, parent_proof, grant)
+            raise
         except KeyboardInterrupt:
             supervision.retire(project, goal, interrupted=request)
             raise
@@ -6094,6 +6188,7 @@ def _dispatch(
     supervise: bool = False,
     watch=None,
     orphan=None,
+    delegated=False,
     scan_until=None,
     authorize=lambda: None,
     eligible=lambda: False,
@@ -6163,8 +6258,8 @@ def _dispatch(
         elif bundle_role == "AUD":
             require(
                 role == "AUD" and fields["operation"] == "evidence-audit"
-                and binding.startswith("team/")
-                and binding.rsplit("/", 1)[-1] in {"audit", "inspector"},
+                # _policy checks the configured role of this exact slot before dispatch.
+                and binding.startswith("team/") and direct._single(binding),
                 "Verified AUD requires an ordinary team evidence-audit assignment.",
             )
         elif bundle_role == "QA":
@@ -6275,7 +6370,7 @@ def _dispatch(
             "with a verified watcher grant and live parent.",
         )
         require(
-            orphan is not None
+            orphan is not None or delegated
             or os.environ.get("PASEO_AGENT_ID") == watch.get("parent"),
             "Consequential assignment requires the live parent.",
         )
@@ -6309,6 +6404,12 @@ def _dispatch(
     policy_hash = hashlib.sha256(policy).hexdigest()
     host_hash = hashlib.sha256(host_data).hexdigest()
     owner = os.environ.get("PASEO_AGENT_ID")
+    if delegated:
+        require(not owner and orphan is None and supervise and watch and watch.get("handoff")
+                and watch["handoff"]["mandate"] == place.get("delivery_id")
+                and watch["handoff"]["task"] == place["task"] and fields["risk"] == "consequential"
+                and eligible(), "Missing delegation.")
+        owner = watch["parent"]
     if orphan is not None:
         require(watch and orphan == goal and not owner, "Invalid watcher owner.")
         owner = watch.get("parent")
@@ -6326,7 +6427,7 @@ def _dispatch(
     # A live issuing supervisor is expected in a shared checkout. Other
     # running occupants still hold the workspace against concurrent changes.
     coordinating_parent = owner if consequential and not orphan and (
-        role in ("SWE", "DEV") or "writer_receipt" in place) else None
+        role in ("SWE", "DEV") or "writer_receipt" in place or "pending_writer" in place) else None
 
     def check_inputs(*, strict=False):
         if challenge and not observe:
@@ -6340,7 +6441,7 @@ def _dispatch(
             and direct._sources(path, host)[1:] == (entry, policy, host_data)
             and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
             and _placement(placement, project=project, role=role, observed=observed, order=goal) == declared
-            and os.environ.get("PASEO_AGENT_ID") == (None if orphan is not None else owner),
+            and os.environ.get("PASEO_AGENT_ID") == (None if orphan is not None or delegated else owner),
             "Original assignment changed.",
         )
         if state.get("confirmation_findings") and not observe and state.get("phase") != "accepted":
@@ -6439,6 +6540,12 @@ def _dispatch(
     scope_fields = _order_scope(fields, place, owner, binding, path, modes, policy_hash, host_hash, entry,
                                 unavailable, excluded, initial_identity)
     state = _read_state(project, goal, observe)
+
+    def activation(*, release=False):
+        if live and binding.startswith("team/") and (release or state.get("phase") in (None, "placing", "capacity")):
+            direct.check_team_activation(path, settings)
+
+    activation()
     if challenge:
         if not observe:
             claim = architect.claim(place, fields, binding, owner, watch)
@@ -6812,6 +6919,8 @@ def _dispatch(
     )
     if "epic" in place and "ticket_topic" not in place:
         labels["epic"] = place["epic"]
+    if delegated or attempts and attempts[-1].get("supervisor_input"):
+        labels["kontor.delivery-owner"] = owner
 
     def retain(proof, *, checkpoint=None):
         nonlocal checkpoint_watch
@@ -7081,6 +7190,8 @@ def _dispatch(
             reserved = {state.get("correction_message_id"), state.get("correction_order_message_id")}
             return _reconcile_orders(
                 project, place, explicit_validated, owner, goal, reserved, final=final,
+                readiness=((state.get("correction_message_id"), state.get("correction_readiness_hash"))
+                           if delegated else None),
                 expected_hints=state["correction_proof"].get("dispatch_hints"),
                 expected_handoff=state["correction_proof"].get("handoff"),
                 expected_chain=state["correction_proof"].get("switch_chain", ()),
@@ -7455,6 +7566,8 @@ def _dispatch(
                     watch=watch,
                     retry=retry_proof,
                     reserved_ids=reserved_ids,
+                    readiness=((state.get("correction_message_id"), state.get("correction_readiness_hash"))
+                               if delegated else None),
                 )
                 proof, seat = _authorize_recovery(
                     place, validated, proof, seat, fields, owner, retry_proof, reserved_ids)
@@ -7662,6 +7775,8 @@ def _dispatch(
             attempt = dict(pin, nonce=correction_nonce or os.urandom(16).hex())
             if state.get("parent_delivery"):
                 attempt["parent_probe"] = True
+                if delegated:
+                    attempt["supervisor_input"] = True
             if role in ("DEV", "SWE"):
                 original = {k: fields[k] for k in ("role", "operation", "risk")}
                 guidance_scope = guidance._hash(guidance._scope(path, route, original))
@@ -7725,6 +7840,8 @@ def _dispatch(
                     ),
                     agent_id=explicit_proof["agent_id"],
                 )
+                if "supervisor_launch" in explicit_proof and "original_agent_id" not in explicit_proof:
+                    attempt["supervisor_launch"] = explicit_proof["supervisor_launch"]
                 if "original_agent_id" in explicit_proof:
                     attempt["correction"]["original_agent_id"] = explicit_proof["original_agent_id"]
                 if explicit_proof.get("replacement_launch"):
@@ -7880,6 +7997,7 @@ def _dispatch(
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
+            activation()
             _save(project, goal, state, "placing", pins=pins, enrollment=watch)
             if initiator is not None:
                 with guidance._history(project, wait=False) as db:
@@ -7974,6 +8092,12 @@ def _dispatch(
             launched = [seat for seat in _native(goal) if seat.get("id") == target]
             require(len(launched) == 1, "Missing or ambiguous replacement launch.")
             proof.update(agent_id=target, native=False, title=_sha(title), labels=launched[0]["labels"])
+            if attempt.get("supervisor_input"):
+                require(proof["labels"].get("kontor.delivery-owner") == owner
+                        and proof["labels"].get("attempt") == attempt["nonce"]
+                        and not set(_PARENT_LINK_LABELS).intersection(proof["labels"]),
+                        "Replacement delegation changed.")
+                attempt["supervisor_launch"] = attempt["nonce"]
             attempt["parent_input"]["id"] = state["correction_order_message_id"]
             attempt["correction"] = dict(
                 labels=proof["labels"], title=proof["title"], explicit=True, native=False,
@@ -8078,6 +8202,7 @@ def _dispatch(
         def release():
             nonlocal issued, lead_subscribed
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
+            activation(release=True)
             guard()
             if enrolled and not require_watch:
                 require(eligible(), "Watch authorization changed.")
@@ -8184,6 +8309,13 @@ def _dispatch(
                 if enrolled:
                     _check_watch(db, goal, watch)
                 _check_pending(db, goal, slot, state)
+                if state.get("delivery"):
+                    from . import handoff
+                    original_run = attempt.get("goal_run")
+                    lead_goal.gate(db, state, watch)
+                    delivery._require(attempt.get("goal_run") == original_run, "goal_changed")
+                    handoff.target(db, goal, state)
+                    handoff.fence(db, state, watch, placing=False)
                 if history_check:
                     history_check(db)
             if initiator is not None:
@@ -8197,6 +8329,7 @@ def _dispatch(
                 time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
                 _SLOW_CHECKS_EXPIRED,
             )
+            activation(release=True)
             delivery.check(state, release=True)
             standalone.send_window(state, attempt["send_expiry"])
             issued = True
@@ -8247,6 +8380,8 @@ def _dispatch(
                     # Lost replies and process exits remain reserved.
                     if result == {"withheld": True}:
                         issued = False
+                        if delegated and isinstance(release_error, delivery.Hold):
+                            raise release_error
                         reason = refusal(release_error) if release_error else ""
                         raise DispatchError(
                             "Seat no longer ready." + (" " + reason if reason else "")
@@ -8304,6 +8439,8 @@ def _dispatch(
             owner=owner,
             authorize=guard,
             parent_watched=by_parent,
+            single=delegated,
+            scan_until=scan_until,
             side_work=side_work,
         )
         if (

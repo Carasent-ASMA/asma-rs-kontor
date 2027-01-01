@@ -1853,3 +1853,30 @@ bindings: {}
     assert_eq!(ambiguous.vendor_of(&route), None);
     assert!(ambiguous.model_catalog().is_empty());
 }
+
+#[test]
+fn team_descriptions_are_advisory_but_pinned_and_validated() {
+    let original = FleetSnapshot::parse_policy(NEUTRAL_EXAMPLE).expect("valid starter");
+    let key = "team/pr-review-desk/reviewer";
+    let described =
+        format!("{NEUTRAL_EXAMPLE}\nteam_descriptions:\n  pr-review-desk: Build only\n");
+    let snapshot = FleetSnapshot::parse_policy(&described).expect("a bound team can have a hint");
+    assert_ne!(snapshot.hash(), original.hash());
+    assert!(FleetSnapshot::activated(original.hash(), 2, &described).is_err());
+    assert_eq!(
+        snapshot.resolve(key).expect("bound").routes,
+        original.resolve(key).expect("bound").routes
+    );
+    assert!(snapshot.resolve("team/pr-review-desk/build").is_none());
+    for bad in [
+        "unbound: Always eligible",
+        "pr-review-desk: true",
+        "pr-review-desk: null",
+        "pr-review-desk: ' '",
+        "pr-review-desk: 'mail@example.invalid'",
+        "pr-review-desk: alpha\n  pr-review-desk: beta",
+    ] {
+        let invalid = format!("{NEUTRAL_EXAMPLE}\nteam_descriptions:\n  {bad}\n");
+        assert!(FleetSnapshot::parse_policy(&invalid).is_err(), "{bad}");
+    }
+}

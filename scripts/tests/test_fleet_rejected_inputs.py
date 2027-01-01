@@ -28,7 +28,9 @@ class RejectedInputs(unittest.TestCase):
         for index, (name, deps) in enumerate(edges.items()):
             self.parts[name] = dict(
                 dependencies=deps, common=name, origin=f"git@example.org:example/{name}.git",
-                checkout=dict(common=name, directory=[index]),
+                branch="topic", upstream="refs/remotes/origin/main",
+                checkout=dict(common=name, directory=[index], branch="topic",
+                              git_dir=name + "/worktrees/topic"),
                 cwd="/work/"+name, workspace_id="w-"+name, baseline="0"*40)
         self.terms = dict(owner="owner", tasks={"SYN-2": self.parts["base"]})
         plan = dict(owner="owner", authorization="d"*64, result="e"*64, parts=self.parts)

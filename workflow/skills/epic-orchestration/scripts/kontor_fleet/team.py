@@ -8,46 +8,83 @@ import stat
 import tempfile
 from pathlib import Path
 
-from . import delivery as d, guidance, lifecycle, plan_history, supervision, watcher
+from . import delivery as d, direct, guidance, lifecycle, plan_history, supervision, watcher
 
 
-def _bindings(pin, terms, supervisor):
-    """Use the approved writer's own team. Never choose between ambiguous seats."""
-    settings = watcher._settings(pin)
+def _roster(settings, writer, routes, *, audit):
+    """A ticket takes its writer's selected team. Descriptions confer no rights."""
+    key = writer["binding"]
+    parts = key.split("/")
     roles = settings["roles"]
-    groups = set()
-    for task in terms["tasks"].values():
-        key = task["binding"]
-        parts = key.split("/")
-        d._require(len(parts) == 3 and parts[0] == "team" and parts[1])
-        d._require(roles.get(key) == task["role"])
-        groups.add(key.rsplit("/", 1)[0])
-    d._require(len(groups) == 1, "ambiguous_team")
-    prefix = groups.pop() + "/"
+    d._require(len(parts) == 3 and parts[0] == "team" and parts[1]
+               and roles.get(key) == writer["role"])
+    prefix = key.rsplit("/", 1)[0] + "/"
     reviewers = {}
     for role in lifecycle.OPERATIONS:
-        matches = [
-            b
-            for b in settings["watch_bindings"]
-            if b.startswith(prefix)
-            and roles.get(b) == role
-            and (role != "AUD" or b.rsplit("/", 1)[-1] in {"audit", "inspector"})
-        ]
+        matches = [b for b in settings["watch_bindings"] if b.startswith(prefix) and roles.get(b) == role]
+        if role == "AUD" and not matches and not audit:
+            continue
         d._require(len(matches) == 1, "ambiguous_team")
-        reviewers[role] = matches[0]
-    _registered(pin, terms, supervisor, reviewers)
+        reviewers[role] = dict(binding=matches[0], routes=routes.get(role, []))
     return reviewers
 
 
-def _registered(pin, terms, supervisor, reviewers):
+def _review_plan(pin, terms, supervisor, routes, quality, required_audits, *,
+                 pinned=None, existing=(), transfer=None, retained=()):
+    routes = {} if routes is None else routes
+    d._require(isinstance(routes, dict) and routes.keys() <= lifecycle.OPERATIONS.keys())
+    audits = set((pinned or {}).get("required_audits", []))
+    if required_audits is not None:
+        d._require(isinstance(required_audits, list) and all(isinstance(k, str) for k in required_audits)
+                   and len(required_audits) == len(set(required_audits))
+                   and set(required_audits) <= terms["tasks"].keys(), "goal_invalid")
+        audits.update(required_audits)
+    settings = watcher._settings(pin)
+    inherited = {}
+    for task in existing:
+        for role, spec in lifecycle.reviewers(pinned, task).items():
+            d._require(inherited.setdefault(role, spec["routes"]) == spec["routes"], "task_fixed")
+    by_task = {}
+    for task, writer in terms["tasks"].items():
+        if task in existing and task != transfer:
+            roles = lifecycle.reviewers(pinned, task)
+            d._require(all(roles.get(role, {}).get("routes") == value for role, value in routes.items()),
+                       "task_fixed")
+        else:
+            # Only an explicitly standard ticket can omit an unavailable audit seat.
+            audit = (quality or {}).get(task) != {} or "AUD" in routes or task in audits
+            roles = _roster(settings, writer, inherited | routes, audit=audit)
+            if not audit and "AUD" in roles and supervisor.registration(pin, roles["AUD"]["binding"]) != terms["grant"]:
+                del roles["AUD"]
+        # An unchanged sibling receives no new authority. Its own next order still rechecks the grant.
+        if task not in retained or (task in audits and task not in pinned.get("required_audits", ())):
+            _registered(pin, terms, supervisor, roles, task)
+        by_task[task] = roles
+    shared = next(iter(by_task.values()))
+    if all(value == shared for value in by_task.values()):
+        result = dict(schema="kontor/lifecycle@1", reviewers=shared)
+    else:
+        result = dict(schema="kontor/lifecycle@2", reviewers=by_task)
+    if audits:
+        result["required_audits"] = sorted(audits)
+    return result
+
+
+def _registered(pin, terms, supervisor, reviewers, task):
     d._require(
         pin == supervisor._selected() and guidance._config(pin)[0] == terms["project"]
     )
+    direct.check_team_activation(pin, watcher._settings(pin))
     grant = guidance._sha(terms["grant"])
-    bindings = {t["binding"]: t["role"] for t in terms["tasks"].values()}
-    bindings.update({binding: role for role, binding in reviewers.items()})
+    policy = direct._mapping(direct.load_settings(direct._fleet_bytes(pin)))
+    selected = direct._mapping(policy.get("bindings"))
+    writer = terms["tasks"].get(task)
+    if writer is None:
+        (writer,) = terms["tasks"].values()  # A validated legacy planned checkout.
+    bindings = {writer["binding"]: writer["role"]}
+    bindings.update({spec["binding"]: role for role, spec in reviewers.items()})
     for binding, role in bindings.items():
-        d._require(watcher._eligible(pin, binding)[0] == role)
+        d._require(binding in selected and watcher._eligible(pin, binding)[0] == role)
         d._require(supervisor.registration(pin, binding) == grant, "missing_authority")
     d._require(pin == supervisor._selected(), "goal_changed")
 
@@ -92,6 +129,7 @@ def publish(
     initial_qa=None,
     takeover=False,
     quality=None,
+    required_audits=None,
     prior_writers=None,
     approved_goal=None,
     dispositions=None,
@@ -114,18 +152,11 @@ def publish(
     project, epic = terms["project"], terms["epic"]
     identity = d.goal_id(project, epic)
     pin = supervisor._selected()
-    bindings = _bindings(pin, terms, supervisor)
-    routes = {} if routes is None else routes
-    d._require(isinstance(routes, dict) and routes.keys() <= bindings.keys())
     extension = dict(
-        schema="kontor/lifecycle@1",
+        **_review_plan(pin, terms, supervisor, routes, quality, required_audits),
         terms_hash=guidance._hash(terms),
         authorization=authorization,
         parent_proof=supervision.parent_identity(terms["owner"]),
-        reviewers={
-            role: dict(binding=key, routes=routes.get(role, []))
-            for role, key in bindings.items()
-        },
     )
     if quality:
         d._require(all(not item or "challenge" in item for item in quality.values()), "goal_changed")
@@ -150,7 +181,8 @@ def publish(
             return identity
         # Serialize first publication with first placement. Existing work needs
         # its original evidence and migration path, never a new budget.
-        _registered(pin, terms, supervisor, bindings)
+        for task in terms["tasks"]:
+            _registered(pin, terms, supervisor, lifecycle.reviewers(extension, task), task)
         d._require(
             supervision.parent_identity(terms["owner"]) == extension["parent_proof"]
         )
@@ -262,12 +294,82 @@ def _ordered(db, epic, tasks, quality, *, accounted=()):
     return before
 
 
+def _audit_transfer(record, terms, approved, authorization, requests, audits):
+    """The original planner can move a finished fix to a team able to check a newly discovered risk."""
+    from . import lead_goal
+
+    old, ext = record["terms"], record["lifecycle"]
+    d._require(isinstance(requests, dict) and len(requests) == 1 and requests.keys() == terms["tasks"].keys()
+               and requests.keys() <= old["tasks"].keys() and record["status"] == "active" and approved
+               and lead_goal._authorization(approved) == authorization == ext["authorization"]
+               and old["owner"] == terms["owner"] and old["grant"] == terms["grant"]
+               and ext["parent_proof"] == supervision.parent_identity(old["owner"]), "missing_authority")
+    task, = requests
+    request = requests[task]
+    d._require(audits == [task] and isinstance(request, dict)
+               and request.keys() == {"assignment", "writer_receipt", "reason"}
+               and isinstance(request["reason"], str) and request["reason"].strip()
+               and request["reason"].isprintable() and len(request["reason"]) <= 240
+               and Path(guidance._text(request["writer_receipt"])).is_absolute(), "goal_invalid")
+    old_task, new_task = old["tasks"][task], terms["tasks"][task]
+    if previous := ext.get("transfers", {}).get(task):
+        d._require(old_task == new_task and previous["decision"] == guidance._hash(request), "task_fixed")
+        return None  # A replay cannot transfer it again.
+    d._require(old_task["role"] == "SWE" and task not in ext.get("initial_qa", {})
+               and task not in ext.get("before", []) and ext.get("quality", {}).get(task) == {}
+               and not lifecycle.audit_required(ext, task) and "AUD" not in lifecycle.reviewers(ext, task)
+               and dict(old_task, binding=new_task["binding"]) == new_task
+               and direct._single(new_task["binding"]) and new_task["binding"].startswith("team/")
+               and old_task["binding"].rsplit("/", 1)[0] != new_task["binding"].rsplit("/", 1)[0], "task_fixed")
+    return task
+
+
+def _settled_transfer(db, identity, record, task, request):
+    """Under the dispatch write lock, match the latest receipt and exclude open work."""
+    from . import dispatch, handoff, reconciliation
+
+    d._require(handoff._table(db, "dispatch"), "writer_unsettled")
+    assignment, digest, agent, ceiling, slot = lifecycle._writer(db, identity, task)
+    d._require(assignment == request["assignment"], "checkpoint_mismatch")
+    d._time(ceiling)
+    if handoff._table(db, "delivery_refusals"):
+        d._require(not db.execute("""
+            SELECT 1 FROM delivery_refusals WHERE json_extract(request,'$.handoff.mandate')=?
+              AND json_extract(request,'$.handoff.task')=?""", (identity, task)).fetchone(), "existing_order")
+    writer = None
+    for goal, body in db.execute("""
+        SELECT goal,body FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
+          AND json_extract(body,'$.delivery.task')=?""", (identity, task)):
+        state = json.loads(body)
+        active = state["attempts"][-1]["assignment_id"]
+        d._require(state["phase"] == "accepted" and not supervision.pending_review(db, goal)
+                   and db.execute("SELECT 1 FROM results WHERE assignment_id=?", (active,)).fetchone()
+                   and state["delivery"].get("review", {}).get("writer") != assignment, "existing_order")
+        if active == assignment:
+            writer = state
+    d._require(writer and db.execute("SELECT goal FROM slots WHERE slot=?", (slot,)).fetchone()
+               == (writer["delivery"]["goal"],), "checkout_owner_changed")
+    seats = [seat for seat in dispatch._background("ls", "-a", "-g", "--background") if seat.get("id") == agent]
+    d._require(len(seats) == 1 and seats[0].get("workspaceId") == record["terms"]["tasks"][task]["workspace_id"]
+               and seats[0].get("status") in ("idle", "closed") and not dispatch._working(seats[0]),
+               "writer_unsettled")
+    revision = lifecycle._receipt(request["writer_receipt"], assignment, digest, agent)["revision"]
+    root = lifecycle._workspace(record, task)
+    d._require(reconciliation._git(root, "rev-parse", "HEAD").decode().strip() == revision, "checkout_changed")
+    lifecycle._writer_checkout(root, revision, writer)
+    return dict(binding=record["terms"]["tasks"][task]["binding"],
+                reviewers=lifecycle.reviewers(record["lifecycle"], task),
+                assignment=assignment, revision=revision, evidence=digest, decision=guidance._hash(request),
+                reason=request["reason"], version=[guidance._hash(record["terms"]), guidance._hash(record["lifecycle"])])
+
+
 def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_vendors=(), initial_qa=None,
-           quality=None, prior_writers=None, approved_goal=None, dispositions=None, components=None):
+           quality=None, prior_writers=None, approved_goal=None, dispositions=None, components=None, required_audits=None,
+           audit_transfers=None):
     """Kontor only. Add tasks, or renew the lead's session, inside a goal the operator started.
 
-    An existing task never changes. Runs, results and stops stay with this record, and every
-    earlier order stays bound to the version it was reserved under.
+    Only an explicit settled audit transfer can change a team. Runs, results, stops and every
+    earlier order retain the version they were reserved under.
     """
     d._require(not os.environ.get("PASEO_AGENT_ID"), "operator_required")
     record = d._read(identity, envelope=True, publisher_status=d._raw(identity)["status"])
@@ -275,6 +377,11 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     old, pinned = record["terms"], record["lifecycle"]
     d._require(old.get("ticket_topic") == terms.get("ticket_topic"), "goal_changed")
     tasks = json.loads(json.dumps({**terms["tasks"], **old["tasks"]}))
+    transfer = None
+    if audit_transfers is not None:
+        transfer = _audit_transfer(record, terms, approved_goal, authorization, audit_transfers, required_audits)
+        if transfer:
+            tasks[transfer] = terms["tasks"][transfer]
     d._require(all(tasks[name] == task for name, task in terms["tasks"].items()), "task_fixed")
     new_prior = prior_writers or {}
     prior = {**pinned.get("prior_writers", {}), **new_prior}
@@ -289,12 +396,15 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(pinned["authorization"] != authorization, record["status"])
     grown = dict(old, tasks=tasks, owner=terms["owner"], grant=terms["grant"])
     pin = supervisor._selected()
-    bindings = _bindings(pin, grown, supervisor)
-    d._require(bindings == {role: spec["binding"] for role, spec in pinned["reviewers"].items()}, "ambiguous_team")
-    routes = {role: spec["routes"] for role, spec in pinned["reviewers"].items()} | (routes or {})
+    parent = supervision.parent_identity(grown["owner"])
+    retained = (old["tasks"].keys() - terms["tasks"].keys()
+                if record["status"] == "active" and old["owner"] == grown["owner"]
+                and old["grant"] == grown["grant"] and pinned["authorization"] == authorization
+                and pinned.get("parent_proof") == parent else ())
     extension = dict(pinned, terms_hash=guidance._hash(grown), authorization=guidance._sha(authorization),
-                     parent_proof=supervision.parent_identity(grown["owner"]),
-                     reviewers={role: dict(binding=key, routes=routes[role]) for role, key in bindings.items()})
+                     parent_proof=parent,
+                     **_review_plan(pin, grown, supervisor, routes, quality, required_audits,
+                                    pinned=pinned, existing=old["tasks"], transfer=transfer, retained=retained))
     previous = pinned.get("quality", {})
     renewed = set()
     if quality:
@@ -361,6 +471,12 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
                     prior_writer.recheck(db, grown, extension, name)
                     continue
                 d._require(d._enrolled(db, grown["project"], grown["epic"], name, renewing=identity)[0] == identity, "overlapping_goals")
+            if transfer:
+                _registered(pin, old, supervisor, lifecycle.reviewers(pinned, transfer), transfer)
+                proof = _settled_transfer(db, identity, record, transfer, audit_transfers[transfer])
+                _registered(pin, grown, supervisor, lifecycle.reviewers(extension, transfer), transfer)
+                extension["transfers"] = {**pinned.get("transfers", {}), transfer: proof}
+                lifecycle.validate(grown, extension)
             lifecycle._replace(identity, record, updated)
     return identity
 
@@ -384,11 +500,10 @@ def inspect(pin, epic, task, supervisor):
     if not writer and task in extension.get("planned", {}):
         (writer,) = terms["tasks"].values()
     d._require(writer)
-    roles = {
-        role: spec["binding"] for role, spec in extension.get("reviewers", {}).items()
-    }
+    roster = lifecycle.reviewers(extension, task)
+    roles = {role: spec["binding"] for role, spec in roster.items()}
     proof = supervision.parent_identity(owner)
-    _registered(pin, terms, supervisor, roles)
+    _registered(pin, terms, supervisor, roster, task)
     d._require(extension.get("parent_proof", proof) == proof)
     with d._snapshot(project) as db:
         d._require(
@@ -412,6 +527,7 @@ def inspect(pin, epic, task, supervisor):
         })
            if task in extension.get("components", {}) else {}),
         initial_qa=extension.get("initial_qa", {}).get(task),
+        audit_required=lifecycle.audit_required(extension, task),
         replacement=terms["replacement"],
         deadline=terms["deadline"],
         remaining=remaining,
@@ -440,12 +556,12 @@ def validate_checkouts(terms, checks):
 
 def pending(db, identity, task, assignment, revision):
     """A separate, explicitly pinned QA checkout may inspect an unsettled writer."""
-    from . import dispatch, reply, verified_qa
+    from . import dispatch, integration, reply, verified_qa
 
     record = d._read(identity, envelope=True)
     ext = record["lifecycle"]
     target = ext.get("initial_qa", {}).get(task)
-    d._require(target and db is not None, "review_not_delegated")
+    d._require(db is not None, "review_not_delegated")
     row = db.execute(
         """SELECT goal,body FROM dispatch JOIN pins ON goal=goal_id
                         WHERE assignment_id=?""",
@@ -456,7 +572,18 @@ def pending(db, identity, task, assignment, revision):
     state = json.loads(body)
     token = state.get("delivery") or {}
     attempt = state["attempts"][-1]
-    pin = ext.get("prior_writers", {}).get(task)
+    component = token.get("component")
+    if component:
+        d._require(token.get("id") == identity and token.get("task") == task, "checkpoint_mismatch")
+        integration.current(record, task, component)
+    pin = None if component else ext.get("prior_writers", {}).get(task)
+    shared = not target
+    if shared:
+        # The original checkout may change custody only after a proved correction.
+        # This is an inspection of unsettled work, never a writer success.
+        d._require(state.get("correction_proof") and token.get("quality_tracking")
+                   and task in record["terms"]["tasks"] and not pin, "review_not_delegated")
+        target = integration.source(record, task, component)
     if pin and assignment == pin["assignment"]:
         from . import prior_writer
         d._require(assignment == pin["assignment"] and revision == pin["revision"]
@@ -486,7 +613,16 @@ def pending(db, identity, task, assignment, revision):
             and attempt["agent_id"] != record["terms"]["owner"],
             "writer_unsettled",
         )
-        dispatch._check_reservation(db, goal, state["slot"], state)
+        if shared and db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone() != (goal,):
+            replacement = db.execute("""SELECT body FROM dispatch JOIN slots USING(goal)
+                WHERE slot=? AND json_extract(body,'$.delivery.review.handover')=?
+                AND json_extract(body,'$.delivery.review.writer')=?""",
+                (state["slot"], goal, assignment)).fetchone()
+            d._require(replacement and json.loads(replacement[0])["delivery"]["review"]["writer_state"]
+                       == guidance._hash(state) and not db.execute("SELECT 1 FROM results WHERE assignment_id=?",
+                                                                  (assignment,)).fetchone(), "writer_unsettled")
+        else:
+            dispatch._check_reservation(db, goal, state["slot"], state)
         d.check_notice(
             record["terms"]["project"],
             goal,
@@ -495,12 +631,12 @@ def pending(db, identity, task, assignment, revision):
         )
         ceiling = token["ceiling"]
     d.check(state)
-    root = lifecycle._workspace(record, task)
+    root = lifecycle._workspace(record, task, component)
     frozen = Path(target["cwd"])
     d._require(
         frozen.resolve(strict=True) == frozen
         and root.resolve(strict=True) == root
-        and root != frozen
+        and (root == frozen) == shared
         and (frozen / ".git").is_file()
         and lifecycle._repository(frozen) == lifecycle._repository(root),
         "checkout_changed",
@@ -508,7 +644,7 @@ def pending(db, identity, task, assignment, revision):
     lifecycle._writer_checkout(root, revision, state)
     verified_qa.checkout(frozen, revision)
     slot = guidance._hash([record["terms"]["project_id"], target["workspace_id"]])
-    d._require(slot != state["slot"])
+    d._require((slot == state["slot"]) == shared)
     review = dict(
         role="QA",
         revision=revision,
@@ -519,6 +655,10 @@ def pending(db, identity, task, assignment, revision):
         initial=True,
         writer_state=guidance._hash(state),
     )
+    if component:
+        review["component"] = component
+    if shared:
+        review["handover"] = goal
     for previous, version in db.execute(
         """
         SELECT json_extract(body,'$.delivery.review.revision'),
@@ -587,6 +727,10 @@ def idle(state, terms):
         )
     token = state.get("delivery")
     source = terms["tasks"][token["task"] if token else attempt["work_key"][1]]
+    if token and token.get("component"):
+        from . import integration
+        record = d._read(token["id"], expected=token["terms_hash"], envelope=True)
+        source = integration.source(record, token["task"], token["component"])
     proof = continuation._native(attempt, {"step": "session", "requireIdle": True})
     d._require(
         # The bridge admits a closed session only when Paseo marked it as finished.
@@ -665,7 +809,7 @@ def witness(config, project, assignment):
         supervisor._selected(),
         terms,
         supervisor,
-        {"QA": ext["reviewers"]["QA"]["binding"]},
+        {"QA": lifecycle.reviewers(ext, task)["QA"]}, task,
     )
     idle(state, terms)
     from . import reconciliation, verified_qa
@@ -673,7 +817,7 @@ def witness(config, project, assignment):
     frozen = Path(ext["initial_qa"][task]["cwd"])
     revision = reconciliation._git(frozen, "rev-parse", "HEAD").decode().strip()
     verified_qa.checkout(frozen, revision)
-    lifecycle._writer_checkout(lifecycle._workspace(record, task), revision, state)
+    lifecycle._writer_checkout(lifecycle._workspace(record, task, token.get("component")), revision, state)
     return guidance._hash([record, state])
 
 

@@ -7,6 +7,27 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+### Added
+
+- The Kontor AI team can send a verified QA finding directly to the responsible
+  engineer and return the correction for independent review while the lead is
+  busy. A restart retains the original order, evidence and spending limits.
+- Run `kontor fleet show --teams` to inspect the selected project's teams and
+  model order. Optional team descriptions guide selection. Existing grants,
+  role requirements and independent review still apply.
+- Independent work in separate repositories can proceed under one Goal when
+  the budget covers both orders. Generated catalogs still depend on the
+  verified module and its exact pin.
+
+### Fixed
+
+- A question about one ticket no longer stops unrelated eligible work.
+  A global stop or an unresolved issue on the affected ticket still blocks it.
+- A replacement can take over when the original worker is confirmed unavailable.
+  A busy worker keeps its reservation.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added
