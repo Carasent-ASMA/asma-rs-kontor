@@ -712,7 +712,8 @@ class Architect(unittest.TestCase):
 
     def test_closed_received_plan_registers_initial_qa(self):
         h, f = self.h, self.f
-        order = self.consult()
+        route = dict(account="qa", provider="claude", model="review", effort="xhigh", mode="plan")
+        order = dict(self.consult(), routes={"QA": [route]}, excluded_vendors=["z", "a"])
         first = f.plan(order)
         self.assertEqual(first["status"], "active", first)
         self.assertEqual(f.case.deliver()["status"], "accepted")
@@ -734,6 +735,10 @@ class Architect(unittest.TestCase):
             self.assertEqual(f.plan(qa)["status"], "held")
         with patch.object(f.watch, "read_grant", return_value=({}, "a" * 64)):
             self.assertEqual(f.plan(qa)["status"], "held")
+        for request in (order, qa):
+            for change in (dict(routes={"QA": []}), dict(excluded_vendors=["green"])):
+                with self.subTest(qa="initial_qa" in request, change=change):
+                    self.assertEqual(f.plan(dict(request, **change))["status"], "held")
         self.assertEqual(f.saved(first["delivery_id"]), original)
         result = f.plan(qa)
         self.assertEqual(result["status"], "active", result)
@@ -741,6 +746,7 @@ class Architect(unittest.TestCase):
         updated = f.saved(result["delivery_id"])
         self.assertEqual(updated["lifecycle"]["initial_qa"], qa["initial_qa"])
         self.assertEqual(updated["lifecycle"]["quality"], original["lifecycle"]["quality"])
+        self.assertEqual(updated["lifecycle"]["excluded_vendors"], ["z", "a"])
         self.assertEqual(f.plan(qa), result)
         changed = dict(qa, initial_qa={TASK: dict(cwd=str(frozen), workspace_id="different")})
         self.assertEqual(f.plan(changed)["status"], "held")

@@ -400,8 +400,10 @@ evidence if missing. A withdrawn watch alone does not invalidate the
 retained proof.
 
 For an already enrolled standalone plan, the original advisor chat can
-remain closed during initial QA registration and identical replay. Fleet must
-still read the original native turn and provider history and reproduce
+remain closed during initial QA registration and identical replay. Repeat
+the original plan with only the frozen initial QA checkout added. Preserve
+the reviewer routes, exclusions, authority and all earlier dispositions.
+Fleet must read the original native turn and provider history and reproduce
 the exact saved proof. Interrupted or archived chats, additional inputs
 and missing evidence stay held. Closure cannot establish the first
 receipt or grant verification credit.

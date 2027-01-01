@@ -309,16 +309,28 @@ def legacy_activity(db, terms):
     return pending
 
 
-def recheck_legacy(terms, extension, *, enrolled=False):
+def recheck_legacy(terms, extension, *, previous=None):
     """Read the original sessions outside the write transaction. Never reseal."""
     if "ticket_topic" not in terms:
         return {}
     with d._snapshot(terms["project"]) as db:
         _require(db)
         pending = legacy_activity(db, terms)
-        if pending:
+        # Closed chats can only replay the same delivery or add initial QA.
+        # A policy edit still needs the ordinary idle check, even for a
+        # provider-qualified receipt that would skip legacy readback.
+        enrolled = (previous is not None and previous["status"] == "active"
+                    and previous["terms"] == terms
+                    and dict(previous["lifecycle"], initial_qa=None) == dict(extension, initial_qa=None))
+        checking = dict(pending)
+        changed = previous is not None and not enrolled
+        if pending or changed:
             d.check_challenge(db, terms, extension)
-    for state in pending.values():
+        if changed:
+            task, = terms["tasks"]
+            order, _, raw = _orders(db, task)[-1]
+            checking[order] = json.loads(raw)
+    for state in checking.values():
         try:
             architect._report(state, enrolled=enrolled)
         except (OSError, ValueError, KeyError, TypeError):
