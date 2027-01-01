@@ -286,6 +286,48 @@ def check(db, task, policy, *, supplied=None):
     return history
 
 
+def legacy_activity(db, terms):
+    """Identify pre-upgrade seals that could contain unverified tool activity."""
+    if "ticket_topic" not in terms:
+        return {}
+    task, = terms["tasks"]
+    pending = {}
+    for order, _, raw in _orders(db, task):
+        _require(raw)
+        state = json.loads(raw)
+        proof = state.get("reply_proof")
+        if not proof:
+            continue
+        if "standalone_activity_sha256" in proof:
+            guidance._sha(proof["standalone_activity_sha256"])
+            continue
+        # The native interval starts at the accepted prompt and ends at
+        # the reply. Adjacent sequence numbers leave no room for a tool.
+        first, last = proof["first"], proof["through"]
+        _require(type(first) is int and type(last) is int and 0 < first < last)
+        if last > first + 1:
+            pending[order] = state
+    return pending
+
+
+def recheck_legacy(terms, extension):
+    """Read the original sessions outside the write transaction. Never reseal."""
+    if "ticket_topic" not in terms:
+        return {}
+    with d._snapshot(terms["project"]) as db:
+        _require(db)
+        pending = legacy_activity(db, terms)
+        if pending:
+            d.check_challenge(db, terms, extension)
+    for state in pending.values():
+        try:
+            architect._report(state)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise d.Hold("review_preparation", "Reconcile the earlier standalone consultation's original "
+                         "session and tool history. Preserve its receipt and reservation.") from None
+    return pending
+
+
 def publication(db, terms, extension, supplied):
     """Re-derive even the response hashes before writing or replaying the record."""
     if "ticket_topic" in terms:

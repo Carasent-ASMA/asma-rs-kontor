@@ -378,6 +378,21 @@ QA or audit. A changed session, missing native history or unresolved
 activity keeps the order on hold. Preserve the evidence and reconcile
 the existing order without sending another prompt or replacing the advisor.
 
+For a standalone consultation, a live completion and a recovered
+completion use the same activity checks. Every tool must match the
+original native timeline and provider history, with a completed foreground
+result. The supported projections are Bash, Read, Grep, Glob, WebFetch
+and WebSearch. Preserve the complete history of every tool-bearing
+consultation. An unknown, stopped, delegated, detached or failed call
+cannot earn a receipt. Reconcile missing evidence on the original order.
+
+New standalone reply proofs bind the checked activity in
+`standalone_activity_sha256`. The acknowledgment request is unchanged.
+Before enrolling with a pre-upgrade receipt whose interval could contain
+tools, Fleet rechecks the original session without reissuing the work or
+changing the receipt. Restore that evidence if missing. A withdrawn watch
+alone does not invalidate the retained proof.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private

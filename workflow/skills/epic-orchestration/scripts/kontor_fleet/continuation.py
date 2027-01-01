@@ -1786,6 +1786,14 @@ try {
       evidence.committed=committed;
       if (closed) evidence.attentionReason=agent.attentionReason;
     }
+    if (operation.standalonePlan!==undefined) {
+      const tools=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
+      if (!parent || agent.provider!=="claude" || agent.currentModeId!=="plan" ||
+          operation.retirePlan!==undefined || tools.length && operation.planEnd===undefined ||
+          [agent,page.agent,head.agent].some(a=>a.backgroundWork?.runningCount!==0 ||
+            (a.backgroundWork.count??0)!==0) || pluginHash(tools)!==operation.standalonePlan) throw Error();
+      evidence.standalonePlan=operation.standalonePlan;
+    }
     if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
       // Retirement can explain a failed foreground lookup. Never emit planEnd for it.
       const retiring=operation.retirePlan!==undefined;
@@ -1815,6 +1823,42 @@ try {
               !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
               !Array.isArray(x.message.content) || !x.message.content.length ||
               x.type==="assistant" && x.message.model!==agent.model))) throw Error();
+      const standalone=retiring || operation.standalonePlan!==undefined;
+      const clear=x=>(x.status===undefined || x.status==="completed") &&
+        ["error","signal","timedOut","canceled","cancelled","interrupted","stopped","background",
+         "run_in_background","backgroundTaskId"].every(k=>x[k]==null || x[k]===false) &&
+        ["exit","exitCode","exit_code"].every(k=>x[k]===undefined || x[k]===0);
+      if (standalone && history.some(x=>!clear(x) || x.type==="system" ||
+          !clear(x.message) || x.message.content.some(b=>!clear(b)))) throw Error();
+      function checkTool(block,c) {
+        const input=block.input;
+        if (block.name!==c.name || !input || typeof input!=="object" || Array.isArray(input) ||
+            Object.keys(block).some(k=>!["type","id","name","input","status","caller"].includes(k)) ||
+            block.caller!=null && block.caller.type!=="direct") throw Error();
+        const [key,field,options]={
+          Bash:["command","command",["description","timeout","run_in_background"]],
+          Read:["file_path","filePath",["offset","limit","pages"]],
+          Glob:["pattern","query",["path"]],
+          Grep:["pattern","query",["path","glob","type","output_mode","head_limit","offset","multiline",
+                                   "-A","-B","-C","-i","-n","context"]],
+          WebFetch:["url","url",["prompt"]],
+          WebSearch:["query","query",["allowed_domains","blocked_domains"]]
+        }[block.name];
+        if (!named(input[key]) || input[key]!==c.detail[field] ||
+            Object.keys(input).some(k=>k!==key && !options.includes(k)) ||
+            input.run_in_background!==undefined && input.run_in_background!==false) throw Error();
+      }
+      function checkResult(block,c) {
+        if (block.is_error!==undefined && block.is_error!==false ||
+            Object.keys(block).some(k=>!["type","tool_use_id","content","is_error","status"].includes(k)))
+          throw Error();
+        const parts=block.content;
+        if (Array.isArray(parts) && (!parts.length || parts.some(b=>b.type!=="text" ||
+            typeof b.text!=="string" || Object.keys(b).some(k=>!["type","text"].includes(k))))) throw Error();
+        const text=Array.isArray(parts) ? parts.map(b=>b.text).join("\n") : parts;
+        if (typeof text!=="string" || text.includes("…[truncated ") || /^Exit code [1-9]\d*(?:\r?\n|$)/m.test(text) ||
+            (c.detail.output!==undefined && text!==c.detail.output)) throw Error();
+      }
       // Claude can stream a single terminal message as a thinking-only
       // block followed by its text. Match only this adjacent same-ID pair at
       // the two known endpoints. The proof still seals the entire history.
@@ -1856,24 +1900,20 @@ try {
         for (const block of m.content) {
           if (type==="user") {
             if (block.type!=="tool_result" || !pending.delete(block.tool_use_id)) throw Error();
-            if (retiring) {
+            if (standalone) {
               const c=tool(block.tool_use_id);
-              if (!c || (c.status==="failed" ? pluginHash(block)!==pluginHash(c.error) :
-                  block.is_error || block.content!==c.detail.output)) throw Error();
+              if (retiring && c.status==="failed") {
+                if (pluginHash(block)!==pluginHash(c.error)) throw Error();
+              } else checkResult(block,c);
             } else if (block.is_error) throw Error();
-            else if (operation.standalonePlan) {
-              const c=tool(block.tool_use_id);
-              const text=Array.isArray(block.content) ? block.content.map(b=>b.text).join("\n") : block.content;
-              if (!c || /^Exit code [1-9]\d*(?:\r?\n|$)/m.test(text) ||
-                  (c.name==="Bash" && (typeof text!=="string" || text!==c.detail.output))) throw Error();
-            }
           } else if (block.type==="tool_use") {
             if (!named(block.id) || issued.has(block.id)) throw Error();
-            if (operation.standalonePlan && (block.name==="Bash" || tool(block.id)?.name==="Bash") &&
-                (block.name!==tool(block.id)?.name || block.input?.command!==tool(block.id)?.detail.command)) throw Error();
-            if (retiring && (block.name!=="Bash" || block.input?.command!==tool(block.id)?.detail.command ||
-                Object.keys(block.input).some(k=>!["command","description"].includes(k)) ||
-                calls[issued.size]?.callId!==block.id)) throw Error();
+            if (standalone) {
+              const c=calls[issued.size];
+              if (!c || c.callId!==block.id) throw Error();
+              checkTool(block,c);
+            }
+            if (retiring && Object.keys(block.input).some(k=>!["command","description"].includes(k))) throw Error();
             pending.add(block.id);
             issued.add(block.id);
           } else if (!["thinking","text"].includes(block.type)) throw Error();

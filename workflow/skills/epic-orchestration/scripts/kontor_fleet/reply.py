@@ -1121,10 +1121,7 @@ def proof(
     recovery = state.get("recovery")
     if not recovery:
         raise ValueError("Missing session enrollment.")
-    if not retire_plan and state.get("plan_challenge") and "epic" not in state["plan_challenge"]:
-        from . import architect
-
-        architect.receipt_activity(rows)
+    standalone = not retire_plan and state.get("plan_challenge") and "epic" not in state["plan_challenge"]
     previous = recovery["attempts"]
     active = previous[-1] if previous else attempt
     saved = state.get("reply_proof")
@@ -1174,6 +1171,15 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if standalone:
+        from . import architect
+
+        calls = architect.receipt_activity(rows)
+        operation["standalonePlan"] = continuation.pool_hash(calls)
+        # The live completion alone does not identify the tools. For a
+        # tool-bearing live turn also verify the provider's complete history.
+        if calls and (terminal or saved and "terminal_event_sha256" in saved):
+            operation["planEnd"] = architect.history(state, attempt, place, labels, rows)
     if attempt.get("parent_input") and (state.get("delivery") or {}).get("review"):
         operation["diagnoseReview"] = True
     if reuse := attempt.get("reuse"):
@@ -1277,8 +1283,6 @@ def proof(
             operation["retirePlan"] = activity
         else:
             operation["planEnd"] = activity
-            if "epic" not in state["plan_challenge"]:
-                operation["standalonePlan"] = True
     elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")
@@ -1390,7 +1394,7 @@ def proof(
         if "retirePlan" not in operation or "planEnd" in data:
             raise ValueError("Missing original retirement evidence.")
         source = {"retired_plan_sha256": guidance._sha(data.get("retirePlan"))}
-    elif "planEnd" in operation:
+    elif "planEnd" in operation and not terminal and (not saved or "plan_end_turn_sha256" in saved):
         source = {"plan_end_turn_sha256": guidance._sha(data.get("planEnd"))}
     elif "commit" in operation:
         source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
@@ -1432,6 +1436,14 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if standalone:
+        if operation["standalonePlan"] != data.get("standalonePlan"):
+            raise ValueError("The native consultation activity changed.")
+        provider = guidance._sha(data.get("planEnd")) if "planEnd" in operation else None
+        # Reproduce old receipts without changing their sealed bytes.
+        if not saved or "standalone_activity_sha256" in saved:
+            source["standalone_activity_sha256"] = guidance._hash(
+                ["kontor.standalone-activity.v1", data["standalonePlan"], provider])
     if "reviewTrace" in operation:
         if data.get("reviewTrace") != operation["reviewTrace"]:
             raise ReviewRefusal("Review tools differ between the CLI and SDK.")

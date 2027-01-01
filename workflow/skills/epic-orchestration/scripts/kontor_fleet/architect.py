@@ -288,20 +288,40 @@ def history(state, attempt, place, labels, rows):
 
 
 def receipt_activity(items):
-    """A completed transport can still describe an unsuccessful command."""
-    for row in items:
-        if row.get("type") != "tool_call":
-            continue
+    """Only successful foreground calls from the standalone read-only adapter."""
+    from . import reply
+
+    calls = [r for r in items if r.get("type") == "tool_call"]
+    _check(len({reply._id(c.get("callId")) for c in calls}) == len(calls),
+           "Require a unique identity for every tool.")
+    for row in calls:
+        name, activity = row.get("name"), row.get("detail")
+        _check(name in ("Bash", "Read", "Grep", "Glob", "WebFetch", "WebSearch")
+               and isinstance(activity, dict) and reply._TOOLS[name] == activity.get("type")
+               and not row.get("mcp") and not reply.peer(row),
+               "Reconcile unknown or delegated architect activity.")
         _check(row.get("status") == "completed" and row.get("error") is None,
                "A failed lookup cannot earn a consultation receipt.")
         for detail in (row, row.get("detail", {}), row.get("metadata", {})):
             _check(isinstance(detail, dict) and not any(detail.get(k) for k in
-                   ("signal", "timedOut", "canceled", "is_error", "error"))
+                   ("signal", "timedOut", "canceled", "cancelled", "is_error", "error",
+                    "background", "run_in_background", "backgroundTaskId", "interrupted", "stopped"))
                    and detail.get("status") in (None, "completed")
                    and all(type(detail[k]) is int and detail[k] == 0 for k in
                            ("exit", "exitCode", "exit_code") if k in detail)
                    and not re.match(r"Exit code [1-9]\d*(?:\r?\n|$)", str(detail.get("output", ""))),
                    "Resolve conflicting tool evidence before receipt.")
+        output = activity.get("output")
+        _check(output is None or isinstance(output, str) and "…[truncated " not in output
+               and not reply._BACKGROUND.search(output), "Require complete foreground output.")
+        if name == "Bash":
+            command = guidance._text(activity.get("command"))
+            _check(isinstance(output, str) and not reply._INTERRUPTED.fullmatch(output.strip())
+                   and not reply._scheduled(command) and not reply._review_shell(row, "claude"),
+                   "A detached or stopped command cannot supply advisory evidence.")
+    _, retire_only = reply._ended_commands(calls)
+    _check(not retire_only, "Retirement is not a successful consultation.")
+    return calls
 
 
 def _report(state):
@@ -328,9 +348,9 @@ def _report(state):
            "The native architect reply has changed. Reconcile the exact original turn.")
     if "epic" not in scope:
         _check("intermediate_tools_sha256" not in proof, "A failed lookup cannot earn a consultation receipt.")
-        receipt_activity(items)
-    if "plan_end_turn_sha256" in proof:
-        # Repeat both native reads before acknowledging or enrolling a recovered plan.
+    if "epic" not in scope or "plan_end_turn_sha256" in proof:
+        # Normalize the two parent envelopes before checking the actual calls.
+        # Repeat the native read even for a live standalone completion.
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
         if "epic" in scope:
             labels["epic"] = scope["epic"]

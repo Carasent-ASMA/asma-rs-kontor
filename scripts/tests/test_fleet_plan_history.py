@@ -118,24 +118,29 @@ class History(unittest.TestCase):
         return dict(report=report, resolved={key: dict(decision="addressed", reason=text)
                                              for key, text in reasons.items()})
 
-    def failed_lookup(self, worker):
+    def tool_history(self, worker, call, block, result):
         h = self.h
         path, history = self.a.provider_history(worker)
         seat = h.world.agents[worker]
         last = seat["entries"].pop()
+        h.world.add_entry(seat, call, last["turnId"])
+        h.world.add_entry(seat, last["item"], last["turnId"], metrics=True)
+        h.world.write()
+        history[3:3] = [
+            dict(history[1], uuid=str(uuid.uuid4()), message=dict(history[1]["message"], id="lookup-turn",
+                                                                 stop_reason="tool_use", content=[block])),
+            dict(history[2], uuid=str(uuid.uuid4()), message=dict(role="user", content=[result]))]
+        path.write_text(json.dumps(history))
+        return seat, history, path
+
+    def failed_lookup(self, worker):
+        h = self.h
         error = dict(type="tool_result", is_error=True, tool_use_id="lookup",
                      content="Exit code 1\nls: missing: No such file or directory")
         call = dict(type="tool_call", name="Bash", callId="lookup", status="failed",
                     detail=dict(type="shell", command="ls missing"), error=error)
-        h.world.add_entry(seat, call, last["turnId"])
-        h.world.add_entry(seat, last["item"], last["turnId"], metrics=True)
-        h.world.write()
         block = dict(type="tool_use", name="Bash", id="lookup", input=dict(command="ls missing"))
-        history[3:3] = [
-            dict(history[1], uuid=str(uuid.uuid4()), message=dict(history[1]["message"], id="lookup-turn",
-                                                                 stop_reason="tool_use", content=[block])),
-            dict(history[2], uuid=str(uuid.uuid4()), message=dict(role="user", content=[error]))]
-        path.write_text(json.dumps(history))
+        seat, history, path = self.tool_history(worker, call, block, error)
         failed = seat["entries"][-2]["item"]
         completed = dict(call, status="completed", error=None,
                          detail=dict(call["detail"], exitCode=1, output=error["content"]))
@@ -157,6 +162,112 @@ class History(unittest.TestCase):
         self.assertEqual(self.a.send()["status"], "history_unconfirmed")
         self.assertNotIn("reply_proof", h.state("consult"))
         return worker, call, history, path
+
+    def test_live_tools_need_provider(self):
+        h, a = self.h, self.a
+        self.assertEqual(a.send()["status"], "accepted")
+        h.world.process_requests()
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+        seat = h.world.agents[worker]
+
+        def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
+            tool = dict(type="tool_call", name="Read", callId="read", status="completed",
+                        detail=dict(type="read", filePath="README.md"), error=None)
+            h.world.add_entry(seat, tool, seat["current_turn"])
+            h.terminal_event(worker, a.answer)
+            return self.f.suite.wait(state, attempt, labels, rows, 8)
+
+        # A real completion with a plausible synchronous projection, but
+        # no accessible provider history. The foreground event is insufficient.
+        with patch.object(dispatch.reply, "wait", new=complete):
+            self.assertEqual(a.send()["status"], "history_unconfirmed")
+        self.assertNotIn("reply_proof", h.state("consult"))
+
+    def test_read_only_tool(self):
+        h, a = self.h, self.a
+        self.assertEqual(a.send()["status"], "accepted")
+        h.world.process_requests()
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+        call = dict(type="tool_call", name="Read", callId="lookup", status="completed",
+                    detail=dict(type="read", filePath="README.md"), error=None)
+        use = dict(type="tool_use", name="Read", id="lookup", input=dict(file_path="README.md"))
+        result = dict(type="tool_result", tool_use_id="lookup", content=[dict(type="text", text="contents")])
+        seat, history, path = self.tool_history(worker, call, use, result)
+        history[3]["message"]["content"][0]["input"]["file_path"] = "other"
+        path.write_text(json.dumps(history))
+        self.assertEqual(a.send()["status"], "history_unconfirmed")
+        history[3]["message"]["content"][0]["input"]["file_path"] = "README.md"
+        path.write_text(json.dumps(history))
+        self.assertEqual(a.send()["status"], "reply_observed")
+        state = h.state("consult")
+        self.assertIn("standalone_activity_sha256", state["reply_proof"])
+        architect._report(state)
+        seat["entries"][-2]["item"]["status"] = "stopped"
+        h.world.write()
+        with self.assertRaises(ValueError):
+            architect._report(state)
+
+    def test_provider_activity(self):
+        h, a = self.h, self.a
+        self.assertEqual(a.send()["status"], "accepted")
+        h.world.process_requests()
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+        command = 'python -I -B -m kontor_fleet accept --goal "$GOAL"'
+        call = dict(type="tool_call", name="Bash", callId="lookup", status="completed",
+                    detail=dict(type="shell", command=command, output="read_only"), error=None)
+        block = dict(type="tool_use", name="Bash", id="lookup", input=dict(command=command))
+        result = dict(type="tool_result", tool_use_id="lookup", content="read_only")
+        seat, history, path = self.tool_history(worker, call, block, result)
+        for change in ("agent", "unknown", "stopped", "background", "hidden", "no-result", "mismatch",
+                       "count", "detached", "pending", "signal", "agent-read", "truncated"):
+            altered = deepcopy(history)
+            use = altered[3]["message"]["content"][0]
+            reply = altered[4]["message"]["content"][0]
+            item = deepcopy(call)
+            activity = {}
+            if change == "agent":
+                use.update(name="Agent", input=dict(prompt="look up"))
+                item.update(name="Agent", detail=dict(type="unknown", input=use["input"], output="read_only"))
+            elif change in ("unknown", "stopped"):
+                reply.update(status=change)
+            elif change == "background":
+                use["input"]["run_in_background"] = True
+            elif change == "hidden":
+                reply["content"] = [dict(type="tool_use", name="Agent", text="read_only")]
+            elif change == "no-result":
+                del altered[4]
+            elif change == "mismatch":
+                use.update(name="Read", input=dict(file_path="a"))
+            elif change == "count":
+                activity = dict(backgroundWork=dict(runningCount=0, count=1))
+            elif change == "detached":
+                item["detail"]["command"] = use["input"]["command"] = "ls dir &"
+            elif change == "pending":
+                altered[3]["message"]["status"] = "running"
+            elif change == "signal":
+                reply["signal"] = 9
+            elif change == "agent-read":
+                item.update(name="Read", detail=dict(type="read", filePath="a", output="read_only"))
+                use.update(name="Agent", input=dict(file_path="a"))
+            else:
+                item["detail"]["output"] = reply["content"] = "…[truncated 500 bytes]"
+            path.write_text(json.dumps(altered))
+            with (self.subTest(change=change), patch.dict(seat["entries"][-2]["item"], item, clear=True),
+                  patch.dict(seat, activity)):
+                h.world.write()
+                self.assertEqual(a.send()["status"], "history_unconfirmed")
+                self.assertNotIn("reply_proof", h.state("consult"))
+        h.world.write()
+        path.write_text(json.dumps(history))
+        accepted = a.send()
+        self.assertEqual(accepted["status"], "reply_observed", accepted)
+        state = h.state("consult")
+        self.assertIn("standalone_activity_sha256", state["reply_proof"])
+        architect._report(state)
+        history[4]["message"]["content"][0]["status"] = "stopped"
+        path.write_text(json.dumps(history))
+        with self.assertRaises(ValueError):
+            architect._report(state)
 
     def retirement(self, worker, call):
         h = self.h
@@ -543,11 +654,28 @@ class History(unittest.TestCase):
 
 
 class Receipt(unittest.TestCase):
+    def test_unconfirmed_activity(self):
+        call = dict(type="tool_call", callId="one", name="Read", status="completed", error=None,
+                    detail=dict(type="read", filePath="README.md"))
+        architect.receipt_activity([call])
+        for change in (dict(name="Agent"), dict(name="Run"), dict(mcp=True), dict(status="stopped"),
+                       dict(metadata=dict(status="unknown")), dict(metadata=dict(run_in_background=True)),
+                       dict(name="TaskStop", detail=dict(type="unknown", input=dict(task_id="b1"))),
+                       dict(name="task_notification", metadata=dict(status="stopped")),
+                       dict(name="Write", detail=dict(type="write")), dict(detail=dict(type="unknown"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                architect.receipt_activity([dict(call, **change)])
+        with self.assertRaises(ValueError):
+            architect.receipt_activity([call, call])
+
     def test_contradictory_exit(self):
-        call = dict(type="tool_call", name="Bash", status="completed", error=None)
-        architect.receipt_activity([dict(call, detail=dict(exitCode=0))])
+        detail = dict(type="shell", command="ls dir", output="dir", exitCode=0)
+        call = dict(type="tool_call", callId="one", name="Bash", status="completed", error=None, detail=detail)
+        architect.receipt_activity([call])
         for changed in (dict(detail=dict(exitCode=1)), dict(metadata=dict(exit=1)), dict(status="failed"),
                         dict(detail=dict(signal=9)), dict(detail=dict(output="Exit code 1\nls: missing")),
                         dict(detail=dict(timedOut=True)), dict(error={"message": "failed"})):
+            if "detail" in changed:
+                changed["detail"] = dict(detail, **changed["detail"])
             with self.subTest(change=changed), self.assertRaises(ValueError):
                 architect.receipt_activity([dict(call, **changed)])

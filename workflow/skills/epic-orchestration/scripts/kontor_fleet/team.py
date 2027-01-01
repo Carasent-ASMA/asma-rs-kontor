@@ -8,7 +8,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from . import delivery as d, guidance, lifecycle, supervision, watcher
+from . import delivery as d, guidance, lifecycle, plan_history, supervision, watcher
 
 
 def _bindings(pin, terms, supervisor):
@@ -76,10 +76,9 @@ def _new_record(identity, record):
         os.close(fd)
 
 
-def _admit(db, terms, extension, dispositions, *, unchanged=()):
-    from . import plan_history
-
+def _admit(db, terms, extension, dispositions, *, unchanged=(), legacy=None):
     d.check_challenge(db, terms, extension, unchanged=unchanged)
+    d._require(plan_history.legacy_activity(db, terms) == (legacy or {}), "existing_order")
     return plan_history.publication(db, terms, extension, dispositions)
 
 
@@ -135,6 +134,7 @@ def publish(
     if excluded_vendors:
         extension["excluded_vendors"] = list(excluded_vendors)
     lifecycle.validate(terms, extension)
+    legacy = plan_history.recheck_legacy(terms, extension)
     record = dict(status="active", terms=terms, lifecycle=extension)
     with supervision.owner(project, "publish-" + identity) as held:
         d._require(held, "publisher_busy")
@@ -142,7 +142,7 @@ def publish(
             d._require(d._read(identity, envelope=True) == record, "goal_changed")
             if "ticket_topic" in terms:
                 with guidance._history(project, wait=False) as db:
-                    _admit(db, terms, extension, dispositions)
+                    _admit(db, terms, extension, dispositions, legacy=legacy)
             return identity
         # Serialize first publication with first placement. Existing work needs
         # its original evidence and migration path, never a new budget.
@@ -168,7 +168,7 @@ def publish(
                 d._require(
                     not d._enrolled(db, project, epic, name)[0], "overlapping_goals"
                 )
-            accounted = _admit(db, terms, extension, dispositions)
+            accounted = _admit(db, terms, extension, dispositions, legacy=legacy)
             before = _ordered(db, epic, terms["tasks"], quality, accounted=accounted) | audited
             prior = prior_writers or {}
             d._require((takeover or not before) and before & terms["tasks"].keys() == prior.keys(), "existing_order")
@@ -311,11 +311,12 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     if vendors:
         extension["excluded_vendors"] = vendors
     lifecycle.validate(grown, extension)
+    legacy = plan_history.recheck_legacy(grown, extension)
     if (grown, extension, "active") == (old, pinned, record["status"]):
         if "ticket_topic" in grown:
             with guidance._history(grown["project"], wait=False) as db:
                 d._require(d._read(identity, envelope=True) == record, "goal_changed")
-                _admit(db, grown, extension, dispositions)
+                _admit(db, grown, extension, dispositions, legacy=legacy)
         return identity
     versions = [*record.get("versions", []), [guidance._hash(old), guidance._hash(pinned)]]
     updated = dict(record, status="active", terms=grown, lifecycle=extension, versions=versions)
@@ -329,7 +330,7 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
                     architect.renewal(db, old, key, previous[key], quality[key], approved_goal, authorization)
             unchanged = (old["tasks"].keys() - renewed if added and record["status"] == "active"
                          and "ticket_topic" not in old and pinned["authorization"] == authorization else ())
-            _admit(db, grown, extension, dispositions, unchanged=unchanged)
+            _admit(db, grown, extension, dispositions, unchanged=unchanged, legacy=legacy)
             earlier = _ordered(db, None, dict.fromkeys(added | renewed), quality)
             d._require(earlier - renewed == new_prior.keys(), "existing_order")
             for key, other, names in _others(grown["project"], identity) if added else ():
