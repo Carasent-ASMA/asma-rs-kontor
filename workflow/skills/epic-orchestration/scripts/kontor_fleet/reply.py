@@ -1277,6 +1277,8 @@ def proof(
             operation["retirePlan"] = activity
         else:
             operation["planEnd"] = activity
+            if "epic" not in state["plan_challenge"]:
+                operation["standalonePlan"] = True
     elif not terminal and (not saved or "terminal_commit_sha256" in saved):
         if not recovery.get("watch"):
             raise ValueError("No registered observer for a committed reply.")

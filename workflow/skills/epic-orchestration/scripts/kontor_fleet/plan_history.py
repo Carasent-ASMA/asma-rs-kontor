@@ -95,12 +95,21 @@ def original_scope(state, watch):
     return place
 
 
-def refused(db, order, state):
+def before_reservation(db, task):
+    """Do not fence off the only safe way to recover a pending launch or send."""
+    for order, _, raw in _orders(db, task):
+        prior = json.loads(raw) if raw else {}
+        quality.need(prior.get("phase") == "accepted" or
+                     dispatch._settled_unsent(db, order, prior) and work_free(db, order, prior),
+                     "Reconcile the original placement or send before starting another consultation.")
+
+
+def work_free(db, order, state):
     from . import lead_goal
 
     # "placing" is persisted before launch. An interruption there cannot
     # distinguish no launch from a probe still running on the native host.
-    if state["phase"] != "capacity" or "reply_proof" in state or "recovery" in state:
+    if not dispatch._never_sent(state) or "reply_proof" in state or "recovery" in state:
         return False
     for attempt in state["attempts"]:
         parent = attempt.get("parent_input")
@@ -109,7 +118,17 @@ def refused(db, order, state):
                 and parent.get("owner") == state["plan_challenge"]["owner"]
                 and lead_goal._LEAD.fullmatch(str(parent.get("id")))):
             return False
-        if not dispatch._unused_readiness(attempt, guidance._sha(attempt.get("prompt_hash"))):
+        # Dispatch writes unissued only after proving no transport call
+        # occurred and withdrawing the send watch in the same transaction.
+        # Keep parent_input so the original run remains charged.
+        if attempt is state["attempts"][-1] and state["phase"] == "placing":
+            proof = attempt.get("unissued")
+            if not (parent and attempt.get("agent_id") and isinstance(proof, dict)
+                    and proof.keys() == {"history", "ready_id"} and guidance._sha(proof["history"])
+                    and lead_goal._LEAD.fullmatch(str(proof["ready_id"])) and proof["ready_id"] != parent["id"]
+                    and not {"ready_id", "send_expiry", "stopped_id", "refusal_id"} & attempt.keys()):
+                return False
+        elif "unissued" in attempt or not dispatch._unused_readiness(attempt, guidance._sha(attempt.get("prompt_hash"))):
             return False
     return "supervised" not in lead_goal._tables(db) or not db.execute(
         "SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone()
@@ -118,7 +137,7 @@ def refused(db, order, state):
 def classify(db, order, state, result):
     """Absence of a receipt alone says nothing about whether work ended."""
     attempt = state["attempts"][-1]
-    if dispatch._settled_unsent(db, order, state) and refused(db, order, state):
+    if dispatch._settled_unsent(db, order, state) and work_free(db, order, state):
         return "unsent"
     if not architect.original(state, attempt):
         return "uncertain"

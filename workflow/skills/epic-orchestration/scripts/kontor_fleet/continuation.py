@@ -1861,8 +1861,16 @@ try {
               if (!c || (c.status==="failed" ? pluginHash(block)!==pluginHash(c.error) :
                   block.is_error || block.content!==c.detail.output)) throw Error();
             } else if (block.is_error) throw Error();
+            else if (operation.standalonePlan) {
+              const c=tool(block.tool_use_id);
+              const text=Array.isArray(block.content) ? block.content.map(b=>b.text).join("\n") : block.content;
+              if (!c || /^Exit code [1-9]\d*(?:\r?\n|$)/m.test(text) ||
+                  (c.name==="Bash" && (typeof text!=="string" || text!==c.detail.output))) throw Error();
+            }
           } else if (block.type==="tool_use") {
             if (!named(block.id) || issued.has(block.id)) throw Error();
+            if (operation.standalonePlan && (block.name==="Bash" || tool(block.id)?.name==="Bash") &&
+                (block.name!==tool(block.id)?.name || block.input?.command!==tool(block.id)?.detail.command)) throw Error();
             if (retiring && (block.name!=="Bash" || block.input?.command!==tool(block.id)?.detail.command ||
                 Object.keys(block.input).some(k=>!["command","description"].includes(k)) ||
                 calls[issued.size]?.callId!==block.id)) throw Error();

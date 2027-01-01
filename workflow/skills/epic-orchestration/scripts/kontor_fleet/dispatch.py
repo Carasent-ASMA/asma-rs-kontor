@@ -3507,6 +3507,10 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         if standalone_plan and phase in ("placing", "sending"):
             require(not delivery._enrolled(db, project, None, challenge["task"])[0],
                     "Keep the enrolled standalone plan.")
+            if not revision:
+                from . import plan_history
+
+                plan_history.before_reservation(db, challenge["task"])
         if revision and challenge and (phase == "placing" or (standalone_plan and phase == "sending")):
             from . import architect
             require(not architect.newer_review(db, goal, state["plan_challenge"]),

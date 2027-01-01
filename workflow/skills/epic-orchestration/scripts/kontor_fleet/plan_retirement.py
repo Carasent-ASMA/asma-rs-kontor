@@ -24,6 +24,7 @@ def _activity(rows):
         match = re.fullmatch(r"ls(?: -[lad]+)? ([\w./][\w./-]*)", detail["command"])
         _require(match)
         if call["status"] == "completed":
+            architect.receipt_activity([call])
             _require(call["error"] is None and detail.keys() == {"type", "command", "output"}
                      and isinstance(detail["output"], str) and "…[truncated " not in detail["output"])
         else:

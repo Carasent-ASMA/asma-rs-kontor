@@ -452,8 +452,16 @@ Before ordering that challenge, account for every earlier consultation.
 - For a sealed, eligible report use the original receipt procedure above.
   For an expired seal, adverse reassessment, missing authority, unexplained
   activity or conflicting evidence, keep the hold. Expiry grants nothing.
-- For a placement proven never sent, retain its ordinary terminal failed
-  result. A pending probe or uncertain send must be reconciled first.
+- For a pending launch or send, repeat the original dispatch with its
+  existing assignment and placement. Recover the original worker and
+  message. A confirmed connection stop can retry under the same order.
+  An absent worker or uncertain send stays reserved. Do not start a
+  replacement order or infer failure from silence.
+- When abandoning an order proven never sent, use the ordinary failed
+  result with the original assignment and executor. Every earlier attempt
+  must have a confirmed refusal or stop. The last may also have dispatch's
+  explicit unissued marker after a pre-send interruption. That keeps its
+  run charge. A pending launch alone never qualifies.
 - For an accepted unsealed turn, first reconcile the same watched order.
   Only a direct independent checker can record the narrow intervention
   below. An earlier generic failure or intervention cannot be upgraded.

@@ -227,7 +227,7 @@ def _scope_matches(terms, key, scope):
 
 
 def _only_input(attempts, final, scope):
-    """Ignore only proven pre-work probes of the same epic order, never another work input."""
+    """Ignore only proven pre-work probes of the same order, never another work input."""
     from . import dispatch, lead_goal
 
     if not attempts or attempts[-1] != final:
@@ -237,7 +237,7 @@ def _only_input(attempts, final, scope):
         # Alternate routes can have different prompt pins. Receipt checks every pin in the ledger.
         shared = probe.get("assignment_id") == final["assignment_id"]
         prompt = final["prompt_hash"] if shared else probe.get("prompt_hash")
-        if not ("epic" in scope and probe.get("agent_id") not in (scope["owner"], final["agent_id"])
+        if not (probe.get("agent_id") not in (scope["owner"], final["agent_id"])
                 and not {"reuse", "correction"} & probe.keys() and probe.get("parent_probe") is True
                 and all(probe.get(k) and probe[k] == final.get(k) for k in
                         ("work_key", "goal_run", "mode", "brief_hash", "placement_commit", "effort"))
@@ -537,6 +537,10 @@ def witness(pin, project, fields, payload):
             return None  # Only the identical settlement can be read back.
         watch = reply._registered(db, order, state["watch_intent"])
         balance(db, state, watch, acknowledging=True)
+        if "epic" not in scope and len(state["attempts"]) > 1:
+            from . import plan_history
+
+            plan_history._pins(db, order, state)
     _live(pin, team._supervisor(pin), project, order, state, watch)
     return order, state, watch, pin
 

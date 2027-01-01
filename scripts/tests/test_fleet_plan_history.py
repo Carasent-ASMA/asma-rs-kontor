@@ -145,6 +145,13 @@ class History(unittest.TestCase):
         with patch.dict(failed, completed):
             h.world.write()
             self.assertEqual(self.a.send()["status"], "history_unconfirmed")
+        for output in ("dir", "unrelated"):
+            with patch.dict(failed, dict(completed, detail=dict(call["detail"], output=output))):
+                h.world.write()
+                self.assertEqual(self.a.send()["status"], "history_unconfirmed")
+        with self.assertRaises(ValueError):
+            plan_retirement._activity([{}, {}, {}, call, dict(completed, callId="second",
+                                      detail=dict(call["detail"], output=error["content"]))])
         path.write_text(json.dumps(history))
         h.world.write()
         self.assertEqual(self.a.send()["status"], "history_unconfirmed")
@@ -262,7 +269,7 @@ class History(unittest.TestCase):
         self.assertIn("reason", f.plan(latest))
 
     def test_unsent(self):
-        h, f = self.h, self.f
+        h = self.h
         start = dispatch._start
 
         def lost_ack(*args, **kwargs):
@@ -273,17 +280,49 @@ class History(unittest.TestCase):
             self.a.send()
         state = h.state("consult")
         self.assertEqual(len(h.world.agents), 1)
-        with self.assertRaisesRegex(ValueError, "terminal readiness"):
-            h.record("consult", outcome="failed")
+        worker, = h.world.agents
+        with self.assertRaisesRegex(ValueError, "proven refusal"):
+            h.record("consult", outcome="failed", executor=worker)
         with guidance._history(h.project) as db:
-            self.assertFalse(plan_history.refused(db, "consult", state))
+            self.assertFalse(plan_history.work_free(db, "consult", state))
 
-    def test_capacity(self):
+        a = self.a
+        old = a.job, a.place, a.answer
+        with self.assertRaisesRegex(ValueError, "original placement"):
+            self.review("premature", PLAN + " More.")
+        a.job, a.place, a.answer = old
+        self.assertEqual(a.send()["status"], "accepted")
+        h.world.process_requests()
+        self.assertEqual(list(h.world.agents), [worker])
+        self.assertEqual(len([m for m in h.world.agents[worker]["messages"] if m["kind"] == "order"]), 1)
+
+    def test_unissued(self):
         h, f = self.h, self.f
-        inspect, save = dispatch._inspect, dispatch._save
+        with patch.object(dispatch.reply, "send", side_effect=RuntimeError("before send")), self.assertRaises(RuntimeError):
+            self.a.send()
+        state = h.state("consult")
+        attempt = state["attempts"][-1]
+        self.assertIn("unissued", attempt)
+        with guidance._history(h.project) as db:
+            self.assertEqual(lead_goal._count(db, f.goal()), 1)
+            for change in (dict(unissued={}), dict(send_expiry=self.a.raw["expires_at"]), dict(parent_input=None)):
+                self.assertFalse(plan_history.work_free(db, "consult", dict(state, attempts=[dict(attempt, **change)])))
+        h.record("consult", outcome="failed", executor=attempt["agent_id"])
+        with self.assertRaises(ValueError):
+            self.a.send()
+        latest = self.review("revised", PLAN + " Retry.")
+        latest["quality"][TASK]["predecessors"] = {attempt["assignment_id"]: dict(unsent=True)}
+        self.assertEqual(f.plan(latest).get("status"), "active")
+        with guidance._history(h.project) as db:
+            self.assertEqual(lead_goal._count(db, f.goal()), 2)
+
+    def disconnect_first(self):
+        h, inspect = self.h, dispatch._inspect
 
         def disconnect(*args, **kwargs):
             info, rows = inspect(*args, **kwargs)
+            if len(h.world.agents) > 1:
+                return info, rows
             seat = h.world.agents[info["Id"]]
             seat["status"] = "error"
             text = "[System Error] Connection reset by peer"
@@ -291,12 +330,29 @@ class History(unittest.TestCase):
             h.world.write()
             return dict(info, Status="error"), [rows[0], dict(rows[1], text=text)]
 
+        return patch.object(dispatch, "_inspect", side_effect=disconnect)
+
+    def test_automatic_retry(self):
+        with self.disconnect_first(), patch.object(dispatch.continuation, "QUIET", 0):
+            self.review("consult")
+        state = self.h.state("consult")
+        first, final = state["attempts"]
+        self.assertIn("stopped_id", first)
+        report = self.a.answer
+        latest = self.review("revised", PLAN + " Retry.")
+        latest["quality"][TASK]["predecessors"] = {final["assignment_id"]: self.disposition(report)}
+        self.assertEqual(self.f.plan(latest).get("status"), "active")
+
+    def test_capacity(self):
+        h, f = self.h, self.f
+        save = dispatch._save
+
         def stop_at_refusal(project, goal, state, phase, **kwargs):
             save(project, goal, state, phase, **kwargs)
             if phase == "capacity":
                 raise RuntimeError("refused")
 
-        with (patch.object(dispatch, "_inspect", side_effect=disconnect),
+        with (self.disconnect_first(),
               patch.object(dispatch.continuation, "QUIET", 0), patch.object(dispatch, "_save", new=stop_at_refusal),
               self.assertRaisesRegex(RuntimeError, "refused")):
             self.a.send()
@@ -307,7 +363,7 @@ class History(unittest.TestCase):
         with guidance._history(h.project) as db:
             for change in (dict(send_expiry=self.a.raw["expires_at"]), dict(parent_input={}), dict(accepted_id="x")):
                 altered = dict(state, attempts=[dict(state["attempts"][-1], **change)])
-                self.assertFalse(plan_history.refused(db, "consult", altered))
+                self.assertFalse(plan_history.work_free(db, "consult", altered))
         for phase in ("placing", "sending"):
             with self.assertRaisesRegex(ValueError, "supersedes"):
                 dispatch._save(h.project, "consult", deepcopy(state), phase)
@@ -338,10 +394,11 @@ class History(unittest.TestCase):
             with self.assertRaises(ValueError):
                 record()
         seat = world.agents[worker]
-        with patch.dict(seat, backgroundWork=dict(runningCount=1)):
-            world.write()
-            with self.assertRaises(ValueError):
-                record()
+        for background in (dict(runningCount=1), {}):
+            with patch.dict(seat, backgroundWork=background):
+                world.write()
+                with self.assertRaises(ValueError):
+                    record()
         world.write()
         for change in ("missing", "different", "background", "incomplete", "new-input", "changed-output"):
             changed = deepcopy(history)
@@ -380,11 +437,40 @@ class History(unittest.TestCase):
         chosen = h.state("revised")["attempts"][-1]
         policy = dict(challenge=chosen["assignment_id"], advisor=chosen["agent_id"])
         supervision.retire(h.project, "consult")
-        with guidance._history(h.project) as db:
+        self.check_bindings(policy, supplied, original, report, identity)
+
+        real = team.publish
+
+        def reassess_then_publish(*args, **kwargs):
+            # Another result writer wins between quality preflight and BEGIN IMMEDIATE.
+            self.a.reassess_report()
+            return real(*args, **kwargs)
+
+        with patch.object(team, "publish", side_effect=reassess_then_publish):
+            self.assertIn("reason", f.plan(latest))
+        self.assertFalse(f.records())
+        self.assertIn("reason", f.plan(latest))
+        self.assertEqual(h.state("consult"), original)
+
+    def check_bindings(self, policy, supplied, original, report, identity):
+        with guidance._history(self.h.project) as db:
             def check(**changes):
                 return plan_history.check(db, TASK, policy, supplied={identity: dict(supplied[identity], **changes)})
 
-            check()
+            retained = check()
+            self.assertEqual(plan_history.check(db, TASK, dict(policy, history=retained)), retained)
+            with self.assertRaises(ValueError):
+                plan_history.check(db, TASK, policy, supplied=dict(supplied, extra={}))
+            with self.assertRaises(ValueError):
+                plan_history.check(db, TASK, dict(policy, challenge=identity), supplied=supplied)
+            real_pins = plan_history._pins
+
+            def premature(db, order, state):
+                pins = real_pins(db, order, state)
+                return [pin._replace(cutoff=0) for pin in pins] if order == "revised" else pins
+
+            with patch.object(plan_history, "_pins", new=premature), self.assertRaises(ValueError):
+                check()
             self.objections(original, report)
             with self.assertRaises(ValueError):
                 check(report=report + " altered")
@@ -418,19 +504,6 @@ class History(unittest.TestCase):
                 with (self.subTest(field=field), patch.object(plan_history, "_orders", return_value=changed),
                       self.assertRaises(ValueError)):
                     check()
-
-        real = team.publish
-
-        def reassess_then_publish(*args, **kwargs):
-            # Another result writer wins between quality preflight and BEGIN IMMEDIATE.
-            self.a.reassess_report()
-            return real(*args, **kwargs)
-
-        with patch.object(team, "publish", side_effect=reassess_then_publish):
-            self.assertIn("reason", f.plan(latest))
-        self.assertFalse(f.records())
-        self.assertIn("reason", f.plan(latest))
-        self.assertEqual(h.state("consult"), original)
 
     def objections(self, original, report):
         answer = json.loads(report.split(": ", 1)[1])
