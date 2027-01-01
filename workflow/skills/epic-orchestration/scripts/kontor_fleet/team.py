@@ -307,9 +307,11 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     d._require(all(checks[name] == value for name, value in (initial_qa or {}).items()), "task_fixed")
     if checks:
         extension["initial_qa"] = checks
-    vendors = sorted({*excluded_vendors, *pinned.get("excluded_vendors", [])})
-    if vendors:
-        extension["excluded_vendors"] = vendors
+    # Preserve the original standalone list and its hash on an unchanged replay.
+    previous_vendors = set(pinned.get("excluded_vendors", []))
+    vendors = previous_vendors.union(excluded_vendors)
+    if vendors and ("ticket_topic" not in grown or vendors != previous_vendors):
+        extension["excluded_vendors"] = sorted(vendors)
     lifecycle.validate(grown, extension)
     legacy = plan_history.recheck_legacy(grown, extension, previous=record)
     if (grown, extension, "active") == (old, pinned, record["status"]):
