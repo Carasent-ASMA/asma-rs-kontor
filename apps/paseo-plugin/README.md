@@ -966,6 +966,20 @@ chat is open and the Kontor sidebar view is shown; the row returns for a file or
 terminal, and when the sidebar is collapsed or another view is chosen. This
 works in the desktop and web app.
 
+**Hide Subagents chip.** In **More → Settings**, turn this on to hide the
+Subagents button beside Teams on this device. It starts off. Turn it off
+to reach Paseo’s archive and detach actions. The desktop app and web browsers
+(including mobile browsers) need declarative composer pills and CSS `:has()`.
+Native mobile apps keep the original control.
+
+Only the trigger changes. Each visible chat checks its Teams roster against
+Paseo’s current children. Extra helpers, unknown slots, pending specialist
+permissions and failed reads keep the native control available. Provider
+helpers are checked with the Teams refresh and a positive check expires
+after 12 seconds. The rule depends on Paseo’s private web markup. If the
+expected markers disappear, both buttons stay visible. There are no changes
+to background mode, parent links, notifications or session activity.
+
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
 failed to load”, which names no reason. Opening another session also draws the
