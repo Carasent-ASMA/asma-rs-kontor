@@ -28,7 +28,9 @@ async function open(width, theme, scenario = "integrated-review", extra = "") {
   page.on("console", message => { if (/\[kontor-prototype\] sources\./.test(message.text())) sourceCalls.push(message.text()); });
   await page.goto(`${origin}/?embed=1&scenario=${scenario}&theme=${theme}&pointer=${width < 500 ? "coarse" : "fine"}${extra}`);
   await page.getByTestId("prototype-bar").waitFor();
-  await page.getByRole("tab", { name: "Sessions", exact: true }).waitFor();
+  const chat = { teams: "teams-chip", goal: "goal-demo", "separate-work": "separate-work-demo" }[scenario];
+  if (chat) await page.getByTestId(chat).waitFor();
+  else await page.getByRole("tab", { name: "Sessions", exact: true }).waitFor();
   await page.waitForTimeout(500);
   assert.match(await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content"), /connect-src 'none'/);
   return { context, page, sourceCalls };

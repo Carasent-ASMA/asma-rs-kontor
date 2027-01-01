@@ -1,3 +1,4 @@
+import { projectRuns } from "./team-runs";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, statSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -30,7 +31,7 @@ const busy = (agent: Agent) => agent.status === "running" || agent.status === "i
   || (agent.pendingPermissions?.length ?? 0) > 0 || (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) > 0;
 
 // Owner-only is the RPC default. Older SDKs lack session attribution and must use the chat instead.
-const personalSession = z.object({
+export const personalSession = z.object({
   account: z.object({ service: z.literal(false) }),
   origin: z.object({ sessionId: z.string().trim().min(1), transport: z.enum(["local_ipc", "direct", "relay", "hub"]),
     agentId: z.undefined().optional(), scheduleId: z.undefined().optional() }),
@@ -237,7 +238,7 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
     const parsed = goalReply.input.safeParse(input);
     if (!parsed.success || !personalSession.safeParse(context).success)
       return { sent: false, message: "Use your own Paseo session to reply in the lead chat." };
-    const { agentId, goalId, version, question, text } = parsed.data;
+    const { agentId, goalId, version, question, text, team } = parsed.data;
     const api = context.paseo;
     function current() {
       try {
@@ -251,6 +252,13 @@ export function contributeGoals(server: PluginServerContext, deps: GoalDeps = {}
       const agent = await lead(agentId, api).catch(() => null);
       if (!agent || agent.archivedAt || agent.background || !current())
         return { sent: false, message: "Check the latest question in the original lead chat." };
+      if (team) {
+        const snapshot = await projectRuns(api, { lead: agentId, workspaceId: team.workspaceId, serverId: team.serverId }).catch(() => null);
+        const decision = snapshot?.runs.find(r => r.id === team.runId && r.revision === team.revision)?.decision;
+        if (!decision || decision.goalId !== goalId || decision.version !== version || decision.question !== question ||
+            !decision.options.some(o => o.label === text) || !current())
+          return { sent: false, message: "Team or question changed. Review the latest decision in the lead chat." };
+      }
       // Claim the question before sending, including across plugin restarts. Store no chat content.
       const dir = join(root, "replies"), key = replyHash([agentId, goalId, version, question]);
       const path = join(dir, key), messageId = "kontor-reply-" + replyHash([key, text]);
