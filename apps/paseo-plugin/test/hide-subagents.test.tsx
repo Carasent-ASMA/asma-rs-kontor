@@ -10,7 +10,7 @@ import { readSessionSubagents } from "../shared/session-subagents";
 
 const mock = await vi.hoisted(async () => {
   const { deferredReact } = await import("./hermes-scoping");
-  return { harness: deferredReact(), fresh: deferredReact, attention: {} as Record<string, unknown>, settings: {} as Record<string, unknown> };
+  return { readSetting: vi.fn(), harness: deferredReact(), fresh: deferredReact, attention: {} as Record<string, unknown>, settings: {} as Record<string, unknown> };
 });
 vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
@@ -20,7 +20,7 @@ vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() })
 vi.mock("react-native", () => ({ View: "View" }));
 vi.mock("../client/page-controls", () => ({ Action: "Action", Card: "Card", Copy: "Copy" }));
 vi.mock("@getpaseo/plugin/client", () => ({
-  useSettings: () => mock.settings,
+  useSettings: (setting: unknown) => { mock.readSetting(setting); return mock.settings; },
   useAgents: ({ where }: { where: (a: unknown) => boolean }) => [
     { ...mock.attention, hostId: "host", id: "a", parentAgent: { id: "lead", hostId: "host" } },
     { hostId: "host", id: "b", parentAgent: { id: "lead", hostId: "elsewhere" } },
@@ -250,7 +250,10 @@ it.each([
   const showCard = (supported = true) => {
     const element = Card({ colors: {} as never, supported });
     expect(element.props.setting).toBe(setting);
-    return actions(element);
+    mock.readSetting.mockClear();
+    const options = actions(element);
+    expect(mock.readSetting).toHaveBeenCalledExactlyOnceWith(setting);
+    return options;
   };
   expect(showCard(false)).toEqual([]);
   for (const show of [false, true]) {

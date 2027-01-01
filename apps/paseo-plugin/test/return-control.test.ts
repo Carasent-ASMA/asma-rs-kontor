@@ -348,7 +348,8 @@ describe("Kontor composer controls share one host directory", () => {
     const host = fakeHost("host-a", [agentPage("s", { workspaceId: "desk" })]);
     startHostDirectory("host-a");
     await settle();
-    const { controls, pane, stop, remove } = chipHost();
+    const { controls, pane, stop, remove, addComposerPillItem } = chipHost();
+    expect(addComposerPillItem).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "kontor-display" }));
     const chat = pane();
     try {
       expect(controls.activePills()).toHaveLength(0);
@@ -361,7 +362,7 @@ describe("Kontor composer controls share one host directory", () => {
       const pill = controls.pillFor("s", RETURN_CONTROL_ID)!;
       expect(pill.contribution.button.label).toBe("Kontor");
       const wrapper = popover(pill)({ host: { id: "host-a" }, close: vi.fn() });
-      expect(wrapper.props).toMatchObject({ value: true });
+      expect(wrapper.props).toMatchObject({ value: true, children: { props: { screenId: "sessions" } } });
       chat.draw(saved(false));
       expect(pill.registration.remove).toHaveBeenCalledOnce();
       expect(controls.activePills()).toHaveLength(0);
@@ -418,7 +419,8 @@ describe("Kontor composer controls share one host directory", () => {
 
   it("cleans up other pills and the preference observer even if removing one pill fails", async () => {
     fakeHost("host-a", ["a", "b"].map(id => agentPage(id, { workspaceId: "desk" })));
-    const { controls, pane, stop, remove } = chipHost();
+    const { controls, pane, stop, remove, addComposerPillItem } = chipHost();
+    expect(addComposerPillItem).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "kontor-display" }));
     const chat = pane();
     chat.draw(saved(true));
     startHostDirectory("host-a");
