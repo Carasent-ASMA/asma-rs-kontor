@@ -190,11 +190,15 @@ class Successor(IntegrationRepair, unittest.TestCase):
         h, x = self.h, self.x
         other = x.files("competing", follows=self.proof)
         h.world.write()
-        gate = threading.Barrier(2, timeout=20)
+        # Race the actual reservation, not the fixture's earlier preflight
+        # writes. Hold the first at the CAS until its competitor is ready.
+        first_ready = threading.Event()
+        gate = threading.Barrier(2, timeout=120)
         save = dispatch._save
 
         def synchronize(project, goal, state, phase, **kwargs):
             if phase == "placing" and kwargs.get("pins"):
+                first_ready.set()
                 gate.wait()
             return save(project, goal, state, phase, **kwargs)
 
@@ -209,7 +213,10 @@ class Successor(IntegrationRepair, unittest.TestCase):
 
         with patch.object(dispatch, "_save", synchronize), \
                 ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(contend, [self.files, other]))
+            first = pool.submit(contend, self.files)
+            self.assertTrue(first_ready.wait(timeout=120))
+            second = pool.submit(contend, other)
+            outcomes = [first.result(), second.result()]
         self.assertEqual(outcomes.count("accepted"), 1, outcomes)
         outcomes.remove("accepted")
         self.assertRegex(outcomes[0], "existing_lineage|writer_unsettled")
