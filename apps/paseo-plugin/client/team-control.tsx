@@ -1,4 +1,6 @@
-import { SubagentDisplay, webPills, type Tab } from "./hide-subagents";
+import { useSettings } from "@getpaseo/plugin/client";
+import { teamsDisplay } from "./show-teams";
+import { SubagentDisplay, hasPillItems, webPills, type Tab } from "./hide-subagents";
 import { TASK_JIRA_LABELS } from "../shared/ticket-roles";
 import { useEffect, useSyncExternalStore } from "react";
 import { Text } from "react-native";
@@ -78,16 +80,40 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       return null;
     }
   }
+  // Per-device settings are available only in mounted client contributions.
+  // Share one poll across split panes and the Teams screen. Keep navigation
+  // memory across unmounts, but revoke every visible control and late read.
+  let viewers = 0, ready = false, epoch = 0;
+  function reconcile() {
+    const active = !stopped && ready && viewers > 0;
+    if (active === online) return;
+    online = active;
+    if (online) void poll();
+    else { epoch++; clearTimeout(timer); items.forEach(remove); publish(); }
+  }
+  function useTeamsEnabled(hostId: string) {
+    const state = useSettings(teamsDisplay);
+    const enabled = hostId === serverId && state.status === "ready" && state.values.show === true;
+    useEffect(() => {
+      if (!enabled || stopped) return;
+      viewers++;
+      reconcile();
+      return () => { viewers--; reconcile(); };
+    }, [enabled]);
+    return enabled;
+  }
   function Screen({ host, params, theme, navigation }: PluginScreenProps) {
     useSyncExternalStore(subscribe, () => version);
     const item = items.get(params.lead ?? "");
-    const valid = item && item.workspaceId === params.workspaceId && serverId === params.serverId && host.id === serverId;
+    const enabled = useTeamsEnabled(host.id);
+    const valid = enabled && item && item.workspaceId === params.workspaceId && serverId === params.serverId && host.id === serverId;
     useEffect(() => {
       if (!valid) return;
       item.opened = true;
       void refresh(item);
       return () => { item.opened = false; };
     }, [item, valid]);
+    if (!enabled) return <Text style={{ color: theme.colors.foreground }}>Turn on Show Teams chip in Kontor settings to open Teams.</Text>;
     if (!valid) return <Text style={{ color: theme.colors.foreground }}>Open Teams from the original lead chat.</Text>;
     const { lead, workspaceId, snapshot } = item;
     return <TeamsView colors={theme.colors} snapshot={snapshot} memory={item.memory} error={item.error}
@@ -110,17 +136,17 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
   }
   const stopScreen = client.addScreen({ id: screenId, title: "Teams", Component: Screen });
   function Display(tab: Tab) {
+    const enabled = useTeamsEnabled(tab.host.id);
     const snapshot = useSyncExternalStore(subscribe, () => items.get(tab.agentId)?.snapshot ?? null);
-    return snapshot && tab.host.id === serverId && tab.workspaceId === snapshot.workspaceId
+    return enabled && snapshot && webPills(client) && tab.workspaceId === snapshot.workspaceId
       ? <SubagentDisplay key={tab.agentId} snapshot={snapshot} client={client} /> : null;
   }
   let stopDisplay: (() => void) | undefined;
   try {
-    if (webPills(client)) stopDisplay = client.addComposerPillItem({
+    if (hasPillItems(client)) stopDisplay = client.addComposerPillItem({
       id: "teams-display", title: "Teams display", Component: Display,
     });
-  } catch { /* Keep both native and Teams controls if the optional renderer fails. */ }
-  let epoch = 0;
+  } catch { /* No device preference available. Leave native controls intact. */ }
   async function poll() {
     const sequence = ++epoch;
     try {
@@ -165,9 +191,9 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
   }
   const release = bindHostDirectory(state => {
     entries = state.entries;
-    if (state.status === "error" || state.status === "stale") {
-      online = false; epoch++; clearTimeout(timer); items.forEach(remove); publish();
-    } else if (state.status === "ready" && !online) { online = true; void poll(); }
+    if (state.status === "error" || state.status === "stale") ready = false;
+    else if (state.status === "ready") ready = true;
+    reconcile();
   });
-  return () => { stopped = true; epoch++; clearTimeout(timer); release(); items.forEach(remove); items.clear(); stopScreen(); stopDisplay?.(); };
+  return () => { stopped = true; reconcile(); release(); items.clear(); stopScreen(); stopDisplay?.(); };
 }

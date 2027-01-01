@@ -1,10 +1,31 @@
-import { it, expect, vi } from "vitest";
+import { it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { contributeTeams, destination } from "../client/team-control";
 import { sessionEntry } from "./session-fixtures";
 import { emptyDirectoryState, type DirectoryState } from "../client/session-directory";
 import type { TeamSnapshot } from "../shared/team-runs";
 import { teamIndex } from "../shared/team-runs";
+
+import type { Tab } from "../client/hide-subagents";
+import { teamsDisplay } from "../client/show-teams";
+
+const ui = await vi.hoisted(async () => {
+  const { deferredReact } = await import("./hermes-scoping");
+  return { hooks: deferredReact(), fresh: deferredReact, state: {} as Record<string, unknown> };
+});
+vi.mock("react", async original => ({ ...await original<typeof import("react")>(),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useEffect: (effect: () => void, deps: unknown[]) => ui.hooks.react.useEffect(effect, deps) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useSettings: (setting: unknown) => {
+  expect(setting).toBe(teamsDisplay);
+  return ui.state;
+} }));
+const preference = (show: boolean) => ({ status: "ready", values: { show } });
+let display: (tab: Tab) => unknown;
+const addComposerPillItem = (item: { Component: typeof display }) => { display = item.Component; return () => {}; };
+const draw = (hostId: string) => ui.hooks.render(() => display({ host: { id: hostId }, agentId: "lead", workspaceId: "desk" }));
+beforeEach(() => { ui.state = preference(true); ui.hooks = ui.fresh(); });
+afterEach(() => { ui.hooks.unmount(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 vi.mock("react-native", () => ({ Text: () => null }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({}));
@@ -20,6 +41,7 @@ it("keeps per-lead targets separate, drops stale/foreign reads and recovers afte
   let revision = 2, host = serverId, project = "first";
   const openScreen = vi.fn(), stopScreen = vi.fn();
   const client = {
+    addComposerPillItem,
     addScreen: () => stopScreen, openScreen,
     addComposerPill(pill: { agentId: string; button: { behavior: { onPress: () => void } } }) {
       buttons.set(pill.agentId, pill.button.behavior.onPress);
@@ -33,6 +55,7 @@ it("keeps per-lead targets separate, drops stale/foreign reads and recovers afte
   vi.useFakeTimers();
   const stop = contributeTeams(client as unknown as PluginClientContext, serverId);
   try {
+    draw(serverId);
     notify(state);
     await vi.advanceTimersByTimeAsync(1);
     expect([...buttons.keys()]).toEqual(["a", "b"]);
@@ -76,8 +99,9 @@ it("discovers a lead through label-only children without registration and clears
   const rpc = vi.fn(async (contract: { name: string }, data: object) => contract.name === teamIndex.name ? [] :
     { ...data, revision: 0, runs: [{ id: "ticket", slots: [{ state: "idle" }] }] });
   vi.useFakeTimers();
-  const stop = contributeTeams({ addScreen: () => vi.fn(), addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
+  const stop = contributeTeams({ addComposerPillItem, addScreen: () => vi.fn(), addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
   try {
+    draw("host");
     notify(state);
     await vi.advanceTimersByTimeAsync(1);
     expect(addComposerPill).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -95,4 +119,92 @@ it("discovers a lead through label-only children without registration and clears
     await vi.advanceTimersByTimeAsync(6000);
     expect(remove).toHaveBeenCalledTimes(2);
   } finally { stop(); vi.useRealTimers(); }
+});
+
+function controller() {
+  const lead = sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } });
+  const remove = vi.fn(), openScreen = vi.fn();
+  const addComposerPill = vi.fn((_pill: { button: { behavior: { onPress: () => void } } }) => ({ remove, update: vi.fn() }));
+  const answer = { serverId: "host", workspaceId: "desk", lead: "lead", revision: 1, runs: [{ slots: [{ state: "idle" }] }] };
+  const rpc = vi.fn(async (contract: { name: string }): Promise<unknown> => contract.name === teamIndex.name ? ["lead"] : answer);
+  const stop = contributeTeams({ addComposerPillItem, addScreen: () => vi.fn(), addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
+  notify({ ...emptyDirectoryState(false), status: "ready", entries: [lead] });
+  return { remove, addComposerPill, openScreen, stop, rpc, answer };
+}
+
+it("starts off even on upgrade, then enables and disables without a new directory event on native", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("document", undefined);
+  const c = controller();
+  try {
+    for (const state of [{ status: "loading" }, { status: "invalid" }, { status: "error" },
+      { status: "ready", values: teamsDisplay.schema.parse({}) }, { status: "ready", values: { hide: true } }]) {
+      ui.state = state;
+      expect(draw("host")).toBeNull();
+      await vi.advanceTimersByTimeAsync(7000);
+    }
+    ui.state = preference(true);
+    draw("foreign");
+    expect(c.rpc).not.toHaveBeenCalled();
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.addComposerPill).toHaveBeenCalledOnce();
+    expect(draw("host")).toBeNull(); // no CSS on native
+    const press = c.addComposerPill.mock.calls[0]![0].button.behavior.onPress;
+    press();
+    expect(c.openScreen).toHaveBeenCalledOnce();
+    ui.state = preference(false);
+    draw("host");
+    expect(c.remove).toHaveBeenCalledOnce();
+    press();
+    expect(c.openScreen).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(c.rpc).toHaveBeenCalledTimes(2);
+    ui.state = preference(true);
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.addComposerPill).toHaveBeenCalledTimes(2);
+    ui.state = { status: "error", values: { show: true } };
+    draw("host");
+    expect(c.remove).toHaveBeenCalledTimes(2);
+  } finally { c.stop(); }
+});
+
+it.each(["index", "roster"])("discards an in-flight %s read when switched off", async stage => {
+  vi.useFakeTimers();
+  const c = controller();
+  try {
+    let resolve!: (result: unknown) => void;
+    if (stage === "roster") c.rpc.mockResolvedValueOnce(["lead"]);
+    c.rpc.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    ui.state = preference(false);
+    draw("host");
+    resolve(stage === "roster" ? c.answer : ["lead"]);
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(c.rpc).toHaveBeenCalledTimes(stage === "roster" ? 2 : 1);
+    expect(c.addComposerPill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { c.stop(); }
+});
+
+it("shares one poll between panes, stopping only when the last one closes", async () => {
+  vi.useFakeTimers();
+  const c = controller();
+  try {
+    draw("host");
+    const first = ui.hooks;
+    ui.hooks = ui.fresh();
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    first.unmount();
+    expect(c.remove).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(c.rpc).toHaveBeenCalledTimes(4);
+    expect(c.addComposerPill).toHaveBeenCalledOnce();
+    ui.hooks.unmount();
+    expect(c.remove).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { c.stop(); }
 });

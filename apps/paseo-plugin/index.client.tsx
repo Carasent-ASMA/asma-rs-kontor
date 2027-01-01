@@ -1,4 +1,4 @@
-import { webPills } from "./client/hide-subagents";
+import { hasPillItems, webPills } from "./client/hide-subagents";
 import { contributeTeams } from "./client/team-control";
 import { createElement, useEffect } from "react";
 import type {
@@ -94,7 +94,7 @@ function SessionsSidebarItem({
 
 export default function contribute(client: PluginClientContext): () => void {
   const summaryAttachments = registerSummaryAttachments(client);
-  const SummaryScreen = (props: PluginScreenProps) => createElement(SummaryAttachmentAvailability.Provider, { value: summaryAttachments.available }, createElement(KontorScreen, { ...props, webPills: webPills(client) }));
+  const SummaryScreen = (props: PluginScreenProps) => createElement(SummaryAttachmentAvailability.Provider, { value: summaryAttachments.available }, createElement(KontorScreen, { ...props, teamPills: hasPillItems(client), webPills: webPills(client) }));
   contributePromotionCommand(client);
   const cleanups = [
     registerTopicOffer(client, SESSIONS_SCREEN_ID),
