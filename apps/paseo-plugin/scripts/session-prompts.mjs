@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { checkScriptTrial } from "./trial.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const USAGE = `usage: session-prompts.mjs <command> [options]
@@ -19,7 +20,7 @@ const USAGE = `usage: session-prompts.mjs <command> [options]
   status            [--config-dir DIR] [--paseo-project ID]...
                                                           the project's pointer, bindings and pending edit; what a Paseo project uses
   project-governed  --config-dir DIR --revision SHA       write governed prompts into the domain's role_prompts
-Options: --paseo-home DIR (default $PASEO_HOME or ~/.paseo). --config-dir defaults to $KONTOR_CONFIG_DIR.
+Options: --paseo-home DIR (default $PASEO_HOME or ~/.paseo). --config-dir defaults to $KONTOR_CONFIG_DIR, then the registered project folder.
 Install or upgrade the plugin, and seed and bind a project's prompts, with scripts/install.mjs; this command does neither.`;
 
 async function main(argv) {
@@ -36,6 +37,11 @@ async function main(argv) {
   const configDir = selected ? resolve(process.cwd(), selected) : undefined;
   const paseoHome = values["paseo-home"] ?? (process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"));
   const root = prompts.promptsRoot(resolve(paseoHome));
+  try {
+    checkScriptTrial(process.env, { paseoHome: resolve(paseoHome), configDir });
+  } catch (error) {
+    return { code: 1, document: { command, ok: false, problem: error instanceof Error ? error.message : String(error) } };
+  }
   const input = { configDir, revision: values.revision, expectedActive: values["expected-active"], paseoProjects: values["paseo-project"] ?? [] };
   const run = {
     preview: () => prompts.preview(input),

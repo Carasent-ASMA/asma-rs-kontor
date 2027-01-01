@@ -19,12 +19,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { defaultPaseoCommand, parseAnswer } from "./paseo-command.mjs";
+import { checkScriptTrial } from "./trial.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ID = "kontor";
 const USAGE = `usage: install.mjs --config-dir DIR --paseo-project ID... [--revision SHA] [--paseo-home DIR] [--paseo-command CMD]
   Installs or upgrades the Kontor Paseo plugin and sets up the selected folder's session prompts for its project.
-  --config-dir     the project's selected config folder (default $KONTOR_CONFIG_DIR)
+  --config-dir     the project's selected config folder (default $KONTOR_CONFIG_DIR, then the registered project folder)
   --paseo-project  each Paseo project whose new sessions use this project's prompts (projectId in paseo workspace ls --json)
   --revision       activate custom content: the revision session-prompts.mjs preview printed after your review
   --paseo-home     the Paseo home to install into (default $PASEO_HOME or ~/.paseo)
@@ -39,15 +40,25 @@ export async function main(argv, env = process.env, platform = process.platform)
     } }));
   } catch { return { code: 2, document: { ok: false, problem: USAGE } }; }
   const selected = values["config-dir"] ?? env.KONTOR_CONFIG_DIR;
-  if (!selected || !values["paseo-project"]?.length) return { code: 2, document: { ok: false, problem: USAGE } };
+  if (!values["paseo-project"]?.length) return { code: 2, document: { ok: false, problem: USAGE } };
   const prompts = await import(pathToFileURL(join(here, "../server/session-prompts.ts")).href);
   const defaults = await import(pathToFileURL(join(here, "../server/session-prompts-default.ts")).href);
   const paseoHome = resolve(values["paseo-home"] ?? (env.PASEO_HOME?.trim() || join(homedir(), ".paseo")));
   const root = prompts.promptsRoot(paseoHome);
-  const input = { configDir: resolve(process.cwd(), selected), revision: values.revision, paseoProjects: values["paseo-project"] };
+  const chosenConfigDir = selected?.trim() ? resolve(process.cwd(), selected) : undefined;
+  try {
+    checkScriptTrial(env, { paseoHome, configDir: chosenConfigDir });
+  } catch (error) {
+    return { code: 1, document: { ok: false, stage: "plan", problem: text(error), note: "Nothing was installed or changed." } };
+  }
+  const input = { configDir: chosenConfigDir, revision: values.revision, paseoProjects: values["paseo-project"] };
   let plan;
   try { plan = await prompts.planSetup(root, defaults.DEFAULT_SESSION_PROMPTS_YAML, input, defaults.PREVIOUS_DEFAULT_REVISIONS); }
-  catch (error) { return failed("plan", error, prompts, "Nothing was installed or changed."); }
+  catch (error) {
+    // No explicit folder and no registered project is still a usage refusal.
+    if (!chosenConfigDir && error?.message?.includes("no config folder selected")) return { code: 2, document: { ok: false, problem: USAGE } };
+    return failed("plan", error, prompts, "Nothing was installed or changed.");
+  }
   const { text: _text, ...planned } = plan;
   const command = values["paseo-command"] ?? defaultPaseoCommand(env, platform), pluginDir = resolve(here, "..");
   // An inherited ELECTRON_RUN_AS_NODE would make the desktop executable run `plugin` as a script instead of the CLI.
@@ -66,7 +77,7 @@ export async function main(argv, env = process.env, platform = process.platform)
       note: "Nothing was installed or changed." } };
   if (env.PASEO_AGENT_ID) {
     try {
-      const result = await promisify(execFile)("kontor-fleet", ["--config-dir", input.configDir, "goal", "publication", "--plugin", pluginDir], { ...options, env, timeout: 60000 });
+      const result = await promisify(execFile)("kontor-fleet", ["--config-dir", plan.folder, "goal", "publication", "--plugin", pluginDir], { ...options, env, timeout: 60000 });
       const gate = JSON.parse(result.stdout);
       if (gate.status !== "verified" || gate.destination !== "this Mac" || !/^[a-f0-9]{40}$/.test(gate.revision)) {
         throw new Error("The plugin needs a verified release to this Mac.");

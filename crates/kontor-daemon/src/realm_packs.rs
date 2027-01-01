@@ -45,6 +45,7 @@ pub(crate) fn read(folder: &ConfigFolder, source: &str) -> Result<RealmPack, Con
         let value: serde_json::Value = serde_yaml_ng::from_str(&text).map_err(|_| ConfigError {
             path: folder.root().join(source),
             problem: "invalid YAML pack source",
+            detail: None,
         })?;
         sources.insert(source.to_owned(), ContentHash::of(text.as_bytes()));
         Ok::<_, ConfigError>((value, text))
@@ -52,6 +53,7 @@ pub(crate) fn read(folder: &ConfigFolder, source: &str) -> Result<RealmPack, Con
     let invalid = |source: &str, problem| ConfigError {
         path: folder.root().join(source),
         problem,
+        detail: None,
     };
     let manifest: Manifest = serde_json::from_value(document(source)?.0)
         .map_err(|_| invalid(source, "invalid project.team_pack manifest"))?;

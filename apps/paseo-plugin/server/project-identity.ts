@@ -4,6 +4,7 @@ import { parseDocument } from "yaml";
 import { z } from "zod";
 import { belongsToProject } from "../shared/tracker-key";
 import { LEGACY_ASMA_PROJECT } from "./asma-cli";
+import { selectedConfig } from "./config-selection";
 
 const key = z.string().regex(/^[A-Z][A-Z0-9_]{0,31}$/);
 const entry = z.object({ project: z.object({
@@ -12,10 +13,16 @@ const entry = z.object({ project: z.object({
 }) });
 export type ProjectIdentity = { key: string; organization: string; site: string };
 
-/** Read only the host selection. Never take a project or link target from a client, plan or desk row. */
+/**
+ * Read only the host selection: explicit KONTOR_CONFIG_DIR, then the verified
+ * registered project folder through `kontor config resolve`. A host with no
+ * configuration and no registration keeps its legacy ASMA mapping; a configured
+ * or registered project never falls back to it.
+ */
 export function projectIdentity(): ProjectIdentity {
-  const root = process.env.KONTOR_CONFIG_DIR;
-  if (root === undefined) return LEGACY_ASMA_PROJECT;
+  const selection = selectedConfig();
+  if (selection === undefined) return LEGACY_ASMA_PROJECT;
+  const root = selection.configDir;
   if (!isAbsolute(root)) throw new Error("The selected project folder must be absolute.");
   const directory = join(root, "orchestration");
   if (!lstatSync(directory).isDirectory()) throw new Error("Invalid orchestration folder.");
@@ -28,6 +35,8 @@ export function projectIdentity(): ProjectIdentity {
     const parsed = entry.safeParse(doc.toJS({ maxAliasCount: 0 }));
     if (!parsed.success) throw new Error("Missing or invalid project identity.");
     const { key, tracker, forge } = parsed.data.project;
+    if (selection.projectKey !== null && key !== selection.projectKey)
+      throw new Error("The project identity disagrees with the registered project selection.");
     if (key !== tracker.project_key) throw new Error("Project and tracker keys disagree.");
     const site = new URL(tracker.site);
     if (site.protocol !== "https:" || site.username || site.password || site.pathname !== "/" || site.search || site.hash)

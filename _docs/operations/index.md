@@ -5,6 +5,7 @@ Choose the runbook matching the operation. Verify prerequisites before acting.
 
 | Document | Summary | Status | When to Load |
 | --- | --- | --- | --- |
+| [Adopt the unified project configuration release](2027-01-01-14-30-runbook-unified-project-configuration-release.md) | Verify, back up, reconcile custom prompts and daemon-only policies, install binaries/plugin/workflow/CLI and remove stale launch settings with readback and rollback | Added (ASMA-9865) | Releasing or migrating the ASMA Mac to the registered catalog configuration |
 | [Is macOS slowing down Paseo?](2026-12-26-04-06-runbook-macos-slows-down-paseo.md) | Recognise the slowdown, run one read-only check, back up and repair the start file, restart the Mac, check again and undo | 🟡 In Review (ASMA-9817) | New chat says "The host did not answer", builds crawl or Paseo and its helpers feel slow on a Mac |
 | [Adopting Kontor, one conversation at a time](2026-12-16-21-29-runbook-adopt-kontor.md) | Six fictional conversations, small requests for advice and examples of human decisions | Approved | Choosing how much to delegate, from a single question to ongoing ownership |
 | [Prepare Kontor for work](2026-12-16-20-10-runbook-prepare-kontor-for-work.md) | Conversational delivery, project setup, fleet selection, calibration, fallback order and Tokenomics | Approved | Setting up a project or qualifying a new host, account or model |

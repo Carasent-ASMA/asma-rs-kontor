@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from . import direct, tpm_supervision as owner
+from . import direct, tracking, tpm_supervision as owner
 from .project import ENTRY, Project, _private, _regular, _yaml
 
 
@@ -66,7 +66,7 @@ class Scope:
 
         try:
             self.project.current(force=True, before_select=admit)
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, tracking.SelectionPublished):
             if result is None:
                 raise
             # The owner journal already committed. A selector write can fail

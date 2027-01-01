@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, win32 } from "node:path";
+import { checkTrialPaths } from "./trial";
 
 export const DEFAULT_MCP_COMMAND = "kontor-mcp";
 export const DEFAULT_CLI_COMMAND = "kontor";
@@ -124,6 +125,16 @@ export function readConfig(
     join(home, ".local", "state", "kontor", "asma");
   const serveProfile = env.KONTOR_PLUGIN_SERVE_PROFILE?.trim() || null;
   const configuredPaseoHome = env.KONTOR_PLUGIN_PASEO_HOME?.trim() || paseoHome || null;
+  const placementRoots = parseRoots(env.KONTOR_PLUGIN_PLACEMENT_ROOTS, home);
+  const paseoWorktreesRoot = join(paseoHome || join(home, ".paseo"), "worktrees");
+  checkTrialPaths(env, {
+    home,
+    stateRoot,
+    paseoHome: configuredPaseoHome,
+    worktrees: paseoWorktreesRoot,
+    placementRoots,
+    configDir: env.KONTOR_CONFIG_DIR,
+  });
   return {
     stateRoot,
     mcpCommand: env.KONTOR_PLUGIN_MCP_COMMAND?.trim() || DEFAULT_MCP_COMMAND,
@@ -133,8 +144,8 @@ export function readConfig(
     paseoHost: env.KONTOR_PLUGIN_PASEO_HOST?.trim() || listenHost(configuredPaseoHome || join(home, ".paseo")),
     mcpEnabled: env.KONTOR_PLUGIN_MCP !== "off",
     serveProfile,
-    placementRoots: parseRoots(env.KONTOR_PLUGIN_PLACEMENT_ROOTS, home),
-    paseoWorktreesRoot: join(paseoHome || join(home, ".paseo"), "worktrees"),
+    placementRoots,
+    paseoWorktreesRoot,
     labelReadTimeoutMs: positiveInteger(
       env.KONTOR_PLUGIN_LABEL_TIMEOUT_MS,
       DEFAULT_LABEL_READ_TIMEOUT_MS,

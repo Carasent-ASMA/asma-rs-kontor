@@ -128,6 +128,8 @@ enum OperatorError {
     CredentialLock,
     #[error(transparent)]
     Jira(#[from] kontor_jira::JiraError),
+    #[error("{0}")]
+    Trial(String),
     #[error(
         "credential installation requires an absolute initialized realm root and a configured alias"
     )]
@@ -143,6 +145,7 @@ impl OperatorError {
             Self::DeliveryGuard(_) => "delivery_guard",
             Self::Recovery(error) => error.category(),
             Self::Config(_) | Self::Desk => "configuration",
+            Self::Trial(_) => "trial",
             Self::CredentialLock => "state_root_locked",
             Self::Jira(_) | Self::CredentialScope | Self::CredentialInstall(_) => "jira_credential",
         }
@@ -153,12 +156,17 @@ impl OperatorError {
 async fn main() -> std::process::ExitCode {
     logging::install();
     let arguments = Arguments::parse();
+    if let Err(problem) = check_trial(&arguments) {
+        error!(category = "trial", detail = %problem, "the trial process was refused");
+        return std::process::ExitCode::FAILURE;
+    }
     let environment = std::env::var_os("KONTOR_CONFIG_DIR").map(PathBuf::from);
     if let Some(command) = arguments.command {
         return match run(
             arguments.state_root.as_deref(),
             command,
-            arguments.config_dir.as_deref().or(environment.as_deref()),
+            arguments.config_dir.as_deref(),
+            environment.as_deref(),
         ) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
@@ -182,6 +190,10 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Err(problem) = check_trial_selected_folder(folder.root()) {
+        error!(category = "trial", detail = %problem, "the trial process was refused");
+        return std::process::ExitCode::FAILURE;
+    }
     info!(config_dir = %folder.root().display(), project_key = %folder.project.key, "project configuration selected");
     serve(
         state_root,
@@ -192,18 +204,81 @@ async fn main() -> std::process::ExitCode {
     .await
 }
 
+/// Refuse trial processes that could touch live state, configuration or ports.
+fn check_trial(arguments: &Arguments) -> Result<(), String> {
+    let Some(trial) = kontor_config::trial::Trial::from_env()? else {
+        return Ok(());
+    };
+    trial.ensure_environment_isolated(|name| std::env::var_os(name))?;
+    let state_root = arguments
+        .state_root
+        .as_deref()
+        .ok_or_else(|| "trial mode requires --state-root inside KONTOR_TRIAL_ROOT".to_owned())?;
+    trial.path_under(state_root, "--state-root")?;
+    if let Some(config_dir) = arguments.config_dir.as_deref() {
+        trial.path_under(config_dir, "--config-dir")?;
+    }
+    if let Some(command) = arguments.command.as_ref() {
+        match command {
+            Command::PrepareClaudeDelivery { cwd } => {
+                trial.path_under(cwd, "--cwd")?;
+            }
+            Command::Snapshot { into: Some(path) } | Command::Snapshots { into: Some(path) } => {
+                trial.path_under(path, "--into")?;
+            }
+            Command::Restore { snapshot } => {
+                trial.path_under(snapshot, "--snapshot")?;
+            }
+            Command::Export { out: Some(path) } => {
+                trial.path_under(path, "--out")?;
+            }
+            Command::Import { from, .. } => {
+                trial.path_under(from, "--from")?;
+            }
+            _ => {}
+        }
+    } else {
+        if arguments.port == DEFAULT_PORT {
+            return Err(
+                "trial serving must use a separate port other than the live 7717".to_owned(),
+            );
+        }
+        if let Some(expected) = std::env::var_os(kontor_config::trial::TRIAL_PORT_ENV) {
+            let expected = expected
+                .to_string_lossy()
+                .parse::<u16>()
+                .map_err(|_| "KONTOR_TRIAL_PORT must name a loopback port".to_owned())?;
+            if arguments.port != expected {
+                return Err("trial serving must bind KONTOR_TRIAL_PORT".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_trial_selected_folder(folder: &Path) -> Result<(), String> {
+    let Some(trial) = kontor_config::trial::Trial::from_env()? else {
+        return Ok(());
+    };
+    trial.ensure_environment_isolated(|name| std::env::var_os(name))?;
+    trial.path_under(folder, "selected config folder")?;
+    Ok(())
+}
+
 /// Run one operator command against a state root.
 fn run(
     state_root: Option<&Path>,
     command: Command,
     config_dir: Option<&Path>,
+    environment: Option<&Path>,
 ) -> Result<(), OperatorError> {
     let now = Timestamp::now();
-    let state_root = state_root.ok_or(OperatorError::StateRootRequired);
     match command {
         Command::CheckReviewDesk => {
-            let folder = config_dir.ok_or_else(|| "--config-dir is required".to_owned());
-            match folder.and_then(kontor_review_desk::plan::check_folder) {
+            let folder =
+                kontor_daemon::config_folder::ConfigFolder::select_root(config_dir, environment)?;
+            check_trial_selected_folder(&folder).map_err(OperatorError::Trial)?;
+            match kontor_review_desk::plan::check_folder(&folder) {
                 Ok(warnings) => {
                     println!("{}", serde_json::json!({"warnings": warnings}));
                     Ok(())
@@ -222,13 +297,14 @@ fn run(
                 .map_err(OperatorError::DeliveryGuard)
         }
         Command::Snapshot { into } => {
-            let (outcome, pruned) = recovery::snapshot(state_root?, into.as_deref(), now)?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
+            let (outcome, pruned) = recovery::snapshot(state_root, into.as_deref(), now)?;
             println!("{}", outcome.snapshot.display());
             info!(kept = 1, pruned = pruned.len(), "snapshot complete");
             Ok(())
         }
         Command::Snapshots { into } => {
-            let state_root = state_root?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
             let directory = into.unwrap_or_else(|| recovery::backups_in(state_root));
             // The realm is read from the database rather than guessed from the
             // directory, so a shared backup directory lists only this realm's.
@@ -247,13 +323,13 @@ fn run(
             Ok(())
         }
         Command::Restore { snapshot } => {
-            let state_root = state_root?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
             let plan = recovery::restore(state_root, &snapshot, now)?;
             println!("{}", plan.restored.display());
             Ok(())
         }
         Command::Export { out } => {
-            let state_root = state_root?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
             let export = recovery::export(state_root, now)?;
             let bytes = export
                 .canonical_bytes()
@@ -279,7 +355,7 @@ fn run(
             Ok(())
         }
         Command::Import { from, project } => {
-            let state_root = state_root?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
             let project = ProjectId::parse(&project).map_err(|source| {
                 recovery::RecoveryError::Backup(kontor_store::backup::BackupError::Domain(source))
             })?;
@@ -288,12 +364,15 @@ fn run(
             Ok(())
         }
         Command::RotateCredentials => {
-            recovery::rotate_credentials(state_root?)?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
+            recovery::rotate_credentials(state_root)?;
             Ok(())
         }
         Command::InstallJiraCredential { alias } => {
-            let state_root = state_root?;
-            let folder = kontor_daemon::config_folder::ConfigFolder::select(config_dir, None)?;
+            let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
+            let folder =
+                kontor_daemon::config_folder::ConfigFolder::select(config_dir, environment)?;
+            check_trial_selected_folder(folder.root()).map_err(OperatorError::Trial)?;
             folder.refuse_legacy(state_root)?;
             install_jira_credential(
                 Some(&folder),

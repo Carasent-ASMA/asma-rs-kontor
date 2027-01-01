@@ -7,6 +7,190 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Local `kontor`, `kontor-fleet` and `python -m kontor_fleet` commands resolve
+  project configuration from `--config-dir`, then `KONTOR_CONFIG_DIR`, then one
+  verified private project registration in `<state-root>/kontor/projects/<identity>/source.json`
+  (ASMA-9860). Registration records are schema version 1 with the canonical
+  `config_dir`, project identity and source; legacy unversioned records remain
+  readable and upgrade on a repeated identical bind. Changed bindings require
+  explicit `--rebind`, failed rebinds restore the previous record atomically,
+  and interactive initial `kontor fleet bind` prompts once for the folder.
+  Malformed, future-version, symlinked, moved, wrong-project, misplaced,
+  missing-volume and ambiguous inputs refuse by name; the working directory,
+  another project and the old ASMA pointer never select a folder. A missing or
+  relative `HOME` and unsupported `~name` expansion refuse by name, including
+  normalized `./~name`. Direct workflow CLI actions recognise a verified case,
+  Unicode or supported macOS volume spelling of the registered folder as the
+  project's own folder without following a final link; scheduled worker jobs
+  still require the exact canonical `--config-dir` spelling. A released legacy
+  watcher grant's record origin survives an equivalent upgrade, repeated bind
+  or interrupted publication, but a job-bound grant or any grant across changed
+  workflow pack files still needs fresh authorization. Before the first
+  upgraded bind, reconcile pending supervised work with the matching old worker
+  and save the record, selector, local `history/` snapshots (including any
+  moved-aside unsafe original), tracked `releases/` snapshots and
+  `releases/follow.json` tracking metadata, runtime, installed job definition
+  and existing amendment for rollback; the contract documents old-reader
+  limits, matching origins, fresh standing directories and new-job
+  qualification. The workflow
+  program and Python registration reader require an explicit `XDG_STATE_HOME` to
+  already name an existing readable directory: a missing, non-directory or
+  unreadable explicit state root is refused by path without creating it and
+  without treating an explicitly named project folder as a one-off fallback,
+  while an unset `XDG_STATE_HOME` keeps the default home state-root behavior;
+  the Rust `kontor` reader refuses a relative value and reports a missing or
+  non-directory explicit root as no registered project when resolving a
+  registration. Snapshot ownership,
+  state exclusion during bind/rebind, selector ownership, CLI and watcher
+  snapshot comparisons and the `apply` own-copy and older-job guards compare
+  physical folders across equivalent case, Unicode and supported macOS
+  data-volume spellings while preserving stored selector, pinned-history and
+  grant spelling and rejecting links and true separate copies. The service
+  job's `--config-dir` read by `apply` and the Fleet page may traverse a machine
+  alias or link in an ancestor folder while requiring a real separate final
+  folder; path diagnostics name `--config-dir`, final folder links and the
+  project's own folder through any alias or linked parent are refused, and
+  older jobs naming `host.yml` through a linked parent still block (ASMA-9860).
+  `kontor config resolve` exposes the verified selection as read-only versioned
+  JSON for non-Rust consumers.
+
+- The daemon executable, review-desk and credential operator commands and the
+  service apply/edit paths select the registered project folder when no
+  explicit flag or environment folder is given; the service reads a launchd
+  environment override, diagnoses duplicate/conflicting/missing launch
+  settings, verifies the local registration and keeps legacy own-copy jobs
+  supported (ASMA-9861).
+- Paseo plugin identity, session-prompt scripts and installation resolve the
+  registered project through the offline `kontor config resolve` interface,
+  verify the resolved project identity, refuse broken registrations instead of
+  falling back to legacy ASMA, and keep explicit environment precedence and
+  running-session revisions (ASMA-9862).
+- `kontor config trial run` runs a process and its children under one private
+  `KONTOR_TRIAL_ROOT` with separate homes, XDG, Paseo, temp, state,
+  configuration copy and loopback port; the CLI, daemon, plugin and install
+  scripts reject live aliases, unsafe roots, live ports and paths escaping the
+  root, strip inherited credential/plugin overrides and remove the trial root
+  after exit unless `--keep` is given (ASMA-9863).
+- `kontor config show`, `status`, `validate`, `diff`, `bind`, `apply` and
+  `rollback` expose offline hash-only reports, drift, pending restarts and
+  component readback; bind/apply/rollback delegate to the existing workflow
+  and plugin operations behind explicit approval digests and expected-active
+  fences, never exposing file contents or secret values (ASMA-9864).
+- Project-init ships the complete example set including `goals.yml` and
+  `pr-keeper.yml`; the unified configuration release runbook documents
+  reconciliation, backup, installation, readback and rollback (ASMA-9865).
+
+### Fixed
+
+- Fleet registration diagnostics name the unreadable record path without
+  suggesting `--config-dir` when `bind` must read every record, name the record
+  path for invalid record content while direct mapping validation stays
+  pathless, and report an already-active new binding when the post-replace
+  directory flush fails. A failed selector directory flush after publication
+  reports the new configuration active with the exact binding-command advice
+  only on bind paths; sync, apply and other commands report that the selector
+  could not be confirmed, and apply rollback distinguishes an unconfirmed
+  selector flush from an invalid configuration folder. A committed Direct
+  owner checkpoint whose post-publication selector flush fails returns its
+  saved receipt with `project_selection=unconfirmed` and
+  `delivery_effects_allowed=false` without treating genuine selection errors as
+  committed. Repeating bind, sync or a tracked refresh skips replacing a valid
+  unchanged physical selector but still flushes its folder, works on a
+  read-only selector folder, preserves stored selector spelling across
+  equivalent state-root spellings, rejects selectors naming another root,
+  altered or malformed content or a link, and keeps changed-selector write
+  failures as failures. A tracked bind whose record replacement or selector
+  publication already committed reports active without rolling back durable
+  state. A tracked project may again rebuild a missing final release folder
+  or genuinely absent selector from its verified existing enrollment and Git
+  objects through sync, direct refresh, repeat bind, rebind and forced
+  selection, including offline non-forced reads and a newer upstream
+  selection, while preserving the selector spelling, record, revision and all
+  `follow.json` tracking settings such as consumer, replica targets and realm
+  metadata. A modified or unsafe snapshot is preserved in place and rebuilt
+  only after the owner moves it aside; links including
+  dangling links, traversal, wrong roots or revision names, changed origin,
+  unsafe permissions and malformed selector or follow state are refused, and
+  refresh rechecks the release root and links under the selector lock. A
+  genuinely absent tracked selector is rebuilt by sync, direct refresh, repeat
+  bind, rebind and forced selection from the verified enrollment and
+  `follow.json`, completing an interrupted first bind and later selector loss
+  while preserving every setting and leaving inspection, pinned reads and
+  overrides read-only; malformed, linked, dangling, mismatched or unsafe state
+  is refused. New release directories are created privately (`0700`)
+  regardless of process umask without changing it, unsafe existing releases
+  stay unchanged with clear move-aside recovery, benign stored path spellings
+  are accepted and preserved, direct Trackers may use a verified linked
+  selector ancestor while project-bound/final-link/wrong-root/switched-ancestor
+  controls stay refused, and interrupted publication recovery proves merged
+  history with `--full-history` while unrelated revisions remain refused. Never
+  delete `selected` or reset `follow.json` to repair a missing release. New
+  local snapshot directories under `history/` and their nested folders and files
+  are created privately (`0700` directories and `0400` files) by local bind,
+  sync, rebind, current and apply at any process umask without changing it.
+  Existing history checks remain strict; modified or unsafe local snapshot
+  folders stay unchanged with preserved-path move-aside advice, and after the
+  owner moves the original aside the next bind or sync rebuilds a private copy
+  at the same digest path keeping registration, earlier pins, settings and the
+  existing supervision origin. An interrupted local publication that persisted
+  `pending_snapshot` before the selector rename now recovers too: when the
+  pending snapshot path is genuinely missing or safely moved aside, a matching
+  explicit bind/rebind retry or `show --sync` rebuilds exactly the intended
+  digest at private modes under umasks 022/002/000 only after proving the
+  exact owner, project, binding, private history and unchanged source digest
+  under the selector lock, preserving shared settings, backups, prior pins and
+  supervision origin and remaining safe through a further failure mid-repair;
+  changed sources or bindings, invalid/linked/unsafe/mismatched snapshots and
+  plain reads, overrides, retained pins and other projects stay held without
+  repair writes, and tracked protections are unchanged. Explicit
+  `--config-dir` or `KONTOR_CONFIG_DIR`
+  saved-snapshot routing resolves through the verified owner using equivalent
+  state-root spellings and returns the owner's retained path for the exact
+  digest including older snapshots, never substituting the latest, while
+  leaving record, state and settings unchanged and refusing links, traversal,
+  foreign roots, final snapshot links and swapped roots. Tests cover the local
+  writer and isolated fake-service apply at umask 022/002/000 and a damaged
+  release with absent selector and newer upstream refused without reset across
+  content, link and group-writable damage and all explicit repair commands.
+  Recovery and rollback documentation now includes local `history/` snapshots
+  and `releases/` (including moved-aside unsafe originals), selector use and
+  tracking metadata. Python and Rust readers agree on rejecting NUL and lone surrogates
+  and on `./~` expansion, and an explicit local bind can drop an invalid migration
+  note while still validating every other field. The alias-watcher
+  legacy-spelling test now exercises a real composed/decomposed pair, and a
+  shipped test protects the watcher live-leadership physical comparison
+  (ASMA-9860).
+- The local pending-publication follow-up now treats only a proven absent final
+  pending pin as repairable: transient or repeated lstat EIO/EACCES/EPERM and
+  unreadable history or snapshot faults keep the real operating-system error
+  with no move-aside advice, staging, replacement, record change or effects,
+  while damaged present snapshots (unsafe, modified, truncated, missing or
+  extra file, empty folder, regular file, nested or dangling link, mismatched)
+  stay preserved with path and move-aside advice. A matching bind after a
+  case-only folder rename revalidates the raw record's physical folder and
+  binding. Apply and edit check pending recovery under the existing selection
+  locks before activation, restart or draft edits, refusing missing pending
+  with changed inputs and zero effects (including no-change apply), recovering
+  missing unchanged inputs before effects, and finishing an intact pending
+  snapshot before publishing new edited inputs. Documentation covers
+  moved-folder holds, exact byte restoration, genuine dead ends without an
+  abandon command, diagnostics, retries and preservation limits (ASMA-9860).
+- Local project and snapshot reads now enumerate every YAML document under the
+  folder explicitly, excluding only root-level `host.yml` and non-YAML files,
+  and propagate stat, lstat, directory-enumeration and read errors with the
+  failing path instead of describing them as modified damage, an empty
+  snapshot or missing optional settings. A genuinely absent optional
+  `orchestration/tooling.yml` remains allowed; a present unreadable one fails.
+  Incomplete enumeration never publishes a partial snapshot or authorizes
+  move-aside advice: first bind, edited sync, pending recovery, retained reads,
+  apply and edit preserve the last selection, record, pins, service copy and
+  draft, report the error and retry once readable. Apply and edit pending
+  recovery prechecks report selector or record write failures without claiming
+  the new configuration is active, while post-effect partial-publication
+  warnings remain truthful (ASMA-9860).
+
 ## [0.5.0] - 2027-01-01
 
 ### Added

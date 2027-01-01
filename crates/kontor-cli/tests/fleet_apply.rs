@@ -12,14 +12,25 @@ const FAKE: &str = "#!/bin/sh\nfor part in \"$@\"; do echo \"[$part]\"; done\nex
 
 fn kontor(path: &Path) -> Command {
     let state = path.join("kontor-state");
-    let project = state.join("kontor/projects/example");
+    let folder = path.canonicalize().expect("a folder");
+    std::fs::create_dir_all(folder.join("orchestration")).expect("config folder");
+    std::fs::write(
+        folder.join("orchestration/orchestration.yml"),
+        "schema_version: 1\nproject:\n  key: EXM\n  resource_roots:\n    project: example-org/example-project\n",
+    )
+    .expect("project entry");
+    let identity = kontor_config::verify_project(&folder)
+        .expect("project identity")
+        .identity;
+    let project = state.join("kontor/projects").join(&identity);
     std::fs::create_dir_all(&project).expect("project state");
     let record = project.join("source.json");
-    let folder = path.canonicalize().expect("a folder");
     std::fs::write(
         &record,
         serde_json::json!({
+            "schema_version": 1,
             "config_dir": folder.to_str().expect("utf-8 path"),
+            "project": identity,
             "source": "local",
         })
         .to_string(),
@@ -366,6 +377,16 @@ fn values_are_passed_on_as_one_word() {
 fn every_agent_work_command_has_help_and_refuses_missing_options() {
     let home = installed();
     for (command, options) in [
+        (
+            "bind",
+            vec![
+                "--repository",
+                "--shared-fleet",
+                "--branch",
+                "--rebind",
+                "--config-dir",
+            ],
+        ),
         ("apply", vec!["--yes", "--label", "--config-dir"]),
         (
             "show",
