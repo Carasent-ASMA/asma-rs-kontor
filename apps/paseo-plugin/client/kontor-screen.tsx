@@ -21,6 +21,7 @@ import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
 import { TopicOfferSettingsCard } from "./topic-offer-settings";
 import { FleetPage } from "./fleet-page";
+import { ShowGoalCard } from "./goal-chip";
 import { ShowKontorCard } from "./kontor-chip";
 import { ShowTeamsCard } from "./show-teams";
 import { HideSubagentsCard } from "./hide-subagents";
@@ -441,6 +442,7 @@ function HostScreen(props: ScreenProps) {
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
     showKontor={<ShowKontorCard colors={colors} supported={!!props.teamPills} />}
+    showGoal={<ShowGoalCard colors={colors} supported={!!props.teamPills} />}
     showTeams={<ShowTeamsCard colors={colors} supported={!!props.teamPills} />}
     hideSubagents={<HideSubagentsCard colors={colors} supported={!!props.webPills} />}
     hideChatTabs={<HideChatTabsCard colors={colors} />}

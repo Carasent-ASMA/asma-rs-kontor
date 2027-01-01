@@ -95,6 +95,7 @@ import { OrganizationSettingsPage } from "../client/organization-settings-page";
 import { KeyboardSettingsCard } from "../client/keyboard-settings-card";
 import { LimitSwitchSettingsCard } from "../client/limit-switch";
 import { TopicOfferSettingsCard } from "../client/topic-offer-settings";
+import { ShowGoalCard } from "../client/goal-chip";
 import { ShowKontorCard } from "../client/kontor-chip";
 import { ShowTeamsCard } from "../client/show-teams";
 import { HideSubagentsCard } from "../client/hide-subagents";
@@ -627,6 +628,7 @@ describe("Kontor shell native actions", () => {
   it("gives Settings the Hide chat tabs card, kept per device", () => {
     const screen = mount(false, { tab: "Settings" });
     const settings = screen.elements().find((node) => node.type === OrganizationSettingsPage)!;
+    expect((settings.props.showGoal as ReactElement).type).toBe(ShowGoalCard);
     expect((settings.props.showKontor as ReactElement).type).toBe(ShowKontorCard);
     expect((settings.props.showTeams as ReactElement).type).toBe(ShowTeamsCard);
     expect((settings.props.hideSubagents as ReactElement).type).toBe(HideSubagentsCard);

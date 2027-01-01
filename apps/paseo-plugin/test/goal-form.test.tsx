@@ -186,7 +186,8 @@ it("keeps typed text in the goal card of the chat until it is saved", async () =
   expect(find("Result").value).toBe(TEXT);
   runtime.tap = async () => { await show({ ...GOAL, version: 6, result: TEXT }); return { saved: true, message: null }; };
   await press("Save");
-  expect(page()).toContain("The chip below shows the current goal");
+  expect(page()).toContain("Goal suggested: Dashboard.");
+  expect(page()).not.toContain("chip below");
 });
 
 it("never carries the question whether to stop over to the next goal", async () => {

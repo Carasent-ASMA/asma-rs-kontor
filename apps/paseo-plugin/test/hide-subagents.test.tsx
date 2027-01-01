@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TeamSnapshot } from "../shared/team-runs";
 import { HideSubagentsCard, SubagentDisplay, covered, subagentDisplay, webPills, hideRule, type Tab } from "../client/hide-subagents";
+import { ShowGoalCard, goalDisplay } from "../client/goal-chip";
 import { ShowKontorCard, kontorDisplay } from "../client/kontor-chip";
 import { ShowChipCard, ShowTeamsCard, teamsDisplay } from "../client/show-teams";
 import { Action } from "../client/page-controls";
@@ -241,6 +242,7 @@ it("rejects even an otherwise valid provider answer arriving past the deadline",
 });
 
 it.each([
+  { name: "Goal", Card: ShowGoalCard, setting: goalDisplay },
   { name: "Teams", Card: ShowTeamsCard, setting: teamsDisplay },
   { name: "Kontor", Card: ShowKontorCard, setting: kontorDisplay },
 ])("saves Show $name independently on this device, including without a browser", ({ name, Card, setting }) => {
