@@ -690,6 +690,9 @@ def _verify_supervised_result(db, fields, payload, *, replay=False, observed_rej
 
         if "original_evidence_hash" not in fields:
             lifecycle.verify_reply(state, attempt, payload)
+            if not replay and payload["verdict"] == "pass" and "writer" in review:
+                from . import review_history
+                review_history.current(db, state["delivery"])
         elif payload["verdict"] != "reject":
             raise GuidanceError("Only a counterexample can reassess a review.")
         owner = review["builder"]
@@ -1180,6 +1183,9 @@ def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)
+                    if state["phase"] == "accepted":
+                        from . import lifecycle
+                        lifecycle.retain_review(db, state, fields)
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]
                     proof = state.get("reply_proof") or {}

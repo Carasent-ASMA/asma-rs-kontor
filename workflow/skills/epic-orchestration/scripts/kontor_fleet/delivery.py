@@ -548,10 +548,16 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         from . import lead_goal
         # The original reservation stays pinned when the owner later edits the goal.
         expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
+        if not reserved:
+            note, findings = lifecycle.review_context(db, review, Path(place[role.lower() + "_bundle"]))
+            if findings:
+                child["review_findings"] = findings
+        elif reserved.get("review_findings"):
+            child["review_findings"] = reserved["review_findings"]
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
                  and place["commit"] in fields["brief"]
-                 and (reserved or lifecycle.notice(db, review) in fields["brief"])  # No lead can hide an earlier verdict.
+                 and (reserved or note in fields["brief"])  # No lead can hide an earlier verdict.
                  and place["expires_at"] == expiry <= review["ceiling"])
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
                      review=review, routes=spec["routes"])
@@ -701,7 +707,7 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
         if not prior and "review" not in terms and "lifecycle" in terms:
             from . import integration
             token["checkout"] = integration.checkout(Path(place["cwd"]))
-        for key in ("lifecycle", "review", "component", "follows"):
+        for key in ("lifecycle", "review", "component", "follows", "review_findings"):
             if key in terms and (not prior or key in token):
                 _require(token.setdefault(key, terms[key]) == terms[key], "goal_changed")
             else:
@@ -885,6 +891,8 @@ def reserve(db, project, goal, state, phase):
         quality.independent(extension, token, _effective(state))
         if review := token.get("review"):
             lifecycle.fence(db, token["id"], token["task"], goal, review)
+            if not token.get("charged"):
+                lifecycle.capture_route(db, review, _effective(state))
             lifecycle.check_route(lifecycle.reviewers(extension, token["task"])[review["role"]], _effective(state))
         else:
             check_route(terms, _effective(state))

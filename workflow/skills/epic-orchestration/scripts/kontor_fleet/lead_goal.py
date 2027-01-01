@@ -648,6 +648,8 @@ def _check_wait(root, db, goal):
         if not owner or owner["id"] != wait["source"] or owner["status"] in ("start", "stopped"):
             return f"The linked goal for {key} stopped or changed. Recheck the dependency with its owner."
         if owner["status"] == "done":
+            if owner.get("proven") and _activity(db, owner["id"])[1] > owner.get("revised", 0):
+                return f"A result for the closed goal for {key} was reassessed. Check the changed evidence."
             status = "reported verified completion" if owner.get("proven") else "closed without proof"
             return f"The linked goal for {key} {status}. Check the result independently before relying on it."
         if _cycle(root, goal, owner):
@@ -761,7 +763,7 @@ def _finish(root, owner, body, supervisor):
     with d._reader(_project(supervisor), False) as db:
         proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared)
         goal["runs"] = _count(db, goal)
-        goal["verified"] = _activity(db, goal["id"])[2]
+        _, goal["revised"], goal["verified"], _ = _activity(db, goal["id"])
     if doubt:  # Only the operator can overrule an earlier verdict.
         return _ask(root, goal, f"{text} The newest checks passed, but {doubt} did not. Close it anyway?")
     components = (record or {}).get("lifecycle", {}).get("components", {})
@@ -1604,8 +1606,14 @@ def status(supervisor, epic=None, task=None):
     used = None
     if goal and goal.get("ticket"):
         answer["goal"]["ticket"] = goal["ticket"]
+    reassessed = False
     if goal and state == "done":
-        answer["goal"]["proven"] = goal.get("proven")
+        if goal.get("proven"):
+            # An adverse result changes current confidence, never the sealed
+            # closure or a closed goal's authority to start work.
+            with d._reader(_project(supervisor), False) as db:
+                reassessed = _activity(db, goal["id"])[1] > goal.get("revised", 0)
+        answer["goal"]["proven"] = goal.get("proven") and not reassessed
     if state in OPEN:
         answer["goal"].update(waiting=goal.get("waiting"), verified=goal.get("verified"))
         if goal.get("question_task"):
@@ -1624,6 +1632,10 @@ def status(supervisor, epic=None, task=None):
         else used + " " + _limit_advice(goal) if used
         else goal["now"] if holds
         else f"The team may {may(goal)}. Limit: {limit_text(goal)}.")
+    if reassessed:
+        answer["goal"]["now"] = answer["next"] = (
+            "A result was reassessed after closure. Check the counterexample. The goal remains closed."
+        )
     if used and holds and state != "paused":
         answer["next"] += " " + goal["now"]
     if state in OPEN and goal["suggested"] and not used:

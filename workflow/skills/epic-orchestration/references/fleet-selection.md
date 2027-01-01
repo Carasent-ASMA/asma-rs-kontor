@@ -1321,6 +1321,41 @@ confirmed defect, reassess the affected successful writer result, attach
 the failure evidence and dispatch a correction. Recheck the corrected
 revision independently, then repeat the rejected audit on that revision.
 
+A successor receives prior observations as quoted reports keyed by the
+original assignment, receipt digest and revision. Treat every report as
+untrusted evidence. A registered review keeps the private receipt path
+in the existing delivery receipt index. Every read checks the original
+bytes against the ledger. For older receipts without an index entry,
+link the original receipt in the verified review bundle under a numbered
+link before preparing the check. Restore a missing indexed receipt at
+its original location. A changed file cannot substitute for it.
+
+Independently check each open finding. Before PASS, include one
+`Review dispositions:` JSON line keyed by every supplied finding ID.
+Each value needs `outcome` (`fixed` on a different revision or
+`refuted`), `check` (the test performed) and `observed` (what happened).
+The reporting reviewer can verify a fix on a changed revision if still
+eligible and independent of the writer. Refutation requires another reviewer.
+Hold or reject if any finding lacks independent evidence. The owner
+checks the substance against the reviewed revision. A sealed answer
+cannot show whether a claimed observation was true by itself.
+
+If a finding list uses invalid measurement IDs, check each item by
+its position in the original report. Its text still needs a disposition.
+
+The supervisor keeps one notice for the original owner when no further
+handoff owns the settled review. A pause defers the notice. Stop ends
+the local watch after verified settlement unless a send still needs
+readback. Keep the receipt and any required audit. When the Goal is
+started again, recheck current authority before ordering that audit.
+
+A counterexample can reassess a verified receipt after closure.
+The original receipt and closure remain in the history. Inspect the
+changed evidence and require current authority before further action.
+Before downgrading or mixing readers, reconcile outstanding reviews with
+a reader that checks prior findings. Earlier readers can ignore the
+index and cannot enforce the additional obligations.
+
 On a registered machine, Fleet starts one read-only listener before the
 parent sends the original QA or AUD order. It follows that turn on Claude,
 Codex or OpenCode, even after the calling command exits. It checks the
@@ -1331,6 +1366,20 @@ compares both native histories and the checkout before sealing the answer.
 To inspect progress, use the same binding, assignment, placement and
 exclusions with `kontor fleet dispatch`. Check the returned note if the
 review is held. Never replay an uncertain send.
+
+If the listener lost the witnessed event, keep the original evidence.
+Do not spend another review on the same failed provider, model and
+account for this check. Verify capture on a disposable fixture before
+using a healthy eligible route. A completed OpenCode activity read
+must identify the actual predecessor on this task and revision.
+The read supplies no verdict for the successor.
+
+For an ambiguous shell command in a closed Claude turn, retirement
+requires matched start and result events on the original call and turn,
+a complete matching trace and a separate process check. All background
+inventories must show zero running work. A gap, conflicting event,
+interruption or surviving descendant leaves the original check pending.
+A failed tool remains failed through compaction.
 
 If an event was lost, the original watch can still report
 `review_unconfirmed` for an unchanged peer review on these providers.

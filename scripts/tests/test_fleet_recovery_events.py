@@ -140,6 +140,34 @@ class RecoveryEvents(unittest.TestCase):
         self.assertEqual(self.tick(), [])
         self.assertEqual(self.tick(), [])
 
+    def test_review_settled_offline_wakes_original_owner_once(self):
+        self.state["delivery"].update(task="SYN-2", lifecycle="a"*64, review=dict(role="QA"))
+        self.state["reply_proof"] = dict(result_sha256="b"*64)
+        self.save()
+        ext = dict(schema="kontor/lifecycle@1", reviewers=dict(QA=dict(binding="builder", routes=[])))
+        self.enterContext(patch.object(delivery.lifecycle, "extension", return_value=ext))
+        self.settle("verified")
+        self.assertEqual(self.sent(), [])
+        self.tick(lambda: "different")
+        self.assertEqual(self.sent(), [])
+        self.host.write(loseAck=True)
+        row, = self.tick()
+        self.assertEqual(row["recovery"]["notice"], "reserved")
+        message, = self.sent()
+        identifier = message["options"]["messageId"]
+        self.assertEqual(self.host.owner, message["id"])
+        # Stop suppresses all effects, but cannot erase an uncertain send.
+        self.set_status("stopped")
+        for _ in range(2):
+            self.assertEqual(self.tick()[0]["recovery"]["notice"], "local")
+        self.assertEqual(len(self.sent()), 1)
+        self.set_status("active")
+        self.host.write(dict(self.host.user, messageId=identifier, clientMessageId=identifier, text=message["text"]))
+        self.assertEqual(self.tick()[0]["recovery"]["notice"], "observed")
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(len(self.sent()), 1)
+        self.recover.assert_not_called()
+
     def test_p12_failure_wakes_once_then_retires(self):
         self.state["correction_proof"] = {"lineage": [["x", "prior", "y"]]}
         self.save()

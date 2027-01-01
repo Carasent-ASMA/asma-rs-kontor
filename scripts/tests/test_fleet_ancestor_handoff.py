@@ -97,6 +97,38 @@ class AncestorHandoff(unittest.TestCase):
         cold.record_service_review(charges + 2, retained=True)
         self.assertEqual(h.world.parents[c.lead]["status"], "running")
         self.assertEqual(c.goal()["id"], active)
+        # The settled review owes the original lead one notice, never a new order.
+        self.assertTrue(watcher.pending(h.project))
+        totals = cold.history()
+        count = len(h.world.requests())
+        pending, = cold.restart()
+        event = pending["recovery"]
+        self.assertEqual((event["reason"], event["notice"]), ("review_settled", "pending"))
+        self.assertEqual(len(h.world.requests()), count)
+        self.assertEqual(cold.history(), totals)
+
+        # Add the original owner's idle, empty timeline to the synthetic SDK.
+        h.world.parents[c.lead].update(status="idle", waitingOn=0)
+        h.world.write()
+        sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
+        original = sdk.read_text()
+        point = "    return doc.pages?.[id] ?? doc.page;"
+        self.assertIn(point, original)
+        sdk.write_text(original.replace(point, """
+    if (id===%s) return {agentId:id,agent:doc.agents[id],projection:"projected",direction:"tail",
+      epoch:"fixture",activeSegmentStartSeq:0,retirements:[],staleCursor:false,gap:false,reset:false,
+      hasNewer:false,hasOlder:false,error:null,entries:[],window:{minSeq:0,maxSeq:0,nextSeq:1}};
+""" % json.dumps(c.lead) + point))
+        try:
+            settled, = cold.restart()
+            self.assertEqual(settled["recovery"], dict(event, notice="queued"))
+            self.assertEqual(cold.restart(), [])
+        finally:
+            sdk.write_text(original)
+        notice, = h.world.requests()[count:]
+        self.assertEqual(notice["id"], c.lead)
+        self.assertIn(event["event"], notice["text"])
+        self.assertEqual(cold.history(), dict(totals, supervised=0))
         self.assertFalse(watcher.pending(h.project))
         with delivery._snapshot(h.project) as db:
             findings = dict(db.execute("SELECT assignment_id,evidence_hash FROM reassessments"))

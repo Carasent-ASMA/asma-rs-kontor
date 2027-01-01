@@ -781,7 +781,7 @@ class ReviewEnd(unittest.TestCase):
         work = "00000000-0000-4000-8000-000000000054"
         ready = "00000000-0000-4000-8000-000000000053"
         prompt = "Reconcile the previous report and check again."
-        watch = dict(parent=PARENT, parent_proof="a" * 64)
+        watch = dict(goal_id=goal, parent=PARENT, parent_proof="a" * 64)
         self.a["info"]["Id"] = worker
         self.labels["operation"] = self.a["seat"]["labels"]["operation"] = goal
         self.inputs = [

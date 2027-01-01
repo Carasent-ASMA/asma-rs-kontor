@@ -731,6 +731,33 @@ def test_going_back_and_forward_activates_each_time(kontor):
     assert kontor.events == ["activate"] * 3
 
 
+def test_refusal_before_first_supervision_allows_account_change(kontor):
+    from kontor_fleet import guidance
+
+    project = kontor.project.identity
+    with guidance._history(project) as db:
+        db.execute("CREATE TABLE delivery_refusals (goal TEXT PRIMARY KEY, request TEXT NOT NULL)")
+        db.execute("INSERT INTO delivery_refusals VALUES ('first', '{}')")
+    assert watcher.pending(project)
+    accounts = kontor.account()
+    assert change(kontor)[0]["restarted"]
+    assert kontor.runs(kontor.original, accounts)
+    assert watcher.pending(project)
+
+
+def test_job_using_the_accounts_file_still_blocks_a_change(kontor):
+    from kontor_fleet import guidance
+
+    job = {"goal_id": "first", "host": str(kontor.folder / "host.yml")}
+    with guidance._history(kontor.project.identity) as db:
+        db.execute("CREATE TABLE supervised (goal TEXT PRIMARY KEY, request TEXT NOT NULL)")
+        db.execute("INSERT INTO supervised VALUES ('first', ?)", (json.dumps(job),))
+    kontor.account()
+    with pytest.raises(apply.ApplyError, match="older jobs.*first"):
+        change(kontor)
+    assert not kontor.events
+
+
 def test_changed_accounts_restart_the_service_once(kontor):
     accounts = kontor.account()
     result, text = change(kontor)

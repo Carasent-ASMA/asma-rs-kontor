@@ -7,6 +7,20 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+### Fixed
+
+- Fleet can recover a completed review after an interruption. It checks
+  the assignment, revision and evidence before settling the review once.
+  A missing tool result or a continuing background task still holds the work.
+- A returned review keeps every reported finding, including observations
+  with malformed identifiers. The next review must address each one.
+- A stopped Goal can retire a settled local watch without notifying the
+  owner. Pending audits and uncertain sends retain their evidence.
+- A refused first order no longer blocks an account change on a project
+  with no supervised jobs. Older jobs using the file still block the change.
+
 ## [0.7.0] - 2027-01-01
 
 ### Added

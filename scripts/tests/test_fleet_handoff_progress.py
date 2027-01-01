@@ -366,7 +366,7 @@ class HandoffProgress(unittest.TestCase):
 
     def test_explicit_correction_and_independent_recheck_control(self):
         self.manual_correction()
-        passed = self.g.checked("QA")
+        passed = self.g.checked("QA", report=self.verify_value)
         self.assertEqual(json.loads(passed.read_text())["evidence"]["revision"], self.s.commit)
         self.assertEqual(self.case.charges(), 4)
         self.assertEqual(self.history()["reassessments"], 1)
@@ -691,7 +691,20 @@ class HandoffProgress(unittest.TestCase):
         self.correct_value(correction, 1)
         self.w.observe_review = True
         self.expect_recheck()
-        self.record_service_review(4, retained=True)
+        self.record_service_review(4, retained=True, report=self.verify_value)
+
+    def verify_value(self, state):
+        worker = state["attempts"][-1]["agent_id"]
+        self.assertNotIn(worker, (self.case.worker, self.g.lead))
+        findings = state["delivery"]["review_findings"]
+        key, = findings
+        self.assertEqual(findings[key]["reviewer"], worker)
+        self.assertTrue(findings[key]["changed"])
+        self.assertIn(key, self.orders(worker)[-1]["text"])
+        self.assertEqual(self.h.git_at(self.h.cwd, "show", self.s.commit + ":value"), "1")
+        disposition = {key: dict(outcome="fixed", check="Read value at " + self.s.commit,
+                                 observed="The file contains 1 instead of the rejected 0.")}
+        return "Review dispositions: " + json.dumps(disposition) + "\nPASS"
 
     def test_new_service_qa_rejects_wrong_event_and_preserves_verified_pass(self):
         self.case.start()
@@ -703,7 +716,7 @@ class HandoffProgress(unittest.TestCase):
         self.assertEqual(self.accept(reviewer, goal)["role"], "QA")
         self.record_service_review(2, retained=False)
 
-    def record_service_review(self, charges, *, retained, pending_writer=False):
+    def record_service_review(self, charges, *, retained, pending_writer=False, report=None):
         goal, original, labels = self.w.observer
         state = self.h.state(goal)
         attempt = state["attempts"][-1]
@@ -714,7 +727,8 @@ class HandoffProgress(unittest.TestCase):
         import socket
         import time
 
-        self.h.finish(worker, "PASS")
+        answer = report(state) if report else "PASS"
+        self.h.finish(worker, answer)
         sdk = self.h.cli / "node_modules/@getpaseo/client/fixture.js"
         start = "  fetchAgentTimeline:async(id,options)=>{"
         initial = sdk.read_text()
@@ -771,7 +785,7 @@ class HandoffProgress(unittest.TestCase):
         with patch.dict(os.environ, PASEO_AGENT_ID=worker):
             result, _ = self.h.record(goal, outcome="verified", executor=worker,
                                       evidence=dict(revision=self.s.commit, role="QA", order=goal,
-                                                    answer="PASS", verdict="pass"))
+                                                    answer=answer, verdict="pass"))
         self.assertTrue(result["recorded"])
         rows = self.restart()
         self.assertEqual(self.history()["results"], charges-pending_writer)

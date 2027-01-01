@@ -7203,6 +7203,12 @@ def _dispatch(
         # Preserve duplicate-input rejection while allowing a caller to name
         # an account already excluded by the authenticated switch history.
         blocked = unavailable + failed
+        review = (state.get("delivery") or {}).get("review")
+        if review and review.get("predecessor") and not state["delivery"].get("charged"):
+            from . import review_history
+            with delivery._reader(project, False) as db:
+                failed_capture = {attempt["account"] for attempt in review_history.capture_failures(db, review)}
+            blocked += tuple(sorted(failed_capture.difference(blocked)))
         return blocked + tuple(account for account in proof.get("retired", []) if account not in blocked)
 
     def correction_ready(attempt_value, route_value, closed=False):

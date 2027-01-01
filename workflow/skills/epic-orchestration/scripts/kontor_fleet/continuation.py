@@ -1212,6 +1212,7 @@ try {
     let armed=false, invalid=false, outcome, resolve, timer, sid, subscription;
     const enrolling=operation.reviewReady!==undefined;
     let started, received=false, original;
+    const running=new Map(), ended=new Map();
     if (enrolling && (!parent || operation.observer===undefined || input!==parent.id ||
         !["claude","codex","opencode"].includes(provider))) throw Error();
     const finished=new Promise(r=>{resolve=r});
@@ -1239,6 +1240,17 @@ try {
             hash(i.agentMessage.text)===prompt)) {
           received=true;
           return;
+        }
+        if (enrolling && i?.type==="tool_call" && !i.agentMessage && !i.callId?.startsWith("paseo-agent-message:")) {
+          const key=i.callId;
+          if (!key || typeof key!=="string" || e.provider!==provider ||
+              !started || e.turnId!==started || ended.has(key)) return fail();
+          const scope=pluginHash([provider,started,key,i.name,i.detail?.type,i.detail?.command]);
+          if (running.has(key) && running.get(key)!==scope) return fail();
+          if (i.status==="running") running.set(key,scope);
+          if (i.status==="completed" || i.status==="failed") {
+            ended.set(key,{paired:running.delete(key) && e.turnId===started,result:pluginHash(i)});
+          }
         }
         if (outcome || i?.type==="user_message" || i?.type==="provider_switch" ||
             i?.agentMessage!==undefined || i?.name==="agent_message" ||
@@ -1295,7 +1307,9 @@ try {
             page.entries.some(e=>e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
               e.item.callId?.startsWith("paseo-agent-message:") || (e.item.messageId===input && e!==user)) ||
             a?.id!==id || (running ? a.status!=="running" || a.activeTurn?.turnId!==turn :
-              a.status!=="idle" || a.activeTurn) ||
+              a.activeTurn || (a.status!=="idle" && !(enrolling && outcome && a.status==="closed" &&
+                a.attentionReason==="finished" && !a.lastError && a.waitingOn===0 &&
+                a.backgroundWork?.runningCount===0 && (a.backgroundWork.count??0)===0))) ||
             a.provider!==provider || a.model!==model || user.provider!==provider ||
             user.rejected || a.nextTurnPending || a.archivedAt || a.pendingPermissions?.length!==0 ||
             Object.entries(labels).some(([k,v])=>a.labels?.[k]!==v) ||
@@ -1389,6 +1403,11 @@ try {
             tail.provider!==a.provider || pluginHash(tail.turnMetrics)!==outcome.footer) throw Error();
         const reviewTrace=enrolling ? pluginHash(after.entries.filter(e=>e.turnId===turn &&
           ["tool_call","compaction"].includes(e.item.type)).map(e=>e.item)) : undefined;
+        const tools=after.entries.filter(e=>e.turnId===turn && e.item.type==="tool_call").map(e=>e.item);
+        if (enrolling && (running.size || [...ended].some(([key,final])=>
+            !tools.some(i=>i.callId===key && pluginHash(i)===final.result)))) throw Error();
+        const reviewCalls=enrolling && tools.length && tools.length===ended.size &&
+          tools.every(i=>ended.get(i.callId)?.paired) ? pluginHash(tools) : undefined;
         const runtime=enrolling ? await reviewShells(a,sid,after.entries.filter(e=>e.turnId===turn),user,tail)
           : undefined;
         const calls=!enrolling && parent && a.provider==="claude"
@@ -1396,7 +1415,7 @@ try {
         const intermediate=calls.some(e=>e.item.status==="failed") ?
           pluginHash(calls.map(e=>e.item)) : undefined;
         result={session,input,prompt,turn,first:user.seqStart,provider:a.provider,footer:outcome.footer,
-          destination,pendingTurn,intermediate,reviewTrace,...runtime,
+          destination,pendingTurn,intermediate,reviewTrace,reviewCalls,...runtime,
           seq:tail.seqEnd,message:item.messageId,last:hash(item.text),
           event:pluginHash(["turn_completed",id,session,input,turn,a.provider,outcome.timestamp,outcome.footer])};
       }
@@ -1737,6 +1756,10 @@ try {
     const reviewTrace=operation.reviewTrace ?? reviewEnd;
     const intermediate=operation.intermediate ?? reviewTrace;
     if (reviewTrace) {
+      reviewStage='queue';
+      if ([agent,page.agent,head.agent].some(a=>a?.backgroundWork?.runningCount!==0 ||
+          (a.backgroundWork.count!==undefined && a.backgroundWork.count!==0))) throw Error();
+      reviewStage='trace';
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
           !["claude","codex","opencode"].includes(agent.provider) ||
           (operation.reviewTrace && reviewEnd) || input.messageId!==parent.id ||

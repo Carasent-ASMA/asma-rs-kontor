@@ -305,6 +305,34 @@ class LeadGoal(unittest.TestCase):
         self.assertIsNone(row["confirmed"])
         self.assertEqual(result, q.report(self.h.project))
 
+    def test_late_objection_after_closure_survives_restart_without_new_authority(self):
+        self.built()
+        qa = self.checked("QA")
+        self.assertEqual(self.finish(qa)["status"], "done")
+        final = self.goal()
+        receipt = json.loads(qa.read_text())
+        assignment = receipt["assignment_id"]
+        fields = {k: receipt[k] for k in ("assignment_id", "executor", "verifier")}
+        old = hashlib.sha256(qa.read_bytes()).hexdigest()
+        fields.update(outcome="failed", original_evidence_hash=old)
+        objection = self.h.root / "objection.json"
+        objection.write_text(json.dumps(dict(fields, evidence=dict(role="QA", revision=self.suite.commit,
+            verdict="reject", answer="Reset still hides the labels after resize.\nREJECT"))))
+        request = self.h.root / "objection-request.json"
+        request.write_text(json.dumps(dict(fields, evidence_path=str(objection), original_evidence_path=str(qa))))
+        for once in (True, False):
+            self.assertEqual(guidance.record(self.h.root, request)["recorded"], once)
+            shown = lead_goal.status(self.watch)
+            self.assertEqual(shown["goal"]["status"], "done")
+            self.assertFalse(shown["goal"]["proven"])
+            self.assertIn("reassessed", shown["next"])
+            self.assertEqual(self.goal(), final)
+            self.assertEqual(self.case.charges(), 2)
+            with guidance._history(self.h.project) as db:
+                self.assertEqual(db.execute("SELECT outcome,evidence_hash FROM results WHERE assignment_id=?",
+                                            (assignment,)).fetchone(), ("verified", old))
+                self.assertEqual(db.execute("SELECT count(*) FROM reassessments").fetchone(), (1,))
+
     def test_one_tap_from_builder_to_done(self):
         self.assertTrue(self.propose(why="We agreed on it.")["card"])
         self.assertFalse(self.propose()["card"])  # The same question is one card.
