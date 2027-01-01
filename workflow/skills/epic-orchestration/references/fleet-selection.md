@@ -762,6 +762,15 @@ older revision in the same repository must reach the next writer and
 both independent reviewers. Recover the exact evidence named in the
 assignment and verify the correction on a new revision.
 
+If a new adverse report invalidates a linked writer’s starting revision
+before the first commit, stop and independently confirm that failure.
+Record the failed assignment with exactly two evidence fields. Use
+`revision` for the unchanged placement commit and `reassessment` for
+the SHA-256 of the new adverse receipt on the same component’s history.
+Only this confirmed failure permits a correction at the starting commit.
+Use the original correction procedure, integrate the reserved base and
+verify the new commit independently. Never invent a failure to move on.
+
 Recheck the upstream and dependencies when the worker accepts work.
 An interrupted continuation first reconciles the existing attempt.
 A refused attempt cannot repeatedly consume the remaining budget.

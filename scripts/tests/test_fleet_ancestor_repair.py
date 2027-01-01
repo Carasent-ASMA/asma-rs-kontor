@@ -18,7 +18,6 @@ class LateCounterexample(unittest.TestCase):
         self.enterContext(patch.object(delivery, "now", pair.WALL_CLOCK))
         self.assertEqual(self.h.deliver(*self.files)["status"], "accepted")
         self.h.world.process_requests()
-        self.h.git_at(self.h.cwd, "merge", "-q", "--no-edit", self.proof["base"])
         self.revision = self.h.git_at(self.h.cwd, "rev-parse", "HEAD")
         self.primary = self.c.case.root
         self.ancestor = self.h.state(self.primary)["attempts"][-1]["assignment_id"]
@@ -27,15 +26,23 @@ class LateCounterexample(unittest.TestCase):
         self.h.reassess(name)
         return pair.host.sha_file(self.h.root / "later.json")
 
-    def repair(self):
+    def integrate(self):
+        self.h.git_at(self.h.cwd, "merge", "-q", "--no-edit", self.proof["base"])
+        self.revision = self.h.git_at(self.h.cwd, "rev-parse", "HEAD")
+
+    def repair(self, invalidated=None):
         h, c = self.h, self.c
         worker = h.state("integrate")["attempts"][-1]["agent_id"]
-        h.finish(worker, "Found another issue")
+        evidence = dict(revision=self.revision)
+        findings = "Integration lacks the updated module contract."
+        if invalidated:
+            findings = "Starting input failed independent recheck " + invalidated
+            evidence["reassessment"] = invalidated
+        h.finish(worker, findings)
         receipt, digest = h.record("integrate", outcome="failed", executor=worker,
-                                   evidence=dict(revision=self.revision))
+                                   evidence=evidence)
         h.world.close_worker(worker)
         h.world.write()
-        findings = "Integration lacks the updated module contract."
         history = [dict(assignment_id=receipt["assignment_id"], goal_id="integrate",
                         evidence=digest, rejected_commit=self.revision, findings=findings, round=1)]
         job, place, _ = h.native_bundle_and_intent(
@@ -57,12 +64,30 @@ class LateCounterexample(unittest.TestCase):
         self.failed = digest
         return job, place
 
+    def test_finding_before_first_commit(self):
+        """The checked starting revision was rejected before any new commit."""
+        self.assertEqual(self.revision, self.c.suite.commit)
+        digest = self.adverse(self.primary)
+        files = self.repair(digest)
+        self.assertEqual(self.revision, self.h.git_at(self.h.cwd, "rev-parse", "HEAD"))
+        self.prove("repair", files, digest)
+
+    def test_other_finding_cannot_reject_start(self):
+        self.adverse(self.primary)
+        files = self.repair("b" * 64)
+        before = self.c.case.charges()
+        with self.assertRaisesRegex(ValueError, "baseline must predate"):
+            self.h.deliver(*files)
+        self.assertEqual(self.c.case.charges(), before)
+
     def test_late_ancestor_before_correction(self):
+        self.integrate()
         files = self.repair()
         digest = self.adverse(self.primary)
         self.prove("repair", files, digest)
 
     def test_late_ancestor_after_success(self):
+        self.integrate()
         current = self.x.settle("integrate", self.h.cwd)
         digest = self.adverse(self.primary)
         with self.assertRaisesRegex(ValueError, "writer_unsettled"):
@@ -81,6 +106,8 @@ class LateCounterexample(unittest.TestCase):
         self.assertEqual(state["delivery"]["follows"]["reassessments"], {self.ancestor:digest})
         with self.assertRaises(guidance.GuidanceError):
             lifecycle.writer_result(state, dict(revision=self.revision))
+        if self.revision == self.c.suite.commit:
+            self.integrate()
         rev = h.commit_file("change", "new verified fix")
         message = "Ready"
         if "correction_proof" in state:

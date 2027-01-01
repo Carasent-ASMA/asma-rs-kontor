@@ -136,7 +136,12 @@ def _validate_history(db, record, token, inputs, *, sending=False):
     for dep, proof in inputs.items():
         integration.current(record, token["task"], dep)
         validate_input(db, token["id"], record, token["task"], dep, **proof)
-        if sending and db.execute(
+        if not sending:
+            continue
+        source = integration.writer_token(db, proof["writer"])
+        # Its own receipt may still be verified after an ancestor was refuted.
+        expected = source.get("follows", {}).get("reassessments", {})
+        if reassessments(db, source) != expected or db.execute(
                 "SELECT 1 FROM reassessments WHERE assignment_id=?",
                 (proof["writer"],)).fetchone():
             # Keep the reserved link as history, never as authority to use
@@ -148,7 +153,6 @@ def _validate_history(db, record, token, inputs, *, sending=False):
             replacement = current.get(dep)
             d._require(replacement and replacement["writer"] != proof["writer"]
                        and replacement["revision"] != proof["revision"], "writer_unsettled")
-            ancestors(db, integration.writer_token(db, replacement["writer"]))
 
 
 def _settled_pair(db, token, writer, revision):
@@ -311,6 +315,36 @@ def tracked(root: Path, part: dict, base: str, *, reserved: bool) -> str:
     except ValueError as error:
         raise d.Hold("pinned_refs_mismatch",
                      "Restore the tracked upstream and its reserved history.") from error
+
+
+def rejected_start(place: dict, intent: dict) -> bool:
+    """The starting revision itself failed a late independent recheck."""
+    identity = place.get("delivery_id")
+    if not identity or "checkpoint_path" in intent:
+        return False
+    terms = d._read(identity)
+    assignment = intent.get("failed_assignment_id")
+    start = place["commit"]
+    if ("tasks" not in terms or start != intent.get("original_commit")
+            or start != intent.get("rejected_commit") or not assignment):
+        return False
+    with d._snapshot(terms["project"]) as db:
+        row = db.execute("""
+            SELECT payload_hash FROM results JOIN pins USING(assignment_id)
+            WHERE assignment_id=? AND goal_id=? AND outcome='failed' AND evidence_hash=?""",
+            (assignment, intent.get("failed_goal_id"), intent.get("evidence"))).fetchone()
+        if not row:
+            return False
+        token = integration.writer_token(db, assignment)
+        link = token.get("follows", {})
+        if (token.get("id") != identity or token.get("task") != place["task"]
+                or token.get("component") != place.get("component")
+                or link.get("owner") != terms["owner"] or link.get("commit") != start):
+            return False
+        known = link.get("reassessments", {})
+        return any(known.get(source) != digest and row[0] == guidance._hash(
+            dict(revision=start, reassessment=digest))
+            for source, digest in reassessments(db, token).items())
 
 
 def correction(db, record: dict, token: dict, proof: dict) -> dict | None:

@@ -1,6 +1,7 @@
 """Adversarial acceptance cases on isolated reservations only."""
 
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -44,29 +45,23 @@ class IntegrationGuards(unittest.TestCase):
 
     def test_shared_identity(self):
         # In-memory query fixture isolates actor separation after role PASS validation.
-        rows = []
-        for role in ("QA", "AUD"):
-            token = dict(
-                id="d",
-                task="x",
-                review=dict(role=role, builder="builder", revision="c"),
-            )
-            rows.append(
-                (
-                    role,
-                    json.dumps(
-                        dict(
-                            delivery=token,
-                            attempts=[dict(agent_id="one", assignment_id=role)],
-                        )
-                    ),
-                )
-            )
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE dispatch(goal TEXT PRIMARY KEY, body TEXT)")
+        db.execute("CREATE TABLE pins(goal_id TEXT, assignment_id TEXT)")
+        writer = "a" * 64
+        token = dict(id="d", task="x")
+        state = dict(delivery=token, attempts=[dict(assignment_id=writer)])
+        db.execute("INSERT INTO dispatch VALUES('build', ?)", (json.dumps(state),))
+        db.execute("INSERT INTO pins VALUES('build', ?)", (writer,))
 
-        class DB:
-            def execute(self, query, args):
-                assert "SELECT goal, body FROM dispatch" in query
-                return rows
+        def check(auditor):
+            for role, agent in (("QA", "one"), ("AUD", auditor)):
+                review = dict(role=role, builder="builder", revision="c", writer=writer)
+                state = dict(delivery=dict(token, review=review),
+                             attempts=[dict(agent_id=agent, assignment_id=role)])
+                db.execute("INSERT OR REPLACE INTO dispatch VALUES(?, ?)", (role, json.dumps(state)))
+            return successor.checks(db, token, writer, "builder", "lead", "c", {})
 
         with (
             patch("kontor_fleet.dispatch._settled_unsent", return_value=False),
@@ -74,9 +69,8 @@ class IntegrationGuards(unittest.TestCase):
             patch.object(lead_goal, "_unproven", return_value=None),
         ):
             with self.assertRaisesRegex(ValueError, "check_unproven"):
-                successor.checks(
-                    DB(), dict(id="d", task="x"), "writer", "builder", "lead", "c", {}
-                )
+                check("one")
+            self.assertEqual(check("two"), {"QA": "QA", "AUD": "AUD"})
 
     def test_drift(self):
         x = self.x

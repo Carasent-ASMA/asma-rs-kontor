@@ -549,8 +549,9 @@ def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
                 "Verified SWE correction must use the original qualified commit as "
                 "instruction baseline.",
             )
+            from . import successor
             require(
-                original != place["commit"],
+                original != place["commit"] or successor.rejected_start(place, intent),
                 "Verified SWE correction baseline must predate the rejected revision.",
             )
             require(
@@ -870,7 +871,9 @@ def _correction_validate(
     elif place["commit"] != rejected_commit:
         raise DispatchError("Correction placement must pin the rejected revision.")
     if original_commit == rejected_commit:
-        raise DispatchError("Correction baseline must predate the rejected revision.")
+        from . import successor
+        require(successor.rejected_start(place, intent),
+                "Correction baseline must predate the rejected revision.")
     agent_id = _uuid4(
         intent["agent_id"], "Correction requires the full original engineer identity."
     )
@@ -3533,6 +3536,12 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
 
 
+def _has_resume_inputs(state: dict) -> bool:
+    """A first-build correction has checkout inputs without a successor link."""
+    token = state.get("delivery") or {}
+    return bool(token.get("follows") or ("checkout" in token and state.get("correction_proof")))
+
+
 def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None, pins=(), enrollment=None) -> None:
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
@@ -3566,9 +3575,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         durable = "delivery" in state
         # Reconcile prior sends separately. Check dependencies before
         # opening a continuation and again in the charging transaction.
-        token = state.get("delivery") or {}
-        if phase in ("checking", "resuming") and (
-                token.get("follows") or ("checkout" in token and state.get("correction_proof"))):
+        if phase in ("checking", "resuming") and _has_resume_inputs(state):
             delivery.fence(db, project, state)
         if durable and phase == "placing" and pins:
             require(enrollment and state["watch_intent"] == guidance._hash(enrollment),
@@ -5009,7 +5016,7 @@ def _supervise(
         # Checking never reserves or sends a continuation. After a restart
         # restore only the correlated prior input, even if a new send is barred.
         if (not observe and state["phase"] == "checking"
-                and (state.get("delivery") or {}).get("follows")
+                and _has_resume_inputs(state)
                 and receipt["status"] in ("accepted", "interrupted", "reply_candidate")):
             authorize(observing=True)
             accept()

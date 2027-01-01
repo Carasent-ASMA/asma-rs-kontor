@@ -336,6 +336,7 @@ def inputs(db, identity: str, record: dict, task: str, part: dict) -> dict:
             db, identity, task, component=(
                 None if dep == key(record, task, None) else dep))
         successor.validate_input(db, identity, record, task, dep, writer, evidence, head)
+        successor.ancestors(db, writer_token(db, writer))
         dependencies[dep] = dict(writer=writer, evidence=evidence,
                                  revision=head)
         pending.extend(entry["dependencies"])
