@@ -985,6 +985,12 @@ an upgrade. It works on mobile, desktop and web with Paseo’s declarative
 composer API. Off stops Teams polling and restores Paseo’s Subagents button
 without changing the separate Hide Subagents preference or the sessions.
 
+In Teams, select a role to see its status, vendor, model and effort.
+The vendor comes from the model ID, as in the sidebar. If the session
+reports no effort, Teams shows **Effort unknown**. Select a different
+role to switch details, or select the same role again to collapse them.
+Use **Open … chat** to enter the selected specialist’s session.
+
 **Hide Subagents chip.** In **More → Settings**, turn this on to hide the
 Subagents button beside Teams on this device. It starts off. Turn it off
 to reach Paseo’s archive and detach actions. The desktop app and web browsers
@@ -1001,7 +1007,8 @@ Subagents available or restore it. The daemon rechecks membership before
 each renewal. A covered chat checks every five seconds independently
 of the Teams list. Slow checks never overlap. While connected, a lost
 renewal restores the original records within 15 seconds. Working badges
-use the same rotating mark as the sidebar and respect Reduce Motion.
+use the sidebar’s running indicator. Reduce Motion stops the size pulse
+while the colors continue to change.
 
 Only this mobile connection receives temporary background flags for those
 foreground chats. The phone may cache them, skip automatic tabs and omit

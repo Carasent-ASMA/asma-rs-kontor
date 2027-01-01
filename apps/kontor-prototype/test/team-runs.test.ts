@@ -4,6 +4,14 @@ import { afterDecision, teamSnapshot } from "../src/fixtures/team-runs";
 import { SCENARIOS } from "../src/scenarios";
 
 describe("Teams in a lead chat", () => {
+  it("represents an idle pair and mixed activity without marking idle as done", () => {
+    const idle = snapshotSchema.parse(teamSnapshot("room"));
+    expect(idle.runs[0]?.slots.map(s => s.state)).toEqual(["idle", "idle"]);
+    const mixed = snapshotSchema.parse(teamSnapshot("active-room"));
+    expect(mixed.runs[0]?.slots.map(s => s.state)).toEqual(["done", "working", "blocked", "permission"]);
+    expect(mixed.ungrouped[0]?.state).toBe("closed");
+    expect(mixed.backgroundSessions?.[0]?.state).toBe("working");
+  });
   it("keeps all 19 specialists and one decision in valid synthetic data", () => {
     expect(SCENARIOS.find(item => item.id === "teams")).toMatchObject({ sources: false, inventory: "none" });
     const { runs } = snapshotSchema.parse(teamSnapshot());

@@ -100,6 +100,7 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
     workspaceId: "qa", status, title: "Testing",
   });
   const closed = extra("DEMO-2", "closed"), review = extra("DEMO-3", "initializing"), error = extra("DEMO-3", "error");
+  Object.assign(closed, { effectiveThinkingOptionId: "xhigh", model: "claude-opus-5-6" });
   const pages = vi.fn(async ({ page }: { page: { cursor?: string } }) => page.cursor === undefined ?
     { entries: [child, closed, review].map(agent => ({ agent })), pageInfo: { hasMore: true, nextCursor: "more" } } :
     { entries: [closed, error, extra("DEMO-4", "running", randomUUID()), extra("OTHER-1", "idle")].map(agent => ({ agent })),
@@ -155,7 +156,7 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   Object.assign(paseo.agents, { list: pages });
   expect(discovered.runs.map(r => r.ticket)).toEqual(["DEMO-3", "DEMO-2"]);
   expect(discovered.runs[1]!.slots.map(s => s.agentId)).toEqual([id, null, closed.id]);
-  expect(discovered.runs[1]!.slots.at(-1)!.state).toBe("closed");
+  expect(discovered.runs[1]!.slots.at(-1)).toMatchObject({ state: "closed", effort: "xhigh", model: "claude-opus-5-6" });
   expect(discovered.runs[0]!.slots.find(s => s.agentId === review.id)?.state).toBe("working");
   expect(discovered.runs[0]!.slots.find(s => s.agentId === error.id)?.state).toBe("blocked");
   expect(discovered.runs[0]!.decision).toBeNull();

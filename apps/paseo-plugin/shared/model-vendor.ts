@@ -74,3 +74,12 @@ export function modelVendor(model: string | null): Vendor {
   if (id.includes("gemma")) return "google";
   return "unknown";
 }
+
+/** A routed provider names its model as the text `["account","model"]`: the model element, or null for any other value. */
+export function routeModel(model: string | null): { readonly account: string; readonly model: string } | null {
+  if (!model?.startsWith("[")) return null;
+  try {
+    const route: unknown = JSON.parse(model);
+    return Array.isArray(route) && route.length === 2 && route.every((part) => typeof part === "string" && part.trim()) ? { account: route[0].trim(), model: route[1].trim() } : null;
+  } catch { return null; }
+}

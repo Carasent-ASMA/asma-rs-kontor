@@ -1,3 +1,4 @@
+import { routeModel } from "../shared/model-vendor";
 import { byTicket, directChildren, ticketRole, type Observation } from "./ticket-teams";
 import { homedir } from "node:os";
 import { lstatSync, realpathSync, readFileSync } from "node:fs";
@@ -224,7 +225,13 @@ function projectActivity(base: Pick<Specialist, "id" | "role" | "caption">, agen
     working(agent) || agent.status === "initializing" ? "working" : agent.status === "closed" ? "closed" : progress?.state === "blocked" ? "blocked" : cleanIdle(agent) && progress?.state === "done" ? "done" : "idle";
   const detail = state === "permission" ? "Open chat for native controls" : state === progress?.state ? progress.detail :
     state === "blocked" ? "Check the specialist chat" : state === "closed" ? "Session closed" : state === "working" ? "In progress" : "No active turn";
-  return { ...base, agentId: agent.id, model: agent.runtimeInfo?.model ?? agent.model ?? null, state, detail };
+  // Follow the sidebar's telemetry precedence. A routed selection may contain a private account name.
+  const runtime = agent.runtimeInfo;
+  const reported = runtime?.extra?.runtimeModel;
+  const raw = (typeof reported === "string" && reported.trim()) || runtime?.model?.trim() || agent.model?.trim() || null;
+  const model = raw?.startsWith("[") ? routeModel(raw)?.model ?? null : raw;
+  const effort = agent.effectiveThinkingOptionId?.trim() || agent.thinkingOptionId?.trim() || runtime?.thinkingOptionId?.trim();
+  return { ...base, agentId: agent.id, model, ...(effort && { effort }), state, detail };
 }
 
 type Query = z.infer<typeof teamScope>;

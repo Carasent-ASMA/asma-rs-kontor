@@ -1,5 +1,5 @@
 import type { PaseoAgent } from "@getpaseo/client";
-import { modelFamily, modelVendor, modelWords } from "../shared/model-vendor";
+import { modelFamily, modelVendor, modelWords, routeModel } from "../shared/model-vendor";
 
 /** Native snapshot fields, copied with each directory update, never accumulated. */
 export type SessionTelemetry = Pick<PaseoAgent,
@@ -27,14 +27,7 @@ export function shortModel(model: string | null): string {
   return model;
 }
 
-/** A routed provider names its model as the text `["account","model"]`: the model element, or null for any other value. */
-export function routeModel(model: string | null): { readonly account: string; readonly model: string } | null {
-  if (!model?.startsWith("[")) return null;
-  try {
-    const route: unknown = JSON.parse(model);
-    return Array.isArray(route) && route.length === 2 && route.every((part) => typeof part === "string" && part.trim()) ? { account: route[0].trim(), model: route[1].trim() } : null;
-  } catch { return null; }
-}
+export { routeModel } from "../shared/model-vendor";
 
 export function modelPresentation(entry: SessionUsageEntry) {
   const runtime = entry.telemetry?.runtimeInfo;
