@@ -979,7 +979,29 @@ def _denied_local(row):
             and isinstance(detail.get("filePath"), str) and bool(detail["filePath"].strip()))
 
 
-def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
+def _previous_reviewer(token, target):
+    """Only the session of the assigned predecessor may supply review context."""
+    from . import delivery
+
+    review = token.get("review") or {}
+    if not review.get("predecessor"):
+        return False
+    project = delivery._raw(guidance._sha(token["id"]))["terms"]["project"]
+    with delivery._reader(project, False) as db:
+        row = db.execute("""
+            SELECT d.body FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+            JOIN results r USING(assignment_id) WHERE p.assignment_id=?
+        """, (review["predecessor"],)).fetchone()
+    if not row:
+        return False
+    state = json.loads(row[0])
+    previous, attempt = state["delivery"], state["attempts"][-1]
+    return (previous["id"] == token["id"] and previous["task"] == token["task"]
+            and all(previous["review"][key] == review[key] for key in ("writer", "role", "revision"))
+            and attempt["assignment_id"] == review["predecessor"] and attempt["agent_id"] == target)
+
+
+def _review_activity(rows, provider, *, witnessed=False, comparisons=None, delivery=None):
     """Bind the complete CLI tool trace. The SDK separately checks ordering, exits and shell inventory."""
     activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
     calls = [r for r in activity if r["type"] == "tool_call"]
@@ -1016,7 +1038,8 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
                     target = direct._mapping(detail.get("input")).get("agentId")
                     output = detail.get("output")
                     if (isinstance(target, str) and target.strip() and isinstance(output, str)
-                            and direct._mapping(json.loads(output)).get("agentId") == target):
+                            and direct._mapping(json.loads(output)).get("agentId") == target
+                            and _previous_reviewer(delivery or {}, target)):
                         kind = "unknown"
                 elif tool == "browser_new_tab":
                     match = re.match(r"Created browser tab browserId=([\w-]+) ", detail["output"])
@@ -1107,7 +1130,8 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False, noti
     if witnessed and not notices:
         raise ReviewRefusal("Reconcile the retained review witness before retirement.")
     comparisons = [] if closed else None
-    trace = None if witnessed else _review_activity(rows, attempt["provider"], comparisons=comparisons)
+    trace = None if witnessed else _review_activity(
+        rows, attempt["provider"], comparisons=comparisons, delivery=delivery)
     return proof(state, attempt, place, title, labels, rows, parent_final=witnessed,
                  end_trace=trace, comparisons=comparisons,
                  closed=closed, notices=notices)
@@ -1236,7 +1260,8 @@ def proof(
             raise ReviewRefusal("Changed review context or checkout. Keep the original order pending.")
         event = review_witness.read(state)
         comparisons = [] if closed and not saved else None
-        trace, retire_only = _review_activity(rows, attempt["provider"], witnessed=True, comparisons=comparisons)
+        trace, retire_only = _review_activity(
+            rows, attempt["provider"], witnessed=True, comparisons=comparisons, delivery=state["delivery"])
         if (trace != event["reviewTrace"] or saved and (
                 saved.get("terminal_event_sha256") != event["event"]
                 or saved.get("review_trace_sha256") != trace)):

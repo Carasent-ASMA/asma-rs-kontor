@@ -1112,7 +1112,8 @@ works after a release: a running order keeps the settings it started with. Keep 
 original assignment and placement. Do not send another input.
 
 A completed OpenCode read of an earlier Paseo activity report is a lookup.
-The requested and returned session must match. The report cannot supply
+The requested and returned session must both match the recorded predecessor
+for the same task, writer, role and revision. The report cannot supply
 the current verdict. A closed review may retire without approval after
 a foreground comparison of sorted file lists from two literal Git ranges.
 For an unloaded recursive search, Fleet checks the original cleanup request

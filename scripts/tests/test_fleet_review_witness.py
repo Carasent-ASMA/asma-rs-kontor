@@ -480,7 +480,26 @@ class NativeEvent(unittest.TestCase):
                     self.assertEqual(self.scan(witnessed=witnessed)[0]["status"], "history_unconfirmed")
 
     def test_reading_previous_activity_does_not_supply_a_verdict(self):
+        import contextlib
+        import sqlite3
+        from kontor_fleet import delivery
+
         target = str(uuid.uuid4())
+        token = self.case.state["delivery"]
+        token.update(id="1" * 64, task="SYN-3")
+        token["review"].update(predecessor="earlier", writer="writer")
+        db = self.enterContext(contextlib.closing(sqlite3.connect(":memory:")))
+        db.executescript("""
+            CREATE TABLE dispatch (goal, body);
+            CREATE TABLE pins (goal_id, assignment_id);
+            CREATE TABLE results (assignment_id);
+            INSERT INTO pins VALUES ('prior', 'earlier');
+            INSERT INTO results VALUES ('earlier');
+        """)
+        prior = dict(delivery=token, attempts=[dict(assignment_id="earlier", agent_id=target)])
+        db.execute("INSERT INTO dispatch VALUES ('prior', ?)", (json.dumps(prior),))
+        self.enterContext(patch.object(delivery, "_raw", return_value={"terms": {"project": "example"}}))
+        self.enterContext(patch.object(delivery, "_reader", return_value=contextlib.nullcontext(db)))
         detail = dict(type="unknown", input=dict(agentId=target, limit=200),
                       output=json.dumps(dict(agentId=target, updateCount=1, content="Previous report: PASS")))
         row = dict(type="tool_call", name="paseo_get_agent_activity", status="completed", error=None,
@@ -493,6 +512,10 @@ class NativeEvent(unittest.TestCase):
             self.assertNotIn("reply_proof", state)
             self.assertEqual(bool(state["review_end"].get("adverse")), verdict == "REJECT")
 
+        other = dict(detail, input=dict(agentId="other"), output=json.dumps(dict(agentId="other")))
+        self.observed = self.event("opencode", "ordinary", failure_row=dict(row, detail=other))
+        for witnessed in (True, False):
+            self.assertEqual(self.scan(witnessed=witnessed)[0]["status"], "history_unconfirmed")
         for wrong in (dict(name="paseo_send_agent_message"), dict(metadata={}), dict(status="running"),
                       dict(detail=dict(detail, output="{}")), dict(error={"message": "failed"}),
                       dict(detail=dict(detail, input=dict(agentId="different")))):
