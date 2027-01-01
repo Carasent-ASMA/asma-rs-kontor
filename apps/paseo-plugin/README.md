@@ -1541,14 +1541,18 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   does not trigger a request to set one. Add a Goal later when useful or
   when a delivery workflow requires it. Existing ownership, permissions,
   pauses, stops, limits and review requirements still apply.
-- **Goal length.** Set `result_max_words: 10000` in the registered project's
-  `config/orchestration/goals.yml`. The file is optional and accepts a positive
-  integer. The default is 10,000 whitespace-separated words. Reopen the editor
-  to refresh its counter. Fleet rechecks the setting on save and approval.
-  Lowering the limit keeps existing goals readable. Results preserve paragraphs
-  and have a separate 512 KiB UTF-8 storage limit. Use `kontor-fleet goal limits`
-  to check the setting and `goal propose --result -` to read a long result from
-  standard input. The short name and run limits are unchanged.
+- **Goal body word limit.** In a Kontor lead chat, this setting applies to
+  **What must be true at the end?** The default is 10,000 words. Spaces, tabs
+  and line breaks separate words. The short name still allows 48 characters.
+  To change the limit, copy the [example](../../config/examples/orchestration/goals.yml)
+  to the registered project's `config/orchestration/goals.yml`, set
+  `goal_body_word_limit` to a positive whole number and reopen the goal editor.
+  If you already use `result_max_words`, you can rename it or keep it as the
+  only key. Fleet rechecks the limit on save and approval. Existing goals stay
+  readable. Paragraphs are preserved and the body must fit in 512 KiB of UTF-8
+  text. Run `kontor-fleet goal limits` to check the setting. Use
+  `kontor-fleet goal propose --result -` to read a long result from standard
+  input. Run limits are unchanged.
 - **Questions.** Type an answer on the question card and tap **Send reply**.
   The lead can include a short recommended answer and reason with
   `goal say --needs "Which device first?" --recommend "Test the phone first because the problem only occurs there."`

@@ -94,7 +94,7 @@ def test_local_goal_preference_preserves_watch_origin(projects):
     origin = project.local_watch_origin(pin, retained=False)
     settings = a / "orchestration/goals.yml"
     for words in (10000, 15000):
-        settings.write_text(f"result_max_words: {words}\n")
+        settings.write_text(f"goal_body_word_limit: {words}\n")
         assert project.local_watch_origin(pin, retained=False) == origin
         assert project.current() == pin
         assert not (pin / "orchestration/goals.yml").exists()
@@ -107,7 +107,7 @@ def test_local_goal_preference_preserves_watch_origin(projects):
     with pytest.raises(SelectionError, match="not the selected snapshot"):
         project.local_watch_origin(pin, retained=False)
     assert project.current() != pin
-    (pin / "orchestration/goals.yml").write_text("result_max_words: 2\n")
+    (pin / "orchestration/goals.yml").write_text("goal_body_word_limit: 2\n")
     with pytest.raises(SelectionError, match="Modified configuration history"):
         project.retained(pin.name)
 
