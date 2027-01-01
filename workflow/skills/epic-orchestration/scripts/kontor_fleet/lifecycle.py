@@ -274,11 +274,16 @@ def _writer(db, identity, task, *, reassessed=None):
     if prior:
         from . import prior_writer
         row = prior_writer._latest(db, task)
-        d._require(not rows.fetchone() and row, "writer_unsettled")
+        d._require(row, "writer_unsettled")
         state = json.loads(row[2])
-        d._require(guidance._hash(state) == prior["state"]
-                   and state["attempts"][-1]["assignment_id"] == prior["assignment"], "writer_unsettled")
-        rows = [row[1:]]
+        if guidance._hash(state) == prior["state"]:
+            d._require(not rows.fetchone() and state["attempts"][-1]["assignment_id"] == prior["assignment"],
+                       "writer_unsettled")
+            rows = [row[1:]]
+        else:
+            d._require(state.get("delivery", {}).get("id") == identity
+                       and prior_writer.follows(db, prior, state.get("correction_proof")), "writer_unsettled")
+            prior = None
     for goal, body in rows:
         state = json.loads(body)
         if _settled_unsent(db, goal, state):

@@ -378,7 +378,14 @@ def inspect(db, place, *, fresh_checkpoint=None):
                    "verify_original_order_or_use_independently_authorized_new_goal")
     state = direct._mapping(json.loads(prior[0], object_pairs_hook=direct._unique))
     if direct._mapping(state.get("delivery", {})).get("id") != place.get("delivery_id"):
-        return gap("mandate_mismatch", "same_original_authority", "restore_original_mandate")
+        from . import delivery
+
+        record = delivery._read(place["delivery_id"], envelope=True) if place.get("delivery_id") else {}
+        pin = record.get("lifecycle", {}).get("prior_writers", {}).get(place["task"])
+        if ("delivery" in state or not pin or pin["assignment"] != identity
+                or pin["revision"] != intent["rejected_commit"] or pin["state"] != guidance._hash(state)
+                or record["terms"]["owner"] != owner or intent["prior_owner"] != owner):
+            return gap("mandate_mismatch", "same_original_authority", "restore_original_mandate")
     attempts = state.get("attempts")
     attempt = direct._mapping(attempts[-1]) if isinstance(attempts, list) and attempts else {}
     if (state.get("phase") != "accepted" or attempt.get("assignment_id") != identity

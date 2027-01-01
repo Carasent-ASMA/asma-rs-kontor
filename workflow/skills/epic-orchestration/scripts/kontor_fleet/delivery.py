@@ -334,7 +334,9 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False,
                 _require(prior["id"] == identity and prior["goal"] == order, "mandate_mismatch")
                 raw["expires_at"] = prior["ceiling"]
         previous = None
-        if expected and intent:
+        predecessor = None
+        if identity and intent and db is not None and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
             row = db.execute("SELECT body FROM dispatch WHERE goal=?", (intent.get("failed_goal_id"),)).fetchone()
             if row:
                 predecessor = json.loads(row[0])
@@ -364,6 +366,10 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False,
             # Preserve a tighter placement limit over the whole correction chain.
             ceiling = previous["delivery"]["ceiling"]
             original = previous.get("correction_proof", {}).get("original_expires_at", ceiling)
+        elif pin := record.get("lifecycle", {}).get("prior_writers", {}).get(raw["task"]):
+            _require(predecessor and guidance._hash(predecessor) == pin["state"], "existing_order")
+            original = predecessor["attempts"][-1]["placement_expiry"]
+            ceiling = min(ceiling, pin["ceiling"], key=_utc)
         else:
             original = ceiling
         intent.setdefault("original_expires_at", original)
@@ -392,7 +398,10 @@ def fence(db, project, state):
             _require(token["review"]["slot"] == state["slot"], "checkout_owner_changed")
             lifecycle.fence(db, identity, task, token["goal"], token["review"])
         else:
-            _require(task not in (lifecycle.extension(identity) or {}).get("prior_writers", {}), "existing_order")
+            if pin := (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(task):
+                from . import prior_writer
+
+                _require(prior_writer.follows(db, pin, state.get("correction_proof")), "existing_order")
             _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
 
 
@@ -476,9 +485,13 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],
                      review=review, routes=spec["routes"])
         return child
-    _require(name not in (extension or {}).get("prior_writers", {}), "existing_order")
     _require("writer_receipt" not in place)
     intent = json.loads(place.get("correction", "{}"))
+    if pin := (extension or {}).get("prior_writers", {}).get(name):
+        _require(any(item.get("assignment_id") == pin["assignment"]
+                     and item.get("rejected_commit") == pin["revision"]
+                     for item in intent.get("rejection_history", [])), "existing_order")
+        _require(_utc(place["expires_at"]) <= _utc(pin["ceiling"]), "hard_deadline")
     if "checkpoint_path" in intent:
         _require("review_sha256" in task, "checkpoint_required")
         # The goal binds only an authenticated review, never a proposed order.

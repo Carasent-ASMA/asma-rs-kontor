@@ -794,6 +794,30 @@ def _live_plan(supervisor, goal, record, task):
     d._time(terms["deadline"] or d._NO_DEADLINE)
 
 
+def _linked_release(db, project, supervisor, goal, record, task):
+    """Recheck a single-ticket delivery the operator resumed under this Goal."""
+    from . import prior_writer, worker_resume
+
+    row = prior_writer._latest(db, task)
+    d._require(row and row[0] > goal["mark"].get("asked", goal["mark"]["order"]), "outside_goal")
+    _, order, raw = row
+    state = json.loads(raw)
+    attempt = state["attempts"][-1]
+    worker = attempt["agent_id"]
+    saved = goal.get("worker_resumes", {}).get(worker)
+    d._require(isinstance(saved, dict) and saved.get("linked") and saved["epic"] == goal["epic"]
+               and record["status"] == "active"
+               and state.get("delivery") and state["phase"] == "accepted" and attempt.get("accepted_id")
+               and attempt["parent_input"] == dict(owner=goal["owner"], id=attempt["accepted_id"])
+               and attempt["writer_epic"] == goal["epic"] and worker != goal["owner"], "outside_goal")
+    d._time(saved["until"])
+    d._time(record["terms"]["deadline"] or d._NO_DEADLINE)
+    d._require(worker_resume.matches_order(db, saved, state, goal["owner"], record["terms"]["grant"]),
+               "outside_goal")
+    d._require(saved["linked"] == worker_resume._linked(
+        db, project, goal, task, None, supervisor, order, state, record), "outside_goal")
+
+
 def release_check(supervisor, task, revision, receipts, destination=None):
     """Read the approved goal and verified reviews again at each publication boundary."""
     owner, project = _lead(), _project(supervisor)
@@ -815,16 +839,21 @@ def release_check(supervisor, task, revision, receipts, destination=None):
                         "use goal plan with initial_qa. For settled work without that proof, use a separately "
                         "authorized integration ticket, with its own builder and independent checks before publication.")
         record = d._read(identity, expected=expected, envelope=True)
-        d._require(_belongs(record, goal) and record["terms"]["owner"] == owner, "outside_goal")
-        _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
-        _live_plan(supervisor, goal, record, task)
+        d._require(record["terms"]["owner"] == owner == goal["owner"], "outside_goal")
+        if _belongs(record, goal):
+            _, doubt = _prove(db, goal, identity, receipts, release=(task, revision))
+            _live_plan(supervisor, goal, record, task)
+        else:
+            d._require(identity == d.goal_id(project, goal["epic"], task), "outside_goal")
+            _linked_release(db, project, supervisor, goal, record, task)
+            _, doubt = _prove(db, goal, identity, receipts, release=(task, revision), linked=record)
         d._require(d._read(identity, expected=expected, envelope=True) == record, "goal_changed")
         if doubt:
             raise _hold("check_unproven", f"Reconcile {doubt} before publication.")
         return dict(status="verified", task=task, revision=revision, destination=destination, version=goal["version"])
 
 
-def _prove(db, goal, identity, receipts, *, release=None):
+def _prove(db, goal, identity, receipts, *, release=None, linked=None):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
@@ -845,7 +874,7 @@ def _prove(db, goal, identity, receipts, *, release=None):
             raise _hold("check_unproven", f"{what} {action}")
 
     records = _records(goal)
-    record = records.get(identity)
+    record = linked if release and linked else records.get(identity)
     need(record and {"dispatch", "pins", "results"} <= _tables(db), "This goal has no planned work with a check.")
     # A single-ticket publication proves that ticket. Completion still covers the whole Goal.
     target = release[0] if release else None
@@ -900,8 +929,10 @@ def _prove(db, goal, identity, receipts, *, release=None):
         if task in repaired:
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
             builder = qa["delivery"]["review"]["builder"]
-            need(writer == prior[task]["assignment"] and audit["delivery"]["review"]["builder"] == builder
-                 and qa["delivery"]["review"]["revision"] == audit["delivery"]["review"]["revision"] == prior[task]["revision"]
+            revision = qa["delivery"]["review"]["revision"]
+            need((writer != prior[task]["assignment"] or revision == prior[task]["revision"])
+                 and audit["delivery"]["review"]["builder"] == builder
+                 and revision == audit["delivery"]["review"]["revision"]
                  and len({goal["owner"], builder, qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 4,
                  f"Use independent QA and audit of the repaired revision of {task}.")
         if "challenge" in record["lifecycle"].get("quality", {}).get(task, {}):

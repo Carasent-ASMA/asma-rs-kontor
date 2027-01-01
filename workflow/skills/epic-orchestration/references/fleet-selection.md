@@ -698,7 +698,10 @@ an inconclusive check independently. Keep the original result in the ledger.
 The publication check covers one planned ticket, its exact revision and the
 required audits. A different unfinished builder still matters for whole-goal
 completion. An order in `started_before` is not permission to publish. For
-an eligible earlier builder use `initial_qa` as described below. For settled
+an eligible earlier builder use `initial_qa` as described below. If the
+operator resumed a linked single-ticket order under this Goal, use the
+ordinary release check for that assignment or its recorded correction.
+The original team, task, checkout, limits and required checks still apply. For settled
 work with no eligible plan, keep its evidence intact and integrate it through
 a separately authorized planned ticket with its own builder, independent
 checks and release permission. Do not rename the old change to bypass checks.
@@ -794,7 +797,7 @@ role, workspace, path and baseline. Include `quality` and `initial_qa` for
 that task. Use a separate registered worktree at the builder’s exact clean
 commit for `initial_qa`. This also works when adding tasks to an existing
 plan. Only the original lead can order the check. The builder keeps its
-reservation and earlier deadline. The plan allows no new build on that task.
+reservation and earlier deadline. Use the original failure receipt for any correction on that task.
 
 A one-time audit may have recorded an intervention before this repair.
 Use the same Goal and lead. Fleet checks that the old audit is retired,
@@ -829,7 +832,10 @@ obtain the challenge and enroll the plan before dispatch.
 Run the initial check below with the original assignment ID. After a sealed
 QA pass, record the builder result, then order a separate independent AUD
 check with the builder receipt. Both checks must pass. Keep all other gates.
-For further building under this plan use a new ticket.
+If the initial check rejects the change, record the failure and use the
+normal correction path on that assignment. Keep the failure receipt and
+original limits. Recheck the corrected revision with QA and AUD. Do not
+start a second builder order outside that correction history.
 
 An old failed result stays in history. One read-only audit can check it under
 the goal. Add the returned `delivery_id` to the placement file and
