@@ -3301,6 +3301,53 @@ reconcile outstanding effects, preserve work and counters, and verify
 that one owner resumes useful progress. A replacement never creates
 additional authority or budget.
 
+### When an earlier writer has no reliable outcome
+
+First reconcile the original watched operation through the native session,
+provider history and affected targets. Keep a reliably ended operation on its
+ordinary evidence path. A timeout, idle seat or missing process cannot free a
+checkout. Keep unrelated tickets moving.
+
+A narrow recovery path covers an unsealed first SWE order with a verified
+linked checkout and a Goal permitting replacement. The original operation
+must have a durable debit and a retained watch. This path cannot authorize a
+correction, another review, a continuation or a change of task. It needs
+independent platform evidence. Fleet has no permission to create that
+evidence or revoke access. Shared filesystem access alone cannot establish
+exclusion.
+
+A platform that already enforces isolation can publish the original recovery
+grant, source readbacks and target receipts under the system recovery root.
+See `reconciliation.recovery_readback` for ownership and paths, and
+`containment._evidence` for the format. The administrator must independently
+establish that the old principal has lost write, send, merge, release and
+charge access to the successor’s resources. The prior debit must remain.
+The initial supported case requires all other effects on those resources to
+be absent. Retain the original checkout and outputs in quarantine. Register a
+fresh linked checkout with a different branch and Git directory at the same
+authorized path. The successor must use the approved baseline and a fresh
+instruction pin. Keep the exact resource generation and operation identity
+on the receipts. If this capability is absent, the placement owner requests
+the missing readback once. Keep overlapping work held.
+
+An independent direct checker reads those records and inspects the original
+assignment and affected targets. The checker must be the one named by the
+protected grant and separate from the lead, advisors and workers. Record
+`CONTAIN-ATTEMPT-V1 ` followed by the canonical digest of the array of
+`grant.json`, `sources.json` and `targets.json` objects in that order, as
+the last standalone assistant message in the checker’s native session.
+Use `kontor-fleet result --result FILE` from that session with only the
+fields `kind` set to `contain-attempt-v1` and `assignment_id` set to the
+original assignment ID. No caller-supplied path, approval or identity is
+accepted as administrative evidence.
+
+The existing lead can dispatch the returned replacement order once with
+the exact approved scope, current watch and remaining budget. Retry the
+same order after interruption. The original operation remains unknown.
+Its reservation history and charge remain visible. A protected order supplies
+no completion credit. A changed source or target readback holds the affected
+claims for independent reconciliation, including after a restart.
+
 ## One policy source
 
 Keep model rosters, allow/deny lists and fallback order in the fleet. Skills,

@@ -55,6 +55,9 @@ _CONDITION = {
     "checkout_occupied": "writer_settled",
     "seat_occupied": "original_seat_released",
     "goal_limit": "approved_limit_available",
+    "contained_attempt": "isolated_successor_verified",
+    "containment_unproven": "independent_exclusion_verified",
+    "administrative_power_missing": "protected_recovery_readback",
     "checkout_changed": "pinned_revision_verified",
     "checkpoint_mismatch": "original_checkpoint_digest_verified",
     "watch_changed": "matching_grant_and_owner_verified",
@@ -474,7 +477,8 @@ def _lineage(db, identity, task, goal, correction, *, component=None, follows=No
               AND (? IS NULL OR json_extract(body,'$.correction_proof.failed_assignment_id')=?
                    OR json_extract(body,'$.delivery.follows.assignment')=?)
         """, (goal, identity, task, component, predecessor, predecessor, predecessor)):
-        if not _settled_unsent(db, other, json.loads(body)):
+        from . import containment
+        if not _settled_unsent(db, other, json.loads(body)) and not containment.allows(db, other, goal):
             raise Hold("existing_lineage", "Reconcile the existing order and continue its recorded history.")
 
 
@@ -802,6 +806,10 @@ def check(state, *, release=False):
         extension = lifecycle.extension(token["id"], expected=token["lifecycle"]) if "lifecycle" in token else None
         _time(token["ceiling"])
         policy = (extension or {}).get("quality", {}).get(token.get("task"), {})
+        if release:
+            from . import containment
+            with _reader(terms["project"], False) as db:
+                containment.fence(db, token["goal"], state)
         if release and ("review" in token or "challenge" in policy):
             with _reader(terms["project"], False) as db:
                 check_challenge(db, terms, extension, token.get("task"))
@@ -882,6 +890,8 @@ def reserve(db, project, goal, state, phase):
     token = state["delivery"]
     terms = _current(project, goal, state)
     _time(token["ceiling"])
+    from . import containment
+    containment.fence(db, goal, state)
     if "tasks" in terms:
         from .dispatch import _effective
         extension = lifecycle.extension(token["id"], expected=token.get("lifecycle"))
@@ -1014,9 +1024,11 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             return result
     if "slots" in tables:
         slot = guidance._hash([place["project_id"], place["workspace_id"]])
-        if db.execute("""SELECT 1 FROM slots WHERE slot=? AND NOT EXISTS (
+        from . import containment
+        occupied = db.execute("""SELECT goal FROM slots WHERE slot=? AND NOT EXISTS (
                SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=slots.goal)""",
-                      (slot,)).fetchone():
+                              (slot,)).fetchone()
+        if occupied and not containment.allows(db, occupied[0], goal, preview=(fields, place)):
             raise Hold("checkout_occupied", "Reconcile the active writer and its effects.")
     terms, remaining = {}, {}
     if identity := place.get("delivery_id"):

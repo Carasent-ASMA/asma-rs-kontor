@@ -594,6 +594,34 @@ try {
       (b.runningCount===undefined || b.runningCount===0) &&
       (b.heartbeatCount===undefined || b.heartbeatCount===0);
   }
+  function contiguous(rows) {
+    return rows.every((e,i)=>!e.rejected && Number.isSafeInteger(e.seqStart) &&
+      Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd &&
+      (!i || e.seqStart===rows[i-1].seqEnd+1) && e.sourceSeqRanges?.length &&
+      e.sourceSeqRanges.at(-1).endSeq===e.seqEnd &&
+      e.sourceSeqRanges.every((r,j)=>r.startSeq===(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) &&
+        Number.isSafeInteger(r.endSeq) && r.endSeq>=r.startSeq));
+  }
+  // A completed compaction is metadata only within the reserved readiness
+  // turn. Preserve all native rows and cursors for the send and reply fences.
+  function compactedReadiness(entries,work,provider) {
+    if (!parent.correction) return;
+    const rows=entries.slice(0,work?entries.indexOf(work):entries.length);
+    if (!rows.some(e=>e.item.type==="compaction")) return;
+    const probe=rows[0], ready=rows.at(-1);
+    const items=rows.map(e=>e.item).filter(i=>i.type!=="reasoning");
+    const middle=items.slice(1,-1);
+    if (!provider || typeof probe.turnId!=="string" || !probe.turnId.trim() ||
+        rows.some(e=>e.turnId!==probe.turnId || e.provider!==provider) ||
+        ready.item.type!=="assistant_message" || ready.item.text.trim()!=="READY" ||
+        middle.some(i=>i.type!=="compaction" || i.error!=null) ||
+        !(middle.length===1 || middle.length===2 && middle[0].status==="loading") ||
+        middle.at(-1).status!=="completed" ||
+        (work && (work.provider!==provider || typeof work.turnId!=="string" ||
+          !work.turnId.trim() || work.turnId===probe.turnId)) ||
+        !contiguous(work?[...rows,work]:rows)) throw Error();
+    return items;
+  }
   async function readTimeline(...args) {
     const page=await client.fetchAgentTimeline(...args);
     if (page.entries.some(e=>e.item.type==="parent_input")) throw Error();
@@ -712,6 +740,7 @@ try {
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
     return {...page,entries,hasOlder:false,noticeEnd,
+      compactedReady:compactedReadiness(entries,work,work?.provider??page.agent.provider),
       window:{...page.window,minSeq:entries[0].seqStart},
       source:page.entries,sourceHasOlder:page.hasOlder,planSource};
   }
@@ -986,6 +1015,15 @@ try {
     console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
+  } else if (operation?.step==="readiness") {
+    const page=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+    const now=await readDaemonInstance(home);
+    if (!now || !isSameDaemonInstance(instance,now) || !page.compactedReady ||
+        page.agentId!==id || page.agent?.id!==id || !page.epoch || page.direction!=="tail" ||
+        page.projection!=="projected" || page.error!==null || page.hasNewer!==false ||
+        page.retirements?.length!==0 || [page.gap,page.reset,page.staleCursor].some(v=>v!==false) ||
+        page.entries.at(-1).seqEnd!==page.window.maxSeq) throw Error();
+    console.log(JSON.stringify({prefix:page.compactedReady,work:page.entries.filter(isInput)[1]?.item??null}));
   } else if (operation?.step==="receive" || operation?.step==="reconcile") {
     const observing=operation.step==="reconcile";
     if (!parent || parent.owner===id ||
@@ -1718,19 +1756,15 @@ try {
           rows.some(old=>old.turnId===e.turnId || old.item.messageId && old.item.messageId===e.item.messageId))))
       throw Error();
     reviewStage='input';
-    // Dispatch drops reasoning from its CLI view. Restrict the native
-    // readiness prefix to the original pair or one same-turn metadata row.
+    // Keep the original pair and reasoning rules for ordinary deliveries.
     const probe=rows.slice(0,rows.indexOf(inputs[1])), ready=probe.at(-1);
-    if (!reuse && (!(probe.length===2 || probe.length===3 && probe[1].item.type==="reasoning") ||
+    if (!reuse && (!(probe.length===2 || probe.length===3 && probe[1].item.type==="reasoning" ||
+          parent?.correction && page.compactedReady) ||
         probe[0]!==inputs[0] || !named(probe[0].turnId) || probe[0].turnId===inputs[1].turnId ||
         ready.item.type!=="assistant_message" || ready.item.text.trim()!=="READY" ||
         ready.seqEnd!==operation.ready || inputs[1].seqStart!==operation.ready+1 ||
-        probe.some((e,i)=>e.turnId!==probe[0].turnId || e.provider!==inputs[1].provider ||
-          e.rejected || !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
-          e.seqStart>e.seqEnd || (i && e.seqStart!==probe[i-1].seqEnd+1) ||
-          !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
-          e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
-            !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
+        !contiguous(probe) ||
+        probe.some(e=>e.turnId!==probe[0].turnId || e.provider!==inputs[1].provider))) throw Error();
     // A closed peer check needs a matching trace or commitment. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
@@ -2209,7 +2243,8 @@ try {
           ((parent.supervisor ? process.env.PASEO_AGENT_ID!=null : process.env.PASEO_AGENT_ID!==parent.owner)
            || priorInput!==parent.probe ||
            last.text.trim()!=="READY" || entries.filter(isInput).length!==1 ||
-           entries.some(e=>!["parent_input","reasoning","assistant_message"].includes(e.item.type))))
+           (!page.compactedReady &&
+            entries.some(e=>!["parent_input","reasoning","assistant_message"].includes(e.item.type)))))
         throw Error();
       if (step==="review" && (process.env.PASEO_AGENT_ID || last.text.trim()!=="READY" ||
           (operation.reviewerSession && operation.reviewerSession!==sid) ||
@@ -2406,6 +2441,8 @@ def _client(attempt):
 def _with_parent(attempt, operation):
     if parent := attempt.get("parent_input"):
         identity = dict(parent, probe=attempt["ready_id"])
+        if (attempt.get("correction") or {}).get("explicit"):
+            identity["correction"] = True
         if attempt.get("supervisor_input"):
             identity["supervisor"] = True
             if "correction" not in attempt:

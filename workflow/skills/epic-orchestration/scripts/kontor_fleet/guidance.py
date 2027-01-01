@@ -1049,6 +1049,13 @@ def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
     from . import legacy
 
     request, _ = _json(result, _MAX_EVIDENCE_BYTES, recovery=True)
+    if request.get("kind") == "contain-attempt-v1":
+        from . import containment
+
+        try:
+            return containment.record(config_dir, request)
+        except (KeyError, TypeError, OSError, IndexError, AttributeError):
+            raise GuidanceError("Missing or malformed recovery evidence.") from None
     if request == {"kind": "inventory-work-v1"}:
         return _inventory(config_dir)
     if request.get("kind") in ("confirm-failure-v1", "propose-failure-confirmation-v1"):
@@ -1120,6 +1127,8 @@ def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
         except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError, IndexError):
             pass
     with _history(project) as db:
+        from . import containment
+        containment.settlement(db, identity)
         if "original_evidence_hash" in fields:
             previous = db.execute(
                 "SELECT request_hash, evidence_hash FROM reassessments WHERE assignment_id=?",
