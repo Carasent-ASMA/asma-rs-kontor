@@ -19,7 +19,7 @@ vi.mock("react", async original => ({ ...await original<typeof import("react")>(
   useEffect: (fn: () => void, deps: unknown[]) => mock.harness.react.useEffect(fn, deps) }));
 vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() }));
 vi.mock("react-native", () => ({ View: "View" }));
-vi.mock("../client/page-controls", () => ({ Action: "Action", Card: "Card", Copy: "Copy" }));
+vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 40, Action: "Action", Card: "Card", Copy: "Copy" }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useSettings: (setting: unknown) => { mock.readSetting(setting); return mock.settings; },
   useAgents: ({ where }: { where: (a: unknown) => boolean }) => [

@@ -32,7 +32,7 @@ const state = (entries: DirectoryEntry[], complete = true) => ({ entries, status
 
 function setup(removeFooter?: () => void, supported = true) {
   let display!: () => null;
-  const removeItem = vi.fn();
+  const removeItem = vi.fn(), removeCard = vi.fn();
   const pane = () => {
     const hooks = ui.fresh();
     return {
@@ -55,11 +55,11 @@ function setup(removeFooter?: () => void, supported = true) {
       return { update: (patch: object) => Object.assign(chip.button, patch), remove: () => { chip.removed = true; chips.delete(agentId); } };
     }),
     addChatFooterItem: removeFooter ? vi.fn(() => removeFooter) : undefined,
-    addTimelineRenderer: vi.fn(() => () => {}),
+    addTimelineRenderer: vi.fn(() => removeCard),
     subscribe: vi.fn((_contract: unknown, _input: unknown, onEvent: typeof feed, options: typeof closed) => { feed = onEvent; Object.assign(closed, options); return { ready: Promise.resolve(), release: async () => {} }; }),
   };
   const stop = contributeGoalControl(client as unknown as PluginClientContext);
-  return { pane, removeItem, chips, client, closed, stop, feed: (goals: Goal[]) => feed({ goals }), list: (entries: DirectoryEntry[], complete?: boolean) => directory.listener!(state(entries, complete)) };
+  return { pane, removeItem, removeCard, chips, client, closed, stop, feed: (goals: Goal[]) => feed({ goals }), list: (entries: DirectoryEntry[], complete?: boolean) => directory.listener!(state(entries, complete)) };
 }
 
 it("reads long saved goals and proposals independently of the current word setting", () => {
@@ -161,6 +161,7 @@ describe("goal chip", () => {
     expect(f.chips.size).toBe(0);
     expect(goalOf("lead")?.status).toBe("needs");
     expect(footer).not.toHaveBeenCalled();
+    expect(f.removeCard).not.toHaveBeenCalled();
     b.draw(true);
     f.list([entry("lead")]);
     expect(f.chips.get("lead")?.button.label).toBe("View question · Dashboard");
@@ -173,6 +174,7 @@ describe("goal chip", () => {
     b.unmount();
     expect(f.chips.size).toBe(0);
     expect(f.removeItem).toHaveBeenCalledOnce();
+    expect(f.removeCard).toHaveBeenCalledOnce();
     expect(footer).toHaveBeenCalledOnce();
     expect(goalOf("lead")).toBeNull();
   });
