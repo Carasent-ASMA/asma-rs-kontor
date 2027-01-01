@@ -404,9 +404,11 @@ def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None
 
 def verify_reply(state, attempt, payload):
     """Input acceptance is not a verdict. Bind the result to the retained native answer."""
+    from . import reply
+
     retirement = {"unconfirmed": "pass", "unconfirmed_reject": "reject"}
     retiring = payload.get("verdict") in retirement
-    proof = dict(state.get("review_end" if retiring else "reply_proof") or {})
+    proof = dict(state.get("review_end" if "review_end" in state else "reply_proof") or {})
     seal = proof.pop("return_readback_sha256", None)
     active = ((state.get("recovery") or {}).get("attempts") or [attempt])[-1]
     answer = guidance._text(payload.get("answer"))
@@ -416,7 +418,14 @@ def verify_reply(state, attempt, payload):
     verdict = last.lower() if last in ("PASS", "REJECT", "HOLD") else "unreadable"
     terminals = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(proof)
     if "review_end" in state and not retiring:
-        raise guidance.GuidanceError("Unconfirmed review has no verified verdict.")
+        review = state["delivery"]["review"]
+        if (verdict != "pass" or not reply.clean_pass(proof)
+                or ("review_witness" in state and not proof.get("compacted"))
+                or review["role"] not in OPERATIONS or payload.get("role") != review["role"]
+                or payload.get("revision") != review["revision"]
+                or not _ended(state, attempt, state["delivery"]["goal"])):
+            raise guidance.GuidanceError("Require a clean PASS on the assigned revision in both histories.")
+        terminals = {"review_end_sha256"}
     if retiring:
         # A lost-event HOLD can only be recorded by the original owner as
         # unconfirmed and inconclusive. It is never a witnessed HOLD.
