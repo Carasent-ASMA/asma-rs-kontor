@@ -1789,7 +1789,7 @@ try {
     if (operation.standalonePlan!==undefined) {
       const tools=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
       if (!parent || agent.provider!=="claude" || agent.currentModeId!=="plan" ||
-          operation.retirePlan!==undefined || tools.length && operation.planEnd===undefined ||
+          operation.retirePlan!==undefined || operation.planEnd===undefined ||
           [agent,page.agent,head.agent].some(a=>a.backgroundWork?.runningCount!==0 ||
             (a.backgroundWork.count??0)!==0) || pluginHash(tools)!==operation.standalonePlan) throw Error();
       evidence.standalonePlan=operation.standalonePlan;
@@ -1828,8 +1828,17 @@ try {
         ["error","signal","timedOut","canceled","cancelled","interrupted","stopped","background",
          "run_in_background","backgroundTaskId"].every(k=>x[k]==null || x[k]===false) &&
         ["exit","exitCode","exit_code"].every(k=>x[k]===undefined || x[k]===0);
+      // Result metadata can sit beside the message (for example a stopped
+      // tool_result_meta entry). Never discard an unrecognized activity field.
+      const envelopeKeys=new Set(["uuid","type","session_id","message","parent_tool_use_id",
+        "parent_agent_id","timestamp","status"]);
+      const messageKeys=new Set(["id","type","model","role","content","stop_reason","stop_sequence",
+        "usage","status","container","context_management"]);
       if (standalone && history.some(x=>!clear(x) || x.type==="system" ||
-          !clear(x.message) || x.message.content.some(b=>!clear(b)))) throw Error();
+          Object.keys(x).some(k=>!envelopeKeys.has(k)) || !clear(x.message) ||
+          Object.keys(x.message).some(k=>!messageKeys.has(k)) ||
+          x.type==="user" && x.message.stop_reason!=null ||
+          x.message.content.some(b=>!clear(b)))) throw Error();
       function checkTool(block,c) {
         const input=block.input;
         if (block.name!==c.name || !input || typeof input!=="object" || Array.isArray(input) ||
@@ -1847,6 +1856,18 @@ try {
         if (!named(input[key]) || input[key]!==c.detail[field] ||
             Object.keys(input).some(k=>k!==key && !options.includes(k)) ||
             input.run_in_background!==undefined && input.run_in_background!==false) throw Error();
+        // The native adapter projects a subset of the provider input.
+        // Compare all shared options including their camel-case aliases.
+        for (const k of Object.keys(input)) {
+          const alias=k.replace(/_([a-z])/g,(_,c)=>c.toUpperCase());
+          for (const projection of [c.detail,c.metadata,c.detail.input]) {
+            for (const name of [k,alias]) {
+              if (name==="type" && projection===c.detail) continue;
+              if (projection?.[name]!==undefined && pluginHash(projection[name])!==pluginHash(input[k]))
+                throw Error();
+            }
+          }
+        }
       }
       function checkResult(block,c) {
         if (block.is_error!==undefined && block.is_error!==false ||

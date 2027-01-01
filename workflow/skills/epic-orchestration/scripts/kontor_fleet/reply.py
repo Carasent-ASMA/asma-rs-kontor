@@ -1176,9 +1176,9 @@ def proof(
 
         calls = architect.receipt_activity(rows)
         operation["standalonePlan"] = continuation.pool_hash(calls)
-        # The live completion alone does not identify the tools. For a
-        # tool-bearing live turn also verify the provider's complete history.
-        if calls and (terminal or saved and "terminal_event_sha256" in saved):
+        # A native projection can omit a provider call entirely. Require
+        # independent provider evidence even for an apparently empty turn.
+        if terminal or saved and "terminal_event_sha256" in saved:
             operation["planEnd"] = architect.history(state, attempt, place, labels, rows)
     if attempt.get("parent_input") and (state.get("delivery") or {}).get("review"):
         operation["diagnoseReview"] = True
@@ -1439,11 +1439,11 @@ def proof(
     if standalone:
         if operation["standalonePlan"] != data.get("standalonePlan"):
             raise ValueError("The native consultation activity changed.")
-        provider = guidance._sha(data.get("planEnd")) if "planEnd" in operation else None
+        provider = guidance._sha(data.get("planEnd"))
         # Reproduce old receipts without changing their sealed bytes.
-        if not saved or "standalone_activity_sha256" in saved:
-            source["standalone_activity_sha256"] = guidance._hash(
-                ["kontor.standalone-activity.v1", data["standalonePlan"], provider])
+        if not saved or "standalone_provider_sha256" in saved:
+            source["standalone_provider_sha256"] = guidance._hash(
+                ["kontor.standalone-provider.v1", data["standalonePlan"], provider])
     if "reviewTrace" in operation:
         if data.get("reviewTrace") != operation["reviewTrace"]:
             raise ReviewRefusal("Review tools differ between the CLI and SDK.")

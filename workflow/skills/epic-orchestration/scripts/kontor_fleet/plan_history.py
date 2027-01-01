@@ -227,6 +227,8 @@ def check(db, task, policy, *, supplied=None):
     final = selected["attempts"][-1]
     _require(final["assignment_id"] == policy["challenge"])
     if len(rows) == 1:
+        # The selected receipt and adverse reassessment are already checked
+        # by architect.evidence at preparation and architect.current under lock.
         _require(not supplied and "history" not in policy)
         return None
 
@@ -298,15 +300,12 @@ def legacy_activity(db, terms):
         proof = state.get("reply_proof")
         if not proof:
             continue
-        if "standalone_activity_sha256" in proof:
-            guidance._sha(proof["standalone_activity_sha256"])
+        if "standalone_provider_sha256" in proof:
+            guidance._sha(proof["standalone_provider_sha256"])
             continue
-        # The native interval starts at the accepted prompt and ends at
-        # the reply. Adjacent sequence numbers leave no room for a tool.
-        first, last = proof["first"], proof["through"]
-        _require(type(first) is int and type(last) is int and 0 < first < last)
-        if last > first + 1:
-            pending[order] = state
+        # Legacy seals record native sequence numbers only. A provider
+        # call can be absent even from a contiguous two-row native turn.
+        pending[order] = state
     return pending
 
 

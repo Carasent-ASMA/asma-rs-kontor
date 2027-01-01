@@ -494,12 +494,15 @@ class Architect(unittest.TestCase):
         self.assertEqual(h.git_at(self.asw, "status", "--porcelain"), "")
         self.assertEqual(h.git_at(h.cwd, "status", "--porcelain"), "")
 
-    def provider_history(self, worker):
+    def provider_history(self, worker, *, live=False):
         """Complete before any listener attaches. The server's separate SDK exposes durable history."""
         h = self.h
         seat = h.world.agents[worker]
         seat["entries"][1]["item"]["messageId"] = str(uuid.uuid4())
-        h.finish(worker, self.answer)
+        if live:
+            h.terminal_event(worker, self.answer)
+        else:
+            h.finish(worker, self.answer)
         page = h.world.page(seat)
         session = page["agent"]["runtimeInfo"]["sessionId"]
         history = []
@@ -518,14 +521,14 @@ class Architect(unittest.TestCase):
                                model=seat["model"], id=item["messageId"], stop_reason="end_turn")
             history.append(dict(uuid=str(uuid.uuid4()), type=message["role"], session_id=session, message=message))
         sdk = h.cli.parent / "server/node_modules/@anthropic-ai/claude-agent-sdk"
-        sdk.mkdir(parents=True)
+        sdk.mkdir(parents=True, exist_ok=True)
         (sdk / "package.json").write_text(json.dumps(dict(type="module", main="fixture.js")))
         (sdk / "fixture.js").write_text("""
             import fs from "node:fs";
             export const getSessionInfo = (sessionId,{dir}) => ({sessionId,cwd:dir});
-            export const getSessionMessages = () => JSON.parse(fs.readFileSync("provider.json","utf8"));
+            export const getSessionMessages = id => JSON.parse(fs.readFileSync("provider-"+id+".json","utf8"));
         """)
-        return h.cli / "provider.json", history
+        return h.cli / ("provider-" + session + ".json"), history
 
     def test_receipt_across_pack_revision_only(self):
         from kontor_fleet import architect
@@ -719,7 +722,8 @@ class Architect(unittest.TestCase):
         original = sdk.read_bytes()
 
         def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
-            h.terminal_event(worker, self.answer)
+            live_path, live_history = self.provider_history(worker, live=True)
+            live_path.write_text(json.dumps(live_history))
             return f.suite.wait(state, attempt, labels, rows, 8)
 
         if idle:

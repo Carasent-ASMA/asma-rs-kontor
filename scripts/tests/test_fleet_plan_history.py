@@ -55,7 +55,8 @@ class History(unittest.TestCase):
             return self.failed_lookup(worker)
 
         def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
-            h.terminal_event(worker, a.answer)
+            path, history = a.provider_history(worker, live=True)
+            path.write_text(json.dumps(history))
             return f.suite.wait(state, attempt, labels, rows, 8)
 
         sdk = h.cli / "node_modules/@getpaseo/client/fixture.js"
@@ -163,6 +164,45 @@ class History(unittest.TestCase):
         self.assertNotIn("reply_proof", h.state("consult"))
         return worker, call, history, path
 
+    def test_live_provider_only_call(self):
+        h, a = self.h, self.a
+        self.assertEqual(a.send()["status"], "accepted")
+        h.world.process_requests()
+        worker = h.state("consult")["attempts"][-1]["agent_id"]
+
+        def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
+            path, history = a.provider_history(worker, live=True)
+            use = dict(type="tool_use", name="Agent", id="sub", input=dict(prompt="look up"))
+            result = dict(type="tool_result", tool_use_id="sub", status="stopped", content="stopped_during_run")
+            history[3:3] = [
+                dict(history[1], uuid=str(uuid.uuid4()), message=dict(history[1]["message"], id="sub-turn",
+                                                                     stop_reason="tool_use", content=[use])),
+                dict(history[2], uuid=str(uuid.uuid4()), message=dict(role="user", content=[result]))]
+            path.write_text(json.dumps(history))
+            return self.f.suite.wait(state, attempt, labels, rows, 8)
+
+        with patch.object(dispatch.reply, "wait", new=complete):
+            self.assertEqual(a.send()["status"], "history_unconfirmed")
+        self.assertNotIn("reply_proof", h.state("consult"))
+        self.assertFalse(self.f.records())
+
+    def test_single_reassessment(self):
+        order = self.review("consult")
+        real = team.publish
+
+        def reassess(*args, **kwargs):
+            self.a.reassess_report()
+            return real(*args, **kwargs)
+
+        # The first attempt loses the race after preflight. The next one
+        # must fail before publication even with only one consultation.
+        with patch.object(team, "publish", side_effect=reassess) as publication:
+            self.assertIn("reason", self.f.plan(order))
+            publication.assert_called_once()
+        with patch.object(team, "publish", side_effect=AssertionError("adverse result")):
+            self.assertIn("reason", self.f.plan(order))
+        self.assertFalse(self.f.records())
+
     def test_live_tools_need_provider(self):
         h, a = self.h, self.a
         self.assertEqual(a.send()["status"], "accepted")
@@ -189,18 +229,19 @@ class History(unittest.TestCase):
         h.world.process_requests()
         worker = h.state("consult")["attempts"][-1]["agent_id"]
         call = dict(type="tool_call", name="Read", callId="lookup", status="completed",
-                    detail=dict(type="read", filePath="README.md"), error=None)
-        use = dict(type="tool_use", name="Read", id="lookup", input=dict(file_path="README.md"))
+                    detail=dict(type="read", filePath="README.md", offset=10, limit=3), error=None)
+        use = dict(type="tool_use", name="Read", id="lookup", input=dict(file_path="README.md", offset=10, limit=3))
         result = dict(type="tool_result", tool_use_id="lookup", content=[dict(type="text", text="contents")])
         seat, history, path = self.tool_history(worker, call, use, result)
-        history[3]["message"]["content"][0]["input"]["file_path"] = "other"
-        path.write_text(json.dumps(history))
-        self.assertEqual(a.send()["status"], "history_unconfirmed")
-        history[3]["message"]["content"][0]["input"]["file_path"] = "README.md"
+        for change in (dict(file_path="other"), dict(offset=2000), dict(limit=400)):
+            with self.subTest(change=change), patch.dict(use["input"], change):
+                path.write_text(json.dumps(history))
+                self.assertEqual(a.send()["status"], "history_unconfirmed")
+                self.assertNotIn("reply_proof", h.state("consult"))
         path.write_text(json.dumps(history))
         self.assertEqual(a.send()["status"], "reply_observed")
         state = h.state("consult")
-        self.assertIn("standalone_activity_sha256", state["reply_proof"])
+        self.assertIn("standalone_provider_sha256", state["reply_proof"])
         architect._report(state)
         seat["entries"][-2]["item"]["status"] = "stopped"
         h.world.write()
@@ -219,13 +260,15 @@ class History(unittest.TestCase):
         result = dict(type="tool_result", tool_use_id="lookup", content="read_only")
         seat, history, path = self.tool_history(worker, call, block, result)
         for change in ("agent", "unknown", "stopped", "background", "hidden", "no-result", "mismatch",
-                       "count", "detached", "pending", "signal", "agent-read", "truncated"):
+                       "count", "detached", "pending", "signal", "agent-read", "truncated", "result-meta"):
             altered = deepcopy(history)
             use = altered[3]["message"]["content"][0]
             reply = altered[4]["message"]["content"][0]
             item = deepcopy(call)
             activity = {}
-            if change == "agent":
+            if change == "result-meta":
+                altered[4]["tool_result_meta"] = [dict(id="lookup", call_ended="stopped_during_run")]
+            elif change == "agent":
                 use.update(name="Agent", input=dict(prompt="look up"))
                 item.update(name="Agent", detail=dict(type="unknown", input=use["input"], output="read_only"))
             elif change in ("unknown", "stopped"):
@@ -262,7 +305,7 @@ class History(unittest.TestCase):
         accepted = a.send()
         self.assertEqual(accepted["status"], "reply_observed", accepted)
         state = h.state("consult")
-        self.assertIn("standalone_activity_sha256", state["reply_proof"])
+        self.assertIn("standalone_provider_sha256", state["reply_proof"])
         architect._report(state)
         history[4]["message"]["content"][0]["status"] = "stopped"
         path.write_text(json.dumps(history))
@@ -309,6 +352,10 @@ class History(unittest.TestCase):
                     h.record("consult", outcome="intervention", executor=worker, verifier=checker,
                              evidence=dict(payload, result_sha256="f"*64))
         self.assertEqual(h.state("consult"), state)
+        retired = dict(plan=PLAN, advisor=worker, challenge="consult", response="Original concerns.")
+        self.assertIn("reason", f.plan(dict(tasks=f.terms["tasks"], project_id="p", ticket_topic=TOPIC,
+                                           quality={TASK: retired})))
+        self.assertFalse(f.records())
         supervision.retire(h.project, "consult")
         latest = self.review("revised", PLAN + " Test cancellation.")
         latest["quality"][TASK]["predecessors"] = {identity: self.disposition(report)}
@@ -372,6 +419,12 @@ class History(unittest.TestCase):
         self.assertEqual(len(f.records()), 1)
         self.assertEqual(len(h.world.agents), 3)
         self.assertEqual(result["started_before"], [])
+        extension = delivery._read(result["delivery_id"], envelope=True)["lifecycle"]
+        for order in ("consult", "revised"):
+            advisor = h.state(order)["attempts"][-1]["agent_id"]
+            for role in (None, "QA", "AUD"):
+                with self.assertRaises(ValueError):
+                    quality.independent(extension, dict(task=TASK, review=role), dict(agent_id=advisor))
         with guidance._history(h.project) as db:
             self.assertEqual(lead_goal._count(db, f.goal()), 3)
             for table in ("results", "slots", "dispatch", "pins"):
@@ -521,10 +574,16 @@ class History(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     record()
         world.write()
-        for change in ("missing", "different", "background", "incomplete", "new-input", "changed-output"):
+        self.assertEqual(history[4]["message"]["content"], [call["error"]])
+        for change in ("missing", "different", "background", "incomplete", "new-input", "changed-output",
+                       "stopped_during_run", "unknown-result"):
             changed = deepcopy(history)
             block = changed[3]["message"]["content"][0]
-            if change == "missing":
+            if change == "stopped_during_run":
+                changed[4]["tool_result_meta"] = [dict(id="lookup", call_ended="stopped_during_run")]
+            elif change == "unknown-result":
+                changed[4]["message"]["tool_result_meta"] = [dict(id="lookup", call_ended="unknown")]
+            elif change == "missing":
                 del changed[4]
             elif change == "different":
                 block["input"]["command"] = "ls elsewhere"

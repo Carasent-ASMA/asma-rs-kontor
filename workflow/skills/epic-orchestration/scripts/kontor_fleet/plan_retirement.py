@@ -134,14 +134,19 @@ def retain(db, fields, digest, payload, witness):
     db.execute("""CREATE TABLE IF NOT EXISTS plan_retirement_witnesses (
         assignment_id TEXT PRIMARY KEY, verifier TEXT, report TEXT, checker TEXT, observation TEXT, seal TEXT)""")
     values = (fields["assignment_id"], verifier, payload["result_sha256"], checker, observation)
-    seal = guidance._hash([state, values, digest, guidance._hash(payload), guidance._hash(fields)])
+    seal = _seal(state, values, digest, guidance._hash(payload), guidance._hash(fields))
     db.execute("INSERT INTO plan_retirement_witnesses VALUES (?,?,?,?,?,?)", (*values, seal))
+
+
+def _seal(state, values, digest, payload, request):
+    # Only the complete provider envelope check can authorize this settlement.
+    return guidance._hash(["kontor.retire-plan.provider.v1", state, values, digest, payload, request])
 
 
 def retained(db, state, result):
     _require("plan_retirement_witnesses" in lead_goal._tables(db))
     row = db.execute("SELECT * FROM plan_retirement_witnesses WHERE assignment_id=?", (result.assignment,)).fetchone()
-    _require(row and row[-1] == guidance._hash([state, row[:-1], result.evidence, result.payload, result.request]))
+    _require(row and row[-1] == _seal(state, row[:-1], result.evidence, result.payload, result.request))
     for digest in row[2:5]:
         guidance._sha(digest)
     return row[2], lead_goal._lead(row[1])
