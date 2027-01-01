@@ -11,8 +11,9 @@ export const runState = (run: TeamRun) => run.decision ? "needs" :
   run.slots.length && run.slots.every(s => s.state === "done") ? "done" :
   run.slots.some(s => s.state === "working") ? "working" :
   run.slots.some(s => s.state === "blocked" || s.state === "permission") ? "blocked" :
-  run.slots.some(s => s.state === "unknown") ? "unknown" : "idle";
-const states = { ...filters, blocked: "Blocked", unknown: "Unknown", idle: "Idle", permission: "Permission" };
+  run.slots.some(s => s.state === "unknown") ? "unknown" :
+  run.slots.length && run.slots.every(s => s.state === "closed") ? "closed" : "idle";
+const states = { ...filters, closed: "Closed", blocked: "Blocked", unknown: "Unknown", idle: "Idle", permission: "Permission" };
 export function teamChip(snapshot: TeamSnapshot) {
   const count = (key: string) => snapshot.runs.filter(r => runState(r) === key).length;
   const needs = count("needs"), active = count("working"), done = count("done");
@@ -33,7 +34,7 @@ const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
 const grow = { flex: 1, minWidth: 0 } as const;
 const hit = { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" } as const;
 const icons = { done: "CircleCheck", needs: "CircleAlert", working: "LoaderCircle", blocked: "OctagonAlert",
-  unknown: "CircleHelp", idle: "CircleDashed", permission: "LockKeyhole" };
+  unknown: "CircleHelp", closed: "CircleStop", idle: "CircleDashed", permission: "LockKeyhole" };
 type State = keyof typeof icons;
 export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen, onReply }: Props) {
   const { width, fontScale } = useWindowDimensions();
@@ -73,6 +74,10 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     catch { update({ feedback: "Couldn’t confirm this chat. Refresh Teams or open it in Paseo." }); }
     finally { setBusy(false); }
   };
+  const roleLabel = (r: TeamRun, slot: Specialist) => {
+    const peers = r.slots.filter(s => s.role === slot.role);
+    return peers.length > 1 ? slot.role + " " + (peers.indexOf(slot) + 1) : slot.role;
+  };
   const roleState = (r: TeamRun, slot: Specialist) => r.decision?.slot === slot.id ? "needs" : slot.state;
   const repeated = (r: TeamRun) => runs.some(other => r.id !== other.id && r.ticket === other.ticket);
   const keyLine = (r: TeamRun) => [r.ticket, r.template, repeated(r) && new Date(r.started).toLocaleTimeString(),
@@ -96,10 +101,10 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
         {r.slots.map(slot => {
           const s = roleState(r, slot);
           return <Pressable key={slot.id} testID={"role-" + r.id + "-" + slot.id} accessibilityRole="button"
-            accessibilityLabel={slot.role + ", " + slot.id + ", " + states[s]} disabled={!slot.agentId || busy}
-            onPress={() => slot.agentId && open(slot.agentId)} style={{ ...hit, flexGrow: 1, flexBasis: narrow ? 50 : 60 }}>
+            accessibilityLabel={roleLabel(r, slot) + ", " + (slot.caption || slot.id) + ", " + states[s]} disabled={!slot.agentId || busy}
+            onPress={() => slot.agentId && open(slot.agentId)} style={{ ...hit, flexGrow: 1, flexBasis: fontScale > 1 ? Math.round(60 * fontScale) : narrow ? 50 : 60 }}>
             <View style={{ ...hit, alignSelf: "stretch", minHeight: 27, padding: 3, borderRadius: 7, backgroundColor: c.surface2 }}>
-              {badge(s, slot.role)}
+              {badge(s, roleLabel(r, slot))}
             </View>
           </Pressable>;
         })}
@@ -158,7 +163,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     {r.slots.map(s => <Pressable key={s.id} accessibilityRole="button" disabled={!s.agentId || busy} testID={"member-" + s.id}
       onPress={() => s.agentId && open(s.agentId)} style={{ ...row, ...border, paddingBottom: 13, minHeight: 62 }}>
       <View style={{ ...grow, gap: 5 }}><View style={{ ...row, justifyContent: "space-between", flexWrap: "wrap" }}>
-        {txt(s.role.toLowerCase() === s.id ? s.role : s.role + " · " + s.id.replace(/[-_]/g, " "), c.foreground, 16, true)}{badge(roleState(r, s))}</View>
+        {txt(s.caption ? roleLabel(r, s) + " · " + s.caption : s.role.toLowerCase() === s.id ? s.role : s.role + " · " + s.id.replace(/[-_]/g, " "), c.foreground, 16, true)}{badge(roleState(r, s))}</View>
         {txt(s.detail || states[s.state], c.foreground, 14)}{s.model && txt(s.model, c.foregroundMuted, 13)}</View>
       {s.agentId && icon("ChevronRight", c.foregroundMuted)}
     </Pressable>)}
@@ -174,7 +179,7 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
       {control("info", "About Teams", "Info", () => showMore(!more))}
       {control("close", "Close Teams", "X", close)}
     </View>
-    {more && <View style={{ padding: 12 }}>{txt("Each run has its own roster. Idle and missing specialists do not count as done. Permission requests stay in Paseo.", c.foregroundMuted, 14)}</View>}
+    {more && <View style={{ padding: 12 }}>{txt("Teams group specialists by ticket under this lead. Idle and missing specialists do not count as done. Permission requests stay in Paseo.", c.foregroundMuted, 14)}</View>}
     {m.feedback && snapshot && <View accessibilityLiveRegion="polite" style={{ padding: 10 }}>{txt(m.feedback)}</View>}
     {changed && snapshot && <View style={{ ...row, padding: 10 }}>{txt("Question changed. Draft: " + m.draft?.text)}
       {button("discard", "Discard draft", () => update({ draft: undefined }))}</View>}

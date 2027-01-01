@@ -93,6 +93,31 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   await expect(handlers.get("teams.runs")!(query, { ...context, account: { service: true } })).rejects.toThrow();
   await expect(handlers.get("teams.runs")!({ ...query, serverId: "elsewhere" }, context)).rejects.toThrow();
   expect((await read()).runs[0]).toMatchObject({ title: "Save draft", slots: [{ state: "idle" }, { state: "unknown" }] });
+  // No placement command for these sessions. Discover across pages and
+  // workspaces, coalesce the repeated ticket, and retain every QA target.
+  const extra = (ticket: string, status: string, parent = lead) => ({
+    ...child, id: randomUUID(), labels: { role: "QA", task: ticket, "paseo.parent-agent-id": parent },
+    workspaceId: "qa", status, title: "Testing",
+  });
+  const closed = extra("DEMO-2", "closed"), review = extra("DEMO-3", "initializing"), error = extra("DEMO-3", "error");
+  const pages = vi.fn(async ({ page }: { page: { cursor?: string } }) => page.cursor === undefined ?
+    { entries: [child, closed, review].map(agent => ({ agent })), pageInfo: { hasMore: true, nextCursor: "more" } } :
+    { entries: [closed, error, extra("DEMO-4", "running", randomUUID()), extra("OTHER-1", "idle")].map(agent => ({ agent })),
+      pageInfo: { hasMore: false } });
+  Object.assign(paseo.agents, { list: pages });
+  const discover = async () => snapshotSchema.parse(await handlers.get("teams.runs")!({ ...query, candidates: [], discover: true }, context));
+  const discovered = await discover();
+  expect(pages).toHaveBeenCalledTimes(2);
+  expect(discovered.runs.map(r => r.ticket)).toEqual(["DEMO-3", "DEMO-2"]);
+  expect(discovered.runs[1]!.slots.map(s => s.agentId)).toEqual([id, null, closed.id]);
+  expect(discovered.runs[1]!.slots.at(-1)!.state).toBe("closed");
+  expect(discovered.runs[0]!.slots.find(s => s.agentId === review.id)?.state).toBe("working");
+  expect(discovered.runs[0]!.slots.find(s => s.agentId === error.id)?.state).toBe("blocked");
+  expect(discovered.runs[0]!.decision).toBeNull();
+  expect((await discover()).runs[0]!.id).toBe(discovered.runs[0]!.id);
+  bound = false;
+  expect((await discover()).runs).toEqual([]);
+  bound = true;
   const goal = { owner: lead, id: "goal", version: 2, status: "needs", name: "Drafts", result: "Save drafts", merge: false, release: false,
     now: "Store where?", limit: null, epic: null, runs: 1, started: null, suggested: null, button: null, history: [] };
   const write = () => writeFileSync(join(goalFolder(), lead + ".json"), JSON.stringify(goal));
@@ -102,6 +127,7 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
     options: [{ label: "Device", consequence: "Offline" }, { label: "Cloud", consequence: "Sync" }] };
   expect((await call({ request, action: "decision", decision, revision: 2 })).revision).toBe(3);
   expect((await read()).runs[0]!.decision).toEqual(decision);
+  expect((await discover()).runs.find(r => r.ticket === "DEMO-2")).toMatchObject({ id: run.id, revision: 3, decision });
   const answer = { agentId: lead, ...question, text: "Device", team: { serverId: "local", workspaceId: "desk", revision: 3, runId: run.id } };
   const reply = (input = answer) => handlers.get("goals.reply")!(input, context);
   const goals = start(); cleanup.push(goals.stop);

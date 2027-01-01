@@ -41,6 +41,25 @@ export function teamSnapshot(state = ""): TeamSnapshot {
     schema: 1, lead: "10000000-0000-4000-8000-000000000001", serverId: "demo-host", project: "DEMO",
     workspaceId: "demo-lead", observed, revision: 1, runs, ungrouped: [],
   };
+  if (state === "automatic") {
+    let nextSlot = 0;
+    function ticket(id: string, key: number, title: string, roles: string[], current: number, captions: string[]): TeamRun {
+      const group = run(id, key, title, "Direct", roles, current);
+      return { ...group, templateId: "", templateRevision: "", revision: 0, slots: group.slots.map((slot, index) => ({
+        ...slot, id: "native-" + (++nextSlot), caption: captions[index]!, model: models[index % models.length]!,
+        state: index === current ? "working" : index === 0 ? "closed" : "idle",
+        detail: index === current ? "In progress" : index === 0 ? "Session closed" : "No active turn",
+      })) };
+    }
+    snapshot.runs = [
+      ticket("drafts", 9937, "Protect unsaved drafts", ["SA", "SWE", "QA"], 1,
+        ["Storage design", "Draft storage", "Recovery checks"]),
+      ticket("forms", 9938, "Save form progress", ["SA", "SWE", "QA", "AUD", "UAT"], 2,
+        ["Form design", "Save progress", "Form checks", "Form review", "Check the recovery prompt"]),
+      ticket("restore", 9939, "Restore a previous version", ["SA", "SWE", "SWE", "QA", "QA", "AUD"], 2,
+        ["Version history", "Desktop recovery", "Phone recovery", "Offline checks", "Sync checks", "Version review"]),
+    ];
+  }
   if (state === "empty") snapshot.runs = [];
   if (state === "partial") {
     drafts.slots[3] = { ...drafts.slots[3]!, state: "unknown", agentId: null, detail: "", model: null };

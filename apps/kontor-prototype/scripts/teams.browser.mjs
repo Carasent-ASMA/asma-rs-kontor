@@ -95,6 +95,10 @@ async function verify(width, theme, scale, state = "") {
   try {
     await page.goto(origin + "/?embed=1&scenario=teams&teamState=" + state + "&theme=" + theme + "&textScale=" + scale + "&pointer=" + (touch ? "coarse" : "fine"));
     await id("teams-chip").waitFor();
+    if (state === "automatic") {
+      assert.match(await id("teams-chip").innerText(), /Teams 3.*3 working/);
+      await capture("chip");
+    }
     if (!state) {
       assert.match(await id("teams-chip").innerText(), /5.*1 needs you.*3 working.*1 done/);
       if (scale === 1) await capture("chip");
@@ -110,6 +114,54 @@ async function verify(width, theme, scale, state = "") {
     }
     await id("team-drafts").waitFor();
     await capture("teams");
+    if (state === "automatic") {
+      await count(3);
+      assert.match(await id("teams-sheet").innerText(), /3 teams.*14 specialists/s);
+      assert.equal(await page.locator('[data-testid^="role-"]').count(), 14);
+      assert.match(await id("filter-done").innerText(), /Done 0/);
+      assert.match(await id("role-restore-native-9").getAttribute("aria-label"), /Closed/);
+      const repeated = [[10, "SWE 1", "Desktop recovery"], [11, "SWE 2", "Phone recovery"],
+        [12, "QA 1", "Offline checks"], [13, "QA 2", "Sync checks"]];
+      for (const [slot, label, caption] of repeated) {
+        const role = id("role-restore-native-" + slot);
+        assert.equal((await role.innerText()).replace(/\s+/g, " "), label);
+        assert((await role.getAttribute("aria-label")).includes(caption));
+        assert(await role.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return [...node.querySelectorAll("svg,div")].every(child => {
+            const rect = child.getBoundingClientRect();
+            return rect.left >= box.left - 1 && rect.right <= box.right + 1;
+          });
+        }), label + " overflows its touch target");
+      }
+      if (width === 320) {
+        await scrollToEnd("list");
+        await capture("repeated");
+      }
+      const roundTrip = async (target, expected) => {
+        await press(target);
+        assert.equal(await id("specialist-chat").innerText(), expected);
+        await press("return-lead");
+        await id(target).waitFor();
+      };
+      for (const [run, size, first] of [["drafts", 3, 1], ["forms", 5, 4], ["restore", 6, 9]]) {
+        const chat = i => "specialist-" + run + "-" + (i - first);
+        for (let i = first; i < first + size; i++) await roundTrip("role-" + run + "-native-" + i, chat(i));
+        await press("team-" + run);
+        await id("member-native-" + first).waitFor();
+        assert.equal(await page.locator('[data-testid^="member-"]').count(), size);
+        assert.doesNotMatch(await id("detail").innerText(), /native[- ]\d/i);
+        if (run === "restore") {
+          for (const [slot, label, caption] of repeated) {
+            assert((await id("member-native-" + slot).innerText()).includes(label + " · " + caption));
+          }
+          await capture("roster");
+        }
+        for (let i = first; i < first + size; i++) await roundTrip("member-native-" + i, chat(i));
+        if (touch) await press("back");
+      }
+      return;
+    }
     if (state === "partial") {
       assert.match(await id("teams-sheet").innerText(), /3 of 4 listed/i);
       assert(await id("role-drafts-Auditor").isDisabled());
@@ -150,6 +202,11 @@ async function verify(width, theme, scale, state = "") {
       assert.equal(await id("specialist-chat").innerText(), "second-3");
       await press("return-lead");
       await expectScroll("list", listY);
+      // At enlarged text the title can be partly above the role we just opened.
+      // Measure the actual position once the entire team button is within reach.
+      await id("team-again").scrollIntoViewIfNeeded();
+      const teamY = await id("list").evaluate(element => element.scrollTop);
+      assert(teamY > 0);
       await press("team-again");
       const detailY = await scrollToEnd("detail");
       await capture("duplicate-role");
@@ -159,7 +216,7 @@ async function verify(width, theme, scale, state = "") {
       await id("member-Regression").waitFor();
       await expectScroll("detail", detailY);
       await press("back");
-      await expectScroll("list", listY);
+      await expectScroll("list", teamY);
       return;
     }
     assert.equal(await page.locator('[data-testid^="role-"]').count(), 19);
@@ -244,6 +301,10 @@ try {
   for (const state of ["empty", "loading", "error", "partial", "long", "changed", "uncertain", "another"]) {
     await verify(320, "light", 1.5, state);
     console.log("PASS", state);
+  }
+  for (const [width, theme, scale] of [[390, "dark", 1], [320, "light", 1.5], [1240, "dark", 1]]) {
+    await verify(width, theme, scale, "automatic");
+    console.log("PASS automatic", width, theme, scale);
   }
   assert.deepEqual(errors, []);
 } finally {

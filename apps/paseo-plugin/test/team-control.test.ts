@@ -66,3 +66,33 @@ it("invalidates a tapped destination after a move or replacement", () => {
   expect(destination(data("old", "x"), "x")).not.toEqual(destination(data("new", "x"), "x"));
   expect(destination(data("old", "y"), "x")).toBeNull();
 });
+
+it("discovers a lead through label-only children without registration and clears a stale or detached lead", async () => {
+  const lead = sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } });
+  const child = sessionEntry("child", { status: "closed", labels: { "paseo.parent-agent-id": lead.id, task: "DEMO-1", role: "QA" } });
+  const state = { ...emptyDirectoryState(false), status: "ready" as const, entries: [lead, child] };
+  const remove = vi.fn(), openScreen = vi.fn();
+  const addComposerPill = vi.fn(() => ({ remove, update: vi.fn() }));
+  const rpc = vi.fn(async (contract: { name: string }, data: object) => contract.name === teamIndex.name ? [] :
+    { ...data, revision: 0, runs: [{ id: "ticket", slots: [{ state: "idle" }] }] });
+  vi.useFakeTimers();
+  const stop = contributeTeams({ addScreen: () => vi.fn(), addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
+  try {
+    notify(state);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(addComposerPill).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      agentId: "lead", workspaceId: "desk", button: expect.objectContaining({ title: "Teams 1", label: "Teams 1" }),
+    }));
+    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "teams.runs" }),
+      { lead: "lead", serverId: "host", workspaceId: "desk", candidates: ["child"], discover: true, titles: false });
+    notify({ ...state, entries: [child] });
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(remove).toHaveBeenCalledOnce();
+    notify(state);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(addComposerPill).toHaveBeenCalledTimes(2);
+    notify({ ...state, entries: [lead] });
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(remove).toHaveBeenCalledTimes(2);
+  } finally { stop(); vi.useRealTimers(); }
+});

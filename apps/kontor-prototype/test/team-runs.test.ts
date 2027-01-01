@@ -12,6 +12,16 @@ describe("Teams in a lead chat", () => {
     expect(runs.filter(run => run.decision)).toHaveLength(1);
     expect(runs.filter(run => run.slots.every(slot => slot.state === "done"))).toHaveLength(1);
   });
+  it("keeps fourteen native chats across three tickets and distinguishes repeated roles", () => {
+    const { runs, ungrouped } = snapshotSchema.parse(teamSnapshot("automatic"));
+    expect(runs.map(run => [run.ticket, run.slots.length])).toEqual([["DEMO-9937", 3], ["DEMO-9938", 5], ["DEMO-9939", 6]]);
+    expect(new Set(runs.flatMap(run => run.slots.map(slot => slot.agentId))).size).toBe(14);
+    expect(runs[2]!.slots.filter(s => s.role === "SWE").map(s => s.caption)).toEqual(["Desktop recovery", "Phone recovery"]);
+    expect(runs[2]!.slots.filter(s => s.role === "QA").map(s => s.id)).toEqual(["native-12", "native-13"]);
+    expect(runs.flatMap(run => run.slots).filter(s => s.state === "done")).toHaveLength(0);
+    expect(runs[2]!.slots.map(s => s.state)).toEqual(["closed", "idle", "working", "idle", "idle", "idle"]);
+    expect(ungrouped).toEqual([]);
+  });
   it("changes the exact question or applies a new observation without altering the original run", () => {
     const source = teamSnapshot();
     const changed = snapshotSchema.parse(afterDecision(source, "drafts", true));

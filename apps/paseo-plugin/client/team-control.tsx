@@ -1,3 +1,4 @@
+import { TASK_JIRA_LABELS } from "../shared/ticket-roles";
 import { useEffect, useSyncExternalStore } from "react";
 import { Text } from "react-native";
 import type { PluginClientContext, PluginButtonRegistration, PluginScreenProps } from "@getpaseo/plugin/client";
@@ -11,7 +12,7 @@ import { openSessionById } from "./session-actions";
 const screenId = "kontor-teams";
 type Lead = { lead: string; workspaceId: string };
 type Item = Lead & {
-  memory: ReturnType<typeof createTeamMemory>; generation: number; revision: number; project?: string;
+  opened?: boolean; memory: ReturnType<typeof createTeamMemory>; generation: number; revision: number; project?: string;
   snapshot: TeamSnapshot | null; error?: string; pill?: PluginButtonRegistration; label?: string;
 };
 
@@ -46,7 +47,7 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
     try {
       const candidates = entries.filter(e => (e.parentAgentId ?? e.labels["paseo.parent-agent-id"]) === lead &&
         !isArchivedSession(e)).map(e => e.id).slice(0, 80);
-      const snapshot = await client.rpc(readTeamRuns, { serverId, workspaceId, lead, candidates });
+      const snapshot = await client.rpc(readTeamRuns, { serverId, workspaceId, lead, candidates, discover: true, titles: !!item.opened });
       if (!live(item) || generation !== item.generation) return null;
       if (snapshot.lead !== lead || snapshot.serverId !== serverId || snapshot.workspaceId !== workspaceId ||
           (item.project === snapshot.project && snapshot.revision < item.revision) || !snapshot.runs.length) throw new Error("Unconfirmed team");
@@ -55,13 +56,15 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
         item.memory = createTeamMemory();
       }
       const draft = item.memory.draft;
-      if (draft && !snapshot.runs.some(r => r.id === draft.runId)) item.memory.draft = undefined;
+      const includes = (id: string) => snapshot.runs.find(r => r.id === id || r.groupedRunIds?.includes(id));
+      if (draft && !includes(draft.runId)) item.memory.draft = undefined;
+      if (item.memory.selected) item.memory.selected = includes(item.memory.selected)?.id;
       item.revision = snapshot.revision;
       item.snapshot = snapshot;
       item.error = undefined;
       const label = teamChip(snapshot);
       if (item.label !== label) {
-        const button = { title: "Teams", icon: "Users", label, behavior: { kind: "action" as const,
+        const button = { title: label, icon: "Users", label, behavior: { kind: "action" as const,
           onPress: () => { if (live(item) && item.snapshot) client.openScreen({ screenId, params: { lead, workspaceId, serverId } }); } } };
         if (item.pill) item.pill.update(button);
         else item.pill = client.addComposerPill({ id: "lead-teams", workspaceId, agentId: lead, button });
@@ -78,7 +81,12 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
     useSyncExternalStore(subscribe, () => version);
     const item = items.get(params.lead ?? "");
     const valid = item && item.workspaceId === params.workspaceId && serverId === params.serverId && host.id === serverId;
-    useEffect(() => { if (valid) void refresh(item); }, [item, valid]);
+    useEffect(() => {
+      if (!valid) return;
+      item.opened = true;
+      void refresh(item);
+      return () => { item.opened = false; };
+    }, [item, valid]);
     if (!valid) return <Text style={{ color: theme.colors.foreground }}>Open Teams from the original lead chat.</Text>;
     const { lead, workspaceId, snapshot } = item;
     return <TeamsView colors={theme.colors} snapshot={snapshot} memory={item.memory} error={item.error}
@@ -108,13 +116,23 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       const leads: Lead[] = [];
       for (const e of entries) if (e.labels.role === "LSA" && e.workspaceId && !isArchivedSession(e) && e.status !== "closed")
         leads.push({ lead: e.id, workspaceId: e.workspaceId });
+      // The directory is a discovery hint only. The server checks the native
+      // parent, project and ticket again before the chip can show any counts.
       const selected = new Set<string>();
+      for (const e of entries) {
+        const parent = e.parentAgentId ?? e.labels["paseo.parent-agent-id"];
+        if (parent && !isArchivedSession(e) && (e.labels.role || e.labels["kontor.role"]) &&
+            TASK_JIRA_LABELS.some(key => !!e.labels[key])) selected.add(parent);
+      }
       for (let i = 0; i < leads.length; i += 500) {
         const found = await client.rpc(teamIndex, { serverId, leads: leads.slice(i, i + 500) });
         if (stopped || epoch !== sequence) return;
         for (const id of found) selected.add(id);
       }
-      for (const [id, item] of items) if (!selected.has(id)) { remove(item); items.delete(id); publish(); }
+      const eligible = new Set(leads.map(row => row.lead));
+      for (const [id, item] of items) if (!eligible.has(id) || !selected.has(id)) {
+        remove(item); items.delete(id); publish();
+      }
       const work = [];
       for (const row of leads) {
         if (!selected.has(row.lead)) continue;
