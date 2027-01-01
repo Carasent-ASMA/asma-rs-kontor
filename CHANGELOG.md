@@ -56,6 +56,32 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `kontor config resolve` exposes the verified selection as read-only versioned
   JSON for non-Rust consumers.
 
+- The daemon executable, review-desk and credential operator commands and the
+  service apply/edit paths select the registered project folder when no
+  explicit flag or environment folder is given; the service reads a launchd
+  environment override, diagnoses duplicate/conflicting/missing launch
+  settings, verifies the local registration and keeps legacy own-copy jobs
+  supported (ASMA-9861).
+- Paseo plugin identity, session-prompt scripts and installation resolve the
+  registered project through the offline `kontor config resolve` interface,
+  verify the resolved project identity, refuse broken registrations instead of
+  falling back to legacy ASMA, and keep explicit environment precedence and
+  running-session revisions (ASMA-9862).
+- `kontor config trial run` runs a process and its children under one private
+  `KONTOR_TRIAL_ROOT` with separate homes, XDG, Paseo, temp, state,
+  configuration copy and loopback port; the CLI, daemon, plugin and install
+  scripts reject live aliases, unsafe roots, live ports and paths escaping the
+  root, strip inherited credential/plugin overrides and remove the trial root
+  after exit unless `--keep` is given (ASMA-9863).
+- `kontor config show`, `status`, `validate`, `diff`, `bind`, `apply` and
+  `rollback` expose offline hash-only reports, drift, pending restarts and
+  component readback; bind/apply/rollback delegate to the existing workflow
+  and plugin operations behind explicit approval digests and expected-active
+  fences, never exposing file contents or secret values (ASMA-9864).
+- Project-init ships the complete example set including `goals.yml` and
+  `pr-keeper.yml`; the unified configuration release runbook documents
+  reconciliation, backup, installation, readback and rollback (ASMA-9865).
+
 ### Fixed
 
 - Fleet registration diagnostics name the unreadable record path without
