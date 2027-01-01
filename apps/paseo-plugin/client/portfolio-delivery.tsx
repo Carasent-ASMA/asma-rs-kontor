@@ -164,8 +164,8 @@ function MilestoneBar({ goal, colors }: { goal: DeliveryGoal; colors: Colors }) 
 }
 
 function StageColumns({ colors }: { colors: Colors }) {
-  return <View style={{ flexDirection: "row", gap: 4, paddingHorizontal: 10 }}>
-    {["Plan", "Build", "Qualify", "Merge", "Deploy"].map((label) => <Text key={label} style={{ flex: 1, color: colors.foregroundMuted, textAlign: "center", ...SMALL }}>{label}</Text>)}
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, paddingHorizontal: 10 }}>
+    {["Plan", "Build", "Qualify", "Merge", "Deploy"].map((label) => <Text key={label} style={{ flexGrow: 1, flexBasis: 40, color: colors.foregroundMuted, textAlign: "center", ...SMALL }}>{label}</Text>)}
   </View>;
 }
 
@@ -233,7 +233,7 @@ function TrendCard({ trend, period, compare, colors, zone }: {
           }} />
         </View>)}
       </View>
-      <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <Text style={{ color: colors.foregroundMuted, ...SMALL }}>{leftAxis}</Text>
         {compare && previousBuckets ? <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap" }}>
           <Text style={{ color: textPrimary(colors), ...SMALL }}>● Current</Text>
@@ -567,7 +567,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
             <Text style={{ color: categoryColor(goal.milestoneCategory, colors), ...SMALL, fontWeight: "600", flexShrink: 1 }}>{status}</Text>
           </View>
           <MilestoneBar goal={goal} colors={colors} />
-          <Text style={{ color: colors.foregroundMuted, ...SMALL }}>{`${goal.id} · ${goal.workstreamLabel} · ${goal.milestonesDone} of ${goal.milestonesTotal} milestones · Evidence ${goal.evidenceProven} of ${goal.evidenceTotal} proven`}</Text>
+          <Text style={{ color: colors.foregroundMuted, ...SMALL }}>{`${goal.id} · ${goal.workstreamLabel} · ${goal.milestonesDone} of ${goal.milestonesTotal} milestones`}</Text>
           <Text style={{ color: goal.dependencies.state === "blocked" ? colors.statusWarning : goal.openDecisions > 0 ? colors.statusWarning : colors.foregroundMuted, ...SMALL }}>{goalSummaryLine(goal)}</Text>
         </Pressable>
         {!wide && isSelected ? <GoalDetail
@@ -649,8 +649,8 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
         </View> : <>{listCard}{detailPane}</>}
       </View>
     </View> : <>
-      {trendCard}
       {listCard}
+      {trendCard}
       {milestonesCard}
       {decisionsCard}
     </>}

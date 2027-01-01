@@ -46,12 +46,12 @@ function Preview() {
         </View>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-        <View accessible={false} style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, padding: 3, borderRadius: 12, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
-          {TABS.map((tab, index) => <View key={tab} style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 9, backgroundColor: index === 0 ? colors.surface2 : "transparent" }}>
-            <Text style={{ color: index === 0 ? colors.foreground : colors.foregroundMuted, fontSize: 13, lineHeight: 20, fontWeight: index === 0 ? "600" : "400" }}>{tab}</Text>
+        <View testID="portfolio-preview-tabs" accessible={false} style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, padding: 3, borderRadius: 12, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, maxWidth: "100%", flexShrink: 1, minWidth: 0 }}>
+          {TABS.map((tab, index) => <View key={tab} style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 9, backgroundColor: index === 0 ? colors.surface2 : "transparent", maxWidth: "100%", flexShrink: 1, minWidth: 0 }}>
+            <Text style={{ color: index === 0 ? colors.foreground : colors.foregroundMuted, fontSize: 13, lineHeight: 20, fontWeight: index === 0 ? "600" : "400", flexShrink: 1 }}>{tab}</Text>
           </View>)}
         </View>
-        <View testID="portfolio-preview-period" style={{ flex: 1, minWidth: 290, maxWidth: 640 }}>
+        <View testID="portfolio-preview-period" style={{ flex: 1, minWidth: 280, maxWidth: 640 }}>
           <PortfolioPeriodControl
             colors={colors}
             selection={period}

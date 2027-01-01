@@ -330,4 +330,33 @@ describe("PortfolioDelivery production component", () => {
     expect(doc.body.textContent).toContain("23 Dec – 29 Dec");
     expect(doc.body.textContent).not.toContain("vs 16 Dec – 22 Dec");
   });
+
+  it("keeps the proven evidence count once per row while preserving accessible summaries", async () => {
+    const doc = await mount(<PortfolioDelivery {...input()} colors={COLORS} wide />);
+    const rows = Array.from(doc.querySelectorAll('[data-testid^="portfolio-goal-ASMA-"]') as ArrayLike<any>);
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.textContent.match(/Evidence \d+ of \d+ proven/g) ?? []).toHaveLength(1);
+      expect(row.getAttribute("aria-label")).toContain("Evidence ");
+    }
+  });
+
+  it("puts the complete portfolio-wide trend below the list on compact screens", async () => {
+    const doc = await mount(<PortfolioDelivery {...input()} colors={COLORS} />);
+    const goals = byTestId(doc, "portfolio-goals-card");
+    const trend = byTestId(doc, "portfolio-trend-card");
+    expect(goals).toBeTruthy();
+    expect(trend).toBeTruthy();
+    expect(goals.compareDocumentPosition(trend) & runtime.dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(byTestId(doc, "portfolio-trend-scope")?.textContent).toContain("Whole portfolio");
+    expect(trend?.textContent).toContain("2 vs 1 previously");
+  });
+
+  it("keeps the desktop trend in the left column before the goal list", async () => {
+    const doc = await mount(<PortfolioDelivery {...input()} colors={COLORS} wide />);
+    const goals = byTestId(doc, "portfolio-goals-card");
+    const trend = byTestId(doc, "portfolio-trend-card");
+    expect(trend.compareDocumentPosition(goals) & runtime.dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(byTestId(doc, "portfolio-trend-scope")?.textContent).toContain("Whole portfolio");
+  });
 });
