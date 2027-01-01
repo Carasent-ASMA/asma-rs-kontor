@@ -118,7 +118,7 @@ def plan(terms, requests, previous=None, *, supervisor=None):
         else:
             _require_notes(request, ("advisor", "response", "plan"))
             need(
-                set(request) == {"plan", "advisor", "response", "challenge"},
+                set(request) - ({"predecessors"} if standalone else set()) == {"plan", "advisor", "response", "challenge"},
                 "Supply plan, advisor, response and the supervised challenge order. "
                 "Omit existing legacy epic tasks from the quality entries.",
             )
@@ -127,7 +127,9 @@ def plan(terms, requests, previous=None, *, supervisor=None):
             from . import architect
             if standalone:
                 binding[0] = "ticket"
-            answer, assignment = architect.evidence(terms, key, request, digest, supervisor)
+            pinned = enrolled.get(key, {}) if standalone and previous.get("status") == "active" else {}
+            answer, assignment = architect.evidence(terms, key, request, digest, supervisor,
+                                                    enrolled=pinned.get("challenge"))
             need(
                 answer.get("scope") == binding,
                 "Check this plan digest, task and baseline independently.",
@@ -141,6 +143,15 @@ def plan(terms, requests, previous=None, *, supervisor=None):
                 response=guidance._hash([answer, request["response"]]),
                 challenge=assignment,
             )
+            if standalone:
+                from . import plan_history
+
+                supplied = request.get("predecessors", {})
+                need(isinstance(supplied, dict), "Key each disposition by the original assignment.")
+                with d._snapshot(terms["project"]) as db:
+                    history = plan_history.check(db, key, value, supplied=supplied)
+                if history:
+                    value["history"] = history
         need(
             key not in old or enrolled.get(key) == value
             or (not standalone and "challenge" in value and "challenge" in enrolled.get(key, {})
@@ -163,10 +174,15 @@ def validate(terms, checks):
     for item in checks.values():
         need(
             isinstance(item, dict)
-            and (set(item) in (fields, fields | {"challenge"}) or (not item and "ticket_topic" not in terms)),
+            and (set(item) in (fields, fields | {"challenge"}) or (not item and "ticket_topic" not in terms)
+                 or ("ticket_topic" in terms and set(item) == fields | {"history"})),
             "Check the pinned plan challenge.",
         )
         if item:
+            if "history" in item:
+                from . import plan_history
+
+                plan_history.validate(item["history"])
             if "challenge" in item:
                 guidance._sha(item["challenge"])
             guidance._sha(item["plan"])
@@ -332,10 +348,13 @@ def proof_note(project, review):
 
 
 def independent(extension, token, attempt):
-    if token.get("review"):
-        return
+    from . import plan_history
+
     policy = (extension or {}).get("quality", {}).get(token["task"], {})
     actor = attempt.get("agent_id")
+    need(actor not in plan_history.excluded(policy), "Use a separate seat from earlier architects and checkers.")
+    if token.get("review"):
+        return
     need(
         not actor or actor not in (policy.get("advisor"), token.get("design_advisor")),
         "Select a builder other than the independent advisor.",

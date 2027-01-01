@@ -439,7 +439,11 @@ def gate(db, state, request):
     if goal["status"] == "paused":
         raise _hold("goal_paused", "The goal of this chat is paused. Wait until the operator taps Resume.", human=True)
     attempt = state["attempts"][-1]
-    used = _used(goal, _count(db, goal, apart=attempt.get("assignment_id")))
+    # The new attempt is not in dispatch yet. A stopped standalone probe
+    # can share its assignment and still have consumed a charged run.
+    challenge = state.get("plan_challenge")
+    apart = None if challenge and "epic" not in challenge else attempt.get("assignment_id")
+    used = _used(goal, _count(db, goal, apart=apart))
     if used:
         raise _hold("goal_limit", used + " " + _limit_advice(goal), human=True)
     until = (goal["limit"] or {}).get("until")
@@ -904,7 +908,11 @@ def _prove(db, goal, identity, receipts, *, release=None):
             need({"QA", "AUD"} <= reviews.keys(), f"Require both independent QA and audit for {task}.")
             qa, audit = (reviews[role][1] for role in ("QA", "AUD"))
             builder = qa["delivery"]["review"]["builder"]
-            need(audit["delivery"]["review"]["builder"] == builder
+            from . import plan_history
+
+            excluded = plan_history.excluded(record["lifecycle"]["quality"][task])
+            need(excluded.isdisjoint({builder, qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]})
+                 and audit["delivery"]["review"]["builder"] == builder
                  and qa["delivery"]["review"]["revision"] == audit["delivery"]["review"]["revision"]
                  and len({goal["owner"], builder, record["lifecycle"]["quality"][task]["advisor"],
                           qa["attempts"][-1]["agent_id"], audit["attempts"][-1]["agent_id"]}) == 5,
@@ -1055,6 +1063,8 @@ def _plan(root, owner, body, supervisor):
     chosen["approved_goal"] = goal
     from . import quality
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw, supervisor=supervisor)
+    if standalone:
+        chosen["dispositions"] = body["quality"][ticket].get("predecessors", {})
     if body.get("initial_qa"):
         from . import prior_writer
         chosen["prior_writers"] = prior_writer.prepare(terms, goal, raw, body["initial_qa"], quality=chosen["quality"])

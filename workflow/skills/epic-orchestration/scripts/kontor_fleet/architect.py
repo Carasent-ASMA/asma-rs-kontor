@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from . import delivery as d, direct, guidance, quality, verified_qa
@@ -169,7 +170,7 @@ def receive(pin, fields, place, state, request):
            and info.get("Thinking") == attempt["effort"], "The architect session changed.")
 
 
-def evidence(terms, key, request, digest, supervisor=None):
+def evidence(terms, key, request, digest, supervisor=None, *, enrolled=None):
     """Validate the actual last assistant output against the supervised native terminal seal."""
     from . import archive_check, dispatch, lead_goal, supervision
 
@@ -209,7 +210,7 @@ def evidence(terms, key, request, digest, supervisor=None):
                "Keep both checkouts linked to the same repository.")
         answer = _live(supervisor._selected(), supervisor, terms["project"], order, state, watch)
     else:
-        answer = _report(state)
+        answer = _report(state, enrolled=enrolled == attempt["assignment_id"])
     return answer, attempt["assignment_id"]
 
 
@@ -226,7 +227,7 @@ def _scope_matches(terms, key, scope):
 
 
 def _only_input(attempts, final, scope):
-    """Ignore only proven pre-work probes of the same epic order, never another work input."""
+    """Ignore only proven pre-work probes of the same order, never another work input."""
     from . import dispatch, lead_goal
 
     if not attempts or attempts[-1] != final:
@@ -236,7 +237,7 @@ def _only_input(attempts, final, scope):
         # Alternate routes can have different prompt pins. Receipt checks every pin in the ledger.
         shared = probe.get("assignment_id") == final["assignment_id"]
         prompt = final["prompt_hash"] if shared else probe.get("prompt_hash")
-        if not ("epic" in scope and probe.get("agent_id") not in (scope["owner"], final["agent_id"])
+        if not (probe.get("agent_id") not in (scope["owner"], final["agent_id"])
                 and not {"reuse", "correction"} & probe.keys() and probe.get("parent_probe") is True
                 and all(probe.get(k) and probe[k] == final.get(k) for k in
                         ("work_key", "goal_run", "mode", "brief_hash", "placement_commit", "effort"))
@@ -286,8 +287,46 @@ def history(state, attempt, place, labels, rows):
     return continuation.pool_hash(calls)
 
 
-def _report(state):
-    from . import dispatch, reply
+def receipt_activity(items):
+    """Only successful foreground calls from the standalone read-only adapter."""
+    from . import reply
+
+    calls = [r for r in items if r.get("type") == "tool_call"]
+    _check(len({reply._id(c.get("callId")) for c in calls}) == len(calls),
+           "Require a unique identity for every tool.")
+    for row in calls:
+        name, activity = row.get("name"), row.get("detail")
+        _check(name in ("Bash", "Read", "Grep", "Glob", "WebFetch", "WebSearch")
+               and isinstance(activity, dict) and reply._TOOLS[name] == activity.get("type")
+               and not row.get("mcp") and not reply.peer(row),
+               "Reconcile unknown or delegated architect activity.")
+        _check(row.get("status") == "completed" and row.get("error") is None,
+               "A failed lookup cannot earn a consultation receipt.")
+        for detail in (row, row.get("detail", {}), row.get("metadata", {})):
+            _check(isinstance(detail, dict) and not any(detail.get(k) for k in
+                   ("signal", "timedOut", "canceled", "cancelled", "is_error", "error",
+                    "background", "run_in_background", "backgroundTaskId", "interrupted", "stopped"))
+                   and detail.get("status") in (None, "completed")
+                   and all(type(detail[k]) is int and detail[k] == 0 for k in
+                           ("exit", "exitCode", "exit_code") if k in detail)
+                   and not (name == "Bash" and re.match(r"Exit code [1-9]\d*(?:\r?\n|$)", str(detail.get("output", "")))),
+                   "Resolve conflicting tool evidence before receipt.")
+        output = activity.get("output")
+        _check(output is None or isinstance(output, str)
+               and not re.search(r"…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]\Z", output)
+               and not reply._BACKGROUND.search(output), "Require complete foreground output.")
+        if name == "Bash":
+            command = guidance._text(activity.get("command"))
+            _check(isinstance(output, str) and not reply._INTERRUPTED.fullmatch(output.strip())
+                   and not reply._scheduled(command) and not reply._review_shell(row, "claude"),
+                   "A detached or stopped command cannot supply advisory evidence.")
+    _, retire_only = reply._ended_commands(calls)
+    _check(not retire_only, "Retirement is not a successful consultation.")
+    return calls
+
+
+def _report(state, *, enrolled=False):
+    from . import dispatch, lead_goal, reply
 
     scope, attempt, proof = state["plan_challenge"], state["attempts"][-1], state["reply_proof"]
     advisor, owner = attempt["agent_id"], scope["owner"]
@@ -300,7 +339,17 @@ def _report(state):
     info = dispatch._paseo("inspect", advisor)
     check_mode(info)
     items = dispatch._worker_timeline(advisor)["items"]
-    _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner and info.get("Status") == "idle"
+    # Only callers that already verified the pinned receipt may replay an
+    # unloaded standalone turn. First acknowledgment still requires idle.
+    closed = enrolled and "epic" not in scope and info.get("Status") == "closed"
+    if closed:
+        job = lead_goal.read(owner)
+        _check(job and job["id"] == scope["goal"] and job.get("ticket") == scope["task"]
+               and job["status"] in lead_goal.OPEN and job["status"] != "paused"
+               and not job.get("halted") and not lead_goal._used(job, -1),
+               "Require current authority for the enrolled standalone task.")
+    _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner
+           and (info.get("Status") == "idle" or closed)
            and info.get("Cwd") == scope["cwd"] and not info.get("Archived")
            and all(info.get(k.title()) == attempt[k] for k in ("provider", "model", "mode"))
            and info.get("Thinking") == attempt["effort"]
@@ -308,14 +357,18 @@ def _report(state):
            and hashlib.sha256(items[-1]["text"].encode()).hexdigest() == proof["result_sha256"]
            and items[-1].get("messageId") == proof["message_id"],
            "The native architect reply has changed. Reconcile the exact original turn.")
-    if "plan_end_turn_sha256" in proof:
-        # Repeat both native reads before acknowledging or enrolling a recovered plan.
+    if "epic" not in scope:
+        _check("intermediate_tools_sha256" not in proof, "A failed lookup cannot earn a consultation receipt.")
+    if "epic" not in scope or "plan_end_turn_sha256" in proof:
+        # Normalize the two parent envelopes before checking the actual calls.
+        # Repeat the native read even for a live standalone completion.
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
         if "epic" in scope:
             labels["epic"] = scope["epic"]
         rows = [dispatch._parent_input(r, owner) if reply.peer(r) else r
                 for r in items if r.get("type") != "reasoning"]
-        _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True) == proof,
+        _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True,
+                           closed_plan=closed) == proof,
                "The original provider evidence has changed.")
     return _answer(scope, items[-1]["text"])
 
@@ -330,8 +383,14 @@ def _answer(scope, text):
 
 def newer_review(db, order, scope, challenge=None):
     """A later receipt on this task fences an older pre-send retry inside the placement transaction."""
-    if not scope or "epic" not in scope:
+    if not scope:
         return False
+    if "epic" not in scope:
+        # A later reservation, even before receipt, prevents an old send.
+        return bool(db.execute("""
+            SELECT 1 FROM dispatch prior JOIN dispatch fresh ON fresh.rowid>prior.rowid
+            WHERE prior.goal=? AND json_extract(fresh.body,'$.plan_challenge.task')=?
+        """, (order, scope["task"])).fetchone())
     return bool(db.execute("""
         SELECT 1 FROM dispatch prior JOIN dispatch fresh ON fresh.rowid > prior.rowid
         JOIN pins p ON p.goal_id=fresh.goal JOIN results r USING(assignment_id)
@@ -348,7 +407,7 @@ def inactive_advice(db, order, state, task, challenge):
     from . import archive_check, dispatch, lead_goal
 
     scope = state.get("plan_challenge") or {}
-    if not (challenge and scope.get("task") == task and "delivery" not in state
+    if not ("epic" in scope and challenge and scope.get("task") == task and "delivery" not in state
             and newer_review(db, order, scope, challenge)):
         return False
     attempts = state["attempts"]
@@ -436,6 +495,11 @@ def current(db, owner, policy, *, terms=None, task=None):
            and state["attempts"][-1]["assignment_id"] == policy["challenge"]
            and state["attempts"][-1]["agent_id"] == policy["advisor"] and scope["plan"] == policy["plan"],
            "Reconcile the architect challenge for the current goal before assigning work.")
+    if "epic" not in scope:
+        from . import plan_history
+
+        _check(_matches(job, scope), "Keep the original standalone Goal.")
+        plan_history.check(db, task, policy)
     if "epic" in scope:
         _check(_matches(job, scope) and job["status"] in lead_goal.OPEN and job["status"] != "paused"
                and not job.get("halted")
@@ -474,6 +538,11 @@ def retained_config(pin, watch):
     return retained
 
 
+def receipt(scope, proof):
+    return dict(kind="receive-plan-v1", revision=scope["commit"], plan_digest=scope["plan"],
+                result_sha256=proof["result_sha256"], return_readback_sha256=proof["return_readback_sha256"])
+
+
 def witness(pin, project, fields, payload):
     """Only the original native lead can acknowledge receipt of independent advice."""
     from . import archive_check, lead_goal, reply, team
@@ -494,14 +563,16 @@ def witness(pin, project, fields, payload):
                and attempt["assignment_id"] == identity and attempt.get("parent_input") == {
                    "owner": owner, "id": attempt["accepted_id"]}
                and archive_check._turn(order, state, attempt, plan=True)
-               and payload == dict(kind="receive-plan-v1", revision=scope["commit"], plan_digest=scope["plan"],
-                                   result_sha256=proof["result_sha256"],
-                                   return_readback_sha256=proof["return_readback_sha256"]),
+               and payload == receipt(scope, proof),
                "Acknowledge only the sealed report of the original independent architect.")
         if db.execute("SELECT 1 FROM results WHERE assignment_id=?", (identity,)).fetchone():
             return None  # Only the identical settlement can be read back.
         watch = reply._registered(db, order, state["watch_intent"])
         balance(db, state, watch, acknowledging=True)
+        if "epic" not in scope and len(state["attempts"]) > 1:
+            from . import plan_history
+
+            plan_history._pins(db, order, state)
     _live(pin, team._supervisor(pin), project, order, state, watch)
     return order, state, watch, pin
 

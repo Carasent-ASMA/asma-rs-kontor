@@ -382,6 +382,32 @@ QA or audit. A changed session, missing native history or unresolved
 activity keeps the order on hold. Preserve the evidence and reconcile
 the existing order without sending another prompt or replacing the advisor.
 
+For a standalone consultation, a live completion and a recovered
+completion use the same activity checks. Every tool must match the
+original native timeline and provider history, with a completed foreground
+result. The supported projections are Bash, Read, Grep, Glob, WebFetch
+and WebSearch. Preserve every consultation's complete provider history,
+including turns with no visible native tools. A provider-only call or
+unsupported result metadata keeps the order on hold. An unknown, stopped,
+delegated, detached or failed call cannot earn a receipt. Reconcile missing
+evidence on the original order.
+
+New standalone reply proofs bind the checked activity in
+`standalone_provider_sha256`. The acknowledgment request is unchanged.
+Before enrolling with a pre-upgrade receipt, Fleet rechecks the original
+session without reissuing the work or changing the receipt. Restore that
+evidence if missing. A withdrawn watch alone does not invalidate the
+retained proof.
+
+For an already enrolled standalone plan, the original advisor chat can
+remain closed during initial QA registration and identical replay. Repeat
+the original plan with only the frozen initial QA checkout added. Preserve
+the reviewer routes, exclusions, authority and all earlier dispositions.
+Fleet must read the original native turn and provider history and reproduce
+the exact saved proof. Interrupted or archived chats, additional inputs
+and missing evidence stay held. Closure cannot establish the first
+receipt or grant verification credit.
+
 The original lead can acknowledge **receipt only** of this sealed report
 before enrollment. Wait for `reply_observed`. Check the independent native
 advisor’s last reply, scope and four challenge fields. Keep two private
@@ -440,6 +466,108 @@ QA, audit and correction requirements. Before adopting the format
 update all readers together. To roll back before first use, restore
 the previous catalog pin and matching readers. After enrollment keep
 a compatible reader until settlement. Never rewrite existing records.
+
+#### A revised standalone plan before first enrollment
+
+Preserve each assignment, placement, original policy and host pin, checkout,
+watch evidence, native history and exact report. Keep receipt and disposition
+files private. The original lead still owns the orders. An acknowledged
+report can be superseded only by a separate, later challenge for the current
+plan. Keep the same approved Goal, result, parent, grant, project, ticket,
+topic and baseline. Use a different verified consultation checkout and
+advisor for the selected challenge, distinct from every earlier report.
+Earlier orders are obligations only. Their number or mutual independence
+cannot provide approval. Never renew an enrolled standalone plan this way.
+
+Before ordering that challenge, account for every earlier consultation.
+
+- For a sealed, eligible report use the original receipt procedure above.
+  For an expired seal, adverse reassessment, missing authority, unexplained
+  activity or conflicting evidence, keep the hold. Expiry grants nothing.
+- For a pending launch or send, repeat the original dispatch with its
+  existing assignment and placement. Recover the original worker and
+  message. A confirmed connection stop can retry under the same order.
+  An absent worker or uncertain send stays reserved. Do not start a
+  replacement order or infer failure from silence.
+- When abandoning an order proven never sent, use the ordinary failed
+  result with the original assignment and executor. Every earlier attempt
+  must have a confirmed refusal or stop. The last may also have dispatch's
+  explicit unissued marker after a pre-send interruption. That keeps its
+  run charge. A pending launch alone never qualifies.
+- For an accepted unsealed turn, first reconcile the same watched order.
+  Only a direct independent checker can record the narrow intervention
+  below. An earlier generic failure or intervention cannot be upgraded.
+
+For an intervention the checker must independently inspect the original
+registered assignment, native and provider histories, all commands and
+effects. This procedure supports only complete foreground `ls` listings
+with literal paths, including a failed missing-path lookup. It requires
+both original inputs, the provider's final stop, matching tool calls and
+results, no background work, unchanged checkout and the original report.
+Other commands and incomplete or disputed histories stay held. Preserve
+every reservation, watch and charge until the normal readers reconcile it.
+
+Use the standard result request and evidence file above with the original
+assignment, advisor as executor, independent checker as verifier and
+`outcome=intervention`. Replace the evidence object with
+
+```json
+{
+  "kind": "retire-plan-v1",
+  "effects": "foreground-listings-only",
+  "result_sha256": "SHA-256 of the complete final UTF-8 report",
+  "calls_sha256": "canonical digest of all tool call items after the work input"
+}
+```
+
+Canonical digests use SHA-256 of UTF-8 JSON with sorted keys, ASCII
+escaping, no whitespace separators and no non-finite numbers. Before
+recording, the checker must issue a standalone assistant message containing
+only `RETIRE-PLAN-V1 ` followed by the canonical digest of
+`[assignment_id, executor, verifier, evidence]`. Record with the standard
+`result` command from that same direct native session while this is its
+latest assistant message. Keep that session separate from the lead,
+advisors and builder. A changed decision needs reconciliation. The
+intervention is never a receipt or delivery, QA, audit or release evidence.
+
+For two or more consultations, add `predecessors` to the selected task's
+quality request. Key it by each earlier final assignment ID. Use
+`{"unsent": true}` only for proven unsent orders. For each report supply
+its exact text and a decision for the whole report and each challenge field.
+For additional fields include their names too. For an array of objections
+use one key per entry, starting with `objections[0]`. Each decision must
+be `addressed` or `declined` with a reason. Leave disputes on hold.
+
+```json
+{
+  "predecessors": {
+    "original assignment ID": {
+      "report": "complete original final message including the Plan challenge line",
+      "resolved": {
+        "report": {"decision": "addressed", "reason": "Revised the compatibility plan."},
+        "expected": {"decision": "addressed", "reason": "Added acceptance cases."},
+        "compatibility": {"decision": "addressed", "reason": "Keep legacy client tests."},
+        "edgeCases": {"decision": "addressed", "reason": "Test cancellation during retry."},
+        "integration": {"decision": "addressed", "reason": "Exercise the original caller."}
+      }
+    }
+  }
+}
+```
+
+Only the latest challenge can enroll. Its first assignment pin must already
+include all previous settlements. A late result requires a fresh challenge
+within the original authority and limits. Repeat an interrupted enrollment
+with identical inputs. Keep the private responses for independent review.
+The record retains commitments, never the report text. Prior advice gives
+no permission to build, publish, merge or release.
+
+Qualify the workflow pack, selected catalog, CLI, Goal publisher, watcher,
+worker intake, recovery, archive and completion readers together before use.
+Verify exact revision and instruction pins on each host. Before first use
+restore the matching prior pins and readers to roll back. After a new record
+exists, stop new work, preserve histories and retain compatible readers for
+reconciliation. Never delete a witness or rewrite a record to downgrade.
 
 In the builder brief include one line `Challenged plan: {"plan":"exact task plan text"}`.
 The plan and advisor must match the approved delivery. In a correction brief
