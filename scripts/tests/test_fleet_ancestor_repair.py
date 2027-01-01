@@ -115,7 +115,16 @@ class LateCounterexample(unittest.TestCase):
                          reproduction="Inspect the revision", cause="Missing update",
                          related="Check dependent pins", test="Verify contract", before="Absent", after="Present")
             message = "Correction proof: "+json.dumps(proof)
-        fresh = x.settle(goal, h.cwd, message=message)
+        def recheck(check):
+            pending = check["delivery"]["review_findings"]
+            key, = pending
+            self.assertEqual(pending[key]["source"], digest)
+            self.assertEqual(h.git_at(h.cwd, "show", rev + ":change"), "new verified fix")
+            checked = {key: dict(outcome="fixed", check="Read change at " + rev,
+                                 observed="The replacement contains new verified fix.")}
+            return "Review dispositions: " + json.dumps(checked) + "\nPASS"
+
+        fresh = x.settle(goal, h.cwd, message=message, report=recheck)
         actors = [attempt["agent_id"], *[json.loads(Path(path).read_text())["executor"]
                                          for path in fresh["checks"]]]
         for actor in actors:

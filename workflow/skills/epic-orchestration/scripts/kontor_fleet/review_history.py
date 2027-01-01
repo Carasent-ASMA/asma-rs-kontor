@@ -33,6 +33,14 @@ def retain_review(db, state, fields):
                "checkpoint_mismatch")
 
 
+def _has_report(state, outcome):
+    # A sealed rejection may be recorded as failed. A refusal before
+    # acceptance has the same outcome but supplies no reviewer evidence.
+    if outcome == "failed":
+        return state.get("phase") == "accepted" and ("reply_proof" in state or "review_end" in state)
+    return outcome in ("intervention", "inconclusive", "verified")
+
+
 def _predecessors(db, review):
     """Walk past intervening inconclusive orders without switching task, role or revision."""
     key = review.get("predecessor")
@@ -47,7 +55,7 @@ def _predecessors(db, review):
         previous = state["delivery"]["review"]
         d._require(state["attempts"][-1]["assignment_id"] == key and all(
             previous.get(field) == review.get(field) for field in ("writer", "role", "revision")), "checkpoint_mismatch")
-        if row[1] in ("intervention", "inconclusive", "verified"):
+        if _has_report(state, row[1]):
             yield key, state
         key = previous.get("predecessor")
 
@@ -76,15 +84,15 @@ def _reports(db, review):
                      (review["writer"],)).fetchone()
     lineage = (json.loads(row[0]).get("correction_proof") or {}).get("lineage", []) if row else []
     for writer, *_ in lineage:
-        for key, body in db.execute("""
-            SELECT p.assignment_id,d.body FROM dispatch d JOIN pins p ON d.goal=p.goal_id
+        for key, body, outcome in db.execute("""
+            SELECT p.assignment_id,d.body,r.outcome FROM dispatch d JOIN pins p ON d.goal=p.goal_id
             JOIN results r USING(assignment_id) WHERE json_extract(d.body,'$.delivery.review.writer')=?
-              AND r.outcome IN ('intervention','inconclusive','verified')
               AND p.assignment_id=json_extract(d.body,'$.attempts[#-1].assignment_id')
             ORDER BY d.rowid""", (writer,)):
-            if key not in seen:
+            state = json.loads(body)
+            if key not in seen and _has_report(state, outcome):
                 seen.add(key)
-                yield key, json.loads(body)
+                yield key, state
 
 
 def _receipt(db, bundle, key, digest, *, late):
@@ -95,6 +103,8 @@ def _receipt(db, bundle, key, digest, *, late):
         doc, actual = guidance._json(Path(path), guidance._MAX_EVIDENCE_BYTES)
         d._require(actual == digest, "checkpoint_mismatch")
         return doc
+    if bundle is None:
+        raise d.Hold("missing_history", "Link the original receipt in a fresh review bundle.")
     # Older ledgers contain only the digest. The verified bundle already binds
     # the permitted flat links, never walk a directory of unrelated receipts.
     for link in sorted((bundle / "links").glob("[0-9]" * 4)):
@@ -115,7 +125,7 @@ def _items(answer):
     data = quality._line(answer, "Review data: ")
     codes = data.get("findings")
     if codes and quality._codes(codes):
-        return codes
+        return [(code, False) for code in codes]
     # Invalid measurement IDs cannot erase observations. Refer to positions
     # in the sealed report without treating free text as a stable quality ID.
     items = []
@@ -124,7 +134,7 @@ def _items(answer):
     elif codes:
         items.append("findings")
     # No structure was required of older reports. Preserve each observation.
-    return items + [str(i) for i, line in enumerate(answer.splitlines(), 1)
+    return [(item, False) for item in items] + [(str(i), True) for i, line in enumerate(answer.splitlines(), 1)
                     if line.strip() and line.strip() not in ("PASS", "REJECT", "HOLD")
                     and not (data and line.startswith("Review data: "))]
 
@@ -153,20 +163,72 @@ def obligations(db, review, bundle):
                 d._require(hashlib.sha256(answer.encode()).hexdigest() == proof.get("result_sha256"), "checkpoint_mismatch")
             else:
                 d._require(doc["original_evidence_hash"] == digest and payload["verdict"] == "reject", "checkpoint_mismatch")
-            if payload["verdict"] == "pass" and not quality._line(answer, "Review data: ").get("findings"):
+            declared = quality._line(answer, "Review data: ").get("findings")
+            if payload["verdict"] == "pass" and not declared:
                 continue
+            # A lost PASS gives no credit. Keep the report for context, without
+            # converting positive observations into defects. A lost HOLD or
+            # REJECT still needs review, as do explicitly declared findings.
+            context_only = (payload["verdict"] == "unconfirmed"
+                            and answer.strip().splitlines()[-1] == "PASS" and not declared)
             keys = {}
-            for item in _items(answer):
+            items = [] if context_only else _items(answer)
+            if adverse and not items:
+                items = [("late objection", False)]
+            for item, prose in items:
                 code = guidance._hash([key, sha, item])[:20]
                 d._require(code not in pending)
                 keys[code] = item
                 pending[code] = dict(reviewer=agent, source=sha, changed=review["revision"] != original["revision"])
+                if prose:
+                    pending[code]["prose"] = True
             reports.append(dict(assignment=key, sha256=sha, revision=original["revision"], findings=keys, answer=answer))
+    _ancestor_objections(db, review, bundle, reports, pending)
     return reports, pending
 
 
+def _ancestor_objections(db, review, bundle, reports, pending):
+    """Require an answer for each counterexample carried by a successor.
+    Keep the private receipt local. The brief already identifies it by digest.
+    """
+    covered = {item["source"] for item in pending.values()}
+    for key, sha in sorted(review.get("reassessments", {}).items()):
+        if sha in covered:
+            continue
+        row = db.execute("""SELECT r.evidence_hash, a.original_evidence_hash, a.evidence_hash
+                            FROM results r JOIN reassessments a USING(assignment_id)
+                            WHERE r.assignment_id=? AND r.outcome='verified'""", (key,)).fetchone()
+        d._require(row and row[0] == row[1] and row[2] == sha, "checkpoint_mismatch")
+        prior = _receipt(db, bundle, key, row[0], late=False)
+        objection = _receipt(db, bundle, key, sha, late=True)
+        d._require(prior["assignment_id"] == key == objection["assignment_id"]
+                   and objection["original_evidence_hash"] == row[0] and objection["outcome"] == "failed"
+                   and prior["executor"] == objection["executor"], "checkpoint_mismatch")
+        revision = prior["evidence"]["revision"]
+        answer = objection["evidence"].get("answer")
+        items = _items(answer) if isinstance(answer, str) else []
+        keys = {}
+        for item, _ in items or [("counterexample", False)]:
+            code = guidance._hash([key, sha, item])[:20]
+            d._require(code not in pending)
+            keys[code] = item
+            pending[code] = dict(reviewer=objection["verifier"], source=sha, changed=review["revision"] != revision)
+        reports.append(dict(assignment=key, sha256=sha, revision=revision, findings=keys))
+
+
 def current(db, token):
-    """A counterexample added after reservation needs a fresh independent check."""
+    """A PASS cannot settle obligations outside the original assignment."""
+    if "review_findings" not in token:
+        # Pre-upgrade orders did not bind prior reports. Accept a legacy
+        # PASS only if authenticated history establishes no open findings.
+        # There is no trusted bundle path at settlement. Missing indexed
+        # receipts need a new order with verified links, never a guessed map.
+        try:
+            _, pending = obligations(db, token["review"], None)
+        except (d.Hold, guidance.GuidanceError) as error:
+            raise guidance.GuidanceError("Require the earlier receipts in a fresh review.") from error
+        if pending:
+            raise guidance.GuidanceError("The order omitted prior findings. Require a fresh independent review.")
     known = {item["source"] for item in token.get("review_findings", {}).values()}
     for key, _ in _reports(db, token["review"]):
         late = db.execute("SELECT evidence_hash FROM reassessments WHERE assignment_id=?", (key,)).fetchone()
@@ -187,7 +249,9 @@ def dispositions(pending, actor, answer):
         # own report still requires another independent reviewer.
         if not (valid and isinstance(entry, dict) and entry.keys() == {"outcome", "check", "observed"}
                 and ((entry["outcome"] == "refuted" and actor["agent_id"] != pending[key]["reviewer"])
-                     or (entry["outcome"] == "fixed" and pending[key]["changed"]))
+                     or (entry["outcome"] == "fixed" and pending[key]["changed"])
+                     or (entry["outcome"] == "not_a_finding" and pending[key].get("prose")
+                         and actor["agent_id"] != pending[key]["reviewer"]))
                 and all(quality._text(entry[name]) and entry[name].replace(key, "").strip(" .,!?\n")
                         for name in ("check", "observed"))
                 and entry["check"].strip().casefold() != entry["observed"].strip().casefold()):

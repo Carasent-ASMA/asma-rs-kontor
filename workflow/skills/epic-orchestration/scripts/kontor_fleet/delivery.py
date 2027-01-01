@@ -550,9 +550,10 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
         if not reserved:
             note, findings = lifecycle.review_context(db, review, Path(place[role.lower() + "_bundle"]))
-            if findings:
-                child["review_findings"] = findings
-        elif reserved.get("review_findings"):
+            # An authenticated empty set is distinct from an older order
+            # that never checked predecessor or correction history.
+            child["review_findings"] = findings
+        elif "review_findings" in reserved:
             child["review_findings"] = reserved["review_findings"]
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)

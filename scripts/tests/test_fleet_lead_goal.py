@@ -305,6 +305,49 @@ class LeadGoal(unittest.TestCase):
         self.assertIsNone(row["confirmed"])
         self.assertEqual(result, q.report(self.h.project))
 
+    def linked_close(self):
+        goal = self.goal()
+        wait = dict(role="lead", owner=self.lead, source=goal["id"], key="SYN-1")
+        with delivery._reader(self.h.project, False) as db:
+            return lead_goal._check_wait(lead_goal.folder(), db, dict(waiting=wait))
+
+    def test_older_closure_after_a_reassessed_audit_preserves_covered_proof(self):
+        qa, _ = self.audited("pass")
+        self.refute("audit-1")
+        fixed = self.real_audit(2, "pass", fixed=True)
+        self.assertEqual(self.finish(qa, fixed)["status"], "done")
+        final = self.goal()
+        # Older finish saved the latest verified result but left the reminder
+        # watermark untouched. The replacement's pin already saw the objection.
+        old = dict(final, revised=0)
+        old.pop("proof_version", None)
+        with patch.object(lead_goal, "read", return_value=old):
+            self.assertTrue(lead_goal.status(self.watch)["goal"]["proven"])
+            self.assertIn("reported verified completion", self.linked_close())
+        self.assertEqual(self.goal(), final)
+
+    def test_reassessment_during_close_question_survives_reminder_and_manual_close(self):
+        self.built()
+        qa = self.checked("QA")
+        self.finish()
+        question = self.goal()
+        self.refute(qa.name.removesuffix(".evidence.json"))
+        self.remind()
+        shown = lead_goal.status(self.watch)
+        self.assertIn("reassessed", shown["next"])
+        self.assertIn(question["now"], shown["next"])
+        self.assertEqual(self.goal()["button"], "done")
+        self.tap("done")
+        final = self.goal()
+        shown = lead_goal.status(self.watch)
+        self.assertFalse(shown["goal"]["proven"])
+        self.assertIn("without independent proof", shown["next"])
+        self.assertIn("reassessed", shown["next"])
+        self.assertNotIn("after closure", shown["next"])
+        self.assertIn("reassessed", self.linked_close())
+        self.assertEqual(self.goal(), final)
+        self.assertEqual(self.case.charges(), 2)
+
     def test_late_objection_after_closure_survives_restart_without_new_authority(self):
         self.built()
         qa = self.checked("QA")
@@ -325,7 +368,18 @@ class LeadGoal(unittest.TestCase):
             shown = lead_goal.status(self.watch)
             self.assertEqual(shown["goal"]["status"], "done")
             self.assertFalse(shown["goal"]["proven"])
-            self.assertIn("reassessed", shown["next"])
+            self.assertIn("reassessed after closure", shown["next"])
+            self.assertIn("reassessed", self.linked_close())
+            # No reliable closure snapshot. Do not ignore or date the objection.
+            legacy = dict(final)
+            legacy.pop("proof_version", None)
+            with patch.object(lead_goal, "read", return_value=legacy):
+                prior = lead_goal.status(self.watch)
+                self.assertFalse(prior["goal"]["proven"])
+                self.assertIn("reassessed", prior["next"])
+                self.assertNotIn("after closure", prior["next"])
+                self.assertIn("reassessed", self.linked_close())
+                self.assertNotIn("after closure", self.linked_close())
             self.assertEqual(self.goal(), final)
             self.assertEqual(self.case.charges(), 2)
             with guidance._history(self.h.project) as db:

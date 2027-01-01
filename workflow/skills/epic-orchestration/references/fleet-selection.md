@@ -1340,6 +1340,28 @@ Hold or reject if any finding lacks independent evidence. The owner
 checks the substance against the reviewed revision. A sealed answer
 cannot show whether a claimed observation was true by itself.
 
+A PASS without its completion event stays inconclusive. Keep the report
+as context. Positive comments in that PASS do not create new findings.
+Previous unresolved findings still require independent review. For an
+unstructured report, a different reviewer can classify a neutral line as
+`not_a_finding` with a concrete check and observed result. This does not
+apply to declared findings, even when their identifiers are malformed.
+
+A confirmed rejection still counts when recorded as failed. A successor
+must also check counterexamples against earlier tasks. Each carries its
+original assignment and receipt digest. Keep private receipt contents
+local. A bare PASS cannot settle an open objection.
+
+New review orders bind the set of findings even if it is empty. For
+orders reserved before this upgrade, a PASS requires authenticated
+history showing no open finding. If the sealed PASS lacks a required
+disposition, history is missing or a new objection intervenes, the
+original lead can record the exact answer with `verdict=unconfirmed`
+and `outcome=inconclusive`. Include the order identifier in the evidence.
+This gives no credit. Restore any missing receipt, keep all objections
+and assign a fresh independent check within the remaining authority
+and budget. A valid, witnessed PASS still follows the normal path.
+
 If a finding list uses invalid measurement IDs, check each item by
 its position in the original report. Its text still needs a disposition.
 

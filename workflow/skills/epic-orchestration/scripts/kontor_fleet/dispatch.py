@@ -7197,19 +7197,25 @@ def _dispatch(
                 expected_chain=state["correction_proof"].get("switch_chain", ()),
             )
 
-    def unavailable_routes():
-        # Keep the exhausted sources out only on this proved continuation.
+    def resolve_route():
+        # Exhaustion and explicit refusals still exclude entire accounts.
         proof = explicit_proof or state.get("correction_proof") or {}
-        # Preserve duplicate-input rejection while allowing a caller to name
-        # an account already excluded by the authenticated switch history.
         blocked = unavailable + failed
+        accounts = blocked + tuple(account for account in proof.get("retired", []) if account not in blocked)
+        # Keep the same capture exclusions at placement and the final send
+        # recheck, even after reservation charged this successor.
         review = (state.get("delivery") or {}).get("review")
-        if review and review.get("predecessor") and not state["delivery"].get("charged"):
+        options = {}
+        if review and review.get("predecessor"):
             from . import review_history
             with delivery._reader(project, False) as db:
-                failed_capture = {attempt["account"] for attempt in review_history.capture_failures(db, review)}
-            blocked += tuple(sorted(failed_capture.difference(blocked)))
-        return blocked + tuple(account for account in proof.get("retired", []) if account not in blocked)
+                options["excluded_routes"] = frozenset(
+                    (attempt["provider"], attempt["model"], attempt["account"])
+                    for attempt in review_history.capture_failures(db, review)
+                )
+        return direct.resolve_direct(
+            path, host, binding, unavailable_accounts=accounts, excluded_vendors=excluded, **options
+        )
 
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
@@ -7229,13 +7235,7 @@ def _dispatch(
                         "Checkout or branch changed. Preserve work.",
                     )
                 if explicit_correction:
-                    fresh = direct.resolve_direct(
-                        path,
-                        host,
-                        binding,
-                        unavailable_accounts=unavailable_routes(),
-                        excluded_vendors=excluded,
-                    )
+                    fresh = resolve_route()
                     require(
                         all(
                             fresh[key] == route_value[key]
@@ -7723,13 +7723,7 @@ def _dispatch(
                 start_again(attempt, info, rows)
                 continue
         _deadline(place)
-        route = direct.resolve_direct(
-            path,
-            host,
-            binding,
-            unavailable_accounts=unavailable_routes(),
-            excluded_vendors=excluded,
-        )
+        route = resolve_route()
         require(
             route["policy_hash"] == policy_hash
             and route["host_hash"] == host_hash
@@ -8266,13 +8260,7 @@ def _dispatch(
                 "Readiness or placement changed before work input.",
             )
             # The route choice is quick to repeat; slow placement reads go first.
-            fresh = direct.resolve_direct(
-                path,
-                host,
-                binding,
-                unavailable_accounts=unavailable_routes(),
-                excluded_vendors=excluded,
-            )
+            fresh = resolve_route()
             for key in (
                 "account",
                 "provider",

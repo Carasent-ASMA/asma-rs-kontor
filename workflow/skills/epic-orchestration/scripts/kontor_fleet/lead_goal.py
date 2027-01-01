@@ -640,6 +640,31 @@ def _wait(root, goal, body, supervisor):
     return dict(status="waiting", owner=owner, action="Kontor checks the pinned task automatically. Other approved work can continue.")
 
 
+def _closure_objection(db, goal):
+    """Project current confidence without changing the sealed goal or granting work."""
+    revised = _activity(db, goal["id"])[1]
+    if not revised:
+        return None
+    if goal["status"] != "done" or not goal.get("proven"):
+        # Reminders can advance revised while the operator considers closing.
+        return "A result was reassessed. Check the counterexample."
+    if revised <= goal.get("revised", 0):
+        return None
+    if goal.get("proof_version") == goal["version"]:
+        return "A result was reassessed after closure. Check the counterexample."
+    # Older finish saved the latest verified result, but revised was only a
+    # reminder watermark. A pin for that result can prove earlier timing.
+    if "pin_reassessments" in _tables(db) and db.execute("""
+            SELECT 1 FROM results r JOIN pin_reassessments c USING(assignment_id)
+            JOIN pins p USING(assignment_id) JOIN dispatch d ON d.goal=p.goal_id,
+            json_each(d.body,'$.attempts') a
+            WHERE r.sequence=? AND r.outcome='verified' AND c.cutoff>=?
+              AND json_extract(a.value,'$.assignment_id')=r.assignment_id
+              AND json_extract(a.value,'$.goal_run')=?""", (goal.get("verified"), revised, goal["id"])).fetchone():
+        return None
+    return "A result was reassessed. Its timing relative to closure is unknown. Check the counterexample."
+
+
 def _check_wait(root, db, goal):
     wait = goal["waiting"]
     owner = read(_lead(wait["owner"]), root)
@@ -648,8 +673,9 @@ def _check_wait(root, db, goal):
         if not owner or owner["id"] != wait["source"] or owner["status"] in ("start", "stopped"):
             return f"The linked goal for {key} stopped or changed. Recheck the dependency with its owner."
         if owner["status"] == "done":
-            if owner.get("proven") and _activity(db, owner["id"])[1] > owner.get("revised", 0):
-                return f"A result for the closed goal for {key} was reassessed. Check the changed evidence."
+            if objection := _closure_objection(db, owner):
+                closed = "closed" if owner.get("proven") else "closed without proof"
+                return f"The linked goal for {key} {closed}. {objection}"
             status = "reported verified completion" if owner.get("proven") else "closed without proof"
             return f"The linked goal for {key} {status}. Check the result independently before relying on it."
         if _cycle(root, goal, owner):
@@ -771,6 +797,7 @@ def _finish(root, owner, body, supervisor):
     note = " This result excludes stopped tickets " + ", ".join(stopped) + "." if stopped else ""
     _set_records(goal, "completed", proven=proven)
     goal.update(status="done", proven=True, now=text + note, button=None, suggested=None, version=goal["version"] + 1)
+    goal["proof_version"] = goal["version"]
     _save(root, goal, "Done. An independent tester confirmed it." + note)
     return dict(status="done")
 
@@ -1371,6 +1398,7 @@ def act(owner, action, supervisor, *, version=None, draft=None):
                 goal.pop("waiting", None)
                 goal.pop("paused_question", None)
             goal.pop("proven", None)
+            goal.pop("proof_version", None)
             goal.update(chosen, suggested=None, version=goal["version"] + 1)
             if status in ("start", "stopped"):
                 goal["status"] = "start"
@@ -1606,20 +1634,19 @@ def status(supervisor, epic=None, task=None):
     used = None
     if goal and goal.get("ticket"):
         answer["goal"]["ticket"] = goal["ticket"]
-    reassessed = False
+    objection = None
     if goal and state == "done":
-        if goal.get("proven"):
-            # An adverse result changes current confidence, never the sealed
-            # closure or a closed goal's authority to start work.
-            with d._reader(_project(supervisor), False) as db:
-                reassessed = _activity(db, goal["id"])[1] > goal.get("revised", 0)
-        answer["goal"]["proven"] = goal.get("proven") and not reassessed
+        with d._reader(_project(supervisor), False) as db:
+            objection = _closure_objection(db, goal)
+        answer["goal"]["proven"] = goal.get("proven") and not objection
     if state in OPEN:
         answer["goal"].update(waiting=goal.get("waiting"), verified=goal.get("verified"))
         if goal.get("question_task"):
             answer["goal"]["question_task"] = goal["question_task"]
         with d._reader(_project(supervisor), False) as db:
             answer["goal"]["runs"] = _count(db, goal)
+            if state == "needs" and goal["button"] == "done":
+                objection = _closure_objection(db, goal)
         used = _used(goal, answer["goal"]["runs"])
     holds = state in OPEN and (goal.get("waiting") or goal["button"] == "resume"
                                or state == "needs" and goal["button"] != "limit")  # What the card says still applies.
@@ -1632,12 +1659,12 @@ def status(supervisor, epic=None, task=None):
         else used + " " + _limit_advice(goal) if used
         else goal["now"] if holds
         else f"The team may {may(goal)}. Limit: {limit_text(goal)}.")
-    if reassessed:
-        answer["goal"]["now"] = answer["next"] = (
-            "A result was reassessed after closure. Check the counterexample. The goal remains closed."
-        )
     if used and holds and state != "paused":
         answer["next"] += " " + goal["now"]
+    if objection:
+        if state == "done":
+            answer["next"] = "The goal remains closed." if goal.get("proven") else goal["now"]
+        answer["goal"]["now"] = answer["next"] = answer["next"] + " " + objection
     if state in OPEN and goal["suggested"] and not used:
         answer["next"] += " A change is waiting on the card. Only the current goal applies. Do not ask again."
     if goal and goal["halted"] and state in ("start", "stopped"):

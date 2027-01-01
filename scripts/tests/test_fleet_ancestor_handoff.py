@@ -5,7 +5,7 @@ import unittest
 
 import test_fleet_ancestor_repair as ancestor
 import test_fleet_handoff_progress as progress
-from kontor_fleet import delivery, watcher
+from kontor_fleet import delivery, lifecycle, watcher
 
 
 class AncestorHandoff(unittest.TestCase):
@@ -94,7 +94,18 @@ class AncestorHandoff(unittest.TestCase):
         self.assertEqual(review["reassessments"], {case.ancestor: digest})
         self.assertEqual((review["role"], review["revision"]), ("QA", rev))
         self.assertEqual(c.case.charges(), charges + 2)
-        cold.record_service_review(charges + 2, retained=True)
+        def verify_ancestor(issued):
+            obligations = issued["delivery"].get("review_findings", {})
+            with self.assertRaisesRegex(ValueError, "prior finding"):
+                lifecycle.dispositions(obligations, issued["attempts"][-1], "PASS")
+            key, = [name for name, item in obligations.items() if item["source"] == digest]
+            self.assertIn(key, cold.orders(issued["attempts"][-1]["agent_id"])[-1]["text"])
+            self.assertEqual(h.git_at(h.cwd, "show", rev + ":change"), "repaired ancestor")
+            answer = {key: dict(outcome="fixed", check="Read the repaired input at " + rev,
+                                observed="The change file contains repaired ancestor.")}
+            return "Review dispositions: " + json.dumps(answer) + "\nPASS"
+
+        cold.record_service_review(charges + 2, retained=True, report=verify_ancestor)
         self.assertEqual(h.world.parents[c.lead]["status"], "running")
         self.assertEqual(c.goal()["id"], active)
         # The settled review owes the original lead one notice, never a new order.

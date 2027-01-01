@@ -256,3 +256,105 @@ def test_invalid_quality_codes_cannot_erase_independent_findings(earlier):
     dispositions = {key: dict(outcome="refuted", check=check, observed=observed)
                     for key, (check, observed) in zip(pending, checks, strict=True)}
     lifecycle.dispositions(pending, reviewer, "Review dispositions: " + json.dumps(dispositions) + "\nPASS")
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_failed_outcome_preserves_a_confirmed_rejection(earlier, corrected):
+    db, state, path, review = earlier
+    key = review["predecessor"]
+    doc = json.loads(path.read_text())
+    doc["outcome"] = "failed"
+    doc["evidence"]["verdict"] = "reject"
+    path.write_text(json.dumps(doc))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    proof = state.pop("review_end")
+    state["reply_proof"] = dict(result_sha256=proof["result_sha256"])
+    db.execute("UPDATE dispatch SET body=? WHERE goal='prior'", (json.dumps(state),))
+    db.execute("UPDATE results SET outcome='failed', evidence_hash=? WHERE assignment_id=?", (digest, key))
+    lifecycle.retain_review(db, state, dict(assignment_id=key, evidence_path=str(path)))
+    if corrected:
+        writer = dict(correction_proof=dict(lineage=[[review["writer"], "before", "proof"]]))
+        review = dict(revision="c"*40, writer="d"*64, role="AUD", builder="builder")
+        db.execute("INSERT INTO dispatch VALUES ('fixed',?)", (json.dumps(writer),))
+        db.execute("INSERT INTO pins VALUES (?, 'fixed')", (review["writer"],))
+    note, pending = lifecycle.review_context(db, review, path.parent)
+    assert len(pending) == 4 and "saved filter" in note
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, dict(agent_id="independent"), "PASS")
+
+
+def test_failed_unissued_order_has_no_report(earlier):
+    db, state, path, review = earlier
+    state.pop("review_end")
+    state["phase"] = "refused"
+    db.execute("UPDATE dispatch SET body=? WHERE goal='prior'", (json.dumps(state),))
+    db.execute("UPDATE results SET outcome='failed'")
+    assert not lifecycle.review_context(db, review, path.parent)[1]
+
+
+def _prior_text(earlier, verdict, answer):
+    db, state, path, review = earlier
+    key = review["predecessor"]
+    doc = json.loads(path.read_text())
+    doc["outcome"] = "inconclusive" if verdict in ("hold", "unconfirmed") else "intervention"
+    doc["evidence"].update(verdict=verdict, answer=answer)
+    path.write_text(json.dumps(doc))
+    state["review_end"] = dict(adverse=verdict == "unconfirmed_reject",
+                               result_sha256=hashlib.sha256(answer.encode()).hexdigest())
+    db.execute("UPDATE dispatch SET body=? WHERE goal='prior'", (json.dumps(state),))
+    db.execute("UPDATE results SET outcome=?, evidence_hash=?", (doc["outcome"], hashlib.sha256(path.read_bytes()).hexdigest()))
+    lifecycle.retain_review(db, state, dict(assignment_id=key, evidence_path=str(path)))
+    return lifecycle.review_context(db, review, path.parent)
+
+
+def test_unconfirmed_pass_gives_context_without_open_defects(earlier):
+    answer = 'Labels fit. All checks passed.\nReview data: {"areas":["labels"],"confirmed":[]}\nPASS'
+    note, pending = _prior_text(earlier, "unconfirmed", answer)
+    assert "Labels fit" in note and not pending
+    lifecycle.dispositions(pending, dict(agent_id="independent"), "PASS")
+    assert earlier[0].execute("SELECT outcome FROM results").fetchall() == [("inconclusive",)]
+
+
+def test_free_text_needs_independent_classification(earlier):
+    note, pending = _prior_text(earlier, "hold", "Labels fit.\nReset loses filters.\nHOLD")
+    assert "Reset loses" in note and len(pending) == 2
+    actor = dict(agent_id="independent")
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, actor, "PASS")
+    one, two = pending
+    checks = {one: dict(outcome="not_a_finding", check="Open 320px view", observed="All labels visible"),
+              two: dict(outcome="refuted", check="Reset the filter", observed="Saved filter retained")}
+    answer = "Review dispositions: " + json.dumps(checks) + "\nPASS"
+    lifecycle.dispositions(pending, actor, answer)
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, dict(agent_id="first"), answer)
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, actor, answer.replace("All labels visible", ""))
+
+
+@pytest.mark.parametrize("code", ["labels", "invalid code"])
+def test_declared_findings_cannot_be_dismissed_as_context(earlier, code):
+    answer = 'Review data: ' + json.dumps(dict(findings=[code])) + "\nREJECT"
+    _, pending = _prior_text(earlier, "unconfirmed_reject", answer)
+    key, = pending
+    checks = {key: dict(outcome="not_a_finding", check="Open filter", observed="Labels fit")}
+    with pytest.raises(ValueError):
+        lifecycle.dispositions(pending, dict(agent_id="independent"), "Review dispositions: " + json.dumps(checks) + "\nPASS")
+
+
+def test_bare_late_rejection_is_still_an_obligation(earlier):
+    db, state, path, review = earlier
+    original = review["predecessor"]
+    lifecycle.retain_review(db, state, dict(assignment_id=original, evidence_path=str(path)))
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    late = path.parent / "newer.json"
+    doc = json.loads(path.read_text())
+    doc.update(outcome="failed", original_evidence_hash=before)
+    doc["evidence"].update(answer="REJECT", verdict="reject")
+    late.write_text(json.dumps(doc))
+    digest = hashlib.sha256(late.read_bytes()).hexdigest()
+    db.execute("INSERT INTO reassessments VALUES (?,?,?)", (original, before, digest))
+    db.execute("UPDATE delivery_receipts SET adverse=? WHERE assignment_id=?", (str(late), original))
+    _, pending = lifecycle.review_context(db, review, path.parent)
+    assert [item["source"] for item in pending.values()].count(digest) == 1
+    review_history.current(db, dict(review=review, review_findings=pending))

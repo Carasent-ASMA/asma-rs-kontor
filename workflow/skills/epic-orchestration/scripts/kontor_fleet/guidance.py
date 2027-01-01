@@ -689,10 +689,7 @@ def _verify_supervised_result(db, fields, payload, *, replay=False, observed_rej
         from . import lifecycle
 
         if "original_evidence_hash" not in fields:
-            lifecycle.verify_reply(state, attempt, payload)
-            if not replay and payload["verdict"] == "pass" and "writer" in review:
-                from . import review_history
-                review_history.current(db, state["delivery"])
+            lifecycle.verify_reply(state, attempt, payload, settlement=db, replay=replay)
         elif payload["verdict"] != "reject":
             raise GuidanceError("Only a counterexample can reassess a review.")
         owner = review["builder"]

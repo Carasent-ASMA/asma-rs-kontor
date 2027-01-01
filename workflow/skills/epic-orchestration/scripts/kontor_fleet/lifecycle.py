@@ -572,7 +572,38 @@ def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None
     return _next(db, identity, review, keep=keep)
 
 
-def verify_reply(state, attempt, payload):
+def verify_reply(state, attempt, payload, *, settlement=None, replay=False):
+    """Only the original lead at settlement may retire an otherwise blocked PASS."""
+    from . import review_history
+
+    token = state["delivery"]
+    supervised = settlement is not None and "writer" in token["review"]
+    retire = (supervised and payload["verdict"] == "unconfirmed"
+              and "reply_proof" in state and "review_end" not in state)
+    # Authenticate the original PASS in full before considering a non-verdict.
+    # The result still carries the exact answer and the unconfirmed verdict.
+    _verify_seal(state, attempt, dict(payload, verdict="pass") if retire else payload)
+    if retire and replay:
+        return  # The durable receipt already binds this retirement.
+    if retire or payload["verdict"] == "pass":
+        try:
+            dispositions(token.get("review_findings"), attempt, payload["answer"])
+            if supervised and not replay:
+                review_history.current(settlement, token)
+        except guidance.GuidanceError as error:
+            if retire:
+                return
+            if supervised and not replay:
+                raise guidance.GuidanceError(
+                    f"{error} The original lead can record the exact answer as unconfirmed "
+                    "and inconclusive, then order a fresh independent review."
+                ) from error
+            raise
+        if retire:
+            raise guidance.GuidanceError("Cannot retire an eligible sealed PASS.")
+
+
+def _verify_seal(state, attempt, payload):
     """Input acceptance is not a verdict. Bind the result to the retained native answer."""
     from . import reply
 
@@ -617,8 +648,6 @@ def verify_reply(state, attempt, payload):
             or verdict != payload["verdict"]):
         raise guidance.GuidanceError("Require the exact terminal answer and matching independent verdict.")
     guidance._sha(proof[terminals.pop()])
-    if verdict == "pass":
-        dispositions(state["delivery"].get("review_findings"), attempt, answer)
 
 
 def _ended(state: dict, attempt: dict, goal: str) -> bool:
@@ -817,7 +846,8 @@ def review_context(db, review, bundle):
             lines.append("Independently reproduce every observation. Before PASS give one Review dispositions: "
                          "JSON object keyed by all finding IDs. Give each an outcome of fixed on a changed revision "
                          "or refuted, a check string describing the concrete test and an observed string with its result. "
-                         "Otherwise return REJECT or HOLD.")
+                         "Only another reviewer may classify a non-defect prose line as not_a_finding, "
+                         "with the same check and observed evidence. Otherwise return REJECT or HOLD.")
         note = "\n".join(lines)
     return note, pending
 
