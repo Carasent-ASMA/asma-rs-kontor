@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import uuid
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from . import direct
@@ -1071,10 +1071,17 @@ def record(config_dir: Path, result: Path) -> dict:
 
         initial = team.witness(config_dir, project, identity)
     prepared = None
-    if outcome == "verified" and "original_evidence_hash" not in fields and "revision" in payload:
+    if (outcome in ("verified", "failed") and "original_evidence_hash" not in fields
+            and "revision" in payload):
         from . import integration
 
-        prepared = integration.prepare_result(project, identity, payload)
+        # A failure may still deliver authentic generated files. Resolve their
+        # actual inputs outside the write lock, never from the result payload.
+        try:
+            prepared = integration.prepare_result(project, identity, payload)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            if outcome != "failed":
+                raise
     live_verifier = delegated = None
     if (outcome == "verified" and "confirmation_review" in payload
             and fields["verifier"] == os.environ.get("PASEO_AGENT_ID")):
@@ -1131,6 +1138,13 @@ def record(config_dir: Path, result: Path) -> dict:
 
                     team.require_initial(db, state, fields, payload, initial, project=project)
                     lifecycle.writer_result(state, payload, db=db, prepared=prepared)
+                elif outcome == "failed" and prepared and state.get("phase") == "accepted":
+                    from . import lifecycle
+
+                    # Recheck custody and the exact pair in this transaction.
+                    # Losing that proof must never suppress a negative receipt.
+                    with suppress(OSError, ValueError, RuntimeError, KeyError, TypeError):
+                        lifecycle.writer_result(state, payload, db=db, prepared=prepared)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)

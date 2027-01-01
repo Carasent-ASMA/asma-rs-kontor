@@ -31,12 +31,14 @@ class IntegrationRepair:
             with self.assertRaisesRegex(RuntimeError, "reserved"):
                 self.h.deliver(*files)
 
-    def correct_integration(self, adopted=None, *, companion=None, move=False):
+    def correct_integration(self, adopted=None, *, companion=None, move=False, failed=False):
         x, h, c = self.x, self.h, self.c
         start = h.git_at(h.cwd, "rev-parse", "HEAD")
         self.assertNotEqual(h.original_commit, start)
         self.assertEqual(h.deliver(*self.files)["status"], "accepted")
         if companion:
+            if failed and h.state("integrate")["delivery"].get("follows"):
+                companion = self.move_module(companion, "during")
             x.render(h.git_at(x.roots["module"], "rev-parse", "HEAD"))
         else:
             h.git_at(h.cwd, "merge", "-q", "--no-edit", self.proof["base"])
@@ -53,12 +55,23 @@ class IntegrationRepair:
             h.git_at(adopted.frozen, "merge", "--ff-only", adopted.commit)
             return adopted.finish_review(order, complete=False, reject=reject)
 
-        rejected = settle("integrate", reject=True)
-        answer = Path(rejected["checks"][1 if adopted else 0])
-        who = json.loads(answer.read_text())["executor"]
-        receipt, adverse = c.suite.reassess(who, pair.host.sha_file(answer))
-        digest = pair.host.sha_file(adverse)
-        bad = c.suite.commit
+        if failed:
+            attempt = h.state("integrate")["attempts"][-1]
+            c.case.worker = worker = attempt["agent_id"]
+            h.world.process_requests()
+            h.finish(worker, "Ready for checks")
+            bad = h.git_at(h.cwd, "rev-parse", "HEAD")
+            receipt, digest = h.record("integrate", outcome="failed", executor=worker,
+                                       evidence={"revision": bad})
+            h.world.close_worker(worker)
+            h.world.write()
+        else:
+            rejected = settle("integrate", reject=True)
+            answer = Path(rejected["checks"][1 if adopted else 0])
+            who = json.loads(answer.read_text())["executor"]
+            receipt, adverse = c.suite.reassess(who, pair.host.sha_file(answer))
+            digest = pair.host.sha_file(adverse)
+            bad = c.suite.commit
         findings = "Integration lacks the updated module contract."
         history = [dict(assignment_id=receipt["assignment_id"],
                         goal_id="integrate", evidence=digest,
@@ -430,6 +443,52 @@ class Refresh(IntegrationRepair, unittest.TestCase):
             x.publish("cli", checks[:-1])
         self.assertEqual(x.publish("cli", checks)["status"], "verified")
         self.assertEqual(self.c.finish(*checks)["status"], "done")
+
+    def test_failed_with_unavailable_render(self):
+        self.failed_without_seal(True)
+
+    def test_failed_with_changed_inventory(self):
+        self.failed_without_seal(False)
+
+    def failed_without_seal(self, during_render):
+        x, h = self.x, self.h
+        worker = x.start_component("cli")
+        x.render(self.module_head())
+        h.finish(worker, "The build failed")
+        revision = h.git_at(x.cli, "rev-parse", "HEAD")
+        checked = []
+
+        def unavailable(config, paths, revisions=None):
+            checked.append(bool(revisions))
+            if bool(revisions) == during_render:
+                raise ValueError("Cannot authenticate pair")
+            return x.adapter(config, paths, revisions)
+
+        with patch("kontor_fleet.integration.adapter", unavailable):
+            receipt, digest = h.record("companion", outcome="failed", executor=worker,
+                                       evidence={"revision": revision})
+        self.assertEqual(checked, [True] if during_render else [True, False])
+        before = h.state("companion")
+        self.assertNotIn("settled", before["delivery"])
+        # A repeat failure readback cannot retroactively certify missing inputs.
+        guidance.record(h.root, h.root / "companion.result.json")
+        self.assertEqual(h.state("companion"), before)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(db.execute(
+                "SELECT outcome,evidence_hash FROM results WHERE assignment_id=?",
+                (receipt["assignment_id"],)).fetchone(), ("failed", digest))
+
+    def test_failed_original(self):
+        self.files = self.x.files("integrate", "cli")
+        with patch.object(self.h, "cwd", self.x.cli):
+            self.correct_integration(companion=self.module, failed=True)
+
+    def test_failed_successor_after_move(self):
+        previous = self.original()
+        self.move_module(self.module, "first")
+        self.files = self.x.files("integrate", "cli", follows=previous)
+        with patch.object(self.h, "cwd", self.x.cli):
+            self.correct_integration(companion=self.module, failed=True)
 
     def test_rejected_original(self):
         self.files = self.x.files("integrate", "cli")

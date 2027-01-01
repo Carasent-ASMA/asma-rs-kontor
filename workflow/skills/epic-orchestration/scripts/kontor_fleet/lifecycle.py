@@ -367,7 +367,7 @@ def _writer_checkout(root, revision, state, *, base=None, outputs=None):
 
 
 def writer_result(state, payload, *, db=None, prepared=None):
-    """Check a new writer success before it becomes an immutable final result."""
+    """Validate the checkout before sealing a writer revision with its receipt."""
     from . import legacy
 
     token = state.get("delivery") or {}
@@ -400,7 +400,7 @@ def writer_result(state, payload, *, db=None, prepared=None):
             if part and db is not None:
                 # The reservation describes the start. The settlement describes
                 # the exact independently rendered inputs the writer delivered.
-                # Keep both, atomically with the existing verified receipt.
+                # Keep both atomically. Only a verified receipt earns credit.
                 before = state["revision"]
                 saved = dict(state, delivery=dict(token, settled=settled), revision=before + 1)
                 d._require(db.execute("""
