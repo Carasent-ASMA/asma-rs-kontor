@@ -108,6 +108,17 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   const discover = async () => snapshotSchema.parse(await handlers.get("teams.runs")!({ ...query, candidates: [], discover: true }, context));
   const discovered = await discover();
   expect(pages).toHaveBeenCalledTimes(2);
+  expect(discovered.allChildrenListed).toBe(false);
+  expect((await read()).allChildrenListed).toBeUndefined();
+  const page = (children: object[]) => ({ entries: children.map(agent => ({ agent })), pageInfo: { hasMore: false } });
+  Object.assign(paseo.agents, { list: async () => page([child, closed, review, error]) });
+  expect((await discover()).allChildrenListed).toBe(true);
+  const unlisted = { ...extra("DEMO-5", "idle"), workspaceId: null };
+  Object.assign(paseo.agents, { list: async () => page([child, closed, review, error, unlisted]) });
+  const mixed = await discover();
+  expect(mixed.allChildrenListed).toBe(false);
+  expect(JSON.stringify(mixed)).not.toContain(unlisted.id);
+  Object.assign(paseo.agents, { list: pages });
   expect(discovered.runs.map(r => r.ticket)).toEqual(["DEMO-3", "DEMO-2"]);
   expect(discovered.runs[1]!.slots.map(s => s.agentId)).toEqual([id, null, closed.id]);
   expect(discovered.runs[1]!.slots.at(-1)!.state).toBe("closed");

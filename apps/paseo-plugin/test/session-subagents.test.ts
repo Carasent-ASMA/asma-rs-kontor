@@ -54,7 +54,9 @@ describe("the subagent counts this server's own Kontor sends", () => {
 
   it("answers null for another server and without a connection of its own", async () => {
     const list = vi.fn<List>(async () => statuses("running")), input = { hostId: "host-a", sessionIds: ["s-1"] };
-    expect(await serve(() => local(list) as never)({ ...input, hostId: "host-b" })).toBeNull();
+    const open = vi.fn(() => local(list) as never);
+    expect(await serve(open)({ ...input, hostId: "host-b" })).toBeNull();
+    expect(open).not.toHaveBeenCalled();
     expect(await serve(() => null)(input)).toBeNull();
     expect(await serve(() => local(list, { connect: async () => { throw new Error("refused"); } }) as never)(input)).toBeNull();
     expect(await serve(() => local(list, { serverId: "host-b" }) as never)(input)).toBeNull();

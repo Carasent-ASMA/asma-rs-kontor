@@ -29,7 +29,7 @@ export const hideRule = '[data-testid="composer-track-scroll"] [data-testid="sub
   ':has(~ div > style[data-kontor-teams]):has(~ div > button[role="button"][aria-label^="Teams "]:not([aria-disabled="true"]):not(:disabled)) { display: none !important; }';
 
 export function covered(snapshot: TeamSnapshot, children: readonly { hostId: string; id: string }[]) {
-  if (!children.length || snapshot.ungrouped.length) return false;
+  if (!snapshot.allChildrenListed || !children.length || snapshot.ungrouped.length) return false;
   const slots = snapshot.runs.flatMap(run => run.slots);
   const ids = new Set(slots.map(s => s.agentId));
   return new Set(children.map(c => c.id)).size === children.length && slots.length === children.length && ids.size === slots.length &&

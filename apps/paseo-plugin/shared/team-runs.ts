@@ -21,6 +21,8 @@ const runSchema = z.object({
 export const snapshotSchema = z.object({
   schema: z.literal(1), serverId: z.string(), lead: z.string(), workspaceId: z.string(), project: z.string(),
   observed: z.number(), revision: z.number(), runs: z.array(runSchema),
+  /** Omitted by older servers and when discovery was not requested. */
+  allChildrenListed: z.boolean().optional(),
   ungrouped: z.array(z.object({ agentId: z.string(), title: z.string() })),
 });
 export type TeamSnapshot = z.infer<typeof snapshotSchema>;

@@ -26,7 +26,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   ].filter(where),
 }));
 const snapshot = (state = "idle", agentId: string | null = "a") => ({
-  lead: "lead", serverId: "host", workspaceId: "desk", ungrouped: [], runs: [{ slots: [{ state, agentId }] }],
+  lead: "lead", serverId: "host", workspaceId: "desk", ungrouped: [], allChildrenListed: true, runs: [{ slots: [{ state, agentId }] }],
 } as unknown as TeamSnapshot);
 const ready = (hide: boolean) => ({ status: "ready", values: { hide }, revision: "rev", save: vi.fn(), saving: false });
 const empty = { sessions: [{ id: "lead", empty: true, working: 0 }] };
@@ -87,6 +87,8 @@ it("saves both choices at the displayed revision and respects errors and pending
 it("requires one exact same-host slot for every visible child and keeps permission controls", () => {
   const a = { hostId: "host", id: "a" }, b = { ...a, id: "b" };
   expect(covered(snapshot(), [a])).toBe(true);
+  expect(covered({ ...snapshot(), allChildrenListed: false }, [a])).toBe(false);
+  expect(covered({ ...snapshot(), allChildrenListed: undefined }, [a])).toBe(false);
   for (const children of [[], [b], [a,b], [{ ...a, hostId: "foreign" }]]) expect(covered(snapshot(), children)).toBe(false);
   for (const s of [snapshot("unknown"), snapshot("idle", null), snapshot("permission"),
     { ...snapshot(), ungrouped: [{ agentId: "b", title: "Advisor" }] }]) expect(covered(s, [a])).toBe(false);
@@ -95,6 +97,7 @@ it("requires one exact same-host slot for every visible child and keeps permissi
   expect(covered(duplicate, [a,b])).toBe(false);
   duplicate.runs[1] = snapshot("idle", "b").runs[0]!;
   expect(covered(duplicate, [a,a])).toBe(false);
+  expect(covered(duplicate, [a])).toBe(false);
   expect(covered(duplicate, [b,a])).toBe(true);
 });
 
@@ -210,4 +213,15 @@ it("restores the native chip immediately for a permission before the Teams poll"
     mock.attention = attention;
     expect(render(data)).toBeNull();
   }
+});
+
+it("rejects even an otherwise valid provider answer arriving past the deadline", async () => {
+  let late!: (value: unknown) => void;
+  rpc.mockImplementationOnce(() => new Promise(resolve => { late = resolve; }));
+  const data = snapshot();
+  render(data);
+  await vi.advanceTimersByTimeAsync(12_001);
+  late(empty);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(render(data)).toBeNull();
 });
