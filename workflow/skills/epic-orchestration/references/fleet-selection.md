@@ -814,6 +814,10 @@ Keep the exact challenged plan line, Tickets desk topic, task, placement,
 policy and original watch. Include the original challenge in `quality`,
 use `ticket_topic` and supply `initial_qa` for the one task. Register the
 separate review checkout as `ASW • KEY-101 • INITIAL QA • Topic`.
+For a closed advisor on an unchanged enrolled plan, repeat registration
+with the original challenge and add only the initial QA checkout. Fleet
+can reuse an older received turn if its full command and provider history
+still matches the original seal. This cannot acknowledge a new consultation.
 Keep the builder’s reservation and earlier deadline. Prepare the check
 with the original assignment ID.
 

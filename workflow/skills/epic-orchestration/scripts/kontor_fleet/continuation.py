@@ -1672,6 +1672,7 @@ try {
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
     const closedPlan=closed && operation.standalonePlan!==undefined;
+    const received=closedPlan && operation.receivedPlanEnd!==undefined;
     if (closed && (prefix || following || later || inputs.length!==2 ||
         (!closedPlan && !operation.reviewEnd && !operation.reviewTrace && (!operation.commit || operation.commit!==operation.inputs[1][1])) ||
         !Array.isArray(queue.items))) throw Error();
@@ -1817,8 +1818,9 @@ try {
       const tools=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
       if (!parent || agent.provider!=="claude" || agent.currentModeId!=="plan" ||
           operation.retirePlan!==undefined || operation.planEnd===undefined ||
-          [agent,page.agent,head.agent].some(a=>a.backgroundWork?.runningCount!==0 ||
-            (a.backgroundWork.count??0)!==0) || pluginHash(tools)!==operation.standalonePlan) throw Error();
+          [agent,page.agent,head.agent].some(a=>!(received && a.backgroundWork==null) &&
+            (a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0)) ||
+          pluginHash(tools)!==operation.standalonePlan) throw Error();
       if (closedPlan) evidence.attentionReason=agent.attentionReason;
       evidence.standalonePlan=operation.standalonePlan;
     }
@@ -1851,7 +1853,9 @@ try {
               !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
               !Array.isArray(x.message.content) || !x.message.content.length ||
               x.type==="assistant" && x.message.model!==agent.model))) throw Error();
-      const standalone=retiring || operation.standalonePlan!==undefined;
+      // Older, already enrolled plans may contain completed task notices
+      // and SDK fields outside today's allowlist. Require the exact old seal.
+      const standalone=retiring || (operation.standalonePlan!==undefined && !received);
       const clear=x=>(x.status===undefined || x.status==="completed") &&
         ["error","signal","timedOut","canceled","cancelled","interrupted","stopped","background",
          "run_in_background","backgroundTaskId"].every(k=>x[k]==null || x[k]===false) &&
@@ -1862,6 +1866,8 @@ try {
         "parent_agent_id","timestamp","status"]);
       const messageKeys=new Set(["id","type","model","role","content","stop_reason","stop_sequence",
         "usage","status","container","context_management"]);
+      if (received && history.some(x=>!clear(x) || x.message &&
+          (!clear(x.message) || x.message.content.some(b=>!clear(b))))) throw Error();
       if (standalone && history.some(x=>!clear(x) || x.type==="system" ||
           Object.keys(x).some(k=>!envelopeKeys.has(k)) || !clear(x.message) ||
           Object.keys(x.message).some(k=>!messageKeys.has(k)) ||
@@ -1976,6 +1982,7 @@ try {
       const tag=retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
       evidence[retiring ? "retirePlan" : "planEnd"]=pluginHash([tag,evidence.session,parent.owner,
         accepted.turnId,accepted.seqStart,tail.seqEnd,activity,history]);
+      if (received && evidence.planEnd!==operation.receivedPlanEnd) throw Error();
     }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)
