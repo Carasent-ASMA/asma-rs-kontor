@@ -139,9 +139,15 @@ fn trial_paths_and_environment_stay_inside_the_root_and_refuse_escapes() {
         "HOME" => Some(home.clone().into_os_string()),
         "XDG_STATE_HOME" => Some(trial.xdg_state_home().into_os_string()),
         "KONTOR_CONFIG_DIR" => Some(trial.config_dir().into_os_string()),
+        "TMPDIR" => Some(trial.temp_dir().into_os_string()),
         _ => None,
     });
     assert!(isolated.is_ok());
+    let missing_tmp = trial.ensure_environment_isolated(|name| match name {
+        "HOME" => Some(home.clone().into_os_string()),
+        _ => None,
+    });
+    assert!(missing_tmp.is_err());
     assert!(!trial.child_environment(8123).is_empty());
     assert_eq!(TRIAL_PORT_ENV, "KONTOR_TRIAL_PORT");
 }

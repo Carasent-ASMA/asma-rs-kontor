@@ -782,10 +782,16 @@ def prepare(config: Path) -> Plan:
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = Service.read(guidance._text(labels.get("daemon")))
-    _require(
-        service.registered or not _same_folder(service.folder, project.config),
-        "The service must keep its own copy of the fleet.",
-    )
+    if service.registered:
+        _require(
+            _same_folder(service.folder, project.config),
+            "The service reads another project's configuration folder.",
+        )
+    else:
+        _require(
+            not _same_folder(service.folder, project.config),
+            "The service must keep its own copy of the fleet.",
+        )
     copies = _load(service.folder)
     removed = [str(name) for name in _DESK if name in copies and name not in files]
     _require(

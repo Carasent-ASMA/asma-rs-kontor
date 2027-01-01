@@ -65,20 +65,35 @@ shift
 command="$1"
 printf 'prompt %s\n' "$*" >> "$KONTOR_TEST_LOG"
 revision=""
-previous=""
+paseo=""
+config=""
 expect_active=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --revision) revision="$2"; shift 2;;
     --expected-active) expect_active="$2"; shift 2;;
+    --paseo-home) paseo="$2"; shift 2;;
+    --config-dir) config="$2"; shift 2;;
     *) shift;;
   esac
 done
+builtin="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+if [ "$command" = "status" ]; then
+  printf '{"command":"status","ok":true,"result":{"builtin_revision":"%s"}}\n' "$builtin"; exit 0
+fi
 if [ "$command" = "activate" ] && [ "$KONTOR_TEST_PROMPT_FAIL" = "1" ]; then
   printf '{"command":"activate","ok":false,"problem":"injected prompt refusal"}\n'; exit 1
 fi
 if [ "$command" = "rollback" ]; then
-  printf '{"command":"rollback","ok":true,"result":{"active":{"revision":"%s","previous_revision":"oldrev"}}}\n' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; exit 0
+  returned="$revision"
+  [ "$returned" = "builtin" ] && returned="$builtin"
+  if [ "$KONTOR_TEST_ROLLBACK_MISMATCH" = "1" ]; then returned="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"; fi
+  if [ -n "$paseo" ]; then
+    dir="$paseo/plugin-state/kontor/session-prompts-v1/projects/EXM"
+    mkdir -p "$dir"
+    printf '{"schema_version":1,"project_key":"EXM","revision":"%s","config_dir":"%s","source":"packs/session-prompts.yml","previous_revision":"oldrev","activated_at":"2026-01-01T00:00:00.000Z"}\n' "$returned" "$config" > "$dir/active.json"
+  fi
+  printf '{"command":"rollback","ok":true,"result":{"active":{"revision":"%s","previous_revision":"oldrev"}}}\n' "$returned"; exit 0
 fi
 printf '{"command":"activate","ok":true,"result":{"active":{"revision":"%s","previous_revision":null},"paseo_projects":[]}}\n' "$revision"
 "#,
@@ -365,6 +380,69 @@ fn status_reads_launch_setting_and_reports_stale_or_conflicting_config_dirs() {
             .unwrap()
             .iter()
             .any(|entry| entry["component"] == "service")
+    );
+}
+
+#[test]
+fn absent_launch_config_folder_uses_the_registered_default_without_drift() {
+    let ctx = Ctx::new();
+    let (_ws, config, _module) = workspace(&ctx, "ws", "shared/ws", None);
+    fs::write(config.join("orchestration/fleet.yml"), FLEET).unwrap();
+    fs::write(
+        config.join("orchestration/orchestration.yml"),
+        "schema_version: 1\nproject:\n  key: EXM\n  name: Example\n  fleet: orchestration/fleet.yml\n  resource_roots:\n    modules: example-org/ws\n  tracker:\n    kind: jira\n    project_key: EXM\n    site: https://example.atlassian.net\n  forge:\n    kind: github\n    organization: example-org\n",
+    )
+    .unwrap();
+    fs::write(
+        config.join("host.yml"),
+        "launchd:\n  labels:\n    daemon: com.example.kontor.daemon\n",
+    )
+    .unwrap();
+    let config = config.canonicalize().unwrap();
+    ctx.register("ws", &config);
+    let agents = ctx.home.join("Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    let plist = agents.join("com.example.kontor.daemon.plist");
+    fs::write(
+        &plist,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.kontor.daemon</string>
+<key>ProgramArguments</key><array>
+<string>/Users/example/bin/kontor-daemon</string>
+<string>--state-root</string><string>{}</string>
+<string>--port</string><string>7717</string>
+</array>
+</dict></plist>
+"#,
+            ctx.state.display()
+        ),
+    )
+    .unwrap();
+    let paseo_home = ctx.base.join("paseo");
+    let status = json_output(
+        &ctx.command(&ctx.base, &["config", "status"])
+            .args(["--paseo-home", paseo_home.to_str().unwrap()])
+            .output()
+            .unwrap(),
+    );
+    let service = &status["components"]["service"];
+    assert_eq!(service["installed"], true);
+    assert_eq!(service["configured_config_dir"], Value::Null);
+    assert_eq!(service["matches_registered"], true);
+    assert_eq!(service["stale"].as_array().unwrap().len(), 0);
+    assert_eq!(service["problems"].as_array().unwrap().len(), 0);
+    let validate = json_output(&ctx.run(&ctx.base, &["config", "validate"]));
+    assert_eq!(validate["ok"], true);
+    assert_eq!(
+        validate["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "launch_setting")
+            .unwrap()["ok"],
+        true
     );
 }
 
@@ -707,5 +785,56 @@ fn rollback_restores_a_retained_snapshot_and_rolls_prompts_back_with_a_fenced_pl
         String::from_utf8_lossy(&fenced.stderr).contains("does not match"),
         "stderr was: {}",
         String::from_utf8_lossy(&fenced.stderr)
+    );
+
+    // A rollback whose persisted prompt pointer does not read back as the target refuses success.
+    let retry_plan = json_output(
+        &with_fakes(
+            &ctx,
+            &fakes,
+            &ctx.base,
+            &[
+                "config",
+                "rollback",
+                "--paseo-home",
+                paseo_home.to_str().unwrap(),
+                "--snapshot",
+                &digest,
+                "--prompt-revision",
+                "builtin",
+            ],
+        )
+        .output()
+        .unwrap(),
+    );
+    let retry_digest = retry_plan["digest"].as_str().unwrap().to_owned();
+    let mismatch = with_fakes(
+        &ctx,
+        &fakes,
+        &ctx.base,
+        &[
+            "config",
+            "rollback",
+            "--paseo-home",
+            paseo_home.to_str().unwrap(),
+            "--snapshot",
+            &digest,
+            "--prompt-revision",
+            "builtin",
+            "--yes",
+            &retry_digest,
+        ],
+    )
+    .env("KONTOR_TEST_ROLLBACK_MISMATCH", "1")
+    .output()
+    .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1));
+    let mismatch_json: Value = serde_json::from_slice(&mismatch.stdout).unwrap();
+    assert_eq!(mismatch_json["components"]["prompts"]["ok"], false);
+    assert!(
+        mismatch_json["components"]["prompts"]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("readback")
     );
 }

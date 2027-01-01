@@ -134,3 +134,61 @@ fn daemon_refuses_an_absolute_config_outside_the_trial_root() {
     let text = output_text(&output);
     assert!(text.contains("KONTOR_TRIAL_ROOT"), "{text}");
 }
+
+#[test]
+fn daemon_refuses_operator_command_paths_outside_the_trial_root() {
+    let trial = Trial::new();
+    let state = trial.root.join("realm");
+    let outside = trial.base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let snapshot = outside.join("snapshot");
+    let export = outside.join("export.json");
+    let cases: Vec<Vec<String>> = vec![
+        vec![
+            "snapshot".into(),
+            "--into".into(),
+            outside.to_string_lossy().into_owned(),
+        ],
+        vec![
+            "snapshots".into(),
+            "--into".into(),
+            outside.to_string_lossy().into_owned(),
+        ],
+        vec![
+            "export".into(),
+            "--out".into(),
+            export.to_string_lossy().into_owned(),
+        ],
+        vec![
+            "import".into(),
+            "--from".into(),
+            export.to_string_lossy().into_owned(),
+            "--project".into(),
+            "00000000-0000-7000-8000-000000000000".into(),
+        ],
+        vec![
+            "restore".into(),
+            "--snapshot".into(),
+            snapshot.to_string_lossy().into_owned(),
+        ],
+        vec![
+            "prepare-claude-delivery".into(),
+            "--cwd".into(),
+            outside.to_string_lossy().into_owned(),
+        ],
+    ];
+    for case in cases {
+        let mut args = vec![
+            "--state-root".to_owned(),
+            state.to_string_lossy().into_owned(),
+        ];
+        args.extend(case);
+        let references: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = trial.command(&references).output().unwrap();
+        assert!(!output.status.success(), "{references:?}");
+        let text = output_text(&output);
+        assert!(text.contains("KONTOR_TRIAL_ROOT"), "{references:?}: {text}");
+    }
+    assert!(!export.exists());
+    assert!(!snapshot.exists());
+}

@@ -286,6 +286,28 @@ def test_edit_registered_service_via_linked_parent_is_viewed(
     assert state_of(kontor) == before and not kontor.events
 
 
+def test_edit_registered_service_refuses_another_projects_folder(
+    kontor, monkeypatch, tmp_path
+):
+    from test_fleet_apply import _configured_bare_project, _service_report_arguments
+    from kontor_fleet.project import Project
+    state = tmp_path.resolve() / "other-state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    other = _configured_bare_project(tmp_path / "other", "TWO")
+    Project(other).bind()
+    args = [
+        "/bin/guard", "/usr/bin/kontor-daemon",
+        "--state-root", str(state), "--port", "7717",
+        "--config-dir", str(other),
+    ]
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(args)
+    )
+    with pytest.raises(ApplyError, match="another project's configuration folder"):
+        edit._service(kontor.config)
+
+
 def test_round2_point3_free_models_follow_domain_suffix_and_id_suffix(tmp_path, monkeypatch):
     raw = FLEET.replace(
         "  cursor: {provider: cursor, accounts: [cursor-a]}\n",

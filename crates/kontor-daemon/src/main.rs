@@ -128,6 +128,8 @@ enum OperatorError {
     CredentialLock,
     #[error(transparent)]
     Jira(#[from] kontor_jira::JiraError),
+    #[error("{0}")]
+    Trial(String),
     #[error(
         "credential installation requires an absolute initialized realm root and a configured alias"
     )]
@@ -143,6 +145,7 @@ impl OperatorError {
             Self::DeliveryGuard(_) => "delivery_guard",
             Self::Recovery(error) => error.category(),
             Self::Config(_) | Self::Desk => "configuration",
+            Self::Trial(_) => "trial",
             Self::CredentialLock => "state_root_locked",
             Self::Jira(_) | Self::CredentialScope | Self::CredentialInstall(_) => "jira_credential",
         }
@@ -187,6 +190,10 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Err(problem) = check_trial_selected_folder(folder.root()) {
+        error!(category = "trial", detail = %problem, "the trial process was refused");
+        return std::process::ExitCode::FAILURE;
+    }
     info!(config_dir = %folder.root().display(), project_key = %folder.project.key, "project configuration selected");
     serve(
         state_root,
@@ -211,7 +218,26 @@ fn check_trial(arguments: &Arguments) -> Result<(), String> {
     if let Some(config_dir) = arguments.config_dir.as_deref() {
         trial.path_under(config_dir, "--config-dir")?;
     }
-    if arguments.command.is_none() {
+    if let Some(command) = arguments.command.as_ref() {
+        match command {
+            Command::PrepareClaudeDelivery { cwd } => {
+                trial.path_under(cwd, "--cwd")?;
+            }
+            Command::Snapshot { into: Some(path) } | Command::Snapshots { into: Some(path) } => {
+                trial.path_under(path, "--into")?;
+            }
+            Command::Restore { snapshot } => {
+                trial.path_under(snapshot, "--snapshot")?;
+            }
+            Command::Export { out: Some(path) } => {
+                trial.path_under(path, "--out")?;
+            }
+            Command::Import { from, .. } => {
+                trial.path_under(from, "--from")?;
+            }
+            _ => {}
+        }
+    } else {
         if arguments.port == DEFAULT_PORT {
             return Err(
                 "trial serving must use a separate port other than the live 7717".to_owned(),
@@ -230,6 +256,15 @@ fn check_trial(arguments: &Arguments) -> Result<(), String> {
     Ok(())
 }
 
+fn check_trial_selected_folder(folder: &Path) -> Result<(), String> {
+    let Some(trial) = kontor_config::trial::Trial::from_env()? else {
+        return Ok(());
+    };
+    trial.ensure_environment_isolated(|name| std::env::var_os(name))?;
+    trial.path_under(folder, "selected config folder")?;
+    Ok(())
+}
+
 /// Run one operator command against a state root.
 fn run(
     state_root: Option<&Path>,
@@ -242,6 +277,7 @@ fn run(
         Command::CheckReviewDesk => {
             let folder =
                 kontor_daemon::config_folder::ConfigFolder::select_root(config_dir, environment)?;
+            check_trial_selected_folder(&folder).map_err(OperatorError::Trial)?;
             match kontor_review_desk::plan::check_folder(&folder) {
                 Ok(warnings) => {
                     println!("{}", serde_json::json!({"warnings": warnings}));
@@ -336,6 +372,7 @@ fn run(
             let state_root = state_root.ok_or(OperatorError::StateRootRequired)?;
             let folder =
                 kontor_daemon::config_folder::ConfigFolder::select(config_dir, environment)?;
+            check_trial_selected_folder(folder.root()).map_err(OperatorError::Trial)?;
             folder.refuse_legacy(state_root)?;
             install_jira_credential(
                 Some(&folder),

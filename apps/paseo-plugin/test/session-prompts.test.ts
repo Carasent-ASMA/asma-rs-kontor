@@ -942,8 +942,12 @@ process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", c
 
   it("refuses preview without any explicit or registered project folder", async () => {
     const { root } = await scratch();
+    const command = join(root, "fake-kontor");
+    await writeFile(command, "#!/usr/bin/env node\nprocess.stderr.write('kontor: no registered project config folder: pass --config-dir, set KONTOR_CONFIG_DIR, or register one with `kontor fleet bind`\\n'); process.exit(2);\n");
+    await chmod(command, 0o755);
     vi.stubEnv("XDG_STATE_HOME", join(root, "empty-state"));
     vi.stubEnv("KONTOR_CONFIG_DIR", "");
+    vi.stubEnv("KONTOR_PLUGIN_CLI_COMMAND", command);
     await expect(preview({})).rejects.toThrow(/no config folder selected/);
   });
 });

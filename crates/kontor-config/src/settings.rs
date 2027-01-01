@@ -223,8 +223,11 @@ fn json_string(value: &str) -> String {
             '\n' => encoded.push_str("\\n"),
             '\r' => encoded.push_str("\\r"),
             '\t' => encoded.push_str("\\t"),
-            value if (value as u32) < 0x20 => {
-                encoded.push_str(&format!("\\u{:04x}", value as u32));
+            value if (value as u32) < 0x20 || (value as u32) >= 0x7f => {
+                let mut units = [0u16; 2];
+                for unit in value.encode_utf16(&mut units) {
+                    encoded.push_str(&format!("\\u{unit:04x}"));
+                }
             }
             value => encoded.push(value),
         }

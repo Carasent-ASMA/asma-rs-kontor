@@ -76,6 +76,13 @@ fn editable_settings_are_hashed_without_rendering_content_and_snapshot_excludes_
     assert_eq!(snapshot_digest(root).unwrap(), expected);
     assert_eq!(digest_snapshot_files(&snapshot), expected);
     assert_eq!(fleet_reference(root).unwrap(), "orchestration/fleet.yml");
+
+    // Non-ASCII keys use Python json.dumps ensure_ascii escaping, including surrogate pairs.
+    let mut unicode = BTreeMap::new();
+    unicode.insert("packs/é😀.yml".to_owned(), b"schema_version: 1\n".to_vec());
+    let canonical = "{\"packs/\\u00e9\\ud83d\\ude00.yml\":\"5c9536c0f64193f535c425baf9f2c7431b89eb46bab5fb85d4bfcffabb565f43\"}";
+    let expected_unicode = sha256_hex(canonical.as_bytes());
+    assert_eq!(digest_snapshot_files(&unicode), expected_unicode);
 }
 
 #[test]

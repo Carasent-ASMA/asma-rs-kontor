@@ -349,6 +349,11 @@ fn context(flag: Option<&Path>) -> Result<Context, String> {
         })
         .or_else(|| kontor_config::default_state_root().ok().flatten())
         .ok_or_else(|| "the project state root cannot be determined".to_owned())?;
+    if let Some(trial) = kontor_config::trial::Trial::from_env()? {
+        trial.ensure_environment_isolated(|name| std::env::var_os(name))?;
+        trial.path_under(&selection.root, "selected config folder")?;
+        trial.path_under(&state_root, "project state root")?;
+    }
     let files = all_settings(&selection.root)?;
     let settings_hash = settings::settings_effective_hash(&files);
     Ok(Context {
@@ -820,14 +825,10 @@ fn service_status(ctx: &Context) -> Value {
     let configured_folder_resolved = configured_folder
         .as_ref()
         .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
-    let matches_registered = configured_folder_resolved.as_ref() == Some(&ctx.root);
+    let matches_registered = configured_folder_resolved.is_none()
+        || configured_folder_resolved.as_ref() == Some(&ctx.root);
     let mut stale = Vec::new();
-    if configured.is_none() {
-        stale.push(
-            "launch setting has no config folder; the service would use the registered folder"
-                .to_owned(),
-        );
-    } else if !matches_registered {
+    if configured.is_some() && !matches_registered {
         stale.push(format!(
             "launch setting names config folder {} instead of the selected folder {}",
             configured.as_deref().unwrap_or(""),
@@ -1658,19 +1659,38 @@ fn apply(flag: Option<&Path>, options: &ApplyOptions) -> Result<ExitClass, Strin
             ],
         )?;
         if captured.status != 0 {
-            let detail = captured
-                .stderr
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("kontor-fleet apply failed");
+            let child = serde_json::from_str::<Value>(captured.stdout.trim()).ok();
+            let detail = child
+                .as_ref()
+                .and_then(|value| {
+                    value
+                        .get("reason")
+                        .or_else(|| value.get("problem"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    captured
+                        .stderr
+                        .lines()
+                        .rev()
+                        .find(|line| !line.trim().is_empty())
+                        .map(|line| line.trim().to_owned())
+                })
+                .unwrap_or_else(|| "kontor-fleet apply failed".to_owned());
+            let unrecovered = detail.contains("could NOT be restored");
             let failure = json!({
                 "schema_version": 1,
-                "status": "failed",
+                "status": if unrecovered { "partial" } else { "failed" },
                 "digest": digest,
                 "components": {
-                    "fleet": {"ok": false, "problem": detail.trim()},
+                    "fleet": {"ok": false, "problem": detail, "effect_may_remain": unrecovered},
                     "prompts": {"ok": false, "problem": "not attempted because the fleet step failed"},
+                },
+                "note": if unrecovered {
+                    "The fleet step reported an effect that could not be restored; the prompt step was not attempted. Inspect the active fleet before retrying."
+                } else {
+                    "The fleet step failed and the prompt step was not attempted. Inspect both components before retrying."
                 },
             });
             let _ = emit_json(&failure);
@@ -1904,15 +1924,21 @@ fn rollback(flag: Option<&Path>, options: &RollbackOptions) -> Result<ExitClass,
         let before_snapshot = snapshot_files(&ctx.root)?;
         let restore = restore_snapshot(&ctx.root, &before_snapshot, &target_files);
         if let Err(problem) = restore {
+            let after = snapshot_files(&ctx.root).ok();
+            let changed = after.as_ref().is_none_or(|files| files != &before_snapshot);
             let failure = json!({
                 "schema_version": 1,
-                "status": "failed",
+                "status": if changed { "partial" } else { "failed" },
                 "digest": digest,
                 "components": {
-                    "snapshot": {"ok": false, "problem": problem},
+                    "snapshot": {"ok": false, "problem": problem, "effect_may_remain": changed},
                     "prompts": {"ok": false, "problem": "not attempted because the snapshot restore failed"},
                 },
-                "note": "The prior configuration was snapshotted first; inspect the reported path before retrying.",
+                "note": if changed {
+                    "The prior configuration was snapshotted first; some configuration files changed before the error. Inspect the reported path and configuration before retrying."
+                } else {
+                    "The prior configuration was snapshotted first; inspect the reported path before retrying."
+                },
             });
             let _ = emit_json(&failure);
             return Ok(ExitClass::Code(1));
@@ -1921,12 +1947,13 @@ fn rollback(flag: Option<&Path>, options: &RollbackOptions) -> Result<ExitClass,
         if restored_digest != target_digest {
             let failure = json!({
                 "schema_version": 1,
-                "status": "failed",
+                "status": "partial",
                 "digest": digest,
                 "components": {
-                    "snapshot": {"ok": false, "problem": "restored files did not hash to the target snapshot"},
+                    "snapshot": {"ok": false, "problem": "restored files did not hash to the target snapshot", "effect_may_remain": true},
                     "prompts": {"ok": false, "problem": "not attempted because the snapshot readback failed"},
                 },
+                "note": "The configuration changed but did not read back as the target snapshot. Inspect the configuration before retrying.",
             });
             let _ = emit_json(&failure);
             return Ok(ExitClass::Code(1));
@@ -1984,6 +2011,52 @@ fn rollback(flag: Option<&Path>, options: &RollbackOptions) -> Result<ExitClass,
                     .pointer("/result/active/previous_revision")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let expected_active = if revision == "builtin" {
+                    run_plugin(
+                        &script,
+                        &paseo_home,
+                        "status",
+                        &[
+                            "--config-dir".to_owned(),
+                            ctx.root.to_string_lossy().into_owned(),
+                        ],
+                    )
+                    .ok()
+                    .and_then(|document| {
+                        document
+                            .pointer("/result/builtin_revision")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                } else {
+                    Some(revision.clone())
+                };
+                let stored = prompt_status(&ctx, &paseo_home);
+                let stored_active = stored
+                    .get("active_revision")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if active.is_none() || active != expected_active || stored_active != active {
+                    let failure = json!({
+                        "schema_version": 1,
+                        "status": if snapshot_result["needed"].as_bool() == Some(true) { "partial" } else { "failed" },
+                        "digest": digest,
+                        "components": {
+                            "snapshot": snapshot_result,
+                            "prompts": {
+                                "ok": false,
+                                "requested": revision,
+                                "active": active,
+                                "expected_active": expected_active,
+                                "stored_active": stored_active,
+                                "problem": "rollback readback did not name the requested prompt revision",
+                            },
+                        },
+                        "note": "The snapshot step is kept; inspect the active prompt revision before retrying.",
+                    });
+                    let _ = emit_json(&failure);
+                    return Ok(ExitClass::Code(1));
+                }
                 prompt_result = json!({
                     "needed": true,
                     "ok": true,

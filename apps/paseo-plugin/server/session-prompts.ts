@@ -306,7 +306,8 @@ async function registeredFolder(): Promise<string> {
     refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected and `kontor config resolve` could not run");
   }
   if (answer.code === 2) {
-    const reason = answer.stderr.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+    const line = answer.stderr.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+    const reason = line.startsWith("kontor: ") ? line.slice("kontor: ".length) : line;
     if (reason.startsWith(UNREGISTERED_PREFIX)) {
       refuse("--config-dir / KONTOR_CONFIG_DIR", "no config folder selected and no registered project folder");
     }

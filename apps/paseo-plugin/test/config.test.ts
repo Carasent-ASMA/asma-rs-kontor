@@ -185,6 +185,7 @@ describe("readConfig trial isolation", () => {
       PASEO_HOME: join(root, "paseo"),
       KONTOR_CONFIG_DIR: join(root, "config"),
       KONTOR_TRIAL_ROOT: root,
+      TMPDIR: join(root, "tmp"),
       KONTOR_PLUGIN_PLACEMENT_ROOTS: `${join(root, "repos")}`,
     });
     expect(config.stateRoot).toBe(join(home, ".local/state/kontor/asma"));
@@ -199,7 +200,7 @@ describe("readConfig trial isolation", () => {
     await chmod(root, 0o700);
     const home = join(root, "home");
     await mkdir(home);
-    const base = { HOME: home, KONTOR_TRIAL_ROOT: root };
+    const base = { HOME: home, KONTOR_TRIAL_ROOT: root, TMPDIR: join(root, "tmp") };
     for (const env of [
       { ...base, HOME: live },
       { ...base, KONTOR_PLUGIN_STATE_ROOT: join(live, "state") },
@@ -208,6 +209,8 @@ describe("readConfig trial isolation", () => {
       { ...base, KONTOR_CONFIG_DIR: join(live, "config") },
       { ...base, HOME: "/relative" },
       { ...base, HOME: root },
+      { ...base, HOME: join(root, "live-home") },
+      { ...base, TMPDIR: undefined },
     ]) {
       expect(() => readConfig(env)).toThrow(/Trial mode refused/);
     }

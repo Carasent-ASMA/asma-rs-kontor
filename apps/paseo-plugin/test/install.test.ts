@@ -60,7 +60,7 @@ describe("plugin installation entry point", () => {
     dirs.push(trial);
     await chmod(trial, 0o700);
     const escaped = await main(["--config-dir", s.config, "--paseo-project", "prj-exm", "--paseo-home", s.home, "--paseo-command", s.installer], {
-      HOME: join(trial, "home"), PASEO_HOME: s.home, KONTOR_TRIAL_ROOT: trial, PATH: process.env.PATH ?? "",
+      HOME: join(trial, "home"), PASEO_HOME: s.home, KONTOR_TRIAL_ROOT: trial, TMPDIR: join(trial, "tmp"), PATH: process.env.PATH ?? "",
     });
     expect(escaped.code).toBe(1);
     expect(escaped.document.stage).toBe("plan");

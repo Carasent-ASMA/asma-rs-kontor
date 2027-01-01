@@ -213,6 +213,13 @@ impl Trial {
         if let Some(value) = lookup("KONTOR_CONFIG_DIR").filter(|value| !value.is_empty()) {
             let _ = self.path_under(Path::new(&value), "KONTOR_CONFIG_DIR")?;
         }
+        let temp = lookup("TMPDIR")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "trial mode requires TMPDIR inside KONTOR_TRIAL_ROOT".to_owned())?;
+        let resolved = self.path_under(Path::new(&temp), "TMPDIR")?;
+        if resolved == self.root {
+            return Err("TMPDIR must name a separate folder inside KONTOR_TRIAL_ROOT".to_owned());
+        }
         Ok(())
     }
 

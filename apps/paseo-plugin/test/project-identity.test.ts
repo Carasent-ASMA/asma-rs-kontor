@@ -64,7 +64,7 @@ describe("selected tracker and forge", () => {
 if (process.argv.slice(2).join(" ") !== "config resolve") process.exit(9);
 process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", config_dir: ${JSON.stringify(config)},
   project: { key: "REG", name: "Registered", identity: "a".repeat(64) },
-  registration: { record: ${JSON.stringify(join(state, "kontor/projects/placeholder/source.json"))}, schema_version: 1, source: "local" } }));
+  registration: { record: ${JSON.stringify(join(state, "kontor/projects/placeholder/source.json"))}, schema_version: 0, source: "local" } }));
 `);
       chmodSync(command, 0o755);
       vi.stubEnv("XDG_STATE_HOME", state);
@@ -111,8 +111,15 @@ process.stdout.write(JSON.stringify({ schema_version: 1, origin: "registered", c
       vi.stubEnv("KONTOR_CONFIG_DIR", config);
       expect(projectIdentity()).toEqual({ key: "EXM", organization: "explicit-org", site: "https://explicit.invalid" });
       expect(existsSync(marker)).toBe(false);
-      // A host with no explicit folder and no registration keeps the legacy mapping.
+      // A host with no explicit folder and no registration keeps the legacy mapping,
+      // including the CLI's documented `kontor: ` diagnostic prefix.
       vi.stubEnv("KONTOR_CONFIG_DIR", "");
+      vi.stubEnv("XDG_STATE_HOME", join(root, "empty-state"));
+      mkdirSync(join(root, "empty-state", "kontor", "projects"), { recursive: true });
+      writeFileSync(command, `#!/usr/bin/env node
+process.stderr.write("kontor: no registered project config folder: pass --config-dir, set KONTOR_CONFIG_DIR, or register one with kontor fleet bind\\n");
+process.exit(2);
+`);
       expect(projectIdentity()).toEqual({ key: "ASMA", organization: "Carasent-ASMA", site: "https://carasent.atlassian.net" });
     } finally { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); }
   });

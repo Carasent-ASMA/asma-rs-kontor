@@ -389,6 +389,47 @@ fn code(status: std::process::ExitStatus) -> Result<u8, String> {
     }
 }
 
+fn guard_path_arguments(
+    trial: &Trial,
+    matches: &ArgMatches,
+    path: &mut Vec<String>,
+) -> Result<(), String> {
+    if path.len() == 3 && path[0] == "config" && path[1] == "trial" && path[2] == "run" {
+        return Err("nested `kontor config trial run` is not allowed inside a trial".to_owned());
+    }
+    for name in [
+        "config_dir",
+        "paseo_home",
+        "against",
+        "repository",
+        "shared_fleet",
+        "root",
+    ] {
+        let mut values: Vec<String> = Vec::new();
+        if let Ok(Some(value)) = matches.try_get_one::<String>(name) {
+            values.push(value.clone());
+        }
+        if let Ok(Some(items)) = matches.try_get_many::<String>(name) {
+            for item in items {
+                let value = item.to_string();
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+        }
+        for value in values {
+            trial.path_under(Path::new(&value), &format!("--{}", name.replace('_', "-")))?;
+        }
+    }
+    if let Some((name, sub)) = matches.subcommand() {
+        path.push(name.to_owned());
+        let result = guard_path_arguments(trial, sub, path);
+        path.pop();
+        result?;
+    }
+    Ok(())
+}
+
 /// Refuse trial processes that point state or base URLs at live locations.
 pub(crate) fn guard_matches(matches: &ArgMatches) -> Result<(), String> {
     let Some(trial) = Trial::from_env()? else {
@@ -423,5 +464,5 @@ pub(crate) fn guard_matches(matches: &ArgMatches) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    guard_path_arguments(&trial, matches, &mut Vec::new())
 }

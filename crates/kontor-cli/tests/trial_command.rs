@@ -327,6 +327,12 @@ fn trial_refuses_unsafe_aliases_ports_and_live_paths_before_effects() {
     child
         .env("KONTOR_TRIAL_ROOT", &child_root)
         .env("HOME", child_root.join("home"))
+        .env("TMPDIR", child_root.join("tmp"))
+        .env("XDG_CONFIG_HOME", child_root.join("xdg/config"))
+        .env("XDG_STATE_HOME", child_root.join("xdg/state"))
+        .env("XDG_DATA_HOME", child_root.join("xdg/data"))
+        .env("XDG_CACHE_HOME", child_root.join("xdg/cache"))
+        .env("PASEO_HOME", child_root.join("paseo"))
         .env("KONTOR_TRIAL_PORT", "8123");
     let output = child.output().unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -344,10 +350,73 @@ fn trial_refuses_unsafe_aliases_ports_and_live_paths_before_effects() {
     resolve
         .env("KONTOR_TRIAL_ROOT", &child_root)
         .env("HOME", child_root.join("home"))
+        .env("TMPDIR", child_root.join("tmp"))
+        .env("XDG_CONFIG_HOME", child_root.join("xdg/config"))
+        .env("XDG_STATE_HOME", child_root.join("xdg/state"))
+        .env("XDG_DATA_HOME", child_root.join("xdg/data"))
+        .env("XDG_CACHE_HOME", child_root.join("xdg/cache"))
+        .env("PASEO_HOME", child_root.join("paseo"))
         .env("KONTOR_TRIAL_PORT", "8123");
     let output = resolve.output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("KONTOR_TRIAL_ROOT"));
+
+    // Nested config paths (Paseo home, diff target) and nested trials are refused.
+    let outside = ctx.base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let child_config = child_root.join("config");
+    fs::create_dir_all(&child_config).unwrap();
+    for (args, expected) in [
+        (
+            vec![
+                "config".to_owned(),
+                "status".to_owned(),
+                "--paseo-home".to_owned(),
+                outside.to_string_lossy().into_owned(),
+            ],
+            "--paseo-home",
+        ),
+        (
+            vec![
+                "config".to_owned(),
+                "diff".to_owned(),
+                "--config-dir".to_owned(),
+                child_config.to_string_lossy().into_owned(),
+                "--against".to_owned(),
+                outside.to_string_lossy().into_owned(),
+            ],
+            "--against",
+        ),
+        (
+            vec![
+                "config".to_owned(),
+                "trial".to_owned(),
+                "run".to_owned(),
+                "--root".to_owned(),
+                child_root.join("nested").to_string_lossy().into_owned(),
+                "--".to_owned(),
+                "/bin/true".to_owned(),
+            ],
+            "nested",
+        ),
+    ] {
+        let references: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = ctx.command(&ctx.base, &references);
+        command
+            .env("KONTOR_TRIAL_ROOT", &child_root)
+            .env("HOME", child_root.join("home"))
+            .env("TMPDIR", child_root.join("tmp"))
+            .env("XDG_CONFIG_HOME", child_root.join("xdg/config"))
+            .env("XDG_STATE_HOME", child_root.join("xdg/state"))
+            .env("XDG_DATA_HOME", child_root.join("xdg/data"))
+            .env("XDG_CACHE_HOME", child_root.join("xdg/cache"))
+            .env("PASEO_HOME", child_root.join("paseo"))
+            .env("KONTOR_TRIAL_PORT", "8123");
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{expected}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
 
     // A state root that aliases the live state location is refused.
     fs::set_permissions(&ctx.state, fs::Permissions::from_mode(0o700)).unwrap();

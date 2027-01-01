@@ -658,8 +658,12 @@ def _service(config: Path) -> apply.Service:
     host = _yaml(_regular(config / _HOST))
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = apply.Service.read(guidance._text(labels.get("daemon")))
-    _require(service.registered or not _same_folder(service.folder, config),
-             "The service must keep its own copy of the fleet.")
+    if service.registered:
+        _require(_same_folder(service.folder, config),
+                 "The service reads another project's configuration folder.")
+    else:
+        _require(not _same_folder(service.folder, config),
+                 "The service must keep its own copy of the fleet.")
     return service
 
 

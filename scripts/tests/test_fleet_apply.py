@@ -1098,6 +1098,27 @@ def test_apply_registered_service_folder_mode_with_fake_service(kontor, monkeypa
     assert kontor.project.selected().name == result["snapshot"]
 
 
+def test_registered_service_refuses_another_projects_folder(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    one = _configured_bare_project(root / "one", "ONE")
+    two = _configured_bare_project(root / "two", "TWO")
+    Project(one).bind()
+    Project(two).bind()
+    args = [
+        "/bin/guard", "/usr/bin/kontor-daemon",
+        "--state-root", str(state), "--port", "7717",
+        "--config-dir", str(two),
+    ]
+    monkeypatch.setattr(
+        watcher, "_job_report", lambda target: _service_report_arguments(args)
+    )
+    with pytest.raises(apply.ApplyError, match="another project's configuration folder"):
+        apply.prepare(one)
+
+
 def _configured_bare_project(root, key="ONE"):
     config = configure(root / "config", key)
     (config / "host.yml").write_text(yaml.safe_dump({

@@ -47,7 +47,8 @@ export function hasRegistrationState(env: NodeJS.ProcessEnv = process.env): bool
 }
 
 function firstLine(text: string): string {
-  return text.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const line = text.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return line.startsWith("kontor: ") ? line.slice("kontor: ".length) : line;
 }
 
 /** Read the one resolver answer, refusing malformed or failed output. */
@@ -92,7 +93,7 @@ export function resolveRegisteredConfig(
     || (answer.project.name !== null && typeof answer.project.name !== "string")
     || (answer.registration !== null && (
       typeof answer.registration !== "object" || typeof answer.registration.record !== "string"
-      || answer.registration.schema_version !== 1
+      || (answer.registration.schema_version !== 0 && answer.registration.schema_version !== 1)
       || (answer.registration.source !== "local" && answer.registration.source !== "tracked")
     ))
   ) {
