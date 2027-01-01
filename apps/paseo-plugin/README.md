@@ -3977,8 +3977,9 @@ no bulk provider launch or permanent-death inference is performed.
 
 ## Teams in lead chats
 
-The Teams composer pill appears automatically in a lead chat with eligible
-specialists. Within this host, project and lead, one Jira key means one team.
+Turn on **More → Settings → Show Teams chip** on this device. Teams then
+appears automatically in lead chats with eligible specialists.
+Within this host, project and lead, one Jira key means one team.
 Matching task labels are normalized and checked against the selected project.
 The host verifies parentage and workspace scope, including attached ticket
 and QA worktrees under the same epic. A title alone never selects a ticket.

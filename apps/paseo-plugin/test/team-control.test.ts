@@ -122,14 +122,18 @@ it("discovers a lead through label-only children without registration and clears
 });
 
 function controller() {
+  let screen!: (props: object) => { props: { children?: string; snapshot?: TeamSnapshot; onOpen(id: string): Promise<unknown> } };
+  const addScreen = (entry: { Component: typeof screen }) => { screen = entry.Component; return () => {}; };
   const lead = sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } });
-  const remove = vi.fn(), openScreen = vi.fn();
-  const addComposerPill = vi.fn((_pill: { button: { behavior: { onPress: () => void } } }) => ({ remove, update: vi.fn() }));
-  const answer = { serverId: "host", workspaceId: "desk", lead: "lead", revision: 1, runs: [{ slots: [{ state: "idle" }] }] };
+  const update = vi.fn(), remove = vi.fn(), openScreen = vi.fn();
+  const addComposerPill = vi.fn((_pill: { button: { behavior: { onPress: () => void } } }) => ({ remove, update }));
+  const answer = { ungrouped: [], serverId: "host", workspaceId: "desk", lead: "lead", revision: 1, runs: [{ slots: [{ state: "idle" }] }] };
   const rpc = vi.fn(async (contract: { name: string }): Promise<unknown> => contract.name === teamIndex.name ? ["lead"] : answer);
-  const stop = contributeTeams({ addComposerPillItem, addScreen: () => vi.fn(), addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
+  const stop = contributeTeams({ addComposerPillItem, addScreen, addComposerPill, openScreen, rpc } as unknown as PluginClientContext, "host");
   notify({ ...emptyDirectoryState(false), status: "ready", entries: [lead] });
-  return { remove, addComposerPill, openScreen, stop, rpc, answer };
+  const showScreen = () => ui.hooks.render(() => screen({ host: { id: "host" }, theme: { colors: {} },
+    params: { serverId: "host", lead: "lead", workspaceId: "desk" } }).props);
+  return { remove, update, addComposerPill, openScreen, showScreen, stop, rpc, answer };
 }
 
 it("starts off even on upgrade, then enables and disables without a new directory event on native", async () => {
@@ -206,5 +210,70 @@ it("shares one poll between panes, stopping only when the last one closes", asyn
     ui.hooks.unmount();
     expect(c.remove).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  } finally { c.stop(); }
+});
+
+it.each(["index", "roster"])("keeps the new poll after Off then On while the old %s is in flight", async stage => {
+  vi.useFakeTimers();
+  const c = controller();
+  try {
+    let resolve!: (result: unknown) => void;
+    if (stage === "roster") c.rpc.mockResolvedValueOnce(["lead"]);
+    c.rpc.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    ui.state = preference(false);
+    draw("host");
+    ui.state = preference(true);
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.addComposerPill).toHaveBeenCalledOnce();
+    resolve(stage === "index" ? [] : { ...c.answer, revision: 2, runs: [...c.answer.runs, ...c.answer.runs] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.remove).not.toHaveBeenCalled();
+    expect(c.update).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+  } finally { c.stop(); }
+});
+
+it("never starts another index batch after Off", async () => {
+  vi.useFakeTimers();
+  const c = controller();
+  try {
+    const entries = Array.from({ length: 501 }, (_, k) => sessionEntry(String(k), { workspaceId: "desk", labels: { role: "LSA" } }));
+    notify({ ...emptyDirectoryState(false), entries, status: "ready" });
+    draw("host");
+    ui.state = preference(false);
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.rpc).toHaveBeenCalledOnce();
+  } finally { c.stop(); }
+});
+
+it("keeps an open Teams screen live without its composer and revokes it on Off", async () => {
+  vi.useFakeTimers();
+  const c = controller();
+  try {
+    ui.state = preference(false);
+    expect(c.showScreen().children).toMatch(/Turn on Show Teams/);
+    expect(c.rpc).not.toHaveBeenCalled();
+    ui.state = preference(true);
+    c.showScreen();
+    await vi.advanceTimersByTimeAsync(1);
+    c.showScreen();
+    await vi.advanceTimersByTimeAsync(1);
+    const visible = c.showScreen();
+    expect(visible.snapshot?.lead).toBe("lead");
+    ui.state = preference(false);
+    expect(c.showScreen().children).toMatch(/Turn on Show Teams/);
+    expect(c.remove).toHaveBeenCalledOnce();
+    const calls = c.rpc.mock.calls.length;
+    await visible.onOpen("gone");
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(c.rpc).toHaveBeenCalledTimes(calls);
+    ui.state = preference(true);
+    c.showScreen();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.showScreen().snapshot?.lead).toBe("lead");
   } finally { c.stop(); }
 });
