@@ -1535,14 +1535,27 @@ replacement sequence re-evaluates the old scope before continuing. Explicit
 `/desk review` orders survive a running attempt and start a separate attempt.
 
 Unfamiliar or wrong-pull-request attempt records, unfinished records whose
-inputs changed without a newer order, and old draft desk evidence (with `key` =
-`owner__name-<number>`: `records/record-<key>.json`,
+base or review policy changed without a newer order, unfinished records with a
+started or uncertain request whose inputs changed, and old draft desk evidence
+(with `key` = `owner__name-<number>`: `records/record-<key>.json`,
 `owners/owner-<key>.json`, `orders/orders-<key>.json`,
 `results/pending-<key>-*.json`, `review-guards/pending-<key>-*.json` and
 `publication/publish-<key>-*.json` for the pull request key) are preserved in
 place and hold only that pull request; normal legacy `results/` files are not a
-blanket hold. A file named `STOP` stops every new session launch, including a
-fallback or queued advisor, while in-flight answers finish.
+blanket hold. An unstarted unfinished record whose title or description changed,
+or whose head changed while base and policy still match, is archived under
+`<folder>/attempts/history/` and atomically replaced by one fresh attempt on the
+current inputs; stale answers from the old text are never accepted. An explicit
+`/desk review` order replaces the old record with a fresh attempt the same way,
+including when base or policy changed. If a fresh attempt cannot start safely,
+the desk posts one hold for that commit and waits: repeated hourly polls and
+restarts, including a hold already posted outside the bounded post list or
+whose post succeeded before its status mark failed, do not post another hold.
+A visible yellow mark alone prevents the timed repeat, and a missing hold mark is
+restored from the hold post without preferring an older result. A matching
+started or uncertain request keeps its record and progress. A file named `STOP`
+stops every new session launch, including a fallback or queued advisor, while
+in-flight answers finish.
 
 Before a post or final status has an effect, its full input identity, exact
 status state and text, and the result coverage needed for completion accounting
@@ -1576,8 +1589,7 @@ a blind retry, re-post or lost answers. When a due retry is dispatched it is
 recorded before the attempt, and another clear refusal stores a fresh hour.
 Before posting or marking, the desk checks again that the frozen base, head,
 title and description still match the pull request, and a changed pull request
-is reviewed again instead of receiving a
-stale result.
+is reviewed again on its current text instead of receiving a stale result.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,

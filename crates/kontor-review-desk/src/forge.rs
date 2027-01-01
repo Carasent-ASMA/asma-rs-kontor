@@ -19,6 +19,8 @@ use crate::room::{PullRequest, quoted};
 const NAME: &str = "kontor-pr-desk";
 /// The hidden line that starts the desk's note.
 pub(crate) const MARK: &str = "<!-- kontor-pr-desk ";
+/// The hidden receipt line of a published review post.
+const ATTEMPT_MARK: &str = "<!-- kontor-pr-desk-attempt ";
 
 /// The desk's hidden note line of a post, when its last non-empty line is one.
 pub(crate) fn desk_line(body: &str) -> Option<&str> {
@@ -257,10 +259,38 @@ impl Open {
     /// Whether a desk post carrying this publication token is already here.
     #[must_use]
     pub fn has_attempt_post(&self, token: &str) -> bool {
-        let note = format!("<!-- {NAME}-attempt {token} -->");
+        let note = format!("{ATTEMPT_MARK}{token} -->");
         self.posts
             .iter()
             .any(|post| post.by_desk() && post.body.contains(&note))
+    }
+
+    /// The result of the desk's own hold-style post for this commit, when one
+    /// exists. A hold report has no publication receipt token; an older hold
+    /// already on GitHub still counts after a restart.
+    #[must_use]
+    pub fn hold_post(&self) -> Option<Mark> {
+        self.posts.iter().rev().find_map(|post| {
+            if !post.by_desk() || post.body.contains(ATTEMPT_MARK) {
+                return None;
+            }
+            let (commit, word) = desk_marker(&post.body)?;
+            if commit != self.pr.head {
+                return None;
+            }
+            match word {
+                "look" => Some(Mark::NeedsPerson("see the review".to_owned())),
+                "changes" => Some(Mark::ChangesNeeded),
+                "none" => Some(Mark::NotReviewed("see the review".to_owned())),
+                _ => None,
+            }
+        })
+    }
+
+    /// Whether a hold-style post for the current commit is already here.
+    #[must_use]
+    pub fn has_hold_post(&self) -> bool {
+        self.hold_post().is_some()
     }
 
     /// The result the desk already posted for this commit, when nobody asked for
