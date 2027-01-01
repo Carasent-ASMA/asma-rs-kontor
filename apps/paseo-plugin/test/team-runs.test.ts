@@ -133,6 +133,8 @@ it("allows a relocated data root and refuses linked ticket directories", () => {
   symlinkSync(root, link);
   verifyEpicPath(link, join(link, epic, "DEMO-2"), epic, "DEMO-2");
   verifyEpicPath(link, dir, epic, "DEMO-2");
+  mkdirSync(join(root, epic, "DEMO-4"));
+  expect(() => verifyEpicPath(link, dir, epic, "DEMO-4")).toThrow();
   const other = join(root, epic, "DEMO-3");
   symlinkSync(dir, other);
   expect(() => verifyEpicPath(link, other, epic, "DEMO-3")).toThrow();
