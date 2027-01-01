@@ -196,9 +196,15 @@ def validate(terms: dict, extension: dict) -> None:
     directories = set()
     for task, plan in extension.get("components", {}).items():
         parts = plan["parts"]
-        d._require(plan["owner"] == terms["owner"]
-                   and plan["authorization"] == extension["authorization"]
-                   and guidance._sha(plan["result"])
+        if "completed" in plan:
+            d._require(plan["completed"] is True
+                       and plan["authorization"] != extension["authorization"]
+                       and guidance._sha(plan["authorization"]), "goal_changed")
+        else:
+            d._require(plan["owner"] == terms["owner"]
+                       and plan["authorization"] == extension["authorization"],
+                       "goal_changed")
+        d._require(guidance._sha(plan["result"])
                    and len(parts) > 1 and task in tasks, "goal_changed")
         originals = []
         repos = set()
@@ -233,7 +239,9 @@ def validate(terms: dict, extension: dict) -> None:
 
 def plan(record: dict, task: str) -> dict:
     """Look up only this ticket's authorized components."""
-    return record.get("lifecycle", {}).get("components", {}).get(task, {})
+    contract = record.get("lifecycle", {}).get("components", {}).get(task, {})
+    d._require(not contract.get("completed"), "goal_changed")
+    return contract
 
 
 def key(record: dict, task: str, component: str | None) -> str | None:
@@ -311,6 +319,8 @@ def current(record: dict, task: str, component: str | None) -> dict:
 
 def inputs(db, identity: str, record: dict, task: str, part: dict) -> dict:
     """Bind each input revision to its own latest settled builder."""
+    from . import successor
+
     dependencies = {}
     pending = list(part.get("dependencies", []))
     while pending:
@@ -324,6 +334,7 @@ def inputs(db, identity: str, record: dict, task: str, part: dict) -> dict:
         writer, evidence, *_ = lifecycle._writer(
             db, identity, task, component=(
                 None if dep == key(record, task, None) else dep))
+        successor.validate_input(db, identity, record, task, dep, writer, evidence, head)
         dependencies[dep] = dict(writer=writer, evidence=evidence,
                                  revision=head)
         pending.extend(entry["dependencies"])
@@ -331,13 +342,29 @@ def inputs(db, identity: str, record: dict, task: str, part: dict) -> dict:
 
 
 def combination(db, identity: str, record: dict, task: str, component,
-                revision: str, *, prepared=None) -> tuple[dict, dict]:
+                revision: str, *, prepared=None, historical_inputs=None) -> tuple[dict, dict]:
     """Seal the exact reviewed input set, including generated output hashes."""
     contract = plan(record, task)
     parts = contract["parts"]
     name = key(record, task, component)
     part = current(record, task, component)
-    dependencies = inputs(db, identity, record, task, part)
+    if historical_inputs is None:
+        dependencies = inputs(db, identity, record, task, part)
+    else:
+        # Only for a sealed historical segment or an optimistic render.
+        # Settlement always re-reads the current writers in its transaction.
+        d._require(prepared is None, "combination_changed")
+        dependencies = historical_inputs
+        expected = set()
+        pending = list(part["dependencies"])
+        while pending:
+            dep = pending.pop()
+            if dep not in expected:
+                expected.add(dep)
+                pending.extend(current(record, task, dep)["dependencies"])
+        d._require(expected == dependencies.keys() and all(
+            re.fullmatch("[0-9a-f]{40}", proof["revision"])
+            for proof in dependencies.values()), "combination_changed")
     revisions = {dep: item["revision"] for dep, item in dependencies.items()}
     revisions[name] = revision
     config = project_config(Path(contract["pin"]))
@@ -385,7 +412,29 @@ def prepare_result(project, assignment, payload):
         revision = payload.get("revision")
         d._require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision),
                    "checkpoint_mismatch")
-        return combination(db, identity, record, task, component, revision)
+        part = current(record, task, component)
+        observed = inputs(db, identity, record, task, part)
+    # Even a read transaction blocks concurrent commits in rollback mode.
+    return combination(None, identity, record, task, component, revision,
+                       historical_inputs=observed)
+
+
+def prepare_publication(identity, record, only=None):
+    """Render fresh immutable pairs without holding the proof reader open."""
+    prepared = {}
+    for task, contract in (record or {}).get("lifecycle", {}).get("components", {}).items():
+        if contract.get("completed") or (only and task != only):
+            continue
+        for name, part in contract["parts"].items():
+            if not part["dependencies"]:
+                continue
+            with d._reader(record["terms"]["project"], False) as db:
+                d._require(db, "missing_history")
+                observed = inputs(db, identity, record, task, part)
+            revision = git(Path(part["cwd"]), "rev-parse", "HEAD")
+            prepared[task, name], _ = combination(
+                None, identity, record, task, name, revision, historical_inputs=observed)
+    return prepared
 
 
 def published_inputs(parts: dict, inputs: dict) -> None:
@@ -431,7 +480,7 @@ def publication_target(record: dict, task: str, repository: str | None,
 
 
 def verify(db, record: dict, goal: dict, identity: str, task: str,
-           component, writer: str, reviews: dict, given: dict, *, publishing=False) -> None:
+           component, writer: str, reviews: dict, given: dict, *, prepared, publishing=False) -> None:
     """Prove both the individual decisions and the exact dependent pair."""
     from . import successor
 
@@ -461,8 +510,10 @@ def verify(db, record: dict, goal: dict, identity: str, task: str,
     if contract:
         part = contract["parts"][key(record, task, component)]
         if part["dependencies"]:
+            candidate = prepared.get((task, key(record, task, component)))
+            d._require(candidate, "combination_changed")
             seal, _ = combination(db, identity, record, task,
-                                  component, revision)
+                                  component, revision, prepared=candidate)
             for _, state in reviews.values():
                 d._require(state["delivery"]["review"].get("combination")
                            == seal, "combination_changed")

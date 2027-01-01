@@ -251,7 +251,7 @@ def _time(ceiling):
                    notify=True, terminal=True)
 
 
-def _enrolled(db, project, epic, task):
+def _enrolled(db, project, epic, task, *, renewing=None):
     """Use the original receipts even if the private goal goes missing."""
     if epic is None and task:
         epic = ticket_scope(task)
@@ -297,8 +297,16 @@ def _enrolled(db, project, epic, task):
                 SELECT DISTINCT json_extract(body,'$.delivery.lifecycle') FROM dispatch
                  WHERE json_extract(body,'$.delivery.id')=? AND json_type(body,'$.delivery.lifecycle') IS NOT NULL
             """, (pins[0][0],)).fetchall()
-            for (version,) in versions:
-                lifecycle.extension(pins[0][0], expected=guidance._sha(version))
+            if renewing == pins[0][0]:
+                # A publisher extending the same completed epic must still
+                # authenticate each old version before replacing its record.
+                previous = _read(renewing, envelope=True, publisher_status=_raw(renewing)["status"])
+                known = {guidance._hash(previous["lifecycle"])}
+                known.update(version for _, version in previous.get("versions", []))
+                _require(all(guidance._sha(v) in known for v, in versions), "goal_changed")
+            else:
+                for (version,) in versions:
+                    lifecycle.extension(pins[0][0], expected=guidance._sha(version))
             return pins[0]
     return candidate, None
 
@@ -535,7 +543,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
                      ceiling=place["expires_at"], component=place.get("component"))
         child["follows"] = successor.prepare(
             db, record, token, place["follows"], Path(place["cwd"]), place["commit"],
-            reserved=bool(reserved and reserved.get("follows")))
+            reserved=(reserved or {}).get("follows"))
         child["baseline"] = place["commit"]
         child.pop("brief_hash", None)
         return child

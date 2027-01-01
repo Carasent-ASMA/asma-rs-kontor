@@ -724,17 +724,27 @@ fresh assignment ID and add this field to its ordinary placement.
 }
 ```
 
-Use the predecessor's exact revision as the placement commit. For a
-squashed upstream with an identical tree, start at the tracked squash
-commit. Require fresh QA and audit on that SHA too. Integrate the named
-base and retain both histories. Before reservation, a changed base needs
-a new preflight. After reservation, retry or resume the same assignment
-with its original base, even if the tracked branch has advanced. A
-rewritten branch that no longer contains that base requires reconciliation.
-Reconcile a reserved order before starting another. Correct a rejected
-integration using its own original placement commit and deadline. Its
-predecessor, accepted checks and integration inputs stay pinned through
-each correction. A rejection or open check cannot authorize a successor.
+Use the predecessor's exact revision as the placement commit. Integrate
+the named base and retain both histories. A new upstream tip before
+reservation needs another preflight. After reservation, retry or resume
+the same assignment with its original base, even after a fast-forward.
+Reconcile a rewritten branch or an uncertain send before continuing.
+
+For a squash, use the published SHA as both the placement commit and
+the base. It must still be on the tracked branch. Verify that its tree
+matches the reviewed revision or that its change from its sole parent
+matches the reviewed change from the common base exactly. This permits
+unrelated files to change before and after the squash. Obtain fresh
+builder, QA and audit evidence at the published SHA.
+
+When the module changes, regenerate the catalog against the latest
+settled module. Keep the old reservation, dependency revisions and
+results. If the old catalog was settled but became stale before both
+checks were ordered, supply every completed check in the list above.
+Use an empty list only when neither was ordered. Resolve outstanding
+checks first. A rejection always requires a correction. Keep the
+original placement, rejection history and deadline. A later render
+must pass fresh independent checks for the exact new combination.
 
 At merge supply the actual repository and source to the publication
 check. A linked worktree of the same repository is sufficient for merge.
@@ -754,7 +764,11 @@ Use a clean linked checkout on a named branch for supervised writers.
 Keep the same registered worktree through review. When the operator
 changes the wanted result or approves a continuing Goal, submit the
 unchanged component plan again and order fresh checks. Keep the original
-component outcomes and receipts.
+component outcomes and receipts. Keep the original lead and grant for
+an existing correction chain. A new lead cannot inherit that authority
+by replaying the component list. After verified completion, a new Goal
+can add another ticket without restoring retired component checkouts.
+The retired ticket grants no publication rights or credit to the new Goal.
 
 Install the new Fleet reader with the project CLI wheel first. Only
 then activate the new Rust merge command. Hold managed merges throughout
@@ -764,7 +778,7 @@ until that work is reconciled.
 
 Integrate the module before publishing the catalog. Refresh the tracked
 mainline and regenerate both mirrors and the pin from the actual merged
-module. Preserve the project section in AGENTS.md. The preview pin alone
+module. Preserve the tracked project section in AGENTS.md. The preview pin alone
 cannot authorize catalog publication. Recheck the merged module and its
 catalog combination if either commit changes.
 
