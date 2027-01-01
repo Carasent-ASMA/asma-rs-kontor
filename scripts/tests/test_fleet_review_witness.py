@@ -516,11 +516,16 @@ class NativeEvent(unittest.TestCase):
         self.observed = self.event("opencode", "ordinary", failure_row=dict(row, detail=other))
         for witnessed in (True, False):
             self.assertEqual(self.scan(witnessed=witnessed)[0]["status"], "history_unconfirmed")
+        def activity(item):
+            return dispatch.reply._review_activity([{}, {}, {}, item], "opencode", delivery=token)
+
+        self.assertFalse(activity(row)[1])
         for wrong in (dict(name="paseo_send_agent_message"), dict(metadata={}), dict(status="running"),
+                      dict(detail=dict(detail, output=json.dumps(dict(agentId="other")))),
                       dict(detail=dict(detail, output="{}")), dict(error={"message": "failed"}),
                       dict(detail=dict(detail, input=dict(agentId="different")))):
             with self.subTest(change=wrong), self.assertRaises(ValueError):
-                dispatch.reply._review_activity([{}, {}, {}, dict(row, **wrong)], "opencode")
+                activity(dict(row, **wrong))
 
     def test_opencode_denied_local_request_must_be_exact(self):
         def denied(name, **detail):
