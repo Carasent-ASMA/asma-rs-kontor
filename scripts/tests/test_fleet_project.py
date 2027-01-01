@@ -1749,6 +1749,175 @@ def test_separate_projects_and_selective_sharing(projects, tmp_path):
     assert not shared.exists()
 
 
+def _legacy_goal_pin(project, config, *, nested=True, words=10000):
+    """Reproduce a saved snapshot written before goals.yml left the digest."""
+    extra = config / "orchestration/extra"
+    if nested:
+        extra.mkdir(parents=True)
+        (extra / "goals.yml").write_text("schema_version: 1\n")
+    pin = project.bind()
+    if nested:
+        (extra / "goals.yml").chmod(0o400)
+    settings = config / "orchestration/goals.yml"
+    settings.write_text(f"goal_body_word_limit: {words}\n")
+    legacy_digest = project_module._digest(
+        project_module._read_local(config, None, retained=True)
+    )
+    legacy = project.history / legacy_digest
+    staging = project.history / "legacy-staging"
+    shutil.copytree(pin, staging)
+    (staging / "orchestration/goals.yml").write_text(
+        f"goal_body_word_limit: {words}\n"
+    )
+    (staging / "orchestration/goals.yml").chmod(0o400)
+    for entry in [staging, *staging.rglob("*")]:
+        entry.chmod(0o700 if entry.is_dir() else 0o400)
+    staging.rename(legacy)
+    project.selector.write_text(f"{legacy}\n")
+    for entry in [project.history, legacy, *legacy.rglob("*")]:
+        entry.chmod(0o700 if entry.is_dir() else 0o400)
+    project.selector.chmod(0o600)
+    return pin, legacy, settings
+
+
+def test_legacy_goal_snapshot_remains_valid_until_explicit_sync(tmp_path, monkeypatch):
+    from kontor_fleet import __main__ as cli
+
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    project = Project(config)
+    before, legacy, settings = _legacy_goal_pin(project, config)
+    assert legacy != before
+    assert project.selected() == legacy
+    assert project.retained(legacy.name) == legacy
+    assert project.local_watch_origin(legacy, retained=False)
+    assert cli._selection_changed(project, legacy) is False
+    assert (legacy / "orchestration/goals.yml").exists()
+    assert (legacy / "orchestration/extra/goals.yml").exists()
+
+    # A nested goal file is still saved configuration and still counts as an edit.
+    nested = config / "orchestration/extra/goals.yml"
+    nested.chmod(0o600)
+    nested.write_text("schema_version: 2\n")
+    with pytest.raises(SelectionError, match="not the selected snapshot"):
+        project.local_watch_origin(legacy, retained=False)
+    assert cli._selection_changed(project, legacy) is True
+    nested.write_text("schema_version: 1\n")
+    nested.chmod(0o400)
+    assert project.local_watch_origin(legacy, retained=False)
+
+    # The old reader included the root goal preference; a change it would
+    # report as an edit stays reported until the explicit sync.
+    settings.write_text("goal_body_word_limit: 12000\n")
+    with pytest.raises(SelectionError, match="not the selected snapshot"):
+        project.local_watch_origin(legacy, retained=False)
+    assert cli._selection_changed(project, legacy) is True
+    settings.write_text("goal_body_word_limit: 10000\n")
+    assert project.local_watch_origin(legacy, retained=False)
+
+    synced = project.current(force=True)
+    assert synced != legacy and synced.name != legacy.name
+    assert not (synced / "orchestration/goals.yml").exists()
+    assert (synced / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert (config / "orchestration/goals.yml").exists()
+    assert project.retained(legacy.name) == legacy
+    assert project.selected() == synced
+    assert project.local_watch_origin(synced, retained=False)
+
+    # After sync the live preference is outside the digest again.
+    settings.write_text("goal_body_word_limit: 15000\n")
+    assert project.local_watch_origin(synced, retained=False)
+    assert cli._selection_changed(project, synced) is False
+    nested.chmod(0o600)
+    nested.write_text("schema_version: 3\n")
+    with pytest.raises(SelectionError, match="not the selected snapshot"):
+        project.local_watch_origin(synced, retained=False)
+    assert cli._selection_changed(project, synced) is True
+    nested.write_text("schema_version: 1\n")
+    nested.chmod(0o400)
+    assert project.local_watch_origin(synced, retained=False)
+
+
+def _legacy_pending_world(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(root / "config", "ONE")
+    settings = config / "orchestration/goals.yml"
+    settings.write_text("goal_body_word_limit: 10000\n")
+    extra = config / "orchestration/extra"
+    extra.mkdir(parents=True)
+    (extra / "goals.yml").write_text("schema_version: 1\n")
+    project = Project(config)
+    _interrupt_local_publication(project, monkeypatch)
+    record = json.loads(project.record.read_text())
+    modern = project.history / record["pending_snapshot"]
+    legacy = project_module._digest(
+        project_module._read_local(config, None, retained=True)
+    )
+    assert legacy != record["pending_snapshot"]
+    _remove_local_pin(modern)
+    record["pending_snapshot"] = legacy
+    project_module.registration.write(project.record, record)
+    return SimpleNamespace(
+        root=root,
+        state=state,
+        config=config,
+        project=project,
+        record=record,
+        digest=legacy,
+        pin=project.history / legacy,
+        settings=settings,
+        extra=extra,
+        changed=config / "orchestration/fleet.yml",
+    )
+
+
+@pytest.mark.parametrize("op", ["bind", "sync", "recover"])
+def test_legacy_goal_pending_snapshot_recovers_unchanged_bytes(tmp_path, monkeypatch, op):
+    world = _legacy_pending_world(tmp_path, monkeypatch)
+    if op == "bind":
+        result = world.project.bind()
+    elif op == "sync":
+        result = world.project.current(force=True)
+    else:
+        result = world.project.recover_pending()
+    assert result == world.pin
+    assert "pending_snapshot" not in json.loads(world.project.record.read_text())
+    assert world.project.selected() == world.pin
+    assert world.project.retained(world.digest) == world.pin
+    assert (world.pin / "orchestration/goals.yml").read_text() == "goal_body_word_limit: 10000\n"
+    assert (world.pin / "orchestration/extra/goals.yml").read_text() == "schema_version: 1\n"
+    assert_private_local_pin(world.pin)
+    assert world.project.local_watch_origin(world.pin, retained=False)
+
+
+@pytest.mark.parametrize("target", ["settings", "nested", "fleet"])
+def test_legacy_goal_pending_snapshot_refuses_changed_bytes_without_writes(
+    tmp_path, monkeypatch, target
+):
+    world = _legacy_pending_world(tmp_path, monkeypatch)
+    changed = {
+        "settings": world.settings,
+        "nested": world.extra / "goals.yml",
+        "fleet": world.changed,
+    }[target]
+    changed.write_bytes(changed.read_bytes() + b"\n# edited before recovery\n")
+    before = _local_state(world.state)
+    with pytest.raises(SelectionError, match="configuration changed before publication finished"):
+        world.project.current(force=True)
+    with pytest.raises(SelectionError, match="configuration changed before publication finished"):
+        world.project.recover_pending()
+    assert _local_state(world.state) == before
+    assert "pending_snapshot" in json.loads(world.project.record.read_text())
+    assert not os.path.lexists(world.pin)
+    assert not os.path.lexists(world.project.selector)
+
+
 def test_local_goal_preference_preserves_watch_origin(projects):
     a, _ = projects
     project = Project(a)

@@ -29,11 +29,10 @@ from .project import (  # noqa: E402
     Project,
     SelectionError,
     Unregistered,
-    _digest,
     _fleet,
     _folder,
     _identity,
-    _read_local,
+    _matches_local_snapshot,
     _regular,
     _same_folder,
     _yaml,
@@ -338,12 +337,7 @@ def _target(config: Path) -> tuple[Project | None, bool, Path]:
         physical = physical_folder(folder)
     except FileNotFoundError:
         return None, False, folder
-    try:
-        owner = Project.snapshot_owner(physical)
-    except SelectionError as error:
-        if not str(error).startswith("Project state root is missing:"):
-            raise
-        return None, False, folder
+    owner = Project.snapshot_owner(physical)
     if owner is not None:
         # Physical identity finds the owner. Consumers need the verified
         # owner's retained spelling of this exact revision, including older
@@ -352,10 +346,6 @@ def _target(config: Path) -> tuple[Project | None, bool, Path]:
     try:
         project = Project(physical, create_state=False)
     except FileNotFoundError:
-        return None, False, folder
-    except SelectionError as error:
-        if not str(error).startswith("Project state root is missing:"):
-            raise
         return None, False, folder
     if not (project.record.exists() or project.record.is_symlink()):
         return None, False, folder
@@ -408,7 +398,7 @@ def _selection_changed(project: Project, pin: Path) -> bool:
         profile = project._profile()
         if profile.get("source") == "local":
             shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
-            if _digest(_read_local(project.config, shared)) != pin.name:
+            if not _matches_local_snapshot(project.config, shared, pin.name):
                 return True
         return not _same_folder(project.selected(), pin)
     except (OSError, ValueError):

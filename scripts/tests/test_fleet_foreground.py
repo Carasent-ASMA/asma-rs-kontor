@@ -463,6 +463,24 @@ def test_guard_is_exclusive_to_new_standalone_work(local, flag):
     run.assert_not_called()
 
 
+def test_foreground_inputs_accept_unchanged_legacy_goal_snapshot(local):
+    config = local.project.config
+    _, legacy, _ = projects._legacy_goal_pin(local.project, config)
+    local.root = legacy
+    local.args = (legacy, *local.args[1:])
+    with owner(local) as request:
+        assert local.project.selected() == legacy
+        assert request[-2]["profile"]["source"] == "local"
+        nested = config / "orchestration/extra/goals.yml"
+        nested.chmod(0o600)
+        nested.write_text("schema_version: 2\n")
+        with pytest.raises(ValueError, match="Local selection changed"):
+            foreground._inputs(local.project, local.args)
+        nested.write_text("schema_version: 1\n")
+        nested.chmod(0o400)
+        assert foreground._inputs(local.project, local.args)["profile"]["source"] == "local"
+
+
 @pytest.mark.parametrize("name", ["PASEO_AGENT_ID", "PASEO_HOST"])
 def test_remote_or_child_context_cannot_start_worker(local, monkeypatch, name):
     monkeypatch.setenv(name, "foreign")

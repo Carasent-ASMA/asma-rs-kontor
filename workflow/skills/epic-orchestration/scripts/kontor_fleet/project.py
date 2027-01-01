@@ -250,6 +250,22 @@ def _digest(files: dict[Path, bytes]) -> str:
     return guidance._hash({str(k): hashlib.sha256(v).hexdigest() for k, v in files.items()})
 
 
+def _matches_local_snapshot(
+    config: Path, shared: Path | None, snapshot: str
+) -> bool:
+    """Whether current bytes match a saved local digest, including legacy goal snapshots.
+
+    Older readers kept orchestration/goals.yml inside the snapshot digest; new
+    snapshots exclude that live editor preference. An unchanged legacy selection
+    stays valid, while a change to its saved files still counts as an edit.
+    """
+    if _digest(_read_local(config, shared)) == snapshot:
+        return True
+    if not os.path.lexists(config / "orchestration/goals.yml"):
+        return False
+    return _digest(_read_local(config, shared, retained=True)) == snapshot
+
+
 def _private(path: Path) -> None:
     _folder(path)
     info = path.lstat()
@@ -917,7 +933,14 @@ class Project:
             if "pending_snapshot" in source:
                 committed = self._complete_pending(source, from_bind=_from_bind)
                 source = registration.binding(source)
-            pin = self._local_pin(source)
+            if committed is not None:
+                shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
+                if _matches_local_snapshot(self.config, shared, committed.name):
+                    pin = committed
+                else:
+                    pin = self._local_pin(source)
+            else:
+                pin = self._local_pin(source)
             if before_select is not None:
                 before_select(pin)
             if committed is None or pin != committed:
@@ -1021,15 +1044,21 @@ class Project:
     ) -> tuple[dict[Path, bytes], Path | None]:
         shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
         files = _read_local(self.config, shared)
-        if _digest(files) != pending:
-            raise SelectionError(
-                f"Pending saved snapshot is missing at {self.history / pending} and "
-                "the configuration changed before publication finished. Restore the "
-                "exact configuration that matches the pending snapshot and retry the "
-                "binding command or show --sync; registration, selector and earlier "
-                "snapshots are kept."
-            )
-        return files, shared
+        if _digest(files) == pending:
+            return files, shared
+        # A pending publication written by an older reader may include the
+        # root goals.yml in its digest. Recover only when the exact unchanged
+        # bytes still prove that legacy digest; edited input stays refused.
+        legacy = _read_local(self.config, shared, retained=True)
+        if _digest(legacy) == pending:
+            return legacy, shared
+        raise SelectionError(
+            f"Pending saved snapshot is missing at {self.history / pending} and "
+            "the configuration changed before publication finished. Restore the "
+            "exact configuration that matches the pending snapshot and retry the "
+            "binding command or show --sync; registration, selector and earlier "
+            "snapshots are kept."
+        )
 
     def _pending_pin(self, source: dict) -> Path:
         """Recover only a genuinely missing pending digest on a write path under lock."""
@@ -1086,7 +1115,11 @@ class Project:
                 if pending is not None and self._profile() != source:
                     raise SelectionError("Binding changed during selection.")
                 stage.rename(pin)
-        if self._retained(digest, source) != pin or files != _read_local(self.config, shared):
+        retained = Path("orchestration/goals.yml") in files
+        if (
+            self._retained(digest, source) != pin
+            or files != _read_local(self.config, shared, retained=retained)
+        ):
             raise SelectionError("Selection changed during snapshot.")
         if self.selector.is_symlink():
             raise SelectionError("Linked selection.")
@@ -1267,7 +1300,7 @@ class Project:
         ):
             raise SelectionError("Expected the selected local snapshot.")
         if (
-            _digest(_read_local(self.config, shared)) != selected.name
+            not _matches_local_snapshot(self.config, shared, selected.name)
             or self._profile() != profile
             or not _same_folder(self.selected(), selected)
         ):

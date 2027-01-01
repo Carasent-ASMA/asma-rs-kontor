@@ -610,6 +610,8 @@ def test_saved_snapshot_unreadable_owner_has_plain_reason(
     assert machine.selector.read_bytes() == selector and machine.selected() == pin
 
     original = machine.record.read_bytes()
+    original_mode = stat.S_IMODE(machine.record.lstat().st_mode)
+    assert original_mode == 0o600
     try:
         machine.record.write_text("{")
         before = tree(machine.state)
@@ -624,8 +626,18 @@ def test_saved_snapshot_unreadable_owner_has_plain_reason(
         assert code == 1 and json.loads(out)["status"] == "held" and reason in err
         assert str(folder) not in out + err and str(pin) not in out + err
         assert tree(machine.state) == before
+
+        machine.record.write_bytes(original)
+        machine.record.chmod(0o664)
+        before = tree(machine.state)
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+        assert code == 1 and json.loads(out)["status"] == "held" and reason in err
+        assert str(folder) not in out + err and str(pin) not in out + err
+        assert tree(machine.state) == before
     finally:
         machine.record.write_bytes(original)
+        machine.record.chmod(original_mode)
+    assert stat.S_IMODE(machine.record.lstat().st_mode) == original_mode
     assert machine.selector.read_bytes() == selector and machine.selected() == pin
 
 
