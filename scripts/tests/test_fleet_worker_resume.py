@@ -173,7 +173,16 @@ class LegacyWorker(unittest.TestCase):
         self.assertTrue(self.allowed())
         self.assertEqual(narrow.read_bytes(), before)
         self.assertFalse(lead_goal._belongs(json.loads(before), f.goal()))
-        with self.assertRaisesRegex(ValueError, "outside_goal"):
+        with self.assertRaisesRegex(ValueError, "Hold publication"):
+            lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
+        with self.assertRaisesRegex(ValueError, "release_not_approved"):
+            lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [], "this Mac")
+        with patch.object(supervision, "parent_identity", return_value="d"*64), self.assertRaisesRegex(ValueError, "outside_goal"):
+            lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
+        changed = json.loads(body)
+        changed["attempts"][-1]["assignment_id"] = "0" * 64
+        with patch.object(prior_writer, "_latest", return_value=(index, order, json.dumps(changed))), self.assertRaisesRegex(
+                ValueError, "outside_goal"):
             lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
         self.assertEqual(h.state("fresh"), original)
         with delivery._reader(h.project, False) as db:

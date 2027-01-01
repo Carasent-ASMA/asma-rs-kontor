@@ -196,6 +196,57 @@ class PriorWriter(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "existing_order"):
                 check()
 
+    def test_continue_failed_earlier_writer(self):
+        self.prepare(started=True, interventions=True)
+        h, f = self.h, self.f
+        result = f.plan(self.order)
+        self.assertEqual(result["status"], "active", result)
+        identity, task = result["delivery_id"], "SYN-2"
+        root, worker = f.case.root, f.case.worker
+        findings = "Correct the mobile ordering."
+        _, digest = h.record(root, outcome="failed", executor=worker,
+                             evidence=dict(revision=self.commit, findings=findings))
+        history = [dict(assignment_id=self.assignment, goal_id=root, evidence=digest,
+                        rejected_commit=self.commit, findings=findings, round=1)]
+        job, place, _ = h.native_bundle_and_intent(
+            goal="mobile-fix", original_goal=root, original_route=h.route(), worker=worker,
+            rejected_commit=self.commit, original_commit=h.original_commit, findings=findings,
+            title="SWE • SYN-2 • Repair", history=history, original_expires_at=f.case.hard,
+            workspace_digest="1"*64, module_digest="2"*64)
+        spec = json.loads(job.read_text())
+        notes = dict(reproduce="Open on mobile", cause="Order", related="Tablet", test="Check visible goal")
+        spec["brief"] = spec["brief"].replace("Findings:", "Correction plan: " + json.dumps(notes) + "\nFindings:")
+        job.write_text(json.dumps(spec))
+        raw = json.loads(place.read_text())
+        raw.pop("expires_at")
+        intent = raw["correction"]
+        intent.pop("remaining_budget")
+        intent.pop("original_expires_at")
+        scope = dict(delivery_id=identity, task=task, expires_at=f.case.hard)
+        with self.assertRaisesRegex(ValueError, "existing_order"):
+            delivery.task_terms(scope)
+        for changed in (dict(assignment_id="a"*64), dict(rejected_commit="0"*40)):
+            other = dict(intent, rejection_history=[dict(history[0], **changed)])
+            with self.assertRaisesRegex(ValueError, "existing_order"):
+                delivery.task_terms(dict(scope, correction=json.dumps(other)))
+        place.write_text(json.dumps(raw))
+        result = h.deliver(job, place)
+        self.assertEqual(result["status"], "accepted", result)
+        self.assertEqual(h.state("mobile-fix")["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(h.state(root), self.state)
+        h.world.process_requests()
+        self.commit = h.commit_file("fixed.txt", "fixed")
+        h.git_at(self.frozen, "merge", "--ff-only", self.commit)
+        self.assignment = h.state("mobile-fix")["attempts"][-1]["assignment_id"]
+        proof = dict(scope=[self.assignment, digest, self.commit], examples="synthetic",
+                     reproduction="Open mobile", cause="Order", related="Tablet", test="Check ordering",
+                     before="Hidden", after="Visible")
+        h.finish(worker, "Correction proof: " + json.dumps(proof))
+        with delivery._snapshot(h.project) as db:
+            review = team.pending(db, identity, task, self.assignment, self.commit)
+            self.assertEqual(review["writer"], self.assignment)
+        self.finish_review("mobile-fix")
+
     def test_check_then_audit(self):
         self.check_then_audit(started=False)
 
@@ -220,6 +271,10 @@ class PriorWriter(unittest.TestCase):
         self.assertEqual(h.state(f.case.root), self.state)
         with self.assertRaisesRegex(ValueError, "independent_revision_required"):
             h.record(f.case.root, outcome="verified", executor=f.case.worker, evidence=dict(revision=commit))
+        self.finish_review(f.case.root)
+
+    def finish_review(self, writer):
+        f, h, frozen, commit = self.f, self.h, self.frozen, self.commit
         brief = h.root / "brief"
         brief.write_text("QA • SYN-2 • Review the frozen result\nVerify the file.")
         bundle = h.root / "check-bundle"
@@ -259,15 +314,15 @@ class PriorWriter(unittest.TestCase):
                  evidence=dict(revision=commit, role="QA", verdict="pass", answer="PASS"))
         qa = h.root / (goal + ".evidence.json")
         self.assertEqual(h.state(f.case.root), self.state)
-        settled, _ = h.record(f.case.root, outcome="verified", executor=f.case.worker, verifier=reviewer,
+        settled, _ = h.record(writer, outcome="verified", executor=f.case.worker, verifier=reviewer,
                               evidence=dict(revision=commit, initial_qa_receipt=str(qa)))
         self.assertTrue(settled["recorded"])
         h.world.close_worker(f.case.worker)
         h.world.close_worker(reviewer)
         h.world.write()
         self.assertIn("independent audit", f.finish(qa)["action"])
-        f.suite.writer = f.case.root
-        f.suite.receipt = h.root / (f.case.root + ".evidence.json")
+        f.suite.writer = writer
+        f.suite.receipt = h.root / (writer + ".evidence.json")
         f.suite.commit = commit
         with self.assertRaises(ValueError):
             fixture.lead_goal.release_check(f.watch, "SYN-2", commit, [str(qa)])

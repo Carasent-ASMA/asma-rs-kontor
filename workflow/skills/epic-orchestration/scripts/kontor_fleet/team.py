@@ -433,12 +433,16 @@ def pending(db, identity, task, assignment, revision):
     state = json.loads(body)
     token = state.get("delivery") or {}
     attempt = state["attempts"][-1]
-    if pin := ext.get("prior_writers", {}).get(task):
+    pin = ext.get("prior_writers", {}).get(task)
+    if pin and assignment == pin["assignment"]:
         from . import prior_writer
         d._require(assignment == pin["assignment"] and revision == pin["revision"]
                    and prior_writer.recheck(db, record["terms"], ext, task) == state, "checkpoint_mismatch")
         ceiling = pin["ceiling"]
     else:
+        if pin:
+            from . import prior_writer
+            d._require(prior_writer.follows(pin, state.get("correction_proof")), "checkpoint_mismatch")
         d._require(
             token.get("id") == identity
             and token.get("task") == task

@@ -61,13 +61,39 @@ def _linked(db, project, goal, task, seat, supervisor, order, state, record):
                and token["task"] == task and "review" not in token
                and token["terms_hash"] == guidance._hash(terms) and token["lifecycle"] == guidance._hash(ext)
                and attempt.get("goal_run") == goal["id"] and attempt["work_key"] == [source["role"], task]
-               and attempt["writer_workspace"] == source["workspace_id"] == seat.get("workspaceId")
+               and attempt["writer_workspace"] == source["workspace_id"]
+               and (seat is None or source["workspace_id"] == seat.get("workspaceId"))
                and state["slot"] == guidance._hash([terms["project_id"], source["workspace_id"]]), "outside_goal")
     team._registered(supervisor._selected(), terms, supervisor,
                      {role: spec["binding"] for role, spec in ext["reviewers"].items()})
     d.check_route(terms, dispatch._effective(state))
     d._budget(db, identity, terms)
     return dict(id=identity, record=guidance._hash(record))
+
+
+def matches_order(db, saved, state, owner, grant):
+    """Match the approved assignment or a correction descended from it, even after settlement."""
+    from . import supervision
+
+    proof = supervision.parent_identity(owner)
+    assignments = [state["attempts"][-1]["assignment_id"]]
+    assignments.extend(item[0] for item in state.get("correction_proof", {}).get("lineage", []))
+    for assignment in assignments:
+        row = db.execute("""SELECT d.body,p.goal_id,p.prompt_hash,p.brief_hash,p.scope,
+                            r.outcome,r.evidence_hash,a.evidence_hash
+                            FROM pins p JOIN dispatch d ON d.goal=p.goal_id
+                            LEFT JOIN results r USING(assignment_id)
+                            LEFT JOIN reassessments a USING(assignment_id) WHERE p.assignment_id=?""",
+                         (assignment,)).fetchone()
+        if not row:
+            continue
+        earlier, pin = json.loads(row[0]), row[1:]
+        # A result or reassessment may have arrived since Resume worker.
+        for length in (7, 6, 4):
+            then = pin[:length] + (None,) * (7 - length)
+            if saved["order"] == guidance._hash([pin[0], earlier, then, proof, grant]):
+                return True
+    return False
 
 
 def _legacy(db, project, goal, task, seat, supervisor, *, linked=None):

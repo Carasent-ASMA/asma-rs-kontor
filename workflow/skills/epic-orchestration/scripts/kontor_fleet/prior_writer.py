@@ -7,6 +7,22 @@ from pathlib import Path
 from . import delivery as d, guidance, lifecycle, reply
 
 
+def original(db, pin):
+    """Recover the exact enrolled assignment even after its first correction."""
+    row = db.execute("""SELECT d.goal,d.body FROM dispatch d JOIN pins p ON p.goal_id=d.goal
+                        WHERE p.assignment_id=?""", (pin["assignment"],)).fetchone()
+    d._require(row, "missing_history")
+    state = json.loads(row[1])
+    d._require(guidance._hash(state) == pin["state"]
+               and state["attempts"][-1]["assignment_id"] == pin["assignment"], "checkpoint_mismatch")
+    return row[0], state
+
+
+def follows(pin, proof):
+    """Only the normal, independently validated failure chain can extend an earlier order."""
+    return any(item[0] == pin["assignment"] for item in (proof or {}).get("lineage", []))
+
+
 def _latest(db, task):
     return db.execute("""
         SELECT rowid,goal,body FROM dispatch
@@ -187,9 +203,7 @@ def interrupted_audit(db, key, terms, task, pin, goal, authorization):
                and token.get("id") == key and token.get("goal") == name and "review" not in token,
                "existing_order")
     a = state["attempts"][0]
-    row = _latest(db, task)
-    d._require(row and guidance._hash(json.loads(row[2])) == pin["state"], "existing_order")
-    writer = json.loads(row[2])["attempts"][-1]
+    writer = original(db, pin)[1]["attempts"][-1]
     d._require(a["work_key"] == ["AUD", task] and a["writer_epic"] == terms["epic"]
                and a["placement_commit"] == base and a["brief_hash"] == audit["brief_hash"]
                and a.get("accepted_id") and a.get("parent_input") == dict(owner=goal["owner"], id=a["accepted_id"])

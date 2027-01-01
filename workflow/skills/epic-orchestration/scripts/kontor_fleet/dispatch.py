@@ -3015,8 +3015,13 @@ def _dispatch_predecessor(
     watch: dict | None,
 ) -> tuple[dict, dict]:
     intent = validated["intent"]
-    require((row.get("delivery") or {}).get("id") == place.get("delivery_id"),
-            "Original delivery authority changed.")
+    identity = place.get("delivery_id")
+    if (row.get("delivery") or {}).get("id") != identity:
+        from . import lifecycle
+
+        earlier = (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(place["task"]) if identity else None
+        require("delivery" not in row and earlier and earlier["assignment"] == validated["failed_assignment_id"]
+                and earlier["state"] == guidance._hash(row), "Original delivery authority changed.")
     if row.get("slot") != validated["slot"]:
         raise DispatchError("Correction failed assignment slot changed.")
     prior = row.get("correction_proof")
