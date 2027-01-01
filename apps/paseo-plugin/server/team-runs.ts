@@ -1,0 +1,250 @@
+import { homedir } from "node:os";
+import { lstatSync, realpathSync, readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import type { PaseoApi, PaseoAgentListResult } from "@getpaseo/client";
+import { parse } from "yaml";
+import { z } from "zod";
+import { canReplyToGoal, goalSchema } from "../shared/goal";
+import { teamIndex, readTeamRuns, teamScope, type TeamSnapshot, type Specialist, type TeamDecision } from "../shared/team-runs";
+import { belongsToProject } from "../shared/tracker-key";
+import { placedLeads, command, placements, digest, requirePlacement as check, scopeKey, type Scope, type Template, type Placement, type Evidence, type PlacementSlot } from "./team-placement";
+import { projectIdentity } from "./project-identity";
+import { parentBinding, seatBinding } from "./labels";
+import { readBinding, promptsRoot } from "./session-prompts";
+import { resolveTrustedPaseoHome } from "./scoped-permission-goals";
+import { fleetCommand, rolesFromBindings, runEditCommand } from "./fleet";
+import { rawPaseoHome as rawHome, readConfig } from "./config";
+import { goalFolder, personalSession } from "./goals";
+import { runJiraSearch } from "./session-create";
+
+type Agent = PaseoAgentListResult["entries"][number]["agent"];
+type Owner = { agentId: string; workspaceId: string | null; cwd: string };
+const policy = z.object({ active: z.literal(true), folder: z.string().min(1), revision: z.string().min(1),
+  bindings: z.record(z.string(), z.string()), groups: z.record(z.string(), z.string()).optional() });
+const mapping = z.record(z.string(), z.string()).default({});
+const config = z.object({ direct_delivery: z.object({ slot_roles: mapping, roles: mapping }) });
+
+/** Use the same selected Fleet, binding order and role precedence as direct._delivery. */
+export async function activeTemplates(project: string): Promise<Template[]> {
+  const result = await runEditCommand(fleetCommand(readConfig()), ["edit"], "");
+  check(result.code === 0 && !result.failure);
+  const p = policy.parse(JSON.parse(result.stdout));
+  const file = (name: string) => readFileSync(join(p.folder, "orchestration", name), "utf8");
+  const tooling = file("tooling.yml");
+  const selection = parse(file("orchestration.yml"), { maxAliasCount: 0 });
+  check(selection?.project?.key === project && selection.project.tracker?.project_key === project);
+  const path = resolve(p.folder, selection.fleet);
+  check(realpathSync(path).startsWith(realpathSync(p.folder) + "/"));
+  check(createHash("sha256").update(readFileSync(path)).digest("hex") === p.revision);
+  const rules = config.parse(parse(tooling, { maxAliasCount: 0 })).direct_delivery;
+  const templates = new Map<string, Template>();
+  const revision = digest([p.revision, tooling]);
+  for (const row of rolesFromBindings(p.bindings, {}, [], p.groups)) {
+    const [kind, id, slot] = row.ref.split("/");
+    if (kind !== "team" || !id || !slot) continue;
+    const template = templates.get(id) ?? { id, name: row.team, revision, slots: [] };
+    const role = rules.roles[row.ref] ?? rules.slot_roles[slot] ?? slot.toUpperCase();
+    template.slots.push({ id: slot, role });
+    templates.set(id, template);
+  }
+  return [...templates.values()];
+}
+
+async function workspace(api: PaseoApi, id: string) {
+  const w = await api.workspaces.ref(id).refresh();
+  check(w && w.id === id && !w.archivingAt && w.projectId);
+  return w;
+}
+async function authorize(api: PaseoApi, home: string, owner: Owner) {
+  const serverId = (await api.hosts.list()).self.serverId;
+  const lead = (await api.agents.ref(owner.agentId).refresh())?.agent, parent = lead && parentBinding(lead);
+  check(serverId && lead?.id === owner.agentId && lead.labels?.role === "LSA" && !lead.archivedAt && !lead.background &&
+    parent?.status === "ok" && !parent.parent && lead.workspaceId && lead.workspaceId === owner.workspaceId && (!owner.cwd || owner.cwd === lead.cwd));
+  const nativeProject = (await workspace(api, lead.workspaceId)).projectId!;
+  const binding = await readBinding(promptsRoot(home), nativeProject);
+  check(binding && binding.project_key === projectIdentity().key);
+  return { serverId, workspaceId: lead.workspaceId, nativeProject, lead: lead.id, project: binding.project_key };
+}
+
+async function target(api: PaseoApi, home: string, scope: Scope, id: string, ticket: string) {
+  const w = await workspace(api, id), projectId = w.projectId!;
+  // An epic has its own native workspace group. Pin that exact ID at reservation.
+  const binding = await readBinding(promptsRoot(home), projectId);
+  if (binding) check(binding.project_key === scope.project);
+  else {
+    // Direct ticket workspaces are outside the desk project. Match the private
+    // checkout and both native names, never an arbitrary unbound directory.
+    const dir = w.workspaceDirectory, epic = dir && basename(dirname(dir));
+    check(dir && epic && belongsToProject(epic, scope.project) && belongsToProject(ticket, scope.project) &&
+      (w.projectCustomName ?? w.projectDisplayName) === "ESW • " + epic && (w.title ?? w.name) === "TSW • " + ticket &&
+      dir === join(homedir(), ".local/share/paseo/epic-projects", epic, ticket) && realpathSync(dir) === dir);
+    for (const path of [dir, dirname(dir)]) {
+      const meta = lstatSync(path);
+      check(meta.isDirectory() && meta.uid === process.getuid?.() && !(meta.mode & 0o022));
+    }
+  }
+  return { projectId, workspace: id };
+}
+
+function identity(a: Agent) { return { agentId: a.id, created: a.createdAt, provider: a.provider }; }
+function turn(a: Agent) {
+  return "lastSettledTurnId" in a && typeof a.lastSettledTurnId === "string" ? a.lastSettledTurnId : null;
+}
+export function ownedChild(a: Agent, s: Scope) {
+  const parent = parentBinding(a), server = a.labels?.["paseo.parent-server-id"];
+  return !a.internal && !a.background && !a.archivedAt && a.id !== s.lead && parent.status === "ok" && parent.parent === s.lead &&
+    (server === undefined || server === s.serverId) && !seatBinding(a.labels).seat;
+}
+function eligible(a: Agent, s: Scope, r: Placement, slot: PlacementSlot) {
+  return ownedChild(a, s) && a.workspaceId === r.target.workspace && a.labels?.orchestration === "paseo-direct"
+    && a.labels.task === r.ticket && a.labels.role === slot.role;
+}
+function outstanding(a: Agent) { return !!(a.pendingPermissions?.length || a.attentionReason === "permission"); }
+function working(a: Agent) { return !!(a.activeTurn || a.status === "running" || a.backgroundWork?.runningCount); }
+function cleanIdle(a: Agent) { return a.status === "idle" && !working(a) && !("waitingOn" in a && a.waitingOn) && !a.backgroundWork?.count && !outstanding(a) && !a.lastError && a.attentionReason !== "error"; }
+
+function liveQuestion(s: Scope, d: TeamDecision) {
+  try {
+    const raw = JSON.parse(readFileSync(join(goalFolder(), s.lead + ".json"), "utf8"));
+    const goal = goalSchema.parse(raw);
+    return !raw.halted && goal.owner === s.lead && goal.id === d.goalId && goal.version === d.version &&
+      goal.now === d.question && canReplyToGoal(goal);
+  } catch { return false; }
+}
+
+export function placementTool(owner: Owner) {
+  return defineAgentTool({
+    name: "team_placement",
+    description: "Record and inspect your own Direct team runs. List for exact configured templates and existing reservations. Reserve once per run BEFORE placing any roles. Bind only exact newly created native children, including idle ones. Use move for verified idle reuse before new work. Detach before replacement. Every edit needs the latest revision. Never grants work authority.",
+    input: z.object({ command }).strict(),
+    async execute(input, { agent, paseo, signal }) {
+      try {
+        const action = command.parse(input.command);
+        check(agent.id === owner.agentId && z.uuid().safeParse(agent.id).success && !signal.aborted);
+        const home = resolveTrustedPaseoHome(rawHome()).root;
+        const s = await authorize(paseo, home, owner);
+        const current = placements(home, s);
+        const present = async (r: Placement) => {
+          const visible = !r.retired && (await target(paseo, home, s, r.target.workspace, r.ticket).catch(() => null))?.projectId === r.target.projectId;
+          if (!visible) return { request: r.request, revision: r.revision, retired: !!r.retired, unavailable: true };
+          const slots = await Promise.all(r.slots.map(async slot => {
+            const agent = slot.binding && (await paseo.agents.ref(slot.binding.agentId).refresh().catch(() => null))?.agent;
+            const { agentId } = projectSlot(s, r, slot, agent);
+            return { slot: slot.id, role: slot.role, operation: slot.operation, occupied: !!slot.binding,
+              agentId, turn: agentId && agent ? turn(agent) : null };
+          }));
+          check(placements(home, s).runs.find(x => x.id === r.id)?.revision === r.revision && !signal.aborted);
+          return { request: r.request, id: r.id, revision: r.revision, retired: !!r.retired,
+          ticket: r.ticket, template: r.template, workspace: r.target.workspace,
+          slots };
+        };
+        if (action.action === "list") {
+          const templates = await activeTemplates(s.project);
+          return { text: JSON.stringify({ templates, runs: await Promise.all(current.runs.filter(r => !r.retired).map(present)) }) };
+        }
+        const run = current.runs.find(r => r.request === action.request);
+        const evidence: Evidence = {};
+        if (action.action === "reserve") {
+          check(belongsToProject(action.ticket, s.project));
+          evidence.target = await target(paseo, home, s, action.workspace, action.ticket);
+          if (!run) {
+            evidence.template = (await activeTemplates(s.project)).find(t => t.id === action.templateId);
+            check(evidence.template);
+            const issues = await runJiraSearch({ query: action.ticket, openOnly: false, issueClass: null });
+            evidence.title = issues.issues.find(i => i.key === action.ticket)?.summary ?? null;
+          } else check(evidence.target.projectId === run.target.projectId);
+        } else if (action.action !== "retire" && action.action !== "detach") {
+          check(run && (await target(paseo, home, s, run.target.workspace, run.ticket)).projectId === run.target.projectId);
+          const slot = run.slots.find(slot => slot.id === ("decision" in action ? action.decision.slot : action.slot));
+          const id = "agentId" in action ? action.agentId : slot?.binding?.agentId;
+          check(slot && id);
+          const child = (await paseo.agents.ref(id).refresh())?.agent;
+          check(child && child.id === id && eligible(child, s, run, slot));
+          evidence.binding = identity(child);
+          if (action.action === "bind") check(child.labels?.["team.placement"] === slot.operation);
+          if (action.action === "move" || (action.action === "progress" && action.state === "done")) {
+            const queue = await paseo.agents.ref(id).queue.list();
+            check(cleanIdle(child) && queue.held === false && queue.items.length === 0);
+          }
+          evidence.turn = turn(child) ?? undefined;
+          if (action.action === "progress") check(evidence.turn === action.turn);
+          if (action.action === "decision") check(digest(slot.binding) === digest(evidence.binding) && liveQuestion(s, action.decision));
+        }
+        check(scopeKey(await authorize(paseo, home, owner)) === scopeKey(s) && !signal.aborted);
+        const changed = placements(home, s, { input: action, evidence });
+        return { text: JSON.stringify(await present(changed.runs.find(r => r.request === action.request)!)) };
+      } catch {
+        return { isError: true, text: "Team placement is unconfirmed. Check the selected Fleet, current request, workspace, revision and exact session. Never repeat a create after an uncertain result." };
+      }
+    },
+  });
+}
+
+export function projectSlot(s: Scope, r: Placement, slot: PlacementSlot, agent?: Agent): Specialist {
+  const base = { id: slot.id, role: slot.role };
+  if (!agent || !slot.binding || !eligible(agent, s, r, slot) || digest(identity(agent)) !== digest(slot.binding))
+    return { ...base, agentId: null, model: null, state: "unknown", detail: "Placement unconfirmed" };
+  const progress = turn(agent) && turn(agent) === slot.progress?.turn ? slot.progress : undefined;
+  const state = outstanding(agent) ? "permission" : agent.lastError || agent.attentionReason === "error" ? "blocked" :
+    working(agent) ? "working" : progress?.state === "blocked" ? "blocked" : cleanIdle(agent) && progress?.state === "done" ? "done" : "idle";
+  const detail = state === "permission" ? "Open chat for native controls" : state === progress?.state ? progress.detail :
+    state === "blocked" ? "Check the specialist chat" : state === "working" ? "In progress" : "No active turn";
+  return { ...base, agentId: agent.id, model: agent.runtimeInfo?.model ?? agent.model ?? null, state, detail };
+}
+
+type Query = z.infer<typeof teamScope>;
+export async function projectRuns(api: PaseoApi, query: Query, candidates: string[] = []): Promise<TeamSnapshot> {
+  const home = resolveTrustedPaseoHome(rawHome()).root;
+  const owner = { agentId: query.lead, workspaceId: query.workspaceId, cwd: "" };
+  const s = await authorize(api, home, owner);
+  check(s.serverId === query.serverId);
+  const { revision, runs } = placements(home, s);
+  const visible = runs.filter(r => !r.retired);
+  const agents = new Map<string, Promise<Agent | undefined>>();
+  function get(id: string) {
+    if (!agents.has(id)) agents.set(id, api.agents.ref(id).refresh().then(r => r?.agent.id === id ? r.agent : undefined).catch(() => undefined));
+    return agents.get(id)!;
+  }
+  const targets = new Map<string, Promise<string | null>>();
+  function project(id: string, ticket: string) {
+    const key = JSON.stringify([id, ticket]);
+    if (!targets.has(key)) targets.set(key, target(api, home, s, id, ticket).then(t => t.projectId).catch(() => null));
+    return targets.get(key)!;
+  }
+  const data = await Promise.all(visible.map(async r => {
+    const ok = await project(r.target.workspace, r.ticket) === r.target.projectId;
+    if (!ok) return null;
+    const slots = await Promise.all(r.slots.map(async slot => projectSlot(s, r, slot, slot.binding && await get(slot.binding.agentId))));
+    const decision = r.decision && slots.some(slot => slot.id === r.decision!.slot && slot.agentId) && liveQuestion(s, r.decision) ? r.decision : null;
+    return { id: r.id, revision: r.revision, started: r.started, ticket: r.ticket, title: r.title, template: r.template,
+      templateId: r.templateId, templateRevision: r.templateRevision, slots, decision };
+  }));
+  const listed = data.filter(r => r !== null);
+  const linked = new Set(listed.flatMap(r => r.slots.map(slot => slot.agentId)));
+  const other = await Promise.all([...new Set(candidates)].filter(id => !linked.has(id)).map(async id => {
+    const a = await get(id);
+    if (!a || !ownedChild(a, s) || !a.workspaceId) return null;
+    const projectId = await project(a.workspaceId, a.labels?.task ?? "");
+    if (!projectId || (projectId !== s.nativeProject && !visible.some(r =>
+      r.target.workspace === a.workspaceId && r.target.projectId === projectId))) return null;
+    return { agentId: id, title: a.title || "Specialist" };
+  }));
+  check(scopeKey(s) === scopeKey(await authorize(api, home, owner)) && revision === placements(home, s).revision);
+  return { ...query, project: s.project, observed: Date.now(), schema: 1, revision, runs: listed, ungrouped: other.filter(a => a !== null) };
+}
+
+export function contributeTeamRuns(server: PluginServerContext) {
+  server.handle(teamIndex, async (input, context) => {
+    check(personalSession.safeParse(context).success);
+    const { serverId, leads } = teamIndex.input.parse(input);
+    check((await context.paseo.hosts.list()).self.serverId === serverId);
+    return placedLeads(resolveTrustedPaseoHome(rawHome()).root, serverId, projectIdentity().key, leads);
+  });
+  server.handle(readTeamRuns, async (input, context) => {
+    check(personalSession.safeParse(context).success);
+    const { candidates, ...scope } = readTeamRuns.input.parse(input);
+    return projectRuns(context.paseo, scope, candidates);
+  });
+}

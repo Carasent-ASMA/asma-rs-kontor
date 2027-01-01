@@ -1,0 +1,35 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const decisionSchema = z.object({
+  goalId: z.string().min(1), version: z.number().int().positive(), question: z.string().min(1).max(4000),
+  slot: z.string().min(1), kind: z.enum(["Architecture", "Product", "Business", "Scope", "Safety"]),
+  why: z.string().trim().min(1).max(600), reason: z.string().trim().min(1).max(600),
+  options: z.array(z.object({ label: z.string().trim().min(1).max(250), consequence: z.string().trim().min(1).max(600) })).min(2).max(6),
+  recommended: z.number().int().nonnegative(),
+}).strict();
+const slotSchema = z.object({
+  id: z.string(), role: z.string(), agentId: z.string().nullable(), model: z.string().nullable(),
+  state: z.enum(["unknown", "idle", "working", "blocked", "done", "permission"]), detail: z.string(),
+});
+const runSchema = z.object({
+  id: z.string(), ticket: z.string(), title: z.string().nullable(), template: z.string(),
+  templateId: z.string(), templateRevision: z.string(), started: z.number(), revision: z.number(),
+  slots: z.array(slotSchema), decision: decisionSchema.nullable(),
+});
+export const snapshotSchema = z.object({
+  schema: z.literal(1), serverId: z.string(), lead: z.string(), workspaceId: z.string(), project: z.string(),
+  observed: z.number(), revision: z.number(), runs: z.array(runSchema),
+  ungrouped: z.array(z.object({ agentId: z.string(), title: z.string() })),
+});
+export type TeamSnapshot = z.infer<typeof snapshotSchema>;
+export type TeamRun = z.infer<typeof runSchema>;
+export type Specialist = z.infer<typeof slotSchema>;
+export type TeamDecision = z.infer<typeof decisionSchema>;
+export const teamScope = z.object({ serverId: z.string().min(1), lead: z.uuid(), workspaceId: z.string().min(1) }).strict();
+export const readTeamRuns = defineRpc({ name: "teams.runs", input: teamScope.extend({ candidates: z.array(z.uuid()).max(80) }), output: snapshotSchema });
+export const teamIndex = defineRpc({
+  name: "teams.index",
+  input: z.object({ serverId: z.string().min(1), leads: z.array(teamScope.omit({ serverId: true })).max(500) }).strict(),
+  output: z.array(z.uuid()),
+});

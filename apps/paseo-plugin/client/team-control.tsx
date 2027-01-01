@@ -1,0 +1,137 @@
+import { useEffect, useSyncExternalStore } from "react";
+import { Text } from "react-native";
+import type { PluginClientContext, PluginButtonRegistration, PluginScreenProps } from "@getpaseo/plugin/client";
+import { teamIndex, readTeamRuns, type TeamSnapshot } from "../shared/team-runs";
+import { goalReply } from "../shared/goal";
+import { TeamsView, teamChip, createTeamMemory } from "./teams-view";
+import { bindHostDirectory } from "./use-session-directory";
+import { isArchivedSession, type DirectoryEntry } from "./session-directory";
+import { openSessionById } from "./session-actions";
+
+const screenId = "kontor-teams";
+type Lead = { lead: string; workspaceId: string };
+type Item = Lead & {
+  memory: ReturnType<typeof createTeamMemory>; generation: number; revision: number;
+  snapshot: TeamSnapshot | null; error?: string; pill?: PluginButtonRegistration; label?: string;
+};
+
+export function destination(snapshot: TeamSnapshot, id: string) {
+  for (const r of snapshot.runs) {
+    const slot = r.slots.find(s => s.agentId === id);
+    if (slot) return JSON.stringify([r.id, r.revision, slot.id, id]);
+  }
+  return snapshot.ungrouped.some(s => s.agentId === id) ? id : null;
+}
+
+export function contributeTeams(client: PluginClientContext, serverId: string) {
+  const items = new Map<string, Item>();
+  const listeners = new Set<() => void>();
+  const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
+  let version = 0, stopped = false, timer: ReturnType<typeof setTimeout> | undefined;
+  const publish = () => { version++; listeners.forEach(f => f()); };
+  let entries: readonly DirectoryEntry[] = [], online = false;
+  const remove = (item: Item) => {
+    item.generation++;
+    item.snapshot = null;
+    item.error = "Teams unavailable. Check the connection or open the lead chat.";
+    item.pill?.remove();
+    item.pill = undefined;
+    item.label = undefined;
+  };
+  const live = (item: Item) => !stopped && online && items.get(item.lead) === item;
+  async function refresh(item: Item) {
+    if (!live(item)) return null;
+    const { lead, workspaceId } = item;
+    const generation = ++item.generation;
+    try {
+      const candidates = entries.filter(e => (e.parentAgentId ?? e.labels["paseo.parent-agent-id"]) === lead &&
+        !isArchivedSession(e)).map(e => e.id).slice(0, 80);
+      const snapshot = await client.rpc(readTeamRuns, { serverId, workspaceId, lead, candidates });
+      if (!live(item) || generation !== item.generation) return null;
+      if (snapshot.lead !== lead || snapshot.serverId !== serverId || snapshot.workspaceId !== workspaceId ||
+          snapshot.revision < item.revision || !snapshot.runs.length) throw new Error("Unconfirmed team");
+      item.revision = snapshot.revision;
+      item.snapshot = snapshot;
+      item.error = undefined;
+      const label = teamChip(snapshot);
+      if (item.label !== label) {
+        const button = { title: "Teams", icon: "Users", label, behavior: { kind: "action" as const,
+          onPress: () => { if (live(item) && item.snapshot) client.openScreen({ screenId, params: { lead, workspaceId, serverId } }); } } };
+        if (item.pill) item.pill.update(button);
+        else item.pill = client.addComposerPill({ id: "lead-teams", workspaceId, agentId: lead, button });
+        item.label = label;
+      }
+      publish();
+      return snapshot;
+    } catch {
+      if (live(item) && generation === item.generation) { remove(item); publish(); }
+      return null;
+    }
+  }
+  function Screen({ host, params, theme, navigation }: PluginScreenProps) {
+    useSyncExternalStore(subscribe, () => version);
+    const item = items.get(params.lead ?? "");
+    const valid = item && item.workspaceId === params.workspaceId && serverId === params.serverId && host.id === serverId;
+    useEffect(() => { if (valid) void refresh(item); }, [item, valid]);
+    if (!valid) return <Text style={{ color: theme.colors.foreground }}>Open Teams from the original lead chat.</Text>;
+    const { lead, workspaceId, snapshot } = item;
+    return <TeamsView colors={theme.colors} snapshot={snapshot} memory={item.memory} error={item.error}
+      close={() => navigation?.openAgent({ agentId: lead, serverId })}
+      onOpen={async id => {
+        const before = snapshot && destination(snapshot, id);
+        const current = await refresh(item);
+        if (!before || !current || before !== destination(current, id)) return "Placement changed. Check the latest roster.";
+        const result = openSessionById({ entries, id, serverId, navigation });
+        return result.ok ? null : result.message;
+      }}
+      onReply={async (run, text) => {
+        if (!run.decision || !live(item) || item.snapshot !== snapshot) return { sent: false, message: "Review the latest question." };
+        const { goalId, version, question } = run.decision;
+        const result = await client.rpc(goalReply, { agentId: lead, goalId, version, question, text,
+          team: { serverId, workspaceId, runId: run.id, revision: run.revision } });
+        void refresh(item);
+        return result;
+      }} />;
+  }
+  const stopScreen = client.addScreen({ id: screenId, title: "Teams", Component: Screen });
+  let epoch = 0;
+  async function poll() {
+    const sequence = ++epoch;
+    try {
+      if (!online) return;
+      const leads: Lead[] = [];
+      for (const e of entries) if (e.labels.role === "LSA" && e.workspaceId && !isArchivedSession(e) && e.status !== "closed")
+        leads.push({ lead: e.id, workspaceId: e.workspaceId });
+      const selected = new Set<string>();
+      for (let i = 0; i < leads.length; i += 500) {
+        const found = await client.rpc(teamIndex, { serverId, leads: leads.slice(i, i + 500) });
+        if (stopped || epoch !== sequence) return;
+        for (const id of found) selected.add(id);
+      }
+      for (const [id, item] of items) if (!selected.has(id)) { remove(item); items.delete(id); publish(); }
+      const work = [];
+      for (const row of leads) {
+        if (!selected.has(row.lead)) continue;
+        let item = items.get(row.lead);
+        if (!item || item.workspaceId !== row.workspaceId) {
+          if (item) remove(item);
+          item = { ...row, memory: createTeamMemory(), generation: 0, revision: 0, snapshot: null };
+          items.set(row.lead, item);
+        }
+        work.push(refresh(item));
+      }
+      await Promise.all(work);
+    } catch {
+      if (!stopped && sequence === epoch) { items.forEach(remove); publish(); }
+    } finally {
+      if (!stopped && online && sequence === epoch) timer = setTimeout(() => void poll(), 6000);
+    }
+  }
+  const release = bindHostDirectory(state => {
+    entries = state.entries;
+    if (state.status === "error" || state.status === "stale") {
+      online = false; epoch++; clearTimeout(timer); items.forEach(remove); publish();
+    } else if (state.status === "ready" && !online) { online = true; void poll(); }
+  });
+  return () => { stopped = true; epoch++; clearTimeout(timer); release(); items.forEach(remove); items.clear(); stopScreen(); };
+}

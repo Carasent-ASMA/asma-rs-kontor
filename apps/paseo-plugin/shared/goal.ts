@@ -66,6 +66,7 @@ export const goalsFeed = defineSubscription({ name: "goals.feed", input: z.objec
 /** An ordinary reply to one current question. Only the calling owner's session may send it. */
 export const goalReply = defineRpc({ name: "goals.reply",
   input: z.object({ agentId: z.uuid(), goalId: z.string().min(1).max(128), version: z.number().int().positive(),
+    team: z.object({ serverId: z.string().min(1), workspaceId: z.string().min(1), runId: z.uuid(), revision: z.number().int().positive() }).strict().optional(),
     question: z.string().min(1).max(4000), text: z.string().min(1).max(4000).refine(text => !!text.trim()) }).strict(),
   output: z.object({ sent: z.boolean(), message: z.string().nullable() }) });
 export const goalTap = defineRpc({ name: "goals.tap",

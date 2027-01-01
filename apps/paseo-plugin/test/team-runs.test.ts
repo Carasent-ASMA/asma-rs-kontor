@@ -1,0 +1,116 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import * as fleet from "../server/fleet";
+import * as jira from "../server/session-create";
+import * as trusted from "../server/scoped-permission-goals";
+import * as project from "../server/project-identity";
+import * as prompts from "../server/session-prompts";
+import { placementTool, contributeTeamRuns } from "../server/team-runs";
+import { contributeGoals, goalFolder } from "../server/goals";
+import { snapshotSchema } from "../shared/team-runs";
+
+const roots: string[] = [], cleanup: (() => void)[] = [];
+afterEach(() => {
+  cleanup.splice(0).forEach(stop => stop());
+  vi.restoreAllMocks(); vi.unstubAllEnvs();
+  roots.splice(0).forEach(path => rmSync(path, { recursive: true, force: true }));
+});
+
+it("reserves from selected Fleet, binds idle children, rechecks owner, workspace, exact question and send claim", async () => {
+  const root = mkdtempSync(join(tmpdir(), "team-test-"));
+  roots.push(root);
+  vi.stubEnv("XDG_STATE_HOME", root);
+  vi.spyOn(trusted, "resolveTrustedPaseoHome").mockReturnValue({ root } as trusted.TrustedPaseoHome);
+  vi.spyOn(project, "projectIdentity").mockReturnValue({ key: "DEMO", organization: "demo", site: "https://example.test" });
+  let bound = true;
+  vi.spyOn(prompts, "readBinding").mockImplementation(async (_, id) => bound || id === "desk" ?
+    { schema_version: 1, paseo_project: id, project_key: "DEMO", bound_at: new Date(0).toISOString() } : null);
+  const dir = join(root, "orchestration");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "orchestration.yml"), "fleet: orchestration/custom.yml\nproject: {key: DEMO, tracker: {project_key: DEMO}}");
+  writeFileSync(join(dir, "custom.yml"), "fixture");
+  writeFileSync(join(dir, "tooling.yml"), "direct_delivery: {slot_roles: {first: QA, second: QA}}");
+  const revision = createHash("sha256").update("fixture").digest("hex");
+  const stdout = JSON.stringify({ revision, folder: root, active: true, bindings: { "team/custom/first": "a", "team/custom/second": "b" } });
+  vi.spyOn(fleet, "runEditCommand").mockResolvedValue({ code: 0, stderr: "", stdout, failure: null });
+  vi.spyOn(jira, "runJiraSearch").mockResolvedValue({ issues: [{ key: "DEMO-2", summary: "Save draft" }] } as Awaited<ReturnType<typeof jira.runJiraSearch>>);
+  const lead = randomUUID(), id = randomUUID(), query = { serverId: "local", lead, workspaceId: "desk", candidates: [id] };
+  const agents = new Map<string, object>([[lead, { id: lead, workspaceId: "desk", cwd: root, labels: { role: "LSA" } }]]);
+  const send = vi.fn();
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    workspaces: { ref: (key: string) => ({ refresh: async () => ({ id: key, projectId: key }) }) },
+    agents: { ref: (key: string) => ({ refresh: async () => ({ agent: agents.get(key) }), send, queue: { list: async () => ({ items: [], held: false }) } }) },
+  };
+  const owner = { agentId: lead, cwd: root, workspaceId: "desk" };
+  const tool = placementTool(owner);
+  expect(z.toJSONSchema(tool.input)).toHaveProperty("properties.command");
+  const call = async (command: object, agent = lead) => {
+    const result = await tool.execute({ command } as never, { agent: { id: agent }, signal: new AbortController().signal, paseo } as never);
+    return result.isError ? null : JSON.parse(result.text!);
+  };
+  const request = "request-A", reserve = { request, action: "reserve", ticket: "DEMO-2", workspace: "ticket", templateId: "custom" };
+  expect(await call(reserve, randomUUID())).toBeNull();
+  bound = false;
+  expect(await call(reserve)).toBeNull();
+  bound = true;
+  const run = await call(reserve);
+  expect(run.slots.map((s: { role: string }) => s.role)).toEqual(["QA", "QA"]);
+  expect(await call(reserve)).toEqual(run);
+  const operation = run.slots[0].operation;
+  const labels = { role: "QA", task: reserve.ticket, orchestration: "paseo-direct", "paseo.parent-agent-id": lead, "team.placement": "wrong" };
+  const child = { id, labels, workspaceId: "ticket", createdAt: new Date().toISOString(), provider: "fixture", status: "idle", lastSettledTurnId: "ready", archivedAt: null as string | null };
+  agents.set(id, child);
+  const bind = { request, action: "bind", revision: 1, slot: "first", operation, agentId: id };
+  expect(await call(bind)).toBeNull();
+  labels["team.placement"] = operation;
+  expect((await call(bind)).revision).toBe(2);
+  const progress = { ...bind, action: "progress", revision: 2, turn: "ready", state: "done", detail: "Reviewed" };
+  expect(await call(progress)).toBeNull();
+  child.lastSettledTurnId = "work";
+  expect(await call(progress)).toBeNull();
+  const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+  const server = { handle(c: { name: string }, f: never) { handlers.set(c.name, f); }, addHook: () => () => {} } as unknown as PluginServerContext;
+  const start = () => contributeGoals(server, { timers: false, root: goalFolder(), creationRoot: root, runEdit: async () => ({ code: 0, stdout: '{"status":"saved"}', stderr: "", failure: null }) });
+  mkdirSync(goalFolder(), { recursive: true });
+  contributeTeamRuns(server);
+  const context = { paseo, account: { service: false }, origin: { sessionId: "personal", transport: "local_ipc" } };
+  const read = async () => snapshotSchema.parse(await handlers.get("teams.runs")!(query, context));
+  await expect(handlers.get("teams.runs")!(query, { ...context, account: { service: true } })).rejects.toThrow();
+  await expect(handlers.get("teams.runs")!({ ...query, serverId: "elsewhere" }, context)).rejects.toThrow();
+  expect((await read()).runs[0]).toMatchObject({ title: "Save draft", slots: [{ state: "idle" }, { state: "unknown" }] });
+  const goal = { owner: lead, id: "goal", version: 2, status: "needs", name: "Drafts", result: "Save drafts", merge: false, release: false,
+    now: "Store where?", limit: null, epic: null, runs: 1, started: null, suggested: null, button: null, history: [] };
+  const write = () => writeFileSync(join(goalFolder(), lead + ".json"), JSON.stringify(goal));
+  write();
+  const question = { goalId: goal.id, version: goal.version, question: goal.now };
+  const decision = { ...question, slot: "first", kind: "Product", why: "Sync", reason: "Offline", recommended: 0,
+    options: [{ label: "Device", consequence: "Offline" }, { label: "Cloud", consequence: "Sync" }] };
+  expect((await call({ request, action: "decision", decision, revision: 2 })).revision).toBe(3);
+  expect((await read()).runs[0]!.decision).toEqual(decision);
+  const answer = { agentId: lead, ...question, text: "Device", team: { serverId: "local", workspaceId: "desk", revision: 3, runId: run.id } };
+  const reply = (input = answer) => handlers.get("goals.reply")!(input, context);
+  const goals = start(); cleanup.push(goals.stop);
+  expect(await reply({ ...answer, text: "Other" })).toMatchObject({ sent: false });
+  expect(await reply({ ...answer, team: { ...answer.team, revision: 1 } })).toMatchObject({ sent: false });
+  goal.now = "Changed"; write();
+  expect(await reply()).toMatchObject({ sent: false });
+  goal.now = question.question; write();
+  bound = false;
+  expect(await reply()).toMatchObject({ sent: false });
+  expect((await read()).runs).toEqual([]);
+  bound = true;
+  expect(send).not.toHaveBeenCalled();
+  await Promise.all([reply(), reply()]);
+  goals.stop(); cleanup.push(start().stop);
+  await reply();
+  expect(send).toHaveBeenCalledExactlyOnceWith("Device", expect.objectContaining({ activeTurnBehavior: "queue" }));
+  child.archivedAt = new Date().toISOString();
+  expect((await read()).runs[0]!.decision).toBeNull();
+  expect(JSON.stringify(await call({ action: "list" }))).not.toContain(id);
+});

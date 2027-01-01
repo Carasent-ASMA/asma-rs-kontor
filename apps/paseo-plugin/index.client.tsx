@@ -1,3 +1,4 @@
+import { contributeTeams } from "./client/team-control";
 import { createElement, useEffect } from "react";
 import type {
   PluginClientContext,
@@ -215,6 +216,7 @@ export default function contribute(client: PluginClientContext): () => void {
       readPagesUntilJoined(null);
       // The composer pills follow this server's session list. Paseo may never draw this installation's own row or screen.
       startHostDirectory(serverId);
+      cleanups.push(contributeTeams(client, serverId));
     },
     () => { if (!stopped) retry = setTimeout(join, JOIN_RETRY_MS); });
   // Without plugin calls this app cannot say which server this Kontor belongs to; its sidebar then works alone.
