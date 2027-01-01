@@ -384,11 +384,18 @@ def retained_work(config_dir, assignment, routes):
     return found
 
 
-_REVIEW_COMMANDS = (
+_FOREGROUND_COMMANDS = (
     "\n\nRun checks in the foreground and wait for each command to finish. "
     "Avoid background jobs, detached processes and process substitution. "
     "For a comparison, write each result to a separate file in your temporary "
     "directory first, then run diff -q left.txt right.txt there."
+)
+
+_REVIEW_COMMANDS = _FOREGROUND_COMMANDS + (
+    " Focus on the requested outcome, affected callers and unresolved findings. "
+    "For each blocker, name the violated requirement or credible failure, evidence and material impact. "
+    "Keep speculative improvements advisory. Reuse valid evidence for unchanged behavior. "
+    "Keep required checks and report missing required evidence as HOLD."
 )
 
 
@@ -521,6 +528,8 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         review = fields["role"] in ("QA", "AUD")
         orders = [order] if not review or pin else []
         if review:
+            if pin:
+                orders.append(order + _FOREGROUND_COMMANDS)
             orders.append(order + _REVIEW_COMMANDS)
         for candidate in orders:
             body = _evaluate(dict(request, brief=candidate))

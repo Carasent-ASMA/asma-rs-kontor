@@ -724,6 +724,12 @@ _COMPARISON = re.compile(_FILTER + r"[ \t]+" + _FILTER
                          + r"(?=[ \t]*(?:>[ \t]*/dev/null[ \t]*)?(?:&&|[;\n]|\Z))")
 
 
+# comm drains both sorted file lists. These read-only pipelines use only
+# literal object IDs. The enclosing shell exit never certifies the review.
+_CHANGED_FILES = r"<\(git diff --name-only [0-9a-f]{40} [0-9a-f]{40} \| sort\)"
+_OVERLAP = re.compile(r"comm -12 " + _CHANGED_FILES + " " + _CHANGED_FILES + r"(?:; echo [A-Za-z0-9_]+)?")
+
+
 # The process scan cannot disprove a queued job. For this exceptional
 # retirement only, hold even ambiguous mentions of service/scheduler tools
 # anywhere in a shell command, including wrappers and embedded scripts.
@@ -898,10 +904,14 @@ def _review_shell(row, provider, *, comparisons=None):
             and error == {"type": "permission.rejected", "message": "Permission denied: shell"}
             and set(detail) == {"type", "command"} and not meta):
         return  # A rejected request never ran.
+    overlap = (comparisons is not None and provider == "opencode" and row["name"] == "shell"
+               and row["status"] == "completed" and error is None and meta.get("status") == "completed"
+               and meta.get("exit") == 0 and not _BACKGROUND.search(detail.get("output") or "")
+               and bool(_OVERLAP.fullmatch(command)))
     scope = dict(closed_comparison=(comparisons is not None and provider == "claude"
                                     and row["name"] == "Bash" and row["status"] == "completed"
                                     and error is None and not _BACKGROUND.search(detail.get("output") or "")))
-    if ("…[truncated " in command or _detached(command, scope=scope)
+    if ("…[truncated " in command or (not overlap and _detached(command, scope=scope))
             or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
                    for obj in (meta, detail))
             or meta.get("status") not in (None, "completed", "running")
@@ -928,7 +938,7 @@ def _review_shell(row, provider, *, comparisons=None):
         if scope.get("comparison"):
             comparisons.append(row["callId"])
             return True
-        return scope.get("retire", False)
+        return overlap or scope.get("retire", False)
     if row["status"] == "failed" and provider == "codex" and _ordinary_exit(code) and code != 0:
         # The native exit field is authoritative. Depending on the adapter,
         # error can be absent, a generic exit message or the command's stderr.
@@ -1000,6 +1010,14 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None):
             elif tool and name == "paseo_" + tool:
                 if tool in ("inspect_workspace", "get_agent_status"):
                     kind = "unknown"
+                elif tool == "get_agent_activity":
+                    # A completed history read is synchronous. Its contents
+                    # supply no evidence for the current review.
+                    target = direct._mapping(detail.get("input")).get("agentId")
+                    output = detail.get("output")
+                    if (isinstance(target, str) and target.strip() and isinstance(output, str)
+                            and direct._mapping(json.loads(output)).get("agentId") == target):
+                        kind = "unknown"
                 elif tool == "browser_new_tab":
                     match = re.match(r"Created browser tab browserId=([\w-]+) ", detail["output"])
                     if match and match[1] not in tabs:

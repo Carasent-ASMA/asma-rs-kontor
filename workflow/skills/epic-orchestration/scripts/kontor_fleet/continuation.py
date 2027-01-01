@@ -701,8 +701,35 @@ try {
       const {shellID,pid}=i.metadata;
       if (i.name!=="shell" || i.status!=="completed" || !/^sh_[A-Za-z0-9]{10,64}$/.test(shellID) ||
           !Number.isSafeInteger(pid) || pid<=0 || !/^ses_[A-Za-z0-9]{10,64}$/.test(sid)) throw Error();
-      const {data:d,location}=await openCodeRead("GET","/api/shell/"+shellID+
-        "?location[directory]="+encodeURIComponent(agent.cwd));
+      let record;
+      try {
+        record=await openCodeRead("GET","/api/shell/"+shellID+
+          "?location[directory]="+encodeURIComponent(agent.cwd));
+      } catch (error) {
+        // An unloaded read-only search can retire without a verdict. The
+        // shell leader can exit while grep and head still own the pipe.
+        const missing=JSON.parse(error.stdout);
+        const search=/^grep -Rl "[\w.-]+" \/[\w./-]+ 2>\/dev\/null \| head -n \d+$/;
+        const listing=/^find \/[\w./-]+ -maxdepth \d+ -name "[\w.*-]+" 2>\/dev\/null \| head$/;
+        const [first,...rest]=i.detail.command.split(/; */);
+        if (!operation.reviewEnd || !operation.closed || missing?._tag!=="ShellNotFoundError" ||
+            missing.id!==shellID || process.platform==="win32" || /[\r\n]/.test(i.detail.command) ||
+            !search.test(first) || !rest.every(cmd=>/^echo \w+$/.test(cmd) || listing.test(cmd)) ||
+            !segment.some(e=>e.seqStart>entry.seqEnd && e.seqEnd<tail.seqStart &&
+              e.item.type==="tool_call" && e.item.name==="shell" && e.item.status==="completed" &&
+              e.item.error==null && e.item.metadata?.status==="completed" && e.item.metadata.exit===0 &&
+              ["kill "+pid,"kill "+pid+" 2>&1; echo killed"].includes(e.item.detail.command))) throw Error();
+        const {execFileSync}=await import("node:child_process");
+        const processes=execFileSync("/bin/ps",["-axo","pid=,pgid="],{encoding:"utf8",timeout:3000})
+          .trim().split("\n").map(line=>line.trim().split(/\s+/).map(Number));
+        if (!processes.some(([id])=>id===process.pid) ||
+            processes.some(pair=>pair.length!==2 || !pair.every(Number.isSafeInteger) || pair.includes(pid)))
+          throw Error();
+        exits.push([i.callId,shellID,pid,"retired"]);
+        cleanup=true;
+        continue;
+      }
+      const {data:d,location}=record;
       if (location?.directory!==agent.cwd || d?.id!==shellID || d.pid!==pid ||
           d.metadata?.sessionID!==sid || d.metadata?.callID!==i.callId || d.metadata.background!==true ||
           d.command!==i.detail.command || d.status!=="exited" ||

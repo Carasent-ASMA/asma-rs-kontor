@@ -362,8 +362,12 @@ class GuidanceTests(unittest.TestCase):
                 old = self.prepare("old-" + role, role=role)
             self.assertNotIn("diff -q", old["prompt"])
             self.assertEqual(old, self.prepare("old-" + role, role=role))
+            with patch.object(guidance, "_REVIEW_COMMANDS", guidance._FOREGROUND_COMMANDS):
+                earlier = self.prepare("earlier-" + role, role=role)
+            self.assertEqual(earlier, self.prepare("earlier-" + role, role=role))
             new = self.prepare("new-" + role, role=role)
             self.assertEqual(new["prompt"].count("diff -q left.txt right.txt"), 1)
+            self.assertEqual(new["prompt"].count("Keep speculative improvements advisory"), 1)
             self.assertEqual(new, self.prepare("new-" + role, role=role))
             with patch.object(guidance, "_REVIEW_COMMANDS", "changed"), self.assertRaises(guidance.GuidanceError):
                 self.prepare("new-" + role, role=role)
