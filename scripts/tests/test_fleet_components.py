@@ -870,6 +870,32 @@ class Components(unittest.TestCase):
                 self.h.deliver(*files)
         self.assertEqual(self.counts(), before)
 
+    def test_worker_upstream(self):
+        """Issued does not mean the worker may start on a rewritten base."""
+        import os
+        from unittest.mock import Mock
+        from kontor_fleet import delegation
+
+        h = self.h
+        h.world.grant = "c" * 64
+        prior = self.build()
+        base = self.advance()
+        self.assertEqual(h.deliver(*self.files("integrate", follows=dict(prior, base=base)))["status"], "accepted")
+        child = h.state("integrate")["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        watcher = Mock()
+        watcher.registration.return_value = h.world.grant
+        self.enterContext(patch.dict(os.environ, PASEO_AGENT_ID=child))
+        before = self.counts()
+        self.assertEqual(delegation.accept(h.root, "integrate", watcher)["base"], base)
+        ref = "refs/remotes/origin/main"
+        h.git_at(self.src, "update-ref", ref, h.original_commit, base)
+        with self.assertRaisesRegex(ValueError, "pinned_refs_mismatch"):
+            delegation.accept(h.root, "integrate", watcher)
+        h.git_at(self.src, "update-ref", ref, base, h.original_commit)
+        self.assertEqual(delegation.accept(h.root, "integrate", watcher)["base"], base)
+        self.assertEqual(self.counts(), before)
+
     def test_same_sha(self):
         """A copied commit, remote and branch do not convey custody."""
         proof = self.build()

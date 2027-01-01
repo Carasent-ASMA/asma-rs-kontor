@@ -532,6 +532,8 @@ def pending(db, identity, task, assignment, revision):
             "checkpoint_mismatch",
         )
     d.check(state)
+    if findings := token.get("follows", {}).get("reassessments"):
+        review["reassessments"] = findings
     return lifecycle._next(db, identity, review)
 
 

@@ -1,0 +1,117 @@
+"""Late counterexamples stay visible through fresh same-component repair."""
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import test_fleet_successor as support
+from kontor_fleet import delivery, guidance, lifecycle
+
+pair = support.pair
+
+
+class LateCounterexample(unittest.TestCase):
+    prepare = support.IntegrationRepair.prepare
+
+    def setUp(self):
+        support.Successor.setUp(self)
+        self.enterContext(patch.object(delivery, "now", pair.WALL_CLOCK))
+        self.assertEqual(self.h.deliver(*self.files)["status"], "accepted")
+        self.h.world.process_requests()
+        self.h.git_at(self.h.cwd, "merge", "-q", "--no-edit", self.proof["base"])
+        self.revision = self.h.git_at(self.h.cwd, "rev-parse", "HEAD")
+        self.primary = self.c.case.root
+        self.ancestor = self.h.state(self.primary)["attempts"][-1]["assignment_id"]
+
+    def adverse(self, name):
+        self.h.reassess(name)
+        return pair.host.sha_file(self.h.root / "later.json")
+
+    def repair(self):
+        h, c = self.h, self.c
+        worker = h.state("integrate")["attempts"][-1]["agent_id"]
+        h.finish(worker, "Found another issue")
+        receipt, digest = h.record("integrate", outcome="failed", executor=worker,
+                                   evidence=dict(revision=self.revision))
+        h.world.close_worker(worker)
+        h.world.write()
+        findings = "Integration lacks the updated module contract."
+        history = [dict(assignment_id=receipt["assignment_id"], goal_id="integrate",
+                        evidence=digest, rejected_commit=self.revision, findings=findings, round=1)]
+        job, place, _ = h.native_bundle_and_intent(
+            goal="repair", original_goal="integrate", original_route=h.route(),
+            worker=worker, rejected_commit=self.revision, original_commit=c.suite.commit,
+            findings=findings, title="SWE • SYN-2 • Repair", history=history,
+            original_expires_at=c.case.hard, workspace_digest="1"*64, module_digest="2"*64)
+        plan = dict(reproduce="Inspect the revision", cause="Missing update",
+                    related="Check dependent pins", test="Verify the contract")
+        spec = json.loads(job.read_text())
+        spec["brief"] = spec["brief"].replace(
+            "Findings:", "Correction plan: "+json.dumps(plan)+"\nFindings:")
+        job.write_text(json.dumps(spec))
+        raw = json.loads(place.read_text())
+        raw.pop("expires_at")
+        raw["correction"].pop("remaining_budget")
+        raw["correction"].pop("original_expires_at")
+        place.write_text(json.dumps(raw))
+        self.failed = digest
+        return job, place
+
+    def test_late_ancestor_before_correction(self):
+        files = self.repair()
+        digest = self.adverse(self.primary)
+        self.prove("repair", files, digest)
+
+    def test_late_ancestor_after_success(self):
+        current = self.x.settle("integrate", self.h.cwd)
+        digest = self.adverse(self.primary)
+        with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+            self.x.publish("module", current["checks"])
+        files = self.x.files("repair", follows=dict(current, base=self.proof["base"]))
+        self.prove("repair", files, digest)
+
+    def prove(self, goal, files, digest):
+        h, x = self.h, self.x
+        before = self.c.case.charges()
+        for _ in range(2):
+            self.assertEqual(h.deliver(*files)["status"], "accepted")
+        self.assertEqual(self.c.case.charges(), before + 1)
+        state = h.state(goal)
+        attempt = state["attempts"][-1]
+        self.assertEqual(state["delivery"]["follows"]["reassessments"], {self.ancestor:digest})
+        with self.assertRaises(guidance.GuidanceError):
+            lifecycle.writer_result(state, dict(revision=self.revision))
+        rev = h.commit_file("change", "new verified fix")
+        message = "Ready"
+        if "correction_proof" in state:
+            proof = dict(scope=[attempt["assignment_id"], self.failed, rev], examples="synthetic",
+                         reproduction="Inspect the revision", cause="Missing update",
+                         related="Check dependent pins", test="Verify contract", before="Absent", after="Present")
+            message = "Correction proof: "+json.dumps(proof)
+        fresh = x.settle(goal, h.cwd, message=message)
+        actors = [attempt["agent_id"], *[json.loads(Path(path).read_text())["executor"]
+                                         for path in fresh["checks"]]]
+        for actor in actors:
+            orders = [m for m in h.world.agents[actor]["messages"] if m["kind"] == "order"]
+            self.assertIn(self.ancestor, orders[-1]["text"])
+            self.assertIn(digest, orders[-1]["text"])
+        for insufficient in (fresh["checks"][:1], self.proof["checks"]):
+            with self.assertRaises(ValueError):
+                x.publish("module", insufficient)
+        self.assertEqual(x.publish("module", fresh["checks"])["status"], "verified")
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(db.execute("SELECT evidence_hash FROM reassessments WHERE assignment_id=?",
+                                        (self.ancestor,)).fetchone(), (digest,))
+        original = Path(self.proof["checks"][0])
+        fields = json.loads(original.read_text())
+        evidence = fields.pop("evidence")
+        fields.update(outcome="failed", original_evidence_hash=pair.host.sha_file(original))
+        adverse = h.root / "adverse-review.json"
+        adverse.write_text(json.dumps(dict(fields, evidence=dict(
+            role=evidence["role"], revision=evidence["revision"],
+            verdict="reject", answer="Another regression. REJECT"))))
+        request = h.root / "reassess-review.json"
+        request.write_text(json.dumps(dict(fields, evidence_path=str(adverse), original_evidence_path=str(original))))
+        guidance.record(h.root, request)
+        with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+            x.publish("module", fresh["checks"])

@@ -755,6 +755,19 @@ and a matching input digest from the trusted renderer. Never infer a
 past input from today’s checkout. Reconcile an issued order under its
 original terms even if the input later fails review. A fresh send,
 including a correction, requires inputs that still pass review.
+If an input is rejected, settle its replacement before resuming the
+dependent correction. The original reservation stays in history. The
+new result must prove what was actually built. A finding against an
+older revision in the same repository must reach the next writer and
+both independent reviewers. Recover the exact evidence named in the
+assignment and verify the correction on a new revision.
+
+Recheck the upstream and dependencies when the worker accepts work.
+An interrupted continuation first reconciles the existing attempt.
+A refused attempt cannot repeatedly consume the remaining budget.
+For missing render evidence, use only complete sets of authenticated
+inputs recorded before failure. Matching generated files can establish
+what the failed build used. They confer no approval.
 Previously stopped tickets stay outside the completed result.
 
 At merge supply the actual repository and source to the publication

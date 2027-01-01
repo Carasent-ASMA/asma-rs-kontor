@@ -383,6 +383,14 @@ def writer_result(state, payload, *, db=None, prepared=None):
                 d._require(integration.checkout(root) == token["checkout"], "checkout_changed")
             base = (token.get("follows") or {}).get("base")
             if base:
+                if findings := token["follows"].get("reassessments"):
+                    # A previous checked repair may later be published by squash.
+                    # A first answer or explicit correction needs new work.
+                    if revision == state["attempts"][-1]["placement_commit"]:
+                        d._require(db and not state.get("correction_proof") and
+                                   integration.writer_token(db, token["follows"]["assignment"])
+                                   .get("follows", {}).get("reassessments") == findings,
+                                   "checkpoint_mismatch")
                 d._require(re.fullmatch("[0-9a-f]{40}", revision), "checkpoint_mismatch")
                 for ancestor in (base, token["follows"]["commit"]):
                     reconciliation._git(root, "merge-base", "--is-ancestor", ancestor, revision)
@@ -475,6 +483,8 @@ def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None
                   evidence=digest, ceiling=ceiling)
     record = d._read(identity, envelope=True)
     token = integration.writer_token(db, assignment)
+    if findings := token.get("follows", {}).get("reassessments"):
+        review["reassessments"] = findings
     if "checkout" in token:
         root = _workspace(record, task, component)
         d._require(integration.checkout(root) == token["checkout"], "checkout_changed")
@@ -725,6 +735,10 @@ def fence(db, identity, task, goal, review):
 
 def notice(db, review):
     """What a reviewer must know about an earlier check of the same revision. Admission demands it in the brief."""
+    if findings := review.get("reassessments"):
+        from . import successor
+        normal = notice(db, {k: v for k, v in review.items() if k != "reassessments"})
+        return (successor.report(findings) + "\n" + normal).rstrip()
     before = review.get("predecessor")
     if not before:
         return ""

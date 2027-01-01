@@ -31,6 +31,34 @@ class IntegrationRepair:
             with self.assertRaisesRegex(RuntimeError, "reserved"):
                 self.h.deliver(*files)
 
+    def repair_files(self, name, order, start, bad, receipt, digest, worker, *, companion=False):
+        h, c = self.h, self.c
+        findings = "Integration lacks the updated module contract."
+        history = [dict(assignment_id=receipt["assignment_id"],
+                        goal_id=order, evidence=digest,
+                        rejected_commit=bad, findings=findings, round=1)]
+        job, place, _ = h.native_bundle_and_intent(
+            goal=name, original_goal=order, original_route=h.route(),
+            worker=worker, rejected_commit=bad, original_commit=start,
+            findings=findings, title="SWE • SYN-2 • Repair", history=history,
+            original_expires_at=c.case.hard, workspace_digest="1"*64,
+            module_digest="2"*64)
+        plan = dict(reproduce="Inspect the revision", cause="Missing update",
+                    related="Check dependent pins", test="Verify the contract")
+        spec = json.loads(job.read_text())
+        spec["brief"] = spec["brief"].replace(
+            "Findings:", "Correction plan: "+json.dumps(plan)+"\nFindings:")
+        job.write_text(json.dumps(spec))
+        raw = json.loads(place.read_text())
+        if companion:
+            raw.update(component="cli", workspace_id="w-cli")
+            raw["correction"]["slot"] = guidance._hash(["p", "w-cli"])
+        raw.pop("expires_at")
+        raw["correction"].pop("remaining_budget")
+        raw["correction"].pop("original_expires_at")
+        place.write_text(json.dumps(raw))
+        return job, place
+
     def correct_integration(self, adopted=None, *, companion=None, move=False, failed=False, adverse_input=None):
         x, h, c = self.x, self.h, self.c
         start = h.git_at(h.cwd, "rev-parse", "HEAD")
@@ -72,30 +100,8 @@ class IntegrationRepair:
             receipt, adverse = c.suite.reassess(who, pair.host.sha_file(answer))
             digest = pair.host.sha_file(adverse)
             bad = c.suite.commit
-        findings = "Integration lacks the updated module contract."
-        history = [dict(assignment_id=receipt["assignment_id"],
-                        goal_id="integrate", evidence=digest,
-                        rejected_commit=bad, findings=findings, round=1)]
-        job, place, _ = h.native_bundle_and_intent(
-            goal="repair", original_goal="integrate", original_route=h.route(),
-            worker=c.case.worker, rejected_commit=bad, original_commit=start,
-            findings=findings, title="SWE • SYN-2 • Repair", history=history,
-            original_expires_at=c.case.hard, workspace_digest="1"*64,
-            module_digest="2"*64)
-        plan = dict(reproduce="Inspect the revision", cause="Missing update",
-                    related="Check dependent pins", test="Verify the contract")
-        spec = json.loads(job.read_text())
-        spec["brief"] = spec["brief"].replace(
-            "Findings:", "Correction plan: "+json.dumps(plan)+"\nFindings:")
-        job.write_text(json.dumps(spec))
-        raw = json.loads(place.read_text())
-        if companion:
-            raw.update(component="cli", workspace_id="w-cli")
-            raw["correction"]["slot"] = guidance._hash(["p", "w-cli"])
-        raw.pop("expires_at")
-        raw["correction"].pop("remaining_budget")
-        raw["correction"].pop("original_expires_at")
-        place.write_text(json.dumps(raw))
+        job, place = self.repair_files("repair", "integrate", start, bad, receipt, digest,
+                                       c.case.worker, companion=companion)
         if move:
             companion = self.move_module(companion)
             skipped = x.files("skip", "cli", follows=dict(
@@ -116,6 +122,7 @@ class IntegrationRepair:
         else:
             # Neither the old Goal baseline nor a different approved commit
             # can replace the accepted successor's own original placement.
+            raw = json.loads(place.read_text())
             raw["correction"]["original_commit"] = h.original_commit
             place.write_text(json.dumps(raw))
             self.assertEqual(delivery.preflight(
@@ -125,13 +132,28 @@ class IntegrationRepair:
         if adverse_input:
             self.interrupt((job, place))
             before = x.counts()
-            h.reassess(adverse_input)
+            original = Path(companion["writer"])
+            answer = Path(companion["checks"][0])
+            writer = json.loads(original.read_text())
+            failure = dict(assignment_id=writer["assignment_id"], outcome="failed",
+                           executor=writer["executor"], verifier=json.loads(answer.read_text())["executor"],
+                           original_evidence_hash=pair.host.sha_file(original))
+            adverse = h.root / "module-adverse-evidence.json"
+            adverse.write_text(json.dumps(dict(failure, evidence={"revision": self.module_head(),
+                                                                  "check": "late failure"})))
+            request = h.root / "late-result.json"
+            request.write_text(json.dumps(dict(failure, original_evidence_path=str(original),
+                                               evidence_path=str(adverse))))
+            guidance.record(h.root, request)
             c.case.now += 301
             for _ in range(2):
                 with self.assertRaisesRegex(ValueError, "writer_unsettled"):
                     h.deliver(job, place)
                 self.assertEqual(x.counts(), before)
-            return
+            saved = h.state("repair")["delivery"]
+            companion = self.repair_module(adverse_input)
+            self.assertEqual(h.state("repair")["delivery"], saved)
+            before = x.counts()
         self.assertEqual(h.deliver(job, place)["status"], "accepted")
         state = h.state("repair")
         self.assertEqual(state["correction_proof"]["original_commit"], start)
@@ -139,7 +161,10 @@ class IntegrationRepair:
                          h.state("integrate")["delivery"].get("follows"))
         if companion:
             self.assertEqual(state["delivery"]["component"], "cli")
-        if move:
+        if adverse_input:
+            self.assertEqual(state["delivery"]["effect"], saved["effect"])
+            self.assertEqual(x.counts()[0], before[0])
+        if move or adverse_input:
             x.render(self.module_head())
             rev = h.git_at(x.cli, "rev-parse", "HEAD")
         else:
@@ -154,7 +179,7 @@ class IntegrationRepair:
         if companion:
             checks = companion["checks"] + fresh["checks"]
             self.assertEqual(x.publish("cli", checks)["status"], "verified")
-            if move:
+            if move or adverse_input:
                 self.assertEqual(c.finish(*checks)["status"], "done")
                 return
             placement = dispatch._placement(place, role="SWE", project=h.project,
@@ -563,6 +588,12 @@ class Refresh(IntegrationRepair, unittest.TestCase):
                 "SELECT outcome,evidence_hash FROM results WHERE assignment_id=?",
                 (receipt["assignment_id"],)).fetchone(), ("failed", digest))
 
+    def test_refuted_original_input(self):
+        """Unlinked corrections also require an effective dependency."""
+        self.files = self.x.files("integrate", "cli")
+        with patch.object(self.h, "cwd", self.x.cli):
+            self.correct_integration(companion=self.module, failed=True, adverse_input=self.c.case.root)
+
     def test_failed_original(self):
         self.files = self.x.files("integrate", "cli")
         with patch.object(self.h, "cwd", self.x.cli):
@@ -682,6 +713,28 @@ class Refresh(IntegrationRepair, unittest.TestCase):
             self.assertEqual(prior[field], current[field])
         self.assertEqual(x.counts(), tuple(n + 4 for n in before))
         self.complete()
+
+    def repair_module(self, order):
+        h, x = self.h, self.x
+        state = h.state(order)
+        attempt = state["attempts"][-1]
+        adverse = h.root / "module-adverse-evidence.json"
+        digest = pair.host.sha_file(adverse)
+        with patch.object(h, "cwd", x.roots["module"]):
+            files = self.repair_files("fixed", order, attempt["placement_commit"],
+                                      self.module_head(), json.loads(adverse.read_text()),
+                                      digest, attempt["agent_id"])
+            self.assertEqual(h.deliver(*files)["status"], "accepted")
+            with patch.object(h.world, "cwd", h.cwd):
+                rev = h.commit_file("fixed", "updated contract")
+            identity = h.state("fixed")["attempts"][-1]["assignment_id"]
+            proof = dict(scope=[identity, digest, rev], examples="synthetic",
+                         reproduction="Inspect the revision", cause="Missing update",
+                         related="Check dependent pins", test="Verify contract",
+                         before="Absent", after="Present")
+            self.module = x.settle("fixed", h.cwd, message="Correction proof: "+json.dumps(proof))
+            self.publish_module()
+        return self.module
 
     def test_adverse_before_repair(self):
         """An inherited correction may not send after its input is refuted."""

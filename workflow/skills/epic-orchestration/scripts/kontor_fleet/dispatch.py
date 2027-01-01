@@ -2606,6 +2606,11 @@ def _writer_admission(db, goal, state):
     for prior in attempts[:-1]:
         if _unused_refusal(state, prior["assignment_id"], prior["prompt_hash"]):
             pending.discard(prior["assignment_id"])
+    token = state.get("delivery", {})
+    if findings := token.get("follows", {}).get("reassessments"):
+        from . import successor
+        successor.ancestors(db, token)
+        pending.difference_update(findings)
     require(not pending, "Existing writer requires an explicit correction or reconciliation. "
             "Preserve the original worker and limits. The original owner must reconcile delivery "
             "and recover missing scope from the original evidence. Check prior assignments: "
@@ -2846,7 +2851,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         latest = None
         from .reconciliation import reviewed_inputs
 
-        prior = orders.get(validated["failed_goal_id"], {}).get("correction_proof") or {}
+        failed = orders.get(validated["failed_goal_id"], {})
+        prior = failed.get("correction_proof") or {}
+        from . import successor
+        findings = successor.reassessments(db, failed.get("delivery", {}))
         checkpoint = validated.get("fresh_checkpoint") or prior.get("checkpoint")
         for agent, rows in timelines.items():
             context = reviewed_inputs(rows, owner, checkpoint) if agent == custodian else {}
@@ -2962,7 +2970,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                 if row:
                     relevant.add(goal)
                 if outcome == "failed":
-                    outstanding.append([identity, goal, evidence])
+                    if findings.get(identity) != evidence:
+                        outstanding.append([identity, goal, evidence])
                 elif _linked_success(row, outstanding, identity, agent, slot, owner):
                     outstanding.clear()
             require(not pending_owner, "Unconfirmed readiness history proof.")
@@ -3555,6 +3564,12 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
         for persist in pins:
             persist(db)
         durable = "delivery" in state
+        # Reconcile prior sends separately. Check dependencies before
+        # opening a continuation and again in the charging transaction.
+        token = state.get("delivery") or {}
+        if phase in ("checking", "resuming") and (
+                token.get("follows") or ("checkout" in token and state.get("correction_proof"))):
+            delivery.fence(db, project, state)
         if durable and phase == "placing" and pins:
             require(enrollment and state["watch_intent"] == guidance._hash(enrollment),
                     "Missing authorized recovery watch.")
@@ -4991,6 +5006,14 @@ def _supervise(
             )
         before_read = deepcopy(state) if guarded else None
         receipt = _observe(state, info, rows, check, place, title, accept)
+        # Checking never reserves or sends a continuation. After a restart
+        # restore only the correlated prior input, even if a new send is barred.
+        if (not observe and state["phase"] == "checking"
+                and (state.get("delivery") or {}).get("follows")
+                and receipt["status"] in ("accepted", "interrupted", "reply_candidate")):
+            authorize(observing=True)
+            accept()
+            receipt.update(state)
         if guarded and terminal and (
             receipt["status"] != "reply_candidate" or _remaining(place, attempt) <= 0
         ):
@@ -7604,8 +7627,10 @@ def _dispatch(
         proof = explicit_proof or state.get("correction_proof") or {}
         fresh = not explicit_correction or "original_agent_id" in proof
         intake = challenge or (delegated_team and role in ("SWE", "DEV") and bool(fresh))
-        guide = guidance.prepare(path, route, assignment, reserve=pins,
-                                 **({"intake": True} if intake else {}))
+        options = {"intake": True} if intake else {}
+        if findings := state.get("delivery", {}).get("follows", {}).get("reassessments"):
+            options["reassessments"] = findings
+        guide = guidance.prepare(path, route, assignment, reserve=pins, **options)
         require(
             guide["goal_id"] == goal
             and guide["prompt"].startswith(fields["brief"] + "\n\n")

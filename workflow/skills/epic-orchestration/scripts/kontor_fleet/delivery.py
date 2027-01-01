@@ -433,6 +433,10 @@ def fence(db, project, state):
                 _require(part["checkout"] == token.get("checkout"), "checkout_changed")
             if "follows" in token:
                 successor.fence(db, token, state.get("correction_proof"))
+            elif part and state.get("correction_proof") and part.get("dependencies"):
+                # First-build corrections have no successor link. Their
+                # dependencies must still be settled before any fresh send.
+                integration.inputs(db, identity, record, task, part)
             if "follows" not in token and not token.get("component") and (
                     pin := (lifecycle.extension(identity) or {}).get("prior_writers", {}).get(task)):
                 from . import prior_writer

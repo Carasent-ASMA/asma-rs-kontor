@@ -28,6 +28,7 @@ def checks(db, token: dict, writer: str, builder: str, owner: str,
     """Require sealed answers, including any adverse answer still in force."""
     from . import dispatch, lead_goal
 
+    findings = integration.writer_token(db, writer).get("follows", {}).get("reassessments")
     reviews = {}
     for goal, raw in db.execute("""
           SELECT goal, body FROM dispatch
@@ -42,7 +43,8 @@ def checks(db, token: dict, writer: str, builder: str, owner: str,
         role = review["role"]
         d._require(review["builder"] == builder
                    and review["revision"] == revision
-                   and review.get("component") == token.get("component"),
+                   and review.get("component") == token.get("component")
+                   and review.get("reassessments") == findings,
                    "checkpoint_mismatch")
         outcome = lead_goal._outcome(db, state)
         d._require(outcome in ("verified", "inconclusive"),
@@ -134,12 +136,19 @@ def _validate_history(db, record, token, inputs, *, sending=False):
     for dep, proof in inputs.items():
         integration.current(record, token["task"], dep)
         validate_input(db, token["id"], record, token["task"], dep, **proof)
-        if sending:
-            # A newer success does not invalidate a reserved input.
-            # A later adverse decision about that very writer does.
-            d._require(not db.execute(
+        if sending and db.execute(
                 "SELECT 1 FROM reassessments WHERE assignment_id=?",
-                (proof["writer"],)).fetchone(), "writer_unsettled")
+                (proof["writer"],)).fetchone():
+            # Keep the reserved link as history, never as authority to use
+            # a rejected input. Only the current verified replacement in
+            # this same component can unblock it. Settlement seals the
+            # actual render and publication requires fresh checks.
+            part = integration.current(record, token["task"], token.get("component"))
+            current = integration.inputs(db, token["id"], record, token["task"], part)
+            replacement = current.get(dep)
+            d._require(replacement and replacement["writer"] != proof["writer"]
+                       and replacement["revision"] != proof["revision"], "writer_unsettled")
+            ancestors(db, integration.writer_token(db, replacement["writer"]))
 
 
 def _settled_pair(db, token, writer, revision):
@@ -166,7 +175,7 @@ def issued(db, record, fields, place, reserved):
         return None
     row = db.execute("""
         SELECT body FROM dispatch WHERE goal=?
-        AND json_extract(body,'$.phase') IN ('sending','accepted')
+        AND json_extract(body,'$.phase') IN ('sending','accepted','checking','resuming')
     """, (fields["goal_id"],)).fetchone()
     if not row:
         return None
@@ -204,7 +213,7 @@ def prepare(db, record: dict, token: dict, request: str,
     if previous:
         d._require(previous.get("terms_hash") in d._versions(record),
                    "mandate_mismatch")
-        ancestors(db, previous)
+    findings = reassessments(db, previous)
     source = integration.source(record, task, component)
     pin = record["lifecycle"].get("prior_writers", {}).get(task, {})
     if not previous and pin.get("assignment") == writer and not component:
@@ -254,6 +263,7 @@ def prepare(db, record: dict, token: dict, request: str,
         d._require(commit == base and _published_tree(root, revision, commit),
                    "checkpoint_mismatch")
     return dict(assignment=writer, evidence=evidence, checks=answers,
+                **(dict(reassessments=findings) if findings else {}),
                 inputs=inputs,
                 prior=pin.get("assignment") if not component else None,
                 revision=revision, commit=commit, base=base,
@@ -339,8 +349,8 @@ def correction(db, record: dict, token: dict, proof: dict) -> dict | None:
     d._require(tracked(root, part, link["base"], reserved=True) == link["upstream"],
                "pinned_refs_mismatch")
     _validate_history(db, record, token, link["inputs"], sending=True)
-    ancestors(db, previous)
-    return link
+    findings = reassessments(db, previous)
+    return dict(link, reassessments=findings) if findings else link
 
 
 def fence(db, token: dict, proof=None) -> None:
@@ -358,17 +368,36 @@ def fence(db, token: dict, proof=None) -> None:
                "checkpoint_mismatch")
 
 
-def ancestors(db, token: dict) -> None:
-    """A late reassessment invalidates publication, not observed execution."""
+def reassessments(db, token: dict) -> dict:
+    """Derive late counterexamples from this component's accepted links only."""
+    findings = {}
     while link := token.get("follows"):
         for assignment in [link["assignment"], *link["checks"].values()]:
-            d._require(db.execute("""
-                SELECT 1 FROM results LEFT JOIN reassessments
-                USING(assignment_id) WHERE results.assignment_id=?
-                AND results.outcome='verified'
-                AND reassessments.assignment_id IS NULL""",
-                                  (assignment,)).fetchone(), "writer_unsettled")
+            row = db.execute("""
+                SELECT r.evidence_hash,a.original_evidence_hash,a.evidence_hash
+                FROM results r LEFT JOIN reassessments a USING(assignment_id)
+                WHERE r.assignment_id=? AND r.outcome='verified'""",
+                             (assignment,)).fetchone()
+            d._require(row and (assignment != link["assignment"] or row[0] == link["evidence"]),
+                       "writer_unsettled")
+            if row[1] is not None:
+                d._require(row[0] == row[1] and row[0] != row[2], "writer_unsettled")
+                findings[assignment] = guidance._sha(row[2])
         token = integration.writer_token(db, link["assignment"])
+    return findings
+
+
+def ancestors(db, token: dict) -> None:
+    """A new finding cannot be discharged by a previously issued writer."""
+    d._require(reassessments(db, token) == token.get("follows", {}).get("reassessments", {}),
+               "writer_unsettled")
+
+
+def report(findings: dict) -> str:
+    """No private evidence is copied to another provider."""
+    return ("Recover each adverse report by assignment and SHA-256. Independently reproduce "
+            "the failure and verify its repair. Hold if evidence is unavailable. "
+            "Earlier reassessments: " + json.dumps(findings, sort_keys=True))
 
 
 def _rejected_pairs(db, record, token, proof, part):
@@ -378,48 +407,86 @@ def _rejected_pairs(db, record, token, proof, part):
         AND evidence_hash=?""", (proof["failed_assignment_id"], proof["evidence"])).fetchone()
     d._require(failure, "combination_changed")
     task, identity = token["task"], token["id"]
-    reserved = token.get("follows", {}).get("inputs")
+    parts = integration.plan(record, task)["parts"]
+
+    def closure(source):
+        pending, names = list(source["dependencies"]), set()
+        while pending:
+            name = pending.pop()
+            if name not in names:
+                names.add(name)
+                pending.extend(parts[name]["dependencies"])
+        return names
+
+    # Validate live identity outside the per-writer rejection path.
+    required = {name: closure(integration.current(record, task, name))
+                for name in closure(part)}
     candidates = {}
+
+    def remember(inputs):
+        # Rendering sees revisions only. Equivalent, independently authenticated
+        # receipts supply one witness for custody, never settlement credit.
+        if inputs.keys() == required.keys():
+            revisions = {name: item["revision"] for name, item in inputs.items()}
+            candidates.setdefault(guidance._hash(revisions), inputs.copy())
+
+    reserved = token.get("follows", {}).get("inputs")
     if reserved:
         _validate_history(db, record, token, reserved)
-        candidates[guidance._hash(reserved)] = reserved
-    # Only reconstruct a pair. Multiple inputs need a complete, recorded
-    # combination, not independent guesses about which versions went together.
-    if len(part["dependencies"]) == 1:
-        dep, = part["dependencies"]
-        if not integration.current(record, task, dep)["dependencies"]:
-            primary = dep == integration.key(record, task, None)
-            prior = record["lifecycle"].get("prior_writers", {}).get(task, {}) if primary else {}
-            rows = db.execute("""
-                SELECT p.assignment_id,r.evidence_hash,json_extract(d.body,'$.delivery.settled.revision')
-                FROM pins p JOIN dispatch d ON d.goal=p.goal_id JOIN results r USING(assignment_id)
-                WHERE r.rowid<? AND r.outcome='verified'
-                AND json_extract(d.body,'$.phase')='accepted'
-                AND json_type(d.body,'$.delivery.review') IS NULL
-                AND ((json_extract(d.body,'$.delivery.id')=?
-                  AND json_extract(d.body,'$.delivery.task')=?
-                  AND json_extract(d.body,'$.delivery.component') IS ?) OR p.assignment_id=?)
-                ORDER BY r.rowid DESC""",
-                (failure[0], identity, task, None if primary else dep, prior.get("assignment")))
-            for writer, evidence, revision in rows:
-                if writer == prior.get("assignment"):
-                    revision = prior["revision"]
-                if not revision:
-                    # A verified writer predating enrollment may have no
-                    # stored revision. Recover only an anchored review.
-                    observed = db.execute("""
-                        SELECT DISTINCT json_extract(body,'$.delivery.review.revision')
-                        FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
-                        AND json_extract(body,'$.delivery.review.writer')=?
-                        AND json_extract(body,'$.delivery.review.evidence')=?
-                        AND json_extract(body,'$.phase')='accepted'""",
-                        (identity, writer, evidence)).fetchall()
-                    if len(observed) != 1:
-                        continue
-                    revision, = observed[0]
-                candidate = {dep: dict(writer=writer, evidence=evidence, revision=revision)}
-                _validate_history(db, record, token, candidate)
-                candidates[guidance._hash(candidate)] = candidate
+        remember(reserved)
+
+    # Reconstruct at most one complete snapshot per result. A replacement
+    # invalidates everything downstream until those writers also settle.
+    primary = integration.key(record, task, None)
+    prior = record["lifecycle"].get("prior_writers", {}).get(task, {})
+    rows = db.execute("""
+        SELECT p.assignment_id,r.evidence_hash,r.outcome,
+               json_extract(d.body,'$.delivery.component'),
+               json_extract(d.body,'$.delivery.settled.revision')
+        FROM pins p JOIN dispatch d ON d.goal=p.goal_id JOIN results r USING(assignment_id)
+        WHERE r.rowid<? AND json_extract(d.body,'$.phase')='accepted'
+        AND json_type(d.body,'$.delivery.review') IS NULL
+        AND ((json_extract(d.body,'$.delivery.id')=?
+          AND json_extract(d.body,'$.delivery.task')=?) OR p.assignment_id=?)
+        ORDER BY r.rowid""", (failure[0], identity, task, prior.get("assignment")))
+    active = {}
+    for writer, evidence, outcome, component, revision in rows:
+        if writer == prior.get("assignment"):
+            component, revision = None, prior["revision"]
+        dep = primary if component is None else component
+        if dep not in required:
+            continue
+        active = {k: v for k, v in active.items() if k != dep and dep not in required[k]}
+        if outcome != "verified" or not required[dep] <= active.keys():
+            continue
+        if not revision:
+            # A pre-enrollment writer needs an unambiguous review anchor.
+            observed = db.execute("""
+                SELECT DISTINCT json_extract(body,'$.delivery.review.revision')
+                FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
+                AND json_extract(body,'$.delivery.review.writer')=?
+                AND json_extract(body,'$.delivery.review.evidence')=?
+                AND json_extract(body,'$.phase')='accepted'""",
+                (identity, writer, evidence)).fetchall()
+            if len(observed) != 1:
+                continue
+            revision, = observed[0]
+        if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+            continue
+        try:
+            validate_input(db, identity, record, task, dep, writer, evidence, revision)
+            if required[dep]:
+                source = integration.writer_token(db, writer)
+                seal = _settled_pair(db, source, writer, revision)
+                if not seal or seal["inputs"] != {k: active[k] for k in required[dep]}:
+                    continue
+        except d.Hold as error:
+            if error.fact["reason"] not in ("mandate_mismatch", "writer_unsettled",
+                                            "checkpoint_mismatch", "combination_changed"):
+                raise
+            continue
+        active[dep] = dict(writer=writer, evidence=evidence, revision=revision)
+        remember(active)
     d._require(candidates, "combination_changed")
     return list(candidates.values())
 

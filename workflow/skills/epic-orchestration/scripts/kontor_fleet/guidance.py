@@ -399,7 +399,7 @@ _REVIEW_COMMANDS = _FOREGROUND_COMMANDS + (
 )
 
 
-def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False) -> dict:
+def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, preview=None, intake=False, reassessments=None) -> dict:
     """Return the native prompt and an immutable ID for this goal and scope."""
     fields = _fields(assignment, _ASSIGNMENT)
     goal, brief = fields.pop("goal_id"), fields.pop("brief")
@@ -517,6 +517,9 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         # Keep the original brief hash. The full sent prompt, including
         # the receiver check, is independently pinned by the evaluator.
         order = brief
+        if reassessments:
+            from . import successor
+            order += "\n\n" + successor.report(reassessments)
         if intake:
             order += (f"\n\nBefore work, run python -I -B -m kontor_fleet accept --goal={goal} "
                       "using the trusted project interpreter and assigned config. Start only on "
