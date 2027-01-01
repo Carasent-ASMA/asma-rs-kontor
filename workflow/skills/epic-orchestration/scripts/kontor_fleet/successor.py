@@ -52,6 +52,14 @@ def checks(db, token: dict, writer: str, builder: str, owner: str,
         if outcome == "verified":
             d._require(not lead_goal._unproven(db, state, files),
                        "check_unproven")
+        elif stale:
+            # Only a settled, non-adverse observation can be left behind
+            # with obsolete inputs. It supplies no approval to the link.
+            d._require(role in ("QA", "AUD")
+                       and not (state.get("review_end") or {}).get("adverse")
+                       and (state.get("reply_proof") or lifecycle._ended(
+                           state, state["attempts"][-1], goal)), "review_unconfirmed")
+            continue
         reviews[role] = state
     # A stale consumer may be replaced before the two checks were
     # ordered. It cannot shed a single pending, adverse or missing result.
@@ -93,8 +101,21 @@ def validate_input(db, identity, record, task, dep, writer, evidence, revision):
         return
     d._require(token.get("id") == identity and token["task"] == task
                and token.get("component") == (None if primary else dep)
-               and token.get("terms_hash") in d._versions(record)
-               and token.get("checkout") == source["checkout"], "mandate_mismatch")
+               and token.get("terms_hash") in d._versions(record), "mandate_mismatch")
+    if "checkout" not in token:
+        # A pre-component order cannot prove a historical inode. Accept only
+        # its sealed primary output at the original approved placement.
+        terms = record["terms"]
+        d._require(primary and not {"component", "follows", "settled"}.intersection(token)
+                   and [token["terms_hash"], token.get("lifecycle")] in record.get("versions", [])
+                   and attempt.get("parent_input") == dict(owner=terms["owner"], id=attempt["accepted_id"])
+                   and attempt.get("writer_workspace") == source["workspace_id"]
+                   and state["slot"] == guidance._hash([terms["project_id"], source["workspace_id"]])
+                   and attempt.get("placement_commit") == source["baseline"]
+                   and row[1] == guidance._hash(dict(revision=revision)), "mandate_mismatch")
+        integration.current(record, task, dep)
+        return
+    d._require(token["checkout"] == source["checkout"], "mandate_mismatch")
     if "settled" in token:
         d._require(token["settled"]["revision"] == revision, "combination_changed")
         return
@@ -108,11 +129,17 @@ def validate_input(db, identity, record, task, dep, writer, evidence, revision):
         (identity, writer, evidence, revision)).fetchone(), "combination_changed")
 
 
-def _validate_history(db, record, token, inputs):
+def _validate_history(db, record, token, inputs, *, sending=False):
     """Earlier work can be proven historically, even after reassessment."""
     for dep, proof in inputs.items():
         integration.current(record, token["task"], dep)
         validate_input(db, token["id"], record, token["task"], dep, **proof)
+        if sending:
+            # A newer success does not invalidate a reserved input.
+            # A later adverse decision about that very writer does.
+            d._require(not db.execute(
+                "SELECT 1 FROM reassessments WHERE assignment_id=?",
+                (proof["writer"],)).fetchone(), "writer_unsettled")
 
 
 def _settled_pair(db, token, writer, revision):
@@ -176,7 +203,7 @@ def prepare(db, record: dict, token: dict, request: str,
     part = integration.current(record, task, component)
     if reserved:
         inputs = reserved["inputs"]
-        _validate_history(db, record, token, inputs)
+        _validate_history(db, record, token, inputs, sending=True)
     else:
         inputs = integration.inputs(db, identity, record, task, part)
     # A superseded dependency must be proven, not asserted in a placement.

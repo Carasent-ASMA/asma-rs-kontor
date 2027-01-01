@@ -434,13 +434,13 @@ def _confirmation(db, identity, record, verification):
     return assignment, dict(evidence=digest, revision=facts["revision"], verification=proof, verifier=verifier)
 
 
-def _review_pair(db, record, identity, task, review, prepared, keep):
-    """An accepted check can still report the pair it actually received."""
+def _review_pair(db, record, identity, task, review, prepared, keep, *, reconcile=False):
+    """Recover an issued pair. Only accepted checks may report it."""
     from . import integration, successor
 
     row = keep and db.execute("""
-        SELECT body FROM dispatch WHERE goal=? AND json_extract(body,'$.phase')='accepted'
-    """, (keep,)).fetchone()
+        SELECT body FROM dispatch WHERE goal=? AND json_extract(body,'$.phase') IN ('accepted', ?)
+    """, (keep, "sending" if reconcile else "accepted")).fetchone()
     if row:
         token = json.loads(row[0])["delivery"]
         issued = token["review"]
@@ -486,7 +486,7 @@ def anchor(db, identity, task, role, commit, path, *, reassessed=None, keep=None
             # A renewed result needs a new check under the current Goal.
             prepared = dict(prepared, result=integration.plan(record, task)["result"])
         review["combination"] = _review_pair(
-            db, record, identity, task, review, prepared, keep)
+            db, record, identity, task, review, prepared, keep, reconcile=True)
     if "revision" not in payload:
         review["verification"] = facts["verification"]
     return _next(db, identity, review, keep=keep)

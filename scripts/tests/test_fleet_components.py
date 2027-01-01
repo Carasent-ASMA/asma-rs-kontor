@@ -221,6 +221,27 @@ class Components(unittest.TestCase):
             self.assertEqual(args.publication_repository, "example/module")
             self.assertIsNone(getattr(args, "repository", None))
             self.assertEqual(args.source, Path("."))
+
+    def test_stopped_component_history(self):
+        """Stopping ends authority, without blocking unrelated later work."""
+        from kontor_fleet import integration
+
+        self.enterContext(patch.object(delivery, "now", WALL_CLOCK))
+        c, h = self.c, self.h
+        self.assertEqual(c.plan()["status"], "active")
+        self.prepare_parallel()
+        c.tap("stop")
+        h.git_at(h.workspace, "worktree", "remove", str(self.cli))
+        c.begin(name="Later work", result="Verify a separate ticket.")
+        order = dict(c.order, tasks=c.second_task())
+        new = c.plan(order)
+        self.assertEqual(new.get("status"), "active", new)
+        record = delivery._read(new["delivery_id"], envelope=True)
+        with self.assertRaises(ValueError):
+            integration.current(record, TASK, None)
+        self.assertEqual(record["lifecycle"]["components"][TASK]["retired"], "stopped")
+        self.assertEqual(c.plan(order), new)
+
     def test_completed_component_history(self):
         """A proven, retired task cannot require its old worktrees forever."""
         from kontor_fleet import integration
@@ -328,6 +349,10 @@ class Components(unittest.TestCase):
             self.assertEqual(self.c.plan(self.order), plan)
             self.assertNotEqual(self.c.finish(*module["checks"])["status"],
                                 "done")
+            with self.assertRaisesRegex(ValueError, "check_unproven"):
+                lead_goal.release_check(
+                    self.c.watch, TASK, self.h.git_at(self.h.cwd, "rev-parse", "HEAD"),
+                    module["checks"], source=self.src, repository="example/module")
             files = self.files("companion", "cli")
             self.assertEqual(self.h.deliver(*files)["status"], "accepted")
             rev = self.h.git_at(self.h.cwd, "rev-parse", "HEAD")

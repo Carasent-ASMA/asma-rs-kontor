@@ -316,15 +316,15 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
     vendors = previous_vendors.union(excluded_vendors)
     if vendors and ("ticket_topic" not in grown or vendors != previous_vendors):
         extension["excluded_vendors"] = sorted(vendors)
-    # Only proven completion retires component work. The next Goal may
-    # add a different ticket without reopening the old checkouts. Preserve
-    # every plan and its old authorization for explicit re-enrollment.
-    if record["status"] == "completed" and pinned.get("components"):
+    # A new authorization for unrelated work must not reopen old
+    # components. Retain the terminal reason, including unproven stops.
+    # Reusing a ticket requires explicit enrollment of its exact parts.
+    if record["status"] in ("completed", "stopped") and pinned.get("components"):
         extension["components"] = {
-            name: dict(plan, completed=True)
+            name: dict(plan, retired=plan.get("retired", record["status"]))
             for name, plan in pinned["components"].items()}
     for name, plan in extension.get("components", {}).items():
-        d._require(not plan.get("completed") or name not in terms["tasks"]
+        d._require(not plan.get("retired") or name not in terms["tasks"]
                    or name in (components or {}), "goal_changed")
     if components is not None:
         from . import integration

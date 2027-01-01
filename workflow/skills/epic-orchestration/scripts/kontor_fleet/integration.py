@@ -10,6 +10,7 @@ from importlib import metadata
 import json
 from pathlib import Path
 import re
+import subprocess
 
 from . import delivery as d, guidance, lifecycle, reconciliation, verified_qa
 
@@ -112,7 +113,7 @@ def _inventory(config: Path, parts: dict, revisions=None) -> dict:
         return report
     except d.Hold:
         raise
-    except (ValueError, OSError, KeyError, TypeError) as error:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         if revisions:
             raise d.Hold("combination_changed",
                          "Regenerate the pinned outputs and recheck the "
@@ -196,8 +197,8 @@ def validate(terms: dict, extension: dict) -> None:
     directories = set()
     for task, plan in extension.get("components", {}).items():
         parts = plan["parts"]
-        if "completed" in plan:
-            d._require(plan["completed"] is True
+        if "retired" in plan:
+            d._require(plan["retired"] in ("completed", "stopped")
                        and plan["authorization"] != extension["authorization"]
                        and guidance._sha(plan["authorization"]), "goal_changed")
         else:
@@ -240,7 +241,7 @@ def validate(terms: dict, extension: dict) -> None:
 def plan(record: dict, task: str) -> dict:
     """Look up only this ticket's authorized components."""
     contract = record.get("lifecycle", {}).get("components", {}).get(task, {})
-    d._require(not contract.get("completed"), "goal_changed")
+    d._require(not contract.get("retired"), "goal_changed")
     return contract
 
 
@@ -421,15 +422,27 @@ def prepare_result(project, assignment, payload):
 
 def prepare_publication(identity, record, only=None):
     """Render fresh immutable pairs without holding the proof reader open."""
+    from . import lead_goal
+
     prepared = {}
     for task, contract in (record or {}).get("lifecycle", {}).get("components", {}).items():
-        if contract.get("completed") or (only and task != only):
+        if contract.get("retired") or (only and task != only):
             continue
         for name, part in contract["parts"].items():
             if not part["dependencies"]:
                 continue
             with d._reader(record["terms"]["project"], False) as db:
-                d._require(db, "missing_history")
+                # An enrolled consumer may not have started yet. Its base
+                # need not contain a pin or any generated output at all.
+                if not {"dispatch", "pins", "results"} <= lead_goal._tables(db):
+                    continue
+                slot = None if name == key(record, task, None) else name
+                try:
+                    lifecycle._writer(db, identity, task, component=slot)
+                except d.Hold:
+                    # _prove checks every writer again under the proof
+                    # lock. A missing render cannot qualify for release.
+                    continue
                 observed = inputs(db, identity, record, task, part)
             revision = git(Path(part["cwd"]), "rev-parse", "HEAD")
             prepared[task, name], _ = combination(

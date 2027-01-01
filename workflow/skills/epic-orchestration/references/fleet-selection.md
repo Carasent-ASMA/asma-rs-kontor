@@ -740,9 +740,12 @@ builder, QA and audit evidence at the published SHA.
 When the module changes, regenerate the catalog against the latest
 settled module. Keep the old reservation, dependency revisions and
 results. If the old catalog was settled but became stale before both
-checks were ordered, supply every completed check in the list above.
-Use an empty list only when neither was ordered. Resolve outstanding
-checks first. A rejection always requires a correction. Keep the
+checks passed, supply every verified check in the list above. Leave
+the list empty if none was verified. A settled inconclusive observation
+remains in history and earns no credit. Resolve outstanding checks first.
+If the host received a check but its acknowledgement was lost, reconcile
+the original order against its issued pair. A new send still requires
+current inputs. A rejection always requires a correction. Keep the
 original placement, rejection history and deadline. A later render
 must pass fresh independent checks for the exact new combination.
 
@@ -766,9 +769,10 @@ changes the wanted result or approves a continuing Goal, submit the
 unchanged component plan again and order fresh checks. Keep the original
 component outcomes and receipts. Keep the original lead and grant for
 an existing correction chain. A new lead cannot inherit that authority
-by replaying the component list. After verified completion, a new Goal
-can add another ticket without restoring retired component checkouts.
-The retired ticket grants no publication rights or credit to the new Goal.
+by replaying the component list. After verified completion or a stop,
+a new Goal can add another ticket without restoring the old component
+checkouts. Stopped work remains unproven. The retired ticket grants no
+publication rights or credit to the new Goal.
 
 Install the new Fleet reader with the project CLI wheel first. Only
 then activate the new Rust merge command. Hold managed merges throughout

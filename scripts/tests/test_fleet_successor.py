@@ -468,6 +468,37 @@ class Refresh(IntegrationRepair, unittest.TestCase):
         self.assertEqual(self.h.deliver(*files)["status"], "accepted")
         self.complete()
 
+    def test_inconclusive(self):
+        """A settled HOLD stays in history without stranding a stale pair."""
+        from test_fleet_lifecycle import leases
+        x, h, suite = self.x, self.h, self.c.suite
+        proof = self.original(0)
+        with patch.object(h, "cwd", x.cli):
+            first = suite.propose("AUD")
+            job, place = suite.files(first)
+            goal = first["assignment"]["goal_id"]
+            binding = first["binding"]
+            self.assertEqual(h.deliver(job, place, binding=binding,
+                                       excluded=("red",))["status"], "accepted")
+            h.world.process_requests()
+            reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+            suite.terminal(job, place, binding, "hold")
+            h.record(goal, outcome="inconclusive", executor=reviewer, verifier=leases.LEAD,
+                     evidence=dict(revision=suite.commit, role="AUD", answer="HOLD", verdict="hold"))
+            h.world.close_worker(reviewer)
+            h.world.write()
+        saved = h.state(goal)
+        files = x.files("integrate", "cli", follows=proof)
+        before = x.counts()
+        with self.assertRaisesRegex(ValueError, "check_unproven"):
+            h.deliver(*files)
+        self.assertEqual(before, x.counts())
+        self.move_module(self.module)
+        self.assertEqual(h.deliver(*files)["status"], "accepted")
+        self.assertEqual(h.state("integrate")["delivery"]["follows"]["checks"], {})
+        self.complete()
+        self.assertEqual(h.state(goal), saved)
+
     def test_one_review(self):
         self.partial(1)
 
@@ -508,6 +539,19 @@ class Refresh(IntegrationRepair, unittest.TestCase):
         self.assertEqual(x.counts(), tuple(n + 4 for n in before))
         self.complete()
 
+    def test_reassessed_input(self):
+        """An adverse dependency finding blocks a reserved, unsent effect."""
+        x, h = self.x, self.h
+        files = x.files("integrate", "cli", follows=self.original())
+        self.interrupt(files)
+        before = x.counts()
+        h.reassess(self.c.case.root)
+        self.c.case.now += 301
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                h.deliver(*files)
+            self.assertEqual(x.counts(), before)
+
     def test_moves_after_reservation(self):
         self.replay(False)
 
@@ -516,6 +560,13 @@ class Refresh(IntegrationRepair, unittest.TestCase):
 
     def test_review_in_flight(self):
         """A reserved check can report its old pair, never approve the new pair."""
+        self.review_during_move(lost=False)
+
+    def test_review_lost_reply(self):
+        """Recover a sent check against its own pair without another send."""
+        self.review_during_move(lost=True)
+
+    def review_during_move(self, *, lost):
         x, h, suite = self.x, self.h, self.c.suite
         proof = self.original(0)
 
@@ -535,7 +586,42 @@ class Refresh(IntegrationRepair, unittest.TestCase):
             h.world.write()
 
         with patch.object(h, "cwd", x.cli):
-            proof["checks"].append(str(self.c.checked("QA", during=advance)))
+            if lost:
+                request = suite.propose("QA")
+                job, place = suite.files(request)
+                goal = request["assignment"]["goal_id"]
+                binding = request["binding"]
+                send = dispatch.reply.send
+
+                def dropped(*args):
+                    send(*args)
+                    h.world.process_requests()
+                    raise RuntimeError("lost reply")
+
+                with patch.object(dispatch.reply, "send", dropped):
+                    with self.assertRaisesRegex(RuntimeError, "lost reply"):
+                        h.deliver(job, place, binding=binding, excluded=("red",))
+                self.assertEqual(h.state(goal)["phase"], "sending")
+                advance()
+                # Reconciliation may observe the original effect. The
+                # final send fence must still refuse that obsolete pair.
+                with self.assertRaisesRegex(ValueError, "combination_changed"):
+                    delivery.check(h.state(goal), release=True)
+                self.c.case.now += 301
+                before = x.counts()
+                reply = h.deliver(job, place, binding=binding, excluded=("red",))
+                self.assertEqual(reply["status"], "accepted")
+                self.assertEqual(before, x.counts())
+                reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+                suite.terminal(job, place, binding, "pass")
+                h.record(goal, outcome="verified", executor=reviewer,
+                         evidence=dict(revision=suite.commit, role="QA", answer="PASS",
+                                       verdict="pass", order=goal))
+                h.world.close_worker(reviewer)
+                h.world.write()
+                proof["checks"].append(str(h.root / (goal + ".evidence.json")))
+            else:
+                proof["checks"].append(str(self.c.checked("QA", during=advance)))
         suite.receipt = h.root / "api.evidence.json"
         suite.commit, suite.writer = self.module_head(), "api"
         self.c.case.worker = h.state("api")["attempts"][-1]["agent_id"]

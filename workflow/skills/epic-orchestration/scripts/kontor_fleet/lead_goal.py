@@ -923,7 +923,7 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
     for task in selected:
         # Historical tickets are never authority to issue another order or
         # publish. Their checks provide no credit toward this Goal.
-        if not release and record["lifecycle"].get("components", {}).get(task, {}).get("completed"):
+        if not release and record["lifecycle"].get("components", {}).get(task, {}).get("retired"):
             continue
         targets.append((task, None))
         for name in integration.plan(record, task).get("parts", {}):
