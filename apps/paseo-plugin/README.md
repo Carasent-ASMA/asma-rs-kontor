@@ -3954,3 +3954,44 @@ same-session resume flow were removed; an old Resume receipt stays readable as
 history and nothing re-sends it. Provider-history
 existence is unverified unless an authorized operation supplies that evidence;
 no bulk provider launch or permanent-death inference is performed.
+
+## Teams in lead chats
+
+The Teams composer pill opens the roster for one lead on this host. Ticket titles
+come from Jira at reservation time. With no title the ticket key remains visible.
+The four filters use the current roster. Only an ordinary, current Goal question
+with a specific decision, recommendation and consequences can enter Needs you.
+Choosing an option sends an ordinary reply to the lead. Native permissions and
+Goal controls retain their own authority. No notification or native row is hidden,
+created or redirected by this view.
+
+### Direct placement
+
+The authenticated lead uses the `team_placement` tool. Its `command` has these actions.
+
+1. Use `list` for the selected Fleet templates. Use `reserve` with a durable
+   unique request, ticket, templateId and native ticket workspace ID. Retry
+   the same request only for the same intent. Each new request has a new run ID,
+   even for the same ticket. The ordered slots and template revision are pinned.
+2. For each reserved slot, send only a readiness prompt on native creation.
+   Keep the subscribed, attached foreground child and ordinary Direct labels.
+   Include `team.placement` with that slot's operation. Use `bind` with request,
+   current revision, slot, operation and returned agentId. Reconcile an uncertain
+   result before creating anything else. Labels alone never create membership.
+3. Use `move` with the destination slot and source request and revision for
+   verified idle reuse before assignment. For replacement or takeover use
+   `detach` on the old identity, then bind the new placement with its fresh
+   operation. Archive, missing observation and unverified takeover leave a gap.
+   Use `retire` to close an entire run. Old native placements without this
+   contract keep native access and can appear as ungrouped children.
+4. Record `progress` only with the exact settled work turn from readback.
+   Idle time provides no evidence of delivery or acceptance. Use `decision`
+   only when human input is indispensable. A stale answer is refused. Check
+   the lead chat and queue after uncertain delivery.
+
+The host stores private transactional rosters and previous revisions under
+`plugin-state/kontor/team-placement-v1` in its Paseo home. The client has
+read access through owner-session RPCs. Reloading the plugin leaves the store
+intact. Older releases ignore it. Preserve the directory during rollback.
+No workflow pack migration is required. Fleet-only work orders and native
+creates made without explicit placement do not establish historical teams.

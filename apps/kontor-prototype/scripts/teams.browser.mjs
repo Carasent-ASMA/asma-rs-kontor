@@ -1,0 +1,251 @@
+// Synthetic data only. Playwright serves the built files directly from disk to a fresh browser context.
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const { chromium } = createRequire(new URL("../../console/package.json", import.meta.url))(process.env.PLAYWRIGHT || "@playwright/test");
+const output = process.env.EVIDENCE_DIR;
+assert(output, "Set EVIDENCE_DIR outside the checkout");
+await mkdir(output, { recursive: true });
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, args: ["--disable-background-networking"] });
+const errors = [];
+const origin = "http://127.0.0.1";
+
+async function verify(width, theme, scale, state = "") {
+  const touch = width < 600;
+  const tag = [width, theme, scale, state].filter(Boolean).join("-");
+  const page = await browser.newPage({
+    viewport: { width, height: width === 320 ? 680 : touch ? 844 : 940 },
+    deviceScaleFactor: 2, isMobile: touch, hasTouch: touch, serviceWorkers: "block",
+  });
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin && route.request().method() === "GET" && /^\/(?:assets\/[\w.-]+\.(?:js|css))?$/.test(url.pathname))
+      return route.fulfill({ path: fileURLToPath(new URL("../dist" + (url.pathname === "/" ? "/index.html" : url.pathname), import.meta.url)) });
+    errors.push("Unexpected request in " + tag);
+    return route.abort();
+  });
+  await page.routeWebSocket("**/*", socket => { errors.push("Unexpected socket in " + tag); socket.close(); });
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", msg => {
+    if (msg.type() === "error" || msg.text().includes("paseo.unsupported")) errors.push(tag + " " + msg.text());
+  });
+  page.setDefaultTimeout(5000);
+  const id = name => page.getByTestId(name);
+  async function press(name) {
+    const node = id(name);
+    if (touch) return node.tap();
+    await node.focus();
+    assert(await node.evaluate(element => element === document.activeElement), name + " missing keyboard focus");
+    await page.keyboard.press("Enter");
+  }
+  async function capture(label) {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.screenshot({ path: join(output, tag + "-" + label + ".png") });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, tag + " full page overflow");
+    if (label === "chip") return;
+    const clipped = await id("teams-sheet").evaluate(sheet => {
+      const { left, right } = sheet.getBoundingClientRect();
+      const controls = sheet.querySelectorAll('[role="button"],[role="tab"],[role="radio"]');
+      return [...controls].filter(node => {
+        const box = node.getBoundingClientRect();
+        return box.left < left - 1 || box.right > right + 1 || box.height < 43.9 || box.width < 43.9;
+      }).map(node => node.dataset.testid);
+    });
+    assert.deepEqual(clipped, [], tag + " small or clipped hit targets in " + label);
+    const unreadable = await id("teams-sheet").evaluate(sheet => {
+      function luminance(rgb) {
+        const [r, g, b] = rgb.match(/\d+/g).map(x => x / 255)
+          .map(x => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+        return r * 0.2126 + g * 0.7152 + b * 0.0722;
+      }
+      const low = [];
+      for (const node of sheet.querySelectorAll("div, span")) {
+        if (node.childElementCount || !node.textContent.trim() || !node.clientHeight || node.closest('[aria-disabled="true"]')) continue;
+        let surface = node;
+        while (surface && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement;
+        if (!surface) continue;
+        const fg = luminance(getComputedStyle(node).color);
+        const bg = luminance(getComputedStyle(surface).backgroundColor);
+        const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+        if (ratio < 4.5) low.push([node.textContent, ratio.toFixed(2)]);
+      }
+      return low;
+    });
+    assert.deepEqual(unreadable, [], tag + " low text contrast in " + label);
+  }
+  async function scrollToEnd(name) {
+    const y = await id(name).evaluate(element => {
+      element.scrollTop = element.scrollHeight;
+      return element.scrollTop;
+    });
+    assert(y > 0, name + " must exercise scrolling");
+    await page.waitForFunction(([name, y]) => document.querySelector('[data-testid="' + name + '"]')?.scrollTop === y, [name, y]);
+    return y;
+  }
+  function expectScroll(name, y) {
+    return page.waitForFunction(([name, y]) => Math.abs(document.querySelector('[data-testid="' + name + '"]')?.scrollTop - y) <= 2, [name, y]);
+  }
+  const count = async n => {
+    const selector = '[data-testid^="team-"]';
+    await page.waitForFunction(([selector, n]) => document.querySelectorAll(selector).length === n, [selector, n]);
+  };
+  try {
+    await page.goto(origin + "/?embed=1&scenario=teams&teamState=" + state + "&theme=" + theme + "&textScale=" + scale + "&pointer=" + (touch ? "coarse" : "fine"));
+    await id("teams-chip").waitFor();
+    if (!state) {
+      assert.match(await id("teams-chip").innerText(), /5.*1 needs you.*3 working.*1 done/);
+      if (scale === 1) await capture("chip");
+    }
+    await press("teams-chip");
+    await id("teams-sheet").waitFor();
+    if (["empty", "loading", "error"].includes(state)) {
+      await count(0);
+      assert.match(await id("teams-sheet").innerText(), { empty: /No team runs/, loading: /Loading teams/, error: /Teams unavailable/ }[state]);
+      await capture("state");
+      assert.equal(await id("confirm").count(), 0);
+      return;
+    }
+    await id("team-drafts").waitFor();
+    await capture("teams");
+    if (state === "partial") {
+      assert.match(await id("teams-sheet").innerText(), /3 of 4 listed/i);
+      assert(await id("role-drafts-Auditor").isDisabled());
+      assert.match(await id("teams-sheet").innerText(), /1 unknown/);
+      await page.getByRole("button", { name: /Unassigned specialist/ }).tap();
+      assert.equal(await id("specialist-chat").innerText(), "other-specialist");
+      await press("return-lead");
+      await press("filter-needs");
+      await count(1);
+      return;
+    }
+    if (state === "another") {
+      await press("alert-drafts");
+      await press("option-0");
+      await press("back");
+      await press("back");
+      await press("alert-forms");
+      assert(await id("confirm").isDisabled());
+      assert.equal(await id("option-0").getAttribute("aria-checked"), "false");
+      await capture("saved-draft");
+      await press("back");
+      await press("back");
+      await press("alert-drafts");
+      assert.equal(await id("option-0").getAttribute("aria-checked"), "true");
+      await press("back");
+      await press("back");
+      await press("alert-forms");
+      await press("clear-other");
+      await press("option-1");
+      assert(await id("confirm").isEnabled());
+      return;
+    }
+    if (state === "long") {
+      await count(6);
+      const listY = await scrollToEnd("list");
+      await capture("repeated");
+      await press("role-again-Regression");
+      assert.equal(await id("specialist-chat").innerText(), "second-3");
+      await press("return-lead");
+      await expectScroll("list", listY);
+      await press("team-again");
+      const detailY = await scrollToEnd("detail");
+      await capture("duplicate-role");
+      await press("member-Regression");
+      assert.equal(await id("specialist-chat").innerText(), "second-3");
+      await press("return-lead");
+      await id("member-Regression").waitFor();
+      await expectScroll("detail", detailY);
+      await press("back");
+      await expectScroll("list", listY);
+      return;
+    }
+    assert.equal(await page.locator('[data-testid^="role-"]').count(), 19);
+    assert.equal(await page.getByRole("button", { name: "Close Teams" }).count(), 1);
+    assert.equal(await id("teams-sheet").getByRole("tab").count(), 4);
+    await press("info");
+    await page.getByText(/Permission requests stay in Paseo/).waitFor();
+    await press("info");
+    if (!touch) {
+      await page.keyboard.press("Tab");
+      assert(await id("close").evaluate(node => document.activeElement === node), "Tab order from Info to Close");
+    }
+    for (const [name, n] of [["needs", 1], ["working", 3], ["done", 1], ["all", 5]]) {
+      await press("filter-" + name);
+      await count(n);
+      assert.equal(await id("filter-" + name).getAttribute("aria-selected"), "true");
+    }
+    await press("filter-working");
+    await press("team-forms");
+    await press("member-Engineer");
+    assert.equal(await id("specialist-chat").innerText(), "specialist-forms-1");
+    await press("return-lead");
+    await id("member-Engineer").waitFor();
+    if (touch) await press("back");
+    await count(3);
+    await press("filter-all");
+    await press("team-drafts");
+    await id("review").waitFor();
+    await capture("roster");
+    await press("review");
+    await id("confirm").waitFor();
+    assert(await id("confirm").isDisabled(), "Confirmation must require an explicit choice");
+    await capture("decision");
+    await press("option-1");
+    assert.equal(await id("option-1").getAttribute("aria-checked"), "true");
+    await press("option-0");
+    assert.equal(await id("option-0").getAttribute("aria-checked"), "true");
+    assert.equal(await id("option-1").getAttribute("aria-checked"), "false");
+    assert(await id("confirm").isEnabled());
+    await capture("selected");
+    await press("confirm");
+    if (state === "changed" || state === "uncertain") {
+      await page.getByText(state === "changed" ? /changed/i : /unconfirmed/i).first().waitFor();
+      await capture("refused");
+      assert(await id("confirm").isDisabled());
+      if (state === "changed") {
+        assert.match(await id("teams-sheet").innerText(), /Draft: This device only/i);
+        assert.match(await id("teams-sheet").innerText(), /Which devices/);
+        await press("discard");
+        assert(await id("confirm").isDisabled());
+        await press("option-1");
+        assert(await id("confirm").isEnabled());
+      } else {
+        await press("close");
+        await press("teams-chip");
+        assert(await id("confirm").isDisabled());
+      }
+      return;
+    }
+    await id("filter-needs").waitFor();
+    assert.match(await id("filter-needs").innerText(), /0/);
+    assert.match(await id("filter-working").innerText(), /4/);
+    await capture("after");
+    await press("close");
+    await id("teams-sheet").waitFor({ state: "detached" });
+  } catch (error) {
+    await page.screenshot({ path: join(output, tag + "-failure.png") });
+    console.error(tag, await page.locator("body").innerText());
+    throw error;
+  } finally {
+    await page.close();
+  }
+}
+
+try {
+  for (const width of [390, 320, 1240]) {
+    for (const theme of ["dark", "light"]) for (const scale of [1, 1.5]) {
+      await verify(width, theme, scale);
+      console.log("PASS", width, theme, scale);
+    }
+  }
+  for (const state of ["empty", "loading", "error", "partial", "long", "changed", "uncertain", "another"]) {
+    await verify(320, "light", 1.5, state);
+    console.log("PASS", state);
+  }
+  assert.deepEqual(errors, []);
+} finally {
+  await browser.close();
+}

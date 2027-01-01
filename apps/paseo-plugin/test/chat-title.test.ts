@@ -221,7 +221,7 @@ describe("chat topic naming", () => {
     const s = await setup();
     s.record.request.openingChat = false;
     s.record.request.autoTopic = false;
-    expect((await s.open()).tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa", "archive_finished_roles"]);
+    expect((await s.open()).tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa", "archive_finished_roles", "team_placement"]);
     s.record.outcome.state = "unknown";
     await s.propose();
     expect(s.update).toHaveBeenCalledOnce();
@@ -229,7 +229,7 @@ describe("chat topic naming", () => {
     const noRecord = await setup();
     noRecord.read.mockResolvedValue(null);
     const open = await noRecord.open();
-    expect(open.tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa", "archive_finished_roles"]);
+    expect(open.tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa", "archive_finished_roles", "team_placement"]);
     await noRecord.propose();
     expect(noRecord.update).toHaveBeenCalledOnce();
     expect(noRecord.agent.title).toBe(next);
@@ -242,7 +242,7 @@ describe("chat topic naming", () => {
       expect(await s.open(changes)).toBeUndefined();
     for (const label of ["epic", "ticket", "task"]) {
       const keyed = await s.open({ labels: { ...s.agent.labels, [label]: "ASMA-100" } });
-      expect(keyed.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa", "archive_finished_roles"]);
+      expect(keyed.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa", "archive_finished_roles", "team_placement"]);
       expect(keyed.appendSystemPrompt.join("\n")).toContain("offer_new_lsa");
       expect(keyed.appendSystemPrompt.join("\n")).toContain("--side-work");
     }
@@ -294,7 +294,7 @@ describe("chat topic naming", () => {
       const descriptions = open.tools.map((t: { description?: string }) => t.description ?? "").join("\n");
       expect(descriptions, name).not.toContain("at any time");
       if (name === "plain") {
-        expect(names).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa", "archive_finished_roles"]);
+        expect(names).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa", "archive_finished_roles", "team_placement"]);
         expect(prompt).toContain("The title describes the conversation. Once a useful topic emerges naturally, use propose_chat_topic where naming is permitted.");
         expect(prompt).toContain("Do not search Jira just to name a chat.");
         expect(prompt).toContain("only for a confirmed ticket this chat owns or one the person explicitly asks to attach.");
@@ -303,7 +303,7 @@ describe("chat topic naming", () => {
         expect(descriptions).toContain("Name this chat after its topic through Kontor.");
         expect(descriptions).toContain("Call it again only when the person changes the main topic.");
       } else {
-        expect(names, name).toEqual(["offer_new_lsa", "archive_finished_roles"]);
+        expect(names, name).toEqual(["offer_new_lsa", "archive_finished_roles", "team_placement"]);
         expect(prompt, name).not.toContain("The title describes the conversation.");
         expect(prompt, name).not.toContain("A title that differs from title.auto only in the Jira key was not renamed by the operator.");
         expect(prompt, name).not.toContain("propose_chat_topic");
