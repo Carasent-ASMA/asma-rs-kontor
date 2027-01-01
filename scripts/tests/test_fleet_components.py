@@ -206,6 +206,22 @@ class Components(unittest.TestCase):
                                 renewal["lifecycle"]["authorization"])
             self.assertEqual(c.plan(self.order), next_plan)
 
+    def test_publication_repository_is_not_a_config_path(self):
+        """Project enrollment resolves a local path. Publication needs a slug."""
+        from pathlib import Path
+        from kontor_fleet.__main__ import _commands
+
+        parser = _commands()
+        path = parser.parse_args(["bind", "--repository", "."])
+        self.assertEqual(path.repository, Path("."))
+        for mode in (["publication", "--title", TASK],
+                     ["release-check", "--task", TASK, "--check", "receipt"]):
+            args = parser.parse_args(["goal", *mode, "--revision", "f" * 40,
+                                      "--repository", "example/module", "--source", "."])
+            self.assertEqual(args.publication_repository, "example/module")
+            self.assertIsNone(getattr(args, "repository", None))
+            self.assertEqual(args.source, Path("."))
+
     def test_plugin_publication(self):
         """The plugin lives below the top of the approved checkout."""
         import os

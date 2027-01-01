@@ -16,7 +16,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Lead chats can opt in to the Goal and Teams composer controls on each device.
-- Install the matching project CLI and workflow readers together before enabling multi-repository work. Keep compatible readers available for deliveries already using linked assignments.
+- Pause managed merges during adoption. Install the Fleet reader with the project CLI wheel before activating the Rust merge command. Reverse that order for rollback. Retain compatible readers while linked work is outstanding.
 
 ### Fixed
 
