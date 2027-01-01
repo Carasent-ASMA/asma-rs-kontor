@@ -396,8 +396,10 @@ def inspect(pin, epic, task, supervisor):
         **({"ticket_topic": terms["ticket_topic"]} if "ticket_topic" in terms else {"epic": epic}),
         task=task,
         bindings=roles if task in extension.get("prior_writers", {}) else {writer["role"]: writer["binding"], **roles},
-        **({"components": {key: {field: part[field] for field in ("cwd", "workspace_id", "result")}
-                           for key, part in extension["components"][task]["parts"].items()}}
+        **(dict(components={
+            key: {field: part[field] for field in ("cwd", "workspace_id", "result")}
+            for key, part in extension["components"][task]["parts"].items()
+        })
            if task in extension.get("components", {}) else {}),
         initial_qa=extension.get("initial_qa", {}).get(task),
         replacement=terms["replacement"],
