@@ -185,12 +185,17 @@ def result_max_words(supervisor):
         if path != root / name:
             raise ValueError("Linked goal configuration.")
         settings = direct._mapping(direct.load_settings(guidance._read_bytes(path, 16 * 1024)))
-        maximum = settings.get("result_max_words")
-        if settings.keys() == {"result_max_words"} and type(maximum) is int and 0 < maximum <= 2**53 - 1:
-            return maximum
     except (OSError, ValueError, direct.yaml.YAMLError):
-        pass
-    raise _hold("goal_invalid", "Set result_max_words to a positive integer in orchestration/goals.yml.")
+        raise _hold("goal_invalid", "Check config/orchestration/goals.yml. Use one goal_body_word_limit setting.") from None
+    key, legacy = "goal_body_word_limit", "result_max_words"
+    if key in settings and legacy in settings:
+        raise _hold("goal_invalid", "Keep goal_body_word_limit and remove result_max_words from config/orchestration/goals.yml.")
+    if settings.keys() not in ({key}, {legacy}):
+        raise _hold("goal_invalid", "Use only goal_body_word_limit in config/orchestration/goals.yml.")
+    maximum = settings.get(key, settings.get(legacy))
+    if type(maximum) is not int or not 0 < maximum <= 2**53 - 1:
+        raise _hold("goal_invalid", "Set goal_body_word_limit to a positive whole number in config/orchestration/goals.yml.")
+    return maximum
 
 
 def _result(value, supervisor):

@@ -1,3 +1,6 @@
-# Maximum whitespace-separated words in the result of a lead chat goal.
-# Reopen the editor after changing this value. Existing goals remain readable.
-result_max_words: 10000
+# Save this file as config/orchestration/goals.yml in the registered project.
+# In a Kontor lead chat, this limits the goal body under “What must be true at the end?”
+# Spaces, tabs and line breaks separate words. The default is 10,000 words.
+# Set a positive whole number and reopen the goal editor to refresh the counter.
+# The short name still allows 48 characters.
+goal_body_word_limit: 10000
