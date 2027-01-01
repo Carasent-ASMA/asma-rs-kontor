@@ -26,13 +26,13 @@ export function contributeSessionSubagents(server: PluginServerContext, open: ()
     try {
       return await connected(hostId, () => client, READ_MS, async () => {
         reading = true;
-        const left = [...new Set(sessionIds)], sessions: { id: string; working: number }[] = [];
+        const left = [...new Set(sessionIds)], sessions: { id: string; working: number; empty: boolean }[] = [];
         const readNext = async () => {
           for (let id = left.shift(); id !== undefined; id = left.shift()) {
             try {
               // A failure comes with an empty list, which would otherwise read as no subagents.
               const { subagents, error } = await client.listProviderSubagents(id, { timeout: SESSION_MS });
-              if (!error) sessions.push({ id, working: subagents.filter(({ status }) => status === "running").length });
+              if (!error) sessions.push({ id, empty: subagents.length === 0, working: subagents.filter(({ status }) => status === "running").length });
             } catch { /* Left out: unknown. */ }
           }
         };

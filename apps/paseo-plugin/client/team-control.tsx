@@ -1,3 +1,4 @@
+import { SubagentDisplay, webPills, type Tab } from "./hide-subagents";
 import { TASK_JIRA_LABELS } from "../shared/ticket-roles";
 import { useEffect, useSyncExternalStore } from "react";
 import { Text } from "react-native";
@@ -108,6 +109,17 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       }} />;
   }
   const stopScreen = client.addScreen({ id: screenId, title: "Teams", Component: Screen });
+  function Display(tab: Tab) {
+    const snapshot = useSyncExternalStore(subscribe, () => items.get(tab.agentId)?.snapshot ?? null);
+    return snapshot && tab.host.id === serverId && tab.workspaceId === snapshot.workspaceId
+      ? <SubagentDisplay key={tab.agentId} snapshot={snapshot} client={client} /> : null;
+  }
+  let stopDisplay: (() => void) | undefined;
+  try {
+    if (webPills(client)) stopDisplay = client.addComposerPillItem({
+      id: "teams-display", title: "Teams display", Component: Display,
+    });
+  } catch { /* Keep both native and Teams controls if the optional renderer fails. */ }
   let epoch = 0;
   async function poll() {
     const sequence = ++epoch;
@@ -157,5 +169,5 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       online = false; epoch++; clearTimeout(timer); items.forEach(remove); publish();
     } else if (state.status === "ready" && !online) { online = true; void poll(); }
   });
-  return () => { stopped = true; epoch++; clearTimeout(timer); release(); items.forEach(remove); items.clear(); stopScreen(); };
+  return () => { stopped = true; epoch++; clearTimeout(timer); release(); items.forEach(remove); items.clear(); stopScreen(); stopDisplay?.(); };
 }

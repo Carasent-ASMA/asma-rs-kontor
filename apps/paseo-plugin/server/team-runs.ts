@@ -273,7 +273,13 @@ export async function projectRuns(api: PaseoApi, query: Query, candidates: strin
     return { agentId: id, title: a.title || "Specialist" };
   }));
   check(scopeKey(s) === scopeKey(await authorize(api, home, owner)) && revision === placements(home, s).revision);
-  return { ...query, project: s.project, observed: Date.now(), schema: 1, revision, runs: discover ? byTicket(s, listed, observed, titles) : listed, ungrouped: other.filter(a => a !== null) };
+  const groups = discover ? byTicket(s, listed, observed, titles) : listed;
+  // The client directory can omit workspace-less children. Never send details
+  // of an excluded child, just withhold permission to hide the native control.
+  const members = new Set(groups.flatMap(group => group.slots.flatMap(slot => slot.agentId ? [slot.agentId] : [])));
+  const allChildrenListed = discover ? native.size > 0 && members.size === native.size && [...native.keys()].every(id => members.has(id)) : undefined;
+  return { ...query, project: s.project, observed: Date.now(), schema: 1, revision, runs: groups,
+    allChildrenListed, ungrouped: other.filter(a => a !== null) };
 }
 
 export function contributeTeamRuns(server: PluginServerContext) {

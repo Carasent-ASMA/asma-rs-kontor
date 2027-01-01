@@ -95,6 +95,7 @@ import { OrganizationSettingsPage } from "../client/organization-settings-page";
 import { KeyboardSettingsCard } from "../client/keyboard-settings-card";
 import { LimitSwitchSettingsCard } from "../client/limit-switch";
 import { TopicOfferSettingsCard } from "../client/topic-offer-settings";
+import { HideSubagentsCard } from "../client/hide-subagents";
 import { HideChatTabsCard } from "../client/hide-chat-tabs";
 import { StartSwitchSheet, switchList } from "../client/start-switch-sheet";
 import { handOffOpen, takeHandOff, withdrawHandOff } from "../client/session-actions";
@@ -624,6 +625,7 @@ describe("Kontor shell native actions", () => {
   it("gives Settings the Hide chat tabs card, kept per device", () => {
     const screen = mount(false, { tab: "Settings" });
     const settings = screen.elements().find((node) => node.type === OrganizationSettingsPage)!;
+    expect((settings.props.hideSubagents as ReactElement).type).toBe(HideSubagentsCard);
     expect((settings.props.hideChatTabs as ReactElement<Record<string, unknown>>).type).toBe(HideChatTabsCard);
   });
   it("gives Settings the Separate-work time card beside the vendor limit card", () => {
