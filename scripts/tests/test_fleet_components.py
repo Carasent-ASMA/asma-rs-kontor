@@ -233,7 +233,10 @@ class Components(unittest.TestCase):
         c.tap("stop")
         h.git_at(h.workspace, "worktree", "remove", str(self.cli))
         c.begin(name="Later work", result="Verify a separate ticket.")
-        order = dict(c.order, tasks=c.second_task())
+        sibling = h.root / "SYN-3"
+        h.git_at(h.cwd, "worktree", "add", "-qb", "sibling", str(sibling))
+        task = dict(c.order["tasks"][TASK], cwd=str(sibling), workspace_id="wks_SYN-3")
+        order = dict(c.order, tasks={"SYN-3": task})
         new = c.plan(order)
         self.assertEqual(new.get("status"), "active", new)
         record = delivery._read(new["delivery_id"], envelope=True)
@@ -241,6 +244,40 @@ class Components(unittest.TestCase):
             integration.current(record, TASK, None)
         self.assertEqual(record["lifecycle"]["components"][TASK]["retired"], "stopped")
         self.assertEqual(c.plan(order), new)
+
+        self.assertNotEqual(c.finish(h.root / "absent")["status"], "done")
+        native = h.world.paseo
+
+        def list_sibling(args):
+            result = native(args)
+            if args[:2] == ["workspace", "ls"]:
+                rows = json.loads(result.stdout)
+                rows.append(dict(rows[0], name="TSW • SYN-3",
+                                 workspaceId="wks_SYN-3", cwd=str(sibling)))
+                result.stdout = json.dumps(rows)
+            return result
+
+        self.enterContext(patch.object(h.world, "paseo", list_sibling))
+        bundle = h.root / "next-bundle"
+        rev = h.git_at(sibling, "rev-parse", "HEAD")
+        digest, directive = host.write_swe_bundle(
+            bundle, cwd=sibling, commit=rev, workspace=h.workspace, workspace_commit=h.workspace_commit)
+        job = h.write_assignment("second", "SWE", "implementation", "consequential",
+                                 "SWE • SYN-3 • Do independent work\n" + directive)
+        place = h.write_placement("second", task="SYN-3", commit=rev, bundle=bundle,
+                                  digest=digest, expires=c.case.hard)
+        place.write_text(json.dumps(dict(json.loads(place.read_text()), cwd=str(sibling),
+                                          workspace_id="wks_SYN-3")))
+        self.assertEqual(h.deliver(job, place)["status"], "accepted")
+        h.world.process_requests()
+        (sibling / "value").write_text("1")
+        h.git_at(sibling, "add", "value")
+        h.git_at(sibling, "commit", "-qm", "SYN-3 Independent change")
+        c.suite.review_task = "SYN-3"
+        checks = self.settle("second", sibling)["checks"]
+        self.assertEqual(c.finish(*checks)["status"], "done")
+        self.assertIn("SYN-2", c.goal()["now"])
+        self.assertIn("stopped", c.goal()["now"])
 
     def test_completed_component_history(self):
         """A proven, retired task cannot require its old worktrees forever."""

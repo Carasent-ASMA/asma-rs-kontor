@@ -9,16 +9,22 @@ from kontor_fleet import delivery, integration, successor
 
 class LegacyComponent(unittest.TestCase):
     def test_historical_module_supplies_its_own_companion(self):
+        self._run(documented=False)
+
+    def test_historical_checks_and_artifacts_require_the_original_review(self):
+        self._run(documented=True)
+
+    def _run(self, *, documented):
         fixture = support.Components()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         with patch.object(delivery, "now", support.WALL_CLOCK), \
                 patch.object(integration, "adapter", fixture.adapter), \
                 patch.object(integration, "project_config", return_value=fixture.h.root):
-            _exercise(fixture)
+            _exercise(fixture, documented)
 
 
-def _exercise(fixture):
+def _exercise(fixture, documented):
     h, case = fixture.h, fixture.c
     bind = delivery.bind
 
@@ -32,13 +38,33 @@ def _exercise(fixture):
 
     with patch.object(delivery, "bind", pre_upgrade):
         started = fixture.enroll()
-    case.suite.settle(started, 1)
+    if documented:
+        worker = case.case.worker
+        h.finish(worker, "Implementation ready.")
+        commit = h.commit_file("value", "1")
+        h.record(started, outcome="verified", executor=worker, evidence={
+            "revision": commit, "checks": ["tests pass"], "artifacts": ["test-output.txt"]})
+        h.world.close_worker(worker)
+        h.world.write()
+        case.suite.receipt = h.root / (started + ".evidence.json")
+        case.suite.commit, case.suite.writer = commit, started
+    else:
+        case.suite.settle(started, 1)
+    receipt = case.suite.receipt
+    original = receipt.read_bytes()
     state = h.state(started)
     assert "checkout" not in state["delivery"]
     plan = case.plan(fixture.order)
     assert plan["status"] == "active", plan
     identity = plan["delivery_id"]
     record = delivery._read(identity, envelope=True)
+    if documented:
+        # Even a clean HEAD at the exact revision cannot stand in for the
+        # original receipt or an anchor checked against that receipt.
+        with delivery._snapshot(h.project) as db:
+            part = integration.current(record, support.TASK, "cli")
+            fixture.assertRaises(delivery.Hold, integration.inputs, db, identity, record, support.TASK, part)
+        case.checked("QA")
     with delivery._snapshot(h.project) as db:
         part = integration.current(record, support.TASK, "cli")
         proof = integration.inputs(db, identity, record, support.TASK, part)["module"]
@@ -65,5 +91,6 @@ def _exercise(fixture):
     assert h.deliver(*files)["status"] == "accepted"
     fixture.render(proof["revision"])
     fixture.settle("historical-companion", fixture.cli)
-    assert case.case.charges() == 4  # Original module, companion, QA and audit.
+    assert case.case.charges() == 4 + int(documented)  # One extra module QA for the rich receipt.
+    assert receipt.read_bytes() == original
     assert h.state(started) == state

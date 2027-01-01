@@ -58,18 +58,19 @@ class LifecycleTests(unittest.TestCase):
         self.writer = goal
 
     def propose(self, role="AUD"):
+        task = getattr(self, "review_task", "SYN-2")
         h = self.h
         bundle = h.root / (role + self.commit)
         if not bundle.exists():
             bundle.mkdir(mode=0o700)
             (bundle / "links").mkdir(mode=0o700)
             brief = h.root / role
-            brief.write_text(f"{role} • SYN-2 • Review the change\nCheck the implementation.")
+            brief.write_text(f"{role} • {task} • Review the change\nCheck the implementation.")
             (bundle / "links/0001").symlink_to(os.path.relpath(brief, bundle / "links"))
             doc = bundle / (role + ".md")
             doc.write_text(f"Verified {role} v1\nCheckout: {h.cwd}\nCommit: {self.commit}\nRead links/0001.\n")
             doc.chmod(0o600)
-        return lifecycle.cycle(h.root, "SYN-1", "SYN-2", role, h.root / role, bundle, self.receipt)
+        return lifecycle.cycle(h.root, "SYN-1", task, role, h.root / role, bundle, self.receipt)
 
     def files(self, proposal):
         files = []

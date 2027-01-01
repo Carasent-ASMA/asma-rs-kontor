@@ -749,6 +749,14 @@ current inputs. A rejection always requires a correction. Keep the
 original placement, rejection history and deadline. A later render
 must pass fresh independent checks for the exact new combination.
 
+If a catalog build fails before it records the module revision, retain
+the original reservation. Recovery requires a verified module writer
+and a matching input digest from the trusted renderer. Never infer a
+past input from today’s checkout. Reconcile an issued order under its
+original terms even if the input later fails review. A fresh send,
+including a correction, requires inputs that still pass review.
+Previously stopped tickets stay outside the completed result.
+
 At merge supply the actual repository and source to the publication
 check. A linked worktree of the same repository is sufficient for merge.
 At installation supply the exact authorized source checkout and approved

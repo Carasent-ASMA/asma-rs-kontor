@@ -730,16 +730,20 @@ def _finish(root, owner, body, supervisor):
     from . import integration
     scope = d.ticket_scope(goal["ticket"]) if goal.get("ticket") else goal["epic"] or ""
     identity = d.goal_id(_project(supervisor), scope)
-    prepared = integration.prepare_publication(identity, _records(goal).get(identity))
+    record = _records(goal).get(identity)
+    prepared = integration.prepare_publication(identity, record)
     with d._reader(_project(supervisor), False) as db:
         proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared)
         goal["runs"] = _count(db, goal)
         goal["verified"] = _activity(db, goal["id"])[2]
     if doubt:  # Only the operator can overrule an earlier verdict.
         return _ask(root, goal, f"{text} The newest checks passed, but {doubt} did not. Close it anyway?")
+    components = (record or {}).get("lifecycle", {}).get("components", {})
+    stopped = sorted(task for task, plan in components.items() if plan.get("retired") == "stopped")
+    note = " This result excludes stopped tickets " + ", ".join(stopped) + "." if stopped else ""
     _set_records(goal, "completed", proven=proven)
-    goal.update(status="done", proven=True, now=text, button=None, suggested=None, version=goal["version"] + 1)
-    _save(root, goal, "Done. An independent tester confirmed it.")
+    goal.update(status="done", proven=True, now=text + note, button=None, suggested=None, version=goal["version"] + 1)
+    _save(root, goal, "Done. An independent tester confirmed it." + note)
     return dict(status="done")
 
 

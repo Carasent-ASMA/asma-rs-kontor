@@ -375,11 +375,14 @@ def inherit(project, raw, intent, *, role=None, observed=None, inspection=False,
              and (raw["task"] in terms["tasks"] or raw["task"] in record.get("lifecycle", {}).get("planned", {})))
     if "follows" in raw:
         _require(intent is None and role in ("SWE", "DEV"), "checkpoint_mismatch")
-        from . import lead_goal
-        with _reader(project, inspection) as db:
-            ceiling = lifecycle._writer(db, identity, raw["task"], component=raw.get("component"),
-                                        skip=order)[3]
-        raw.setdefault("expires_at", lead_goal.review_expiry(record, ceiling))
+        # Derive only a missing deadline. An existing order must retain
+        # its original ceiling even after the source is reassessed.
+        if "expires_at" not in raw:
+            from . import lead_goal
+            with _reader(project, inspection) as db:
+                ceiling = lifecycle._writer(db, identity, raw["task"], component=raw.get("component"),
+                                            skip=order)[3]
+            raw["expires_at"] = lead_goal.review_expiry(record, ceiling)
     if intent is None and "expires_at" not in raw and role not in lifecycle.OPERATIONS:
         # Fresh builders inherit the approved date (open-ended by default).
         # Existing reservations and tighter explicit placements never move.
@@ -541,7 +544,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
                  and fields["role"] in ("SWE", "DEV"), "checkpoint_mismatch")
         token = dict(id=place["delivery_id"], task=name, goal=fields["goal_id"],
                      ceiling=place["expires_at"], component=place.get("component"))
-        child["follows"] = successor.prepare(
+        child["follows"] = successor.issued(db, record, fields, place, reserved) or successor.prepare(
             db, record, token, place["follows"], Path(place["cwd"]), place["commit"],
             reserved=(reserved or {}).get("follows"))
         child["baseline"] = place["commit"]
@@ -551,7 +554,8 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         from . import successor
         token = dict(id=place["delivery_id"], task=name, ceiling=place["expires_at"],
                      component=place.get("component"))
-        if link := successor.correction(db, record, token, intent):
+        if link := (successor.issued(db, record, fields, place, reserved)
+                    or successor.correction(db, record, token, intent)):
             child.update(baseline=link["commit"], follows=link)
             return child
     if not place.get("component") and (pin := (extension or {}).get("prior_writers", {}).get(name)):

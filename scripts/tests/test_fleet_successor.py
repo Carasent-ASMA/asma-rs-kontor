@@ -31,13 +31,13 @@ class IntegrationRepair:
             with self.assertRaisesRegex(RuntimeError, "reserved"):
                 self.h.deliver(*files)
 
-    def correct_integration(self, adopted=None, *, companion=None, move=False, failed=False):
+    def correct_integration(self, adopted=None, *, companion=None, move=False, failed=False, adverse_input=None):
         x, h, c = self.x, self.h, self.c
         start = h.git_at(h.cwd, "rev-parse", "HEAD")
         self.assertNotEqual(h.original_commit, start)
         self.assertEqual(h.deliver(*self.files)["status"], "accepted")
         if companion:
-            if failed and h.state("integrate")["delivery"].get("follows"):
+            if failed and not adverse_input and h.state("integrate")["delivery"].get("follows"):
                 companion = self.move_module(companion, "during")
             x.render(h.git_at(x.roots["module"], "rev-parse", "HEAD"))
         else:
@@ -122,6 +122,16 @@ class IntegrationRepair:
                 h.root, pair.BIND, job, place)["reason"], "mandate_mismatch")
             raw["correction"]["original_commit"] = start
             place.write_text(json.dumps(raw))
+        if adverse_input:
+            self.interrupt((job, place))
+            before = x.counts()
+            h.reassess(adverse_input)
+            c.case.now += 301
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                    h.deliver(job, place)
+                self.assertEqual(x.counts(), before)
+            return
         self.assertEqual(h.deliver(job, place)["status"], "accepted")
         state = h.state("repair")
         self.assertEqual(state["correction_proof"]["original_commit"], start)
@@ -178,6 +188,12 @@ class Successor(IntegrationRepair, unittest.TestCase):
 
     def test_moved_after_send(self):
         """A new upstream cannot hide a sent order with a lost response."""
+        self.reconcile_sent(adverse=False)
+
+    def test_adverse_predecessor_after_send(self):
+        self.reconcile_sent(adverse=True)
+
+    def reconcile_sent(self, *, adverse):
         h, x = self.h, self.x
         send = dispatch.reply.send
 
@@ -192,6 +208,8 @@ class Successor(IntegrationRepair, unittest.TestCase):
         previous = h.state("integrate")["delivery"]
         self.c.case.now += 301
         x.advance("next")
+        if adverse:
+            h.reassess(self.c.case.root)
         for _ in range(2):
             self.assertEqual(h.deliver(*self.files)["status"], "accepted")
         self.assertEqual(previous["effect"],
@@ -478,6 +496,73 @@ class Refresh(IntegrationRepair, unittest.TestCase):
                 "SELECT outcome,evidence_hash FROM results WHERE assignment_id=?",
                 (receipt["assignment_id"],)).fetchone(), ("failed", digest))
 
+    def test_restored_renderer_after_failure(self):
+        self.recover_failed_pair(move=False)
+
+    def test_dependency_moved_after_render_before_failure(self):
+        self.recover_failed_pair(move=True)
+
+    def recover_failed_pair(self, *, move):
+        x, h = self.x, self.h
+        start = h.git_at(x.cli, "rev-parse", "HEAD")
+        worker = x.start_component("cli")
+        original = self.module_head()
+        x.render(original)
+        rejected = h.git_at(x.cli, "rev-parse", "HEAD")
+        h.finish(worker, "Check the generated files")
+        if move:
+            self.move_module(self.module)
+            self.assertNotEqual(original, self.module_head())
+
+        def at_settlement(config, paths, revisions=None):
+            if not move:
+                raise ValueError("Renderer temporarily unavailable")
+            return x.adapter(config, paths, revisions)
+
+        with patch("kontor_fleet.integration.adapter", at_settlement):
+            receipt, digest = h.record("companion", outcome="failed", executor=worker,
+                                       evidence={"revision": rejected})
+        h.world.close_worker(worker)
+        h.world.write()
+        before = h.state("companion")
+        self.assertNotIn("settled", before["delivery"])
+        findings = "Repair the failed catalog build."
+        history = [dict(assignment_id=receipt["assignment_id"], goal_id="companion",
+                        evidence=digest, rejected_commit=rejected, findings=findings, round=1)]
+        with patch.object(h, "cwd", x.cli):
+            job, place, _ = h.native_bundle_and_intent(
+                goal="repair", original_goal="companion", original_route=h.route(),
+                worker=worker, rejected_commit=rejected, original_commit=start,
+                findings=findings, title="SWE • SYN-2 • Repair", history=history,
+                original_expires_at=self.c.case.hard, workspace_digest="1"*64,
+                module_digest="2"*64)
+        plan = dict(reproduce="Inspect the revision", cause="Missing update",
+                    related="Check dependent pins", test="Verify the contract")
+        spec = json.loads(job.read_text())
+        spec["brief"] = spec["brief"].replace(
+            "Findings:", "Correction plan: "+json.dumps(plan)+"\nFindings:")
+        job.write_text(json.dumps(spec))
+        raw = json.loads(place.read_text())
+        raw.update(component="cli", workspace_id="w-cli")
+        raw["correction"]["slot"] = guidance._hash(["p", "w-cli"])
+        raw.pop("expires_at")
+        raw["correction"].pop("remaining_budget")
+        raw["correction"].pop("original_expires_at")
+        place.write_text(json.dumps(raw))
+        counts = x.counts()
+        with patch("kontor_fleet.integration.adapter", side_effect=ValueError("no proof")):
+            with self.assertRaisesRegex(ValueError, "combination_changed"):
+                h.deliver(job, place)
+        self.assertEqual(x.counts(), counts)
+        with patch.object(h, "cwd", x.cli):
+            self.assertEqual(h.deliver(job, place)["status"], "accepted")
+        self.assertEqual(h.state("repair")["correction_proof"]["original_commit"], start)
+        self.assertEqual(h.state("companion"), before)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(db.execute(
+                "SELECT outcome,evidence_hash FROM results WHERE assignment_id=?",
+                (receipt["assignment_id"],)).fetchone(), ("failed", digest))
+
     def test_failed_original(self):
         self.files = self.x.files("integrate", "cli")
         with patch.object(self.h, "cwd", self.x.cli):
@@ -597,6 +682,39 @@ class Refresh(IntegrationRepair, unittest.TestCase):
             self.assertEqual(prior[field], current[field])
         self.assertEqual(x.counts(), tuple(n + 4 for n in before))
         self.complete()
+
+    def test_adverse_before_repair(self):
+        """An inherited correction may not send after its input is refuted."""
+        previous = self.original()
+        self.move_module(self.module, "first")
+        self.files = self.x.files("integrate", "cli", follows=previous)
+        with patch.object(self.h, "cwd", self.x.cli):
+            self.correct_integration(companion=self.module, failed=True, adverse_input="first")
+
+    def test_adverse_after_lost_reply(self):
+        """Reconcile an actual effect after reassessment without resending."""
+        x, h = self.x, self.h
+        files = x.files("integrate", "cli", follows=self.original())
+        send = dispatch.reply.send
+
+        def dropped(*args):
+            send(*args)
+            h.world.process_requests()
+            raise RuntimeError("lost reply")
+
+        with patch.object(dispatch.reply, "send", dropped):
+            with self.assertRaisesRegex(RuntimeError, "lost reply"):
+                h.deliver(*files)
+        self.assertEqual(h.state("integrate")["phase"], "sending")
+        before = x.counts()
+        h.reassess(self.c.case.root)
+        self.c.case.now += 301
+        for _ in range(2):
+            self.assertEqual(h.deliver(*files)["status"], "accepted")
+            self.assertEqual(x.counts(), before)
+        self.assertEqual(h.state("integrate")["phase"], "accepted")
+        with self.assertRaises(ValueError):
+            x.publish("cli", self.module["checks"])
 
     def test_reassessed_input(self):
         """An adverse dependency finding blocks a reserved, unsent effect."""
