@@ -251,7 +251,11 @@ Resolve missing proof with the builder before handoff. Give each reviewer
 the original criteria, target, exact revision, prior open findings and
 permitted evidence. Keep sealed reviews independent.
 
-**Task QA and audit.** Independently verify claims and add your own cases.
+**Task QA and audit.** Scale checks to the actual change within the selected
+policy. For routine changes use focused tests. For feature changes add
+affected integration paths. For high-risk effects include failure and
+recovery cases. Keep mandatory checks. Treat preferences and speculative
+improvements as advisory. Independently verify claims and add your own cases.
 Check the change, affected callers and contracts, unresolved findings,
 credible regressions and relevant integration. Reuse prior evidence only
 for the scope it still proves. Trace changed inputs, including the base,
@@ -1106,6 +1110,15 @@ can only be retired without certifying the result. A passive read cannot create 
 existing authorized watch or reattach as the original lead. This also
 works after a release: a running order keeps the settings it started with. Keep the
 original assignment and placement. Do not send another input.
+
+A completed OpenCode read of an earlier Paseo activity report is a lookup.
+The requested and returned session must both match the recorded predecessor
+for the same task, writer, role and revision. The report cannot supply
+the current verdict. A closed review may retire without approval after
+a foreground comparison of sorted file lists from two literal Git ranges.
+For an unloaded recursive search, Fleet checks the original cleanup request
+and absence of both the shell and its process group. A surviving pipeline
+keeps that review pending. Continue independent tasks in the meantime.
 
 Only the original lead can record this case. Preserve the complete report
 ending in `PASS` or `HOLD` and the exact assignment, role and revision. Use verdict
