@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { collectDirectory, type DirectoryEntry } from "../client/session-directory";
-import { analyzeKontorPlacements } from "../client/kontor-session-tree";
 import { readConfig } from "./config";
 import { parentBinding } from "./labels";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
+import {
+  analyzeReconciliationPlacements,
+  collectReconciliationEntries,
+  type ReconciliationDirectoryEntry,
+} from "./placement-session-inventory";
 import {
   classifyConversationHistory,
   dryRunPlacementReconciliation,
@@ -61,7 +64,7 @@ function readAliasGroup(labels: Readonly<Record<string, string>>, keys: readonly
  * one scope must agree; a malformed key or a session naming both an epic and a different ticket
  * stays a conflict instead of guessing which scope owns the work.
  */
-export function resolveRootLink(entry: Pick<DirectoryEntry, "labels">): RootResolution {
+export function resolveRootLink(entry: { readonly labels?: Readonly<Record<string, string>> }): RootResolution {
   const labels = entry.labels ?? {};
   const epic = readAliasGroup(labels, EPIC_LABEL_KEYS, "epic");
   if (epic.problem) return { rootKey: null, rootKind: null, conflictReason: epic.problem };
@@ -82,10 +85,10 @@ export function resolveRootLink(entry: Pick<DirectoryEntry, "labels">): RootReso
 
 /** Convert one native directory row and the shared projection verdict into the dry-run input. */
 export function reconciliationSessions(
-  entries: readonly DirectoryEntry[],
+  entries: readonly ReconciliationDirectoryEntry[],
   scheduleFor: (id: string) => ReconciliationSchedule = () => ({ status: "unknown", gap: "No complete schedule inventory was supplied." }),
 ): ReconciliationSession[] {
-  const placements = analyzeKontorPlacements({ entries, labelsComplete: true }).byId;
+  const placements = analyzeReconciliationPlacements(entries).byId;
   const children = new Map<string, string[]>();
   const bindings = new Map<string, ReturnType<typeof parentBinding>>();
   for (const entry of entries) {
@@ -317,7 +320,7 @@ type Pass = { readonly sessions: ReconciliationSession[] };
 async function readPass(paseo: PaseoApi, schedules: CompleteScheduleReader, now: number): Promise<Pass> {
   const self = (await paseo.hosts.list()).self.serverId?.trim() || null;
   const [inventory, schedule] = await Promise.all([
-    collectDirectory(paseo, true),
+    collectReconciliationEntries(paseo),
     readScheduleEvidence(schedules, self),
   ]);
   const scheduleFor = (id: string): ReconciliationSchedule => {
