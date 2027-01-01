@@ -33,7 +33,7 @@ vi.mock("../client/start-switch-sheet", () => ({ SWITCH_SHEET: "switch",
     return { header: null, footer: null, body: runtime.React.createElement("button", { id: "tile", onClick: onOverview }, `sessions of ${hostId}`) };
   } }));
 vi.mock("../client/kontor-screen", () => ({ KontorScreen: () => null }));
-vi.mock("../client/return-control", () => ({ contributeReturnControl: () => () => undefined }));
+vi.mock("../client/kontor-chip", () => ({ contributeKontorChip: () => () => undefined }));
 vi.mock("../client/plan-control", () => ({ contributePlanControl: () => () => undefined }));
 vi.mock("../client/promotion-command", () => ({ contributePromotionCommand() {} }));
 vi.mock("../client/topic-offer", () => ({ registerTopicOffer: () => () => undefined }));

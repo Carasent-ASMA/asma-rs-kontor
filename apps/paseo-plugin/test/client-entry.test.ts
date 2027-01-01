@@ -9,15 +9,15 @@ vi.mock("react", async (importOriginal) => ({
   },
 }));
 
-const { contributeReturnControl, stopReturnControl } = vi.hoisted(() => {
+const { contributeKontorChip, stopReturnControl } = vi.hoisted(() => {
   const stopReturnControl = vi.fn();
   return {
     stopReturnControl,
-    contributeReturnControl: vi.fn(() => stopReturnControl),
+    contributeKontorChip: vi.fn(() => stopReturnControl),
   };
 });
 
-vi.mock("../client/return-control", () => ({ contributeReturnControl }));
+vi.mock("../client/kontor-chip", () => ({ contributeKontorChip }));
 
 const { recordVisit } = vi.hoisted(() => ({ recordVisit: vi.fn() }));
 vi.mock("../client/recent-sessions", async (importOriginal) => ({ ...(await importOriginal<object>()), recordVisit }));
@@ -201,8 +201,8 @@ describe("Kontor client entry", () => {
       Component: HostMonitorFooterItem,
     });
 
-    expect(contributeReturnControl).toHaveBeenCalledTimes(1);
-    expect(contributeReturnControl).toHaveBeenCalledWith(client, SESSIONS_SCREEN_ID, false);
+    expect(contributeKontorChip).toHaveBeenCalledTimes(1);
+    expect(contributeKontorChip).toHaveBeenCalledWith(client, SESSIONS_SCREEN_ID, false);
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);

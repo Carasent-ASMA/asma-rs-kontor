@@ -944,7 +944,7 @@ actions do not silently switch these choices; `free/kontor` is not another mode.
 ## Sessions navigator
 
 The plugin adds the **Kontor** screen, one sidebar entry, one sidebar view,
-one global Command Center command and an in-session **← Kontor** composer pill
+one global Command Center command and an optional **Kontor** composer pill
 for live agents with a workspace. The screen, sidebar and command are
 navigation affordances; the pill is the in-session return control where the
 composer supports it. The sidebar view puts the same Start or switch body
@@ -965,6 +965,12 @@ and off by default. When on, Paseo's workspace page hides its tab row while a
 chat is open and the Kontor sidebar view is shown; the row returns for a file or
 terminal, and when the sidebar is collapsed or another view is chosen. This
 works in the desktop and web app.
+
+**Show Kontor chip.** In **More → Settings**, turn this on to open **Start or
+switch** from the chat composer. It starts off on each device, including
+upgrades. Off leaves the sidebar, **Open Kontor**, **Back to Kontor** and
+**Start or switch Kontor session…** commands available. This setting is
+independent of Teams and Subagents and needs declarative composer support.
 
 **Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
 chats with eligible specialists. It starts off on each device, including after
@@ -1207,7 +1213,7 @@ reconcile any late workspace with the operator before trying another start.
 - **Return entry.** Opening a session uses the host's native workspace
   navigation. Paseo 0.11.4 uses `router.dismissTo` / `POP_TO` to reach the host
   workspace route, so the plugin screen is not kept underneath the session.
-  Return with the **← Kontor** composer pill (for a live agent with a
+  Return with the optional **Kontor** composer pill (for a live agent with a
   workspace), the persistent plugin sidebar entry, the global **Open Kontor**
   Command Center item or, from an opened session's Command Center, **Back to
   Kontor**. The pill opens the same host's Kontor screen; both commands open the chosen server's.
@@ -2832,7 +2838,7 @@ Observed on this workstation:
 - The installed `0.11.4` SDK exports `addComposerPill` and `openScreen`. The
   host renders composer pills with their icon and label and keeps the label on
   compact layouts; exact ordering and overflow among built-in controls stay
-  Paseo-owned. The plugin adds one **← Kontor** pill per live agent that has a
+  Paseo-owned. When enabled, the plugin adds one **Kontor** pill per live agent that has a
   workspace and no header button. Workspace-less agents retain the sidebar and
   Command Center paths, so composer-only is not universal one-action coverage.
   Native top-left Back remains outside plugin control.
@@ -2905,6 +2911,9 @@ Record before starting:
 - Two sessions that share the same title but have different native IDs and
   distinct workspace/cwd context. Each row shows its native ID, so the pair is
   distinguishable without relying on the title.
+
+On each device first confirm that the Kontor chip starts off, then enable
+**More → Settings → Show Kontor chip** for the following checks.
 
 Desktop steps:
 
