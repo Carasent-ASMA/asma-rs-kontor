@@ -1224,7 +1224,18 @@ def proof(
     if standalone:
         from . import architect
 
-        calls = architect.receipt_activity(rows)
+        if closed_plan and saved and "plan_end_turn_sha256" in saved and "standalone_provider_sha256" not in saved:
+            # Unchanged enrolled plan only. The old digest binds every native call
+            # and the full provider history. Reproduce it without reclassifying
+            # completed commands with a newer shell policy.
+            calls = [r for r in rows if r["type"] == "tool_call"]
+            if any(c.get("status") != "completed" or c.get("error") is not None
+                   or c.get("name") == "task_notification" and (c.get("metadata") or {}).get("status") != "completed"
+                   for c in calls):
+                raise ValueError("Require completed calls for the received plan.")
+            operation["receivedPlanEnd"] = guidance._sha(saved["plan_end_turn_sha256"])
+        else:
+            calls = architect.receipt_activity(rows)
         operation["standalonePlan"] = continuation.pool_hash(calls)
         # A native projection can omit a provider call entirely. Require
         # independent provider evidence even for an apparently empty turn.

@@ -760,6 +760,28 @@ class Architect(unittest.TestCase):
             self.assertEqual(db.execute("SELECT outcome FROM results ORDER BY sequence").fetchall(),
                              [("received",), ("verified",)])
 
+    def test_closed_legacy_receipt_keeps_the_original_turn(self):
+        from kontor_fleet import architect
+
+        h, f = self.h, self.f
+        order = self.consult(idle=True)
+        self.assertEqual(f.plan(order)["status"], "active")
+        state = deepcopy(h.state("consult"))
+        proof = state["reply_proof"]
+        worker = state["attempts"][-1]["agent_id"]
+        h.world.close_worker(worker)
+        # Model the legacy receipt schema, retaining the full original end-turn digest.
+        del proof["standalone_provider_sha256"], proof["return_readback_sha256"]
+        proof["return_readback_sha256"] = guidance._hash(proof)
+        with patch.object(architect, "receipt_activity", side_effect=AssertionError("new order policy")):
+            architect._report(state, enrolled=True)
+        path = h.cli / ("provider-" + proof["reviewer"]["session_id"] + ".json")
+        history = json.loads(path.read_bytes())
+        history[-1]["message"]["diagnostics"] = {"changed": True}
+        path.write_text(json.dumps(history))
+        with self.assertRaises(ValueError):
+            architect._report(state, enrolled=True)
+
     def test_closed_plan_only_repeats_a_received_turn(self):
         h, f = self.h, self.f
 
