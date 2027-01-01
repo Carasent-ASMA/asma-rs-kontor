@@ -99,6 +99,10 @@ def _incident(state, decision, outcome, status):
             return ("parked" if prior else "failed"), None
         return "verification", None
     if status == "review_unconfirmed":
+        from . import reply
+
+        if reply.clean_pass(state.get("review_end", {})):
+            return "verification", None
         if state.get("review_end", {}).get("adverse") is True:
             return "review_adverse", None
         return "review_unconfirmed", None

@@ -1120,9 +1120,15 @@ For an unloaded recursive search, Fleet checks the original cleanup request
 and absence of both the shell and its process group. A surviving pipeline
 keeps that review pending. Continue independent tasks in the meantime.
 
-Only the original lead can record this case. Preserve the complete report
-ending in `PASS` or `HOLD` and the exact assignment, role and revision. Use verdict
-`unconfirmed` with outcome `inconclusive`. Keep every finding and hold.
+One independent review is enough. If the live completion event was lost
+and Fleet confirms both histories match a clean `PASS`, the original lead
+can record verdict `pass` with outcome `verified`. Keep the exact answer,
+assignment, role and unchanged revision. Reconcile earlier findings and
+leave previous results intact. Do not order another review for a lost event.
+
+For a retirement-only observation or `HOLD`, only the original lead can
+record the complete report with verdict `unconfirmed` and outcome
+`inconclusive`. Keep every finding and hold.
 Recheck the same revision with a new independent cycle that reconciles
 the predecessor. Never resubmit the old order or use the observation
 as approval.

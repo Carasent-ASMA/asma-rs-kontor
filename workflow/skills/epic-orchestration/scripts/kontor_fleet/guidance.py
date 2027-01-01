@@ -601,7 +601,7 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
 
 
 def _review_owner() -> str | None:
-    """Only the original live lead may acknowledge a review without a verdict."""
+    """Identify the live lead for reviews recovered from matching histories."""
     return os.environ.get("PASEO_AGENT_ID")
 
 
@@ -643,7 +643,8 @@ def _verify_supervised_result(db, fields, payload, *, replay=False):
         if (payload.get("revision") != review["revision"] or payload.get("role") != review["role"]
                 or payload.get("verdict") not in (
                     "pass", "reject", "hold", "unreadable", "unconfirmed", "unconfirmed_reject")
-                or (payload["verdict"] in ("unconfirmed", "unconfirmed_reject")
+                or ((payload["verdict"] in ("unconfirmed", "unconfirmed_reject")
+                     or ("review_end" in state and payload["verdict"] == "pass"))
                     and (not owner or verifier != owner or owner != _review_owner()))
                 # An adverse observation releases custody only. It cannot earn
                 # credit, count as a worker failure or permit a repeat review.
