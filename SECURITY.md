@@ -7,7 +7,7 @@ before public disclosure.
 ## Supported versions
 
 Kontor is pre-1.0. Security fixes are made on the latest `master` and on the
-latest published pre-1.0 release, currently `v0.5.0` (2027-01-01). Older
+latest published pre-1.0 release, currently `v0.6.0` (2027-01-01). Older
 commits and private forks are not supported branches. The workspace version
 on `master` can differ from the latest published release. Report the commit
 because a version number alone does not identify the affected code.

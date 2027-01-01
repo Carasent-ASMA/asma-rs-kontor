@@ -7,6 +7,21 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+### Added
+
+- Fleet can link a companion repository and a later integration revision to the same approved delivery. The project CLI verifies managed checkouts, the module pin and generated files. Each changed revision needs fresh independent QA and audit results.
+
+### Changed
+
+- Lead chats can opt in to the Goal and Teams composer controls on each device.
+- Install the matching project CLI and workflow readers together before enabling multi-repository work. Keep compatible readers available for deliveries already using linked assignments.
+
+### Fixed
+
+- Merge checks bind the publication result to the selected repository as well as the commit.
+
 ## [0.5.0] - 2027-01-01
 
 ### Added
@@ -1195,7 +1210,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.3.0...v0.4.0
