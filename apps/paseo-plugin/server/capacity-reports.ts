@@ -5,15 +5,16 @@ import type { AccountHistory, AccountRouting, AccountSwitch, CapacityReports, Ca
 import type { OpaqueIdentity } from "./opaque-identity";
 import { CAPACITY_SOURCES, safeDisplayProviderName, safeStoredProviderName } from "../shared/capacity-vocabulary";
 import type { HistoryRouteObservation, StoredMoveReceipt, StoredRouteEvent } from "./capacity-route-evidence";
-import { routeChatRef, routeRowRef } from "./capacity-route-evidence";
+import { routeChatRef, routeRowRef, routingMatchesTimeline } from "./capacity-route-evidence";
 
 // Labels, display names, problems, details and account fields can contain
 // credentials or identities. Only known source names and local references leave.
 const sources = CAPACITY_SOURCES;
 
-function sourceName(source: string) {
+export function capacitySourceName(source: string) {
   return sources.get(source) ?? "Other";
 }
+const sourceName = capacitySourceName;
 export const CAPACITY_PROVIDER_NAMES: ReadonlySet<string> = new Set([...sources.values(), "Other"]);
 const WINDOW_LABEL = /^(?:5 hours|Weekly|Monthly spend|Window \d{1,3}|Weekly · (?:Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?: [0-9.]{1,5})?|Code review(?: · (?:\d{1,3} h|Weekly))?|\d{1,4} h(?: · Window \d{1,3})?)$/;
 /** Display allowlist for live rows; never used to validate stored history. */
@@ -37,6 +38,10 @@ function reference(kind: "Account" | "Report", source: string, key: string | nul
 
 const timestamp = z.iso.datetime({ offset: true });
 const time = (value: unknown) => timestamp.safeParse(value).data ?? null;
+/** One UTC representation for every timeline timestamp precision or offset. */
+export function canonicalEventTime(ms: number) {
+  return new Date(ms).toISOString().replace(/\.000Z$/, "Z");
+}
 const pct = z.number().min(0).max(100);
 const key = z.string().min(1).max(512);
 const nativeWindow = z.object({
@@ -290,14 +295,26 @@ export function confirmedStoredMove(receipts: readonly StoredMoveReceipt[], iden
   return match && match.from === from && match.to === to && match.start <= at && at <= match.end ? match : undefined;
 }
 
-function storedEventKey(identity: OpaqueIdentity | null, hostId: string, event: AccountSwitch) {
-  const continuation = event.continuation && identity ? routeChatRef(identity, hostId, event.continuation) : event.continuation;
-  return JSON.stringify([event.at, event.reason, event.outcome, continuation ?? null, event.route ?? null]);
+function canonicalRoute(route: AccountSwitch["route"]) {
+  if (!route) return null;
+  if (route.kind === "account") return { kind: "account", from: route.from ?? null, to: route.to };
+  return {
+    kind: "provider", from: route.from, to: route.to,
+    fromModel: route.fromModel ?? null, toModel: route.toModel ?? null,
+    ...(route.automatic ? { automatic: true as const, sourceAccount: route.sourceAccount ?? null } : {}),
+  };
+}
+function canonicalEventKey(identity: OpaqueIdentity | null, hostId: string, event: AccountSwitch,
+  continuationIsOpaque: boolean) {
+  const continuation = event.continuation
+    ? continuationIsOpaque || !identity || !hostId ? event.continuation : routeChatRef(identity, hostId, event.continuation)
+    : null;
+  return JSON.stringify([Date.parse(event.at), event.reason, event.outcome, continuation, canonicalRoute(event.route)]);
 }
 
 export function recentSwitches(entries: readonly { item: unknown; timestamp?: string }[], agentId: string,
   hostId = "", identity: OpaqueIdentity | null = null, server?: PluginServerContext,
-  durable?: DurableSwitchEvidence): AccountHistory {
+  durable?: DurableSwitchEvidence, confirmedReceipts?: StoredMoveReceipt[]): AccountHistory {
   const events: AccountSwitch[] = [];
   let partial = false;
   const tail = entries.slice(-100);
@@ -307,17 +324,22 @@ export function recentSwitches(entries: readonly { item: unknown; timestamp?: st
     if (!item || typeof item !== "object" || !("type" in item) || item.type !== "plugin") stopped = undefined;
     if (item && typeof item === "object" && "type" in item && item.type === "provider_switch") {
       const data = item as Record<string,unknown>;
-      const at = time(stamp);
+      const rawAt = time(stamp);
+      const instant = rawAt ? Date.parse(rawAt) : NaN;
+      const at = Number.isFinite(instant) ? canonicalEventTime(instant) : null;
       const from = typeof data.fromProvider === "string" ? sources.get(data.fromProvider) : undefined;
       const to = typeof data.toProvider === "string" ? sources.get(data.toProvider) : undefined;
       if (!at || !from || !to || from === to) { partial = true; continue; }
       // Require the exact ZeroSub row and a successful automatic switch receipt.
+      const storedReceipt = prior && prior.family === data.fromProvider && identity && durable
+        ? confirmedStoredMove(durable.receipts, identity, hostId, agentId, prior.id,
+          data.fromProvider, data.toProvider, instant)
+        : undefined;
       const receipt = prior && prior.family === data.fromProvider
-        ? confirmedMove(server, hostId, agentId, prior.id, data.fromProvider, data.toProvider, Date.parse(at))
-          ?? (identity && durable ? confirmedStoredMove(durable.receipts, identity, hostId, agentId, prior.id,
-            data.fromProvider, data.toProvider, Date.parse(at)) : undefined)
+        ? confirmedMove(server, hostId, agentId, prior.id, data.fromProvider, data.toProvider, instant) ?? storedReceipt
         : undefined;
       const proof = receipt && prior ? { automatic: true as const, sourceAccount: prior.account } : undefined;
+      if (proof && storedReceipt) confirmedReceipts?.push(storedReceipt);
       events.push({ at, reason: proof ? "exhausted" : "unknown", outcome: "switched", continuation: null,
         route: { kind: "provider", from, to, fromModel: publicModel(data.fromModel ?? receipt?.fromModel),
           toModel: publicModel(data.toModel ?? receipt?.toModel), ...proof } });
@@ -340,28 +362,73 @@ export function recentSwitches(entries: readonly { item: unknown; timestamp?: st
         "id" in entry.item && entry.item.id === item.id).length === 1) {
       stopped = { id: item.id, family: row.family, account: route?.from ?? null };
     }
-    events.push({ at: row.at, reason: row.reason, outcome: row.outcome,
+    const parsedAt = Date.parse(row.at);
+    if (!Number.isFinite(parsedAt)) { partial = true; continue; }
+    events.push({ at: canonicalEventTime(parsedAt), reason: row.reason, outcome: row.outcome,
       continuation: target && target !== agentId ? target : null, ...(route ? { route } : {}) });
   }
-  // Duplicate canonical entries must not count as distinct transitions.
-  const distinct = new Map<string, { event: AccountSwitch; order: number }>();
+  // Duplicate canonical entries must not count as distinct transitions. The
+  // key uses the numeric instant so timestamp precision and UTC offsets match.
+  const distinct = new Map<string, { event: AccountSwitch; order: number; chat: string | null }>();
+  const chatRef = hostId && identity ? routeChatRef(identity, hostId, agentId) : null;
   events.forEach((event, index) => {
-    const keyValue = storedEventKey(identity, hostId, event);
-    if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: index });
+    const keyValue = canonicalEventKey(identity, hostId, event, false);
+    if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: index, chat: chatRef });
   });
+  const routingEvents: StoredRouteEvent[] = [];
   if (durable && identity) {
     let order = events.length;
     for (const stored of durable.events) {
-      const at = new Date(stored.at).toISOString();
+      if (stored.source === "routing") {
+        routingEvents.push(stored);
+        continue;
+      }
+      const at = canonicalEventTime(stored.at);
       const event: AccountSwitch = {
         at, reason: stored.reason, outcome: stored.outcome,
         continuation: stored.continuation ?? null, ...(stored.route ? { route: stored.route } : {}), recorded: true,
       };
       // Stored continuations are already host-scoped opaque chat references.
-      const keyValue = JSON.stringify([at, stored.reason, stored.outcome, stored.continuation ?? null, stored.route ?? null]);
-      if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: order++ });
+      const keyValue = canonicalEventKey(identity, hostId, event, true);
+      if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: order++, chat: stored.chat });
     }
     if (durable.truncated) partial = true;
+  }
+  // Reconcile sampled routing changes with timeline evidence in either order
+  // and after restart. One timeline event matches at most one routing sample,
+  // so genuine repeated A-B-A-B changes are never collapsed.
+  const usedTimeline = new Set<string>();
+  const droppedRouting = new Set<number>();
+  const orderedRouting = routingEvents.map((stored, index) => ({ stored, index }))
+    .sort((left, right) => left.stored.at - right.stored.at || left.index - right.index);
+  for (const { stored, index } of orderedRouting) {
+    let best: { key: string; distance: number; order: number } | null = null;
+    for (const [key, entry] of distinct) {
+      if (usedTimeline.has(key) || entry.event.outcome !== "switched" || entry.event.route?.kind !== "account") continue;
+      if (!routingMatchesTimeline({
+        at: stored.at, since: stored.since, chat: stored.chat, outcome: stored.outcome, route: stored.route,
+      }, {
+        at: Date.parse(entry.event.at), chat: entry.chat, outcome: entry.event.outcome, route: entry.event.route,
+      })) continue;
+      const distance = Math.abs(Date.parse(entry.event.at) - stored.at);
+      if (!best || distance < best.distance || (distance === best.distance && entry.order < best.order)) {
+        best = { key, distance, order: entry.order };
+      }
+    }
+    if (best) {
+      usedTimeline.add(best.key);
+      droppedRouting.add(index);
+    }
+  }
+  let order = distinct.size;
+  for (const [index, stored] of routingEvents.entries()) {
+    if (droppedRouting.has(index)) continue;
+    const event: AccountSwitch = {
+      at: new Date(stored.at).toISOString(), reason: stored.reason, outcome: stored.outcome,
+      continuation: stored.continuation ?? null, ...(stored.route ? { route: stored.route } : {}), recorded: true,
+    };
+    const keyValue = canonicalEventKey(identity, hostId, event, true);
+    if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: order++, chat: stored.chat });
   }
   const ordered = [...distinct.values()].sort((left, right) =>
     Date.parse(right.event.at) - Date.parse(left.event.at) || right.order - left.order).map(entry => entry.event);

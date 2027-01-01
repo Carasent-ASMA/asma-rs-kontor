@@ -27,8 +27,9 @@ buttons change page memory only and reach no Paseo host. Run `pnpm --filter @car
 Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
 and Settings. Compare two Codex accounts, a Claude account and **Other reports**.
 **History** shows synthetic used-percent series with a gap, a reset boundary, a
-stale reading without a percentage, a limit episode and an account block
-estimate. Change **Last**, the calendar presets or the **Weekly** /
+stale reading without a percentage, a limit episode, an account block
+estimate and both matched and unmatched move receipts in the period view.
+Change **Last**, the calendar presets or the **Weekly** /
 **5 hours** / **Models** / **All windows** switches, open **Custom**, filter
 providers or accounts and page the exact values. **OpenCode usage** includes a
 connected provider without usage, historical
@@ -37,7 +38,9 @@ then expand a provider for its models. Open Details for the Codex model report i
 or switch to see an account move and a linked continuation. Append
 `&capacity=partial` for incomplete discovery and unavailable stats, or
 `&capacity=empty`, `unavailable`, `pending`, `unsupported` or `timeout` to
-exercise incomplete data; the same modes gate the history read. The last two affect only ZeroSub. Use `&capacity=large`
+exercise incomplete data; the same modes gate the history read. `&capacity=stale-records`
+shows an imported records snapshot materially older than the period with delay
+totals marked incomplete. The last two affect only ZeroSub. Use `&capacity=large`
 to compare abbreviated and exact counts or `&capacity=many` to page through affected sessions.
 
 After building the prototype, run the focused check from the repository root

@@ -15,6 +15,7 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
   const visibleFrom = Math.max(from, now - 30 * 86400000);
   const visibleTo = Math.min(to, now);
   const empty = mode === "empty";
+  const staleRecords = mode === "stale-records";
   const report = (key: string, accountKey: string, provider: string, accountTag: string, window: string, usedAt: (time: number) => number, skip?: (time: number) => boolean): HistorySeries => {
     const points: HistoryPoint[] = [];
     if (!empty) {
@@ -73,7 +74,7 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
       ...(!empty && now - 480 * 60000 >= from && now - 300 * 60000 < to ? {
         recordState: "recorded" as const,
         facts: {
-          asOf: iso(now),
+          asOf: iso(staleRecords ? now - 4 * 86400000 : now),
           usage: [
             { id: "role1", account: "a123456789cc000003", at: at(-450), role: "Keeper" as const, tokens: 200 },
             { id: "role2", account: "a123456789dd000004", at: at(-375), role: "QA" as const, tokens: 800 },
@@ -98,6 +99,12 @@ function historyFixture(input: CapacityHistoryInput, mode: string | null): (Capa
                 automatic: true as const, sourceAccount: "a123456789dd000004" } },
             { chat: "c1234567890abcdea", at: at(-31), reason: "limit" as const, outcome: "stayed" as const, continuation: true,
               route: { kind: "account" as const, from: "route_codex_a", to: "route_codex_a" } },
+          ] : [],
+          receipts: !empty ? [
+            { chat: "c1234567890abcdef", start: at(-331), end: at(-329), from: "Claude", to: "Codex",
+              fromModel: "claude-sonnet-4-6", toModel: "gpt-5", matched: true },
+            { chat: "c1234567890abcdea", start: at(-120), end: at(-119), from: "Claude", to: "Codex",
+              fromModel: "claude-sonnet-4-6", toModel: "gpt-5", matched: false },
           ] : [],
           readiness: empty ? [] : [
             { accountKey: "route_codex_a", state: "limited" as const, observedAt: at(-1) },

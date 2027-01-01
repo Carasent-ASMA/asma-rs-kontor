@@ -36,6 +36,9 @@ const storedRoute = z.discriminatedUnion("kind", [routeAccount, routeProvider]);
 
 const storedEvent = z.object({
   host: key, chat: opaque, at: instant,
+  /** Previous route observation time for a sampled routing change. The
+   * timeline event that reports the same change must fall in this window. */
+  since: instant.optional(),
   reason: z.enum(SWITCH_REASONS), outcome: z.enum(SWITCH_OUTCOMES),
   continuation: opaque.nullable(), source: z.enum(["timeline", "routing"]),
   route: storedRoute.optional(),
@@ -47,6 +50,8 @@ const storedReceipt = z.object({
   from: z.string().refine(value => CAPACITY_SOURCE_IDS.has(value)),
   to: z.string().refine(value => CAPACITY_SOURCE_IDS.has(value)),
   fromModel: model, toModel: model, start: instant, end: instant,
+  /** Set only when a recorded timeline provider switch proves this receipt. */
+  matched: z.literal(true).optional(),
 }).strict().refine(receipt => receipt.end >= receipt.start && receipt.from !== receipt.to, {
   message: "A move receipt must have a source, a different destination and an ordered time.",
 });
@@ -102,6 +107,29 @@ export function routeRowRef(identity: OpaqueIdentity, hostId: string, rowId: str
   return identity.key("event", hostId, rowId);
 }
 
+export const SWITCH_MATCH_TOLERANCE_MS = 60_000;
+export const LEGACY_ROUTE_MATCH_WINDOW_MS = 15 * 60_000;
+export type RouteMatchShape = {
+  at: number; since?: number; chat?: string | null; outcome?: string;
+  route?: { kind: string; from?: string | null; to?: string | null } | undefined;
+};
+/** A sampled routing change and a timeline account switch describe the same
+ * transition only when chat and account pair match and the timeline time falls
+ * within the routing observation window. Legacy routing rows without `since`
+ * use a bounded fallback window; repeated changes are matched one-to-one. */
+export function routingMatchesTimeline(routing: RouteMatchShape, timeline: RouteMatchShape) {
+  if (routing.route?.kind !== "account" || timeline.route?.kind !== "account") return false;
+  if (routing.outcome !== undefined && routing.outcome !== "switched") return false;
+  if (timeline.outcome !== undefined && timeline.outcome !== "switched") return false;
+  if (routing.chat && timeline.chat && routing.chat !== timeline.chat) return false;
+  const from = routing.route.from, to = routing.route.to;
+  if (!from || !to || from === to || timeline.route.from !== from || timeline.route.to !== to) return false;
+  const start = routing.since !== undefined ? Math.min(routing.since, routing.at)
+    : routing.at - LEGACY_ROUTE_MATCH_WINDOW_MS;
+  const end = routing.since !== undefined ? Math.max(routing.since, routing.at) : routing.at;
+  return timeline.at >= start - SWITCH_MATCH_TOLERANCE_MS && timeline.at <= end + SWITCH_MATCH_TOLERANCE_MS;
+}
+
 export type MoveReceiptInput = {
   host: string; agent: string; row: string;
   from: string; to: string; fromModel: string | null; toModel: string | null;
@@ -112,7 +140,10 @@ export type RouteEvidenceService = {
   readonly identity: OpaqueIdentity | null;
   isAvailable(): boolean;
   rememberMove(input: MoveReceiptInput): Promise<boolean>;
-  recordSwitches(input: { hostId: string; agentId: string; events: readonly AccountSwitch[]; at: number }): Promise<boolean>;
+  recordSwitches(input: {
+    hostId: string; agentId: string; events: readonly AccountSwitch[]; at: number;
+    matchedReceipts?: readonly { host: string; chat: string; row: string }[];
+  }): Promise<boolean>;
   recordRouting(input: {
     hostId: string; at: number;
     rows: readonly { key: string | null; status: string }[];
@@ -275,10 +306,13 @@ export function createRouteEvidence(options: Options = {}): RouteEvidenceService
         if (!store.receipts.some(item => JSON.stringify(item) === JSON.stringify(parsed))) store.receipts.push(parsed);
       });
     },
-    async recordSwitches({ hostId, agentId, events, at }) {
+    async recordSwitches({ hostId, agentId, events, at, matchedReceipts }) {
       const value = getIdentity();
       if (!value) return false;
       const chat = routeChatRef(value, hostId, agentId);
+      const matchedRows = new Set((matchedReceipts ?? [])
+        .filter(receipt => receipt.host === hostId && receipt.chat === chat)
+        .map(receipt => receipt.row));
       const prepared: StoredRouteEvent[] = [];
       for (const event of events) {
         const timestamp = Date.parse(event.at);
@@ -306,7 +340,19 @@ export function createRouteEvidence(options: Options = {}): RouteEvidenceService
         prepared.push(record.data);
       }
       return mutate(store => {
-        for (const event of prepared) addEvent(store, event);
+        if (matchedRows.size) {
+          for (const receipt of store.receipts) {
+            if (receipt.host === hostId && receipt.chat === chat && matchedRows.has(receipt.row)) receipt.matched = true;
+          }
+        }
+        for (const event of prepared) {
+          const matched = store.events.findIndex(item => item.source === "routing" && routingMatchesTimeline(item, event));
+          if (matched >= 0) {
+            const duplicate = store.events.some((item, index) => index !== matched && eventKey(item) === eventKey(event));
+            if (duplicate) store.events.splice(matched, 1);
+            else store.events[matched] = event;
+          } else addEvent(store, event);
+        }
       });
     },
     async recordRouting({ hostId, at, rows, routes }) {
@@ -332,10 +378,15 @@ export function createRouteEvidence(options: Options = {}): RouteEvidenceService
             continue;
           }
           if (existing.account !== route.accountKey) {
-            addEvent(store, {
-              host: hostId, chat, at: observedAt, reason: "unknown", outcome: "switched", continuation: null,
+            const observed = storedEvent.safeParse({
+              host: hostId, chat, at: observedAt, since: existing.observedAt,
+              reason: "unknown", outcome: "switched", continuation: null,
               source: "routing", route: { kind: "account", from: existing.account, to: route.accountKey },
             });
+            if (observed.success && !store.events.some(item =>
+              item.source === "timeline" && routingMatchesTimeline(observed.data, item))) {
+              addEvent(store, observed.data);
+            }
           }
           existing.account = route.accountKey; existing.provider = provider; existing.state = state; existing.observedAt = observedAt;
         }

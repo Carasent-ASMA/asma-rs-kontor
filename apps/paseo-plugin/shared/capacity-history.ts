@@ -41,8 +41,9 @@ export const historyPointSchema = z.object({
    * store can prove one through compacted buckets. Never inferred from a
    * sampler heartbeat or from an hourly/daily point alone. */
   observedFrom: timestamp.nullable().optional(),
-  /** An observation exactly at the exclusive period end. It proves continuity
-   * to the boundary only and is never counted as usage, an episode or an event. */
+  /** An observation at (or a continuous bracket of) the exclusive period end.
+   * It proves continuity to the boundary only and is never counted as usage,
+   * an episode or an event. */
   endpoint: z.literal(true).optional(),
 }).strict().refine(point => (point.quality === "observed") === (point.used !== null), {
   message: "Only observed points carry a used percentage.",
@@ -563,23 +564,38 @@ export function observationCoveredMs(spans: readonly ObservationSpan[]): number 
   return spans.reduce((sum, span) => sum + Math.max(0, Date.parse(span.to) - Date.parse(span.from)), 0);
 }
 
+export type ResetCrossing = {
+  from: string;
+  to: string;
+  /** The observed reset timestamp of the cycle that ended at this crossing. */
+  reset: string | null;
+  seriesKey: string;
+};
+
 /** Consecutive observed readings whose reset cycle changed. The interval
- * between them crosses a reset and can never prove a limit block, even when
- * another quota window happens to observe the same account over that time. */
-export function resetCrossingSpans(series: readonly HistorySeries[]): { from: string; to: string }[] {
-  const spans: { from: number; to: number }[] = [];
+ * between them crosses a reset. A reset observed inside a block withholds its
+ * duration even when another quota window happened to observe over it. */
+export function resetCrossings(series: readonly HistorySeries[]): ResetCrossing[] {
+  const spans: { from: number; to: number; reset: string | null; seriesKey: string }[] = [];
   for (const item of series) {
-    const points = sortPoints(item.points).filter(point => point.quality === "observed" && point.used !== null);
+    const points = sortPoints(item.points).filter(point => !point.endpoint && point.quality === "observed" && point.used !== null);
     let previous: HistoryPoint | null = null;
     for (const point of points) {
       if (previous && !sameReset(previous.reset, point.reset)) {
         const from = Date.parse(previous.at), to = Date.parse(point.at);
-        if (to > from) spans.push({ from, to });
+        if (to > from) spans.push({ from, to, reset: previous.reset, seriesKey: item.key });
       }
       previous = point;
     }
   }
-  return spans.map(span => ({ from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() }));
+  return spans.map(span => ({
+    from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString(),
+    reset: span.reset, seriesKey: span.seriesKey,
+  }));
+}
+
+export function resetCrossingSpans(series: readonly HistorySeries[]): { from: string; to: string }[] {
+  return resetCrossings(series).map(span => ({ from: span.from, to: span.to }));
 }
 
 /** Keep the last transition carried into a window plus every transition inside

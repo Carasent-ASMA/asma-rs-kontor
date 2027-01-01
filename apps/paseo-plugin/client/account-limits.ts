@@ -1,5 +1,5 @@
 import {
-  accountBlockEstimates, clipLimitTransitions, observationSpans, resetCrossingSpans,
+  accountBlockEstimates, clipLimitTransitions, observationSpans, resetCrossings,
   type CapacityHistory, type HistoryBlockEstimate, type HistoryPoint, type HistorySeries,
 } from "../shared/capacity-history";
 
@@ -54,7 +54,30 @@ export function accountLimits(data: CapacityHistory, providers: readonly string[
     const conflict = names.size > 1 || [...unique.values()].includes("conflict");
     const coverage = observationSpans(series, data.sampleIntervalMs, new Date(start), new Date(end))
       .map(s => ({ start: Date.parse(s.from), end: Date.parse(s.to) }));
-    const crossings = resetCrossingSpans(series).map(span => ({ start: Date.parse(span.from), end: Date.parse(span.to) }));
+    const crossings = resetCrossings(series).map(span => ({
+      start: Date.parse(span.from), end: Date.parse(span.to),
+      resetAt: span.reset ? Date.parse(span.reset) : null, seriesKey: span.seriesKey,
+    }));
+    const observedTimes = new Map(series.map(item => [item.key, [...item.points]
+      .filter(point => !point.endpoint && point.quality === "observed" && point.used !== null)
+      .map(point => Date.parse(point.at)).sort((left, right) => left - right)]));
+    const withholdsDuration = (crossing: (typeof crossings)[number], clipStart: number, clipEnd: number,
+      blockEnd: number | null) => {
+      if (!(crossing.start < clipEnd && crossing.end > clipStart)) return false;
+      if (crossing.resetAt === null) return true;
+      // A reset before the block start or after its observed end is not an
+      // interior crossing. The observation bracket may merely span the boundary.
+      if (!(crossing.resetAt > clipStart && crossing.resetAt <= clipEnd)) return false;
+      // A block ending at its own observed reset is proven to its ready sample:
+      // the reset event falls in the final observation gap leading to blockEnd.
+      // An earlier interior crossing (for example a weekly reset) still withholds.
+      if (blockEnd !== null && clipEnd === blockEnd) {
+        const lastBefore = [...(observedTimes.get(crossing.seriesKey) ?? [])].reverse()
+          .find(at => at < blockEnd);
+        if (lastBefore !== undefined && crossing.resetAt > lastBefore && crossing.resetAt <= blockEnd) return false;
+      }
+      return true;
+    };
     const rawBlocks = conflict ? [] : accountBlockEstimates(transitions);
     const blocks: AccountBlock[] = [];
     const spans: Span[] = [];
@@ -73,7 +96,7 @@ export function accountLimits(data: CapacityHistory, providers: readonly string[
         const clipStart = Math.max(a, start), clipEnd = Math.min(b, end);
         if (clipEnd > clipStart) {
           const covered = coverage.some(s => s.start <= clipStart && s.end >= clipEnd);
-          const crossed = crossings.some(s => s.start < clipEnd && s.end > clipStart);
+          const crossed = crossings.some(s => withholdsDuration(s, clipStart, clipEnd, b));
           if (crossed) proof = "reset-crossing";
           else if (!covered) proof = "uncovered";
           else {

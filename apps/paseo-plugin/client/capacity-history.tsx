@@ -388,7 +388,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       unavailable: "History is unavailable. The private store may be unreadable.",
     }[data] : "No elapsed time in this period."}</Copy> : <>
       <LimitSummary data={value} facts={value.facts} switches={switches} accounts={accountFilter} providers={providerFilter} accountName={accountKeyName} colors={colors} />
-      {!portfolio ? <Action colors={colors} label="Compare previous period" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} /> : null}
+      {!portfolio ? <Action small colors={colors} accessibilityLabel="Compare previous period" label="vs prior" selected={compare} expanded={compare} onPress={() => setCompare(!compare)} /> : null}
       {compare ? <LimitComparison key={JSON.stringify([hostId, range, revision, dayEnd])} hostId={hostId} dayEnd={dayEnd ? dayEnd - 86400000 : null} range={dayEnd ? rollingDay(dayEnd - 86400000) : precedingRange(range)}
         providers={providerFilter} accounts={accountFilter} colors={colors} /> : null}
       {portfolio ? <Disclosure colors={colors} label="More periods and quota windows">{controls}</Disclosure> : null}

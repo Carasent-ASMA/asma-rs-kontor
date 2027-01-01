@@ -49,6 +49,8 @@ export function traceEvents(events: AccountSwitch[], scope?: TraceScope) {
 // Only evidence with explicit historical attribution belongs here. Current
 // routing cannot assign yesterday's usage, and API estimates are not charges.
 export type CapacityFacts = {
+  /** Import snapshot time; a snapshot older than the period leaves a missing tail. */
+  asOf?: string | null;
   waits: {chat:string; account:string; ready:string; started:string|null; cause:"limit"|"outage"}[];
   usage: {id:string; account:string; at:string; role:string|null; tokens:number}[];
   charges: {id:string; account:string; at:string; kind:"subscription"|"metered"; currency:string; minor:number}[];
@@ -122,6 +124,11 @@ export function reportedFacts(facts: CapacityFacts | undefined, scope: TraceScop
   const delay = anyIncomplete ? null : allMs || null;
   const limitDelay = incomplete.limit ? null : limitMs || null;
   const outageDelay = incomplete.outage ? null : outageMs || null;
+  // The import is a point-in-time snapshot. A small grace covers the normal
+  // read/render delay for a fresh import; a snapshot materially older than the
+  // period end leaves a missing tail, so recorded waits are a lower bound.
+  const asOf = facts?.asOf ? timestamp(facts.asOf) : NaN;
+  const stale = Number.isFinite(asOf) && scope.end - asOf > 60_000;
   const totals = new Map<string,number>();
   let total = 0;
   for (const row of unique(facts?.usage ?? []).filter(visible)) {
@@ -157,7 +164,7 @@ export function reportedFacts(facts: CapacityFacts | undefined, scope: TraceScop
     });
   }
   return {
-    delay, limitDelay, outageDelay, incomplete,
+    delay, limitDelay, outageDelay, incomplete, stale,
     waits, limitWaits, outageWaits,
     roles, charges, outages: [...incidents.values()],
   };

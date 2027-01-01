@@ -37,9 +37,25 @@ export const routeReadinessSchema = z.object({
 }).strict();
 export type RouteReadiness = z.infer<typeof routeReadinessSchema>;
 
+/** A saved Kontor move receipt shown in the period view without opening the
+ * chat. `matched` is true only when a recorded timeline provider switch proves
+ * the exact move; an unmatched receipt is never a proven automatic takeover. */
+export const recordedMoveReceiptSchema = z.object({
+  chat: opaque,
+  start: z.iso.datetime({ offset: true }),
+  end: z.iso.datetime({ offset: true }),
+  from: z.string().max(48),
+  to: z.string().max(48),
+  fromModel: model,
+  toModel: model,
+  matched: z.boolean(),
+}).strict();
+export type RecordedMoveReceipt = z.infer<typeof recordedMoveReceiptSchema>;
+
 export const routeEvidenceSummarySchema = z.object({
   state: z.enum(["recorded", "absent", "unavailable"]).optional(),
   events: z.array(recordedRouteEventSchema).max(100),
+  receipts: z.array(recordedMoveReceiptSchema).max(100),
   readiness: z.array(routeReadinessSchema).max(100),
   partial: z.boolean(),
 }).strict();

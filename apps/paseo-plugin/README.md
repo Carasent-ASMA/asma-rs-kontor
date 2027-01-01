@@ -239,29 +239,42 @@ stable opaque tag, and never invent a letter for an offline account.
   display names and public model identifiers only: no raw chat content,
   account names, credentials, new hook or permission. Timeline reads and
   host-wide routing observations add to it; observed account route changes
-  have cause unknown. It survives worker restart and plugin rollback because
-  it is a separate file the prior plugin version never reads.
+  have cause unknown. Sampled routing and timeline observations of one switch
+  reconcile one-to-one in either arrival order and after restart, with
+  timestamp precision and UTC offsets normalized the same way; genuine
+  repeated A-to-B-to-A-to-B changes stay distinct. It survives worker restart
+  and plugin rollback because it is a separate file the prior plugin version
+  never reads.
 - **Automatic takeover** requires a successful Kontor move, its original
   exhaustion event and a matching host, chat, provider pair and event time.
   The latest 1,024 move receipts are kept in the worker and durably in the
-  private route evidence store, so proof survives restart. Native history can
+  private route evidence store, so proof survives restart. The period view
+  lists saved move receipts without opening their chats and marks which are
+  proved by a recorded timeline provider switch. An unmatched receipt is shown
+  only as a move receipt, never as an automatic takeover. Native history can
   still prove the move. Model names are limited to recognized public
   identifiers.
 - The availability bars distinguish observed coverage from confirmed closed
   limits. Account time adds closed spans; a limit carried in from before the
-  period is clipped to the period and not counted as a new hit. A reset
-  crossing inside a block withholds its duration even when another quota
-  window observed the account. A continuous same-cycle observation exactly at
-  the exclusive period end proves coverage to that boundary only and never
-  supplies in-period usage or events; coverage is never fabricated after the
-  last sample. Elapsed time counts concurrent limits once. Work delayed keeps
-  recorded limit-caused and outage-caused waits separate; overlapping waits
-  in one chat count once, and a missing start makes the affected delay
-  unknown. Vendor incidents are linked to accounts and route events by
-  matching provider and recorded time only, never shown as a cause or
-  inferred from proximity. Shares require historical token attribution.
-  Dated fees and metered spend use their recorded currencies. Missing evidence
-  stays unknown. No charges are estimated from balances or subscription limits.
+  period is clipped to the period and not counted as a new hit. A block ending
+  at its own observed reset is counted through the ready observation; an
+  interior or unproved reset crossing withholds its duration even when another
+  quota window observed the account. A continuous same-cycle observation
+  bracketing the exclusive period end within the sampling cadence proves
+  coverage to that boundary only and never supplies in-period usage, peaks or
+  events; a post-period bracketing value is not exposed, and coverage is never
+  fabricated after a cadence gap, reset change or unknown reading. Elapsed
+  time counts concurrent limits once. Work delayed keeps recorded
+  limit-caused and outage-caused waits separate; overlapping waits in one chat
+  count once, and a missing start makes the affected delay unknown. A records
+  snapshot more than a minute older than the period end leaves a missing tail,
+  so its delay totals are marked incomplete. Vendor incidents are linked to accounts and
+  route events by matching provider and recorded time only, never shown as a
+  cause or inferred from proximity. Shares require historical token
+  attribution. Dated fees and metered spend use their recorded currencies.
+  Missing evidence stays unknown. No charges are estimated from balances or
+  subscription limits. Narrow screens and enlarged text stack the totals,
+  account names and rows instead of breaking words mid-token.
 - The exact table under **Coverage, gaps and exact values** pages 40
   observations at a time. Coverage is the union of continuous observed
   intervals in the selected series, not the sum of account or source coverage
@@ -393,7 +406,9 @@ Kontor role or `null` for unassigned usage. Subscription and metered charges
 use nonnegative minor units and the original ISO currency. A wait records an
 explicit `limit` or `outage` cause; only a wait with a recorded start
 contributes to observed delay and a missing start leaves that delay unknown.
-Record outages independently of account status. Incidents are linked to
+An `asOf` snapshot more than a minute before the viewed period end marks
+recorded delay totals incomplete because later waits may be missing. Record outages independently of
+account status. Incidents are linked to
 outage waits and route events only when the recorded provider matches and
 the times overlap, never as a cause from proximity. Use explicit offsets and
 a snapshot time at or after every record. The limits are 4,096 usage entries,

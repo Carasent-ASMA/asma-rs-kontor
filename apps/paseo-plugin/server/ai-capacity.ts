@@ -5,10 +5,10 @@ import {
   readStats, readProviders, readCapacity, readRouting, readSwitches, readTimeline,
   type CapacityScope,
 } from "../shared/ai-capacity";
-import { accountRouting, nativeReports, recentSwitches, historyRouting } from "./capacity-reports";
+import { accountRouting, nativeReports, recentSwitches, historyRouting, capacitySourceName } from "./capacity-reports";
 import { createCapacityHistory } from "./capacity-history";
 import { capacityHistorySchema } from "../shared/capacity-history";
-import type { RouteEvidenceService } from "./capacity-route-evidence";
+import type { RouteEvidenceService, StoredMoveReceipt } from "./capacity-route-evidence";
 import { bounded, connected, openLocal, timeout, type Open } from "./capacity-host";
 import { startCapacitySampling } from "./capacity-sampler";
 
@@ -93,14 +93,18 @@ export function contributeCapacity(
     const durable = routes && history.identity ? await routes.read({ hostId: scope.hostId, agentId: scope.agentId }) : null;
     const applied = durable && durable.state === "recorded"
       ? { events: durable.events, receipts: durable.receipts, truncated: durable.partial } : undefined;
-    const result = recentSwitches(page.entries, scope.agentId, scope.hostId, history.identity, server, applied);
+    const confirmedReceipts: StoredMoveReceipt[] = [];
+    const result = recentSwitches(page.entries, scope.agentId, scope.hostId, history.identity, server, applied, confirmedReceipts);
     if (!durable) return result;
     let recordedState = durable.state;
     if (history.identity && durable.state !== "unavailable") {
       const fresh = result.events.filter(event => !event.recorded);
-      if (fresh.length) {
+      const marked = new Set(durable.receipts.filter(receipt => receipt.matched === true).map(receipt => receipt.row));
+      const unmarked = [...new Map(confirmedReceipts.filter(receipt => !marked.has(receipt.row))
+        .map(receipt => [receipt.row, receipt])).values()];
+      if (fresh.length || unmarked.length) {
         const wrote = await routes!.recordSwitches({
-          hostId: scope.hostId, agentId: scope.agentId, events: fresh, at: Date.now(),
+          hostId: scope.hostId, agentId: scope.agentId, events: fresh, at: Date.now(), matchedReceipts: unmarked,
         });
         if (durable.state === "absent" && wrote) recordedState = "recorded";
       }
@@ -114,7 +118,9 @@ export function contributeCapacity(
       if (!routes || !history.identity) return data;
       const stored = await routes.read({ hostId: input.hostId });
       if (stored.state !== "recorded") {
-        return capacityHistorySchema.parse({ ...data, routeEvidence: { state: stored.state, events: [], readiness: [], partial: false } });
+        return capacityHistorySchema.parse({
+          ...data, routeEvidence: { state: stored.state, events: [], receipts: [], readiness: [], partial: false },
+        });
       }
       const from = Date.parse(data.from), to = Date.parse(data.to);
       const inPeriod = stored.events.filter(event => event.at >= from && event.at < to);
@@ -122,12 +128,53 @@ export function contributeCapacity(
         chat: event.chat, at: new Date(event.at).toISOString(), reason: event.reason, outcome: event.outcome,
         continuation: event.continuation !== null, ...(event.route ? { route: event.route } : {}),
       }));
+      const overlappingReceipts = stored.receipts.filter(receipt => receipt.end >= from && receipt.start < to);
+      const automatic = stored.events.filter(event => event.source === "timeline" &&
+        event.route?.kind === "provider" && event.route.automatic === true);
+      const receiptRows = [...overlappingReceipts]
+        .sort((left, right) => right.start - left.start || right.end - left.end)
+        .slice(0, 100);
+      const receiptMatch = (receipt: StoredMoveReceipt, index: number) => {
+        const event = automatic[index]!;
+        if (event.chat !== receipt.chat || event.route?.kind !== "provider") return false;
+        return event.route.from === capacitySourceName(receipt.from) &&
+          event.route.to === capacitySourceName(receipt.to) &&
+          event.at >= receipt.start && event.at <= receipt.end;
+      };
+      const consumed = new Set<number>();
+      // A persisted match came from an exact row, chat, provider pair and time
+      // proof. Consume its matching timeline event so an unmatched neighbour
+      // cannot inherit that proof.
+      for (const receipt of receiptRows) {
+        if (receipt.matched !== true) continue;
+        const index = automatic.findIndex((_, i) => !consumed.has(i) && receiptMatch(receipt, i));
+        if (index >= 0) consumed.add(index);
+      }
+      // Compatibility fallback for route stores written before the match flag:
+      // only mark an unambiguous one-to-one receipt/event pair.
+      const fallback = new Set<StoredMoveReceipt>();
+      for (const receipt of receiptRows) {
+        if (receipt.matched === true) continue;
+        const possible = automatic.map((_, index) => index).filter(index => !consumed.has(index) && receiptMatch(receipt, index));
+        if (possible.length !== 1) continue;
+        const index = possible[0]!;
+        const candidates = receiptRows.filter(other => other.matched !== true && receiptMatch(other, index));
+        if (candidates.length === 1) { fallback.add(receipt); consumed.add(index); }
+      }
+      const receipts = receiptRows.map(receipt => {
+        const fromName = capacitySourceName(receipt.from), toName = capacitySourceName(receipt.to);
+        return {
+          chat: receipt.chat, start: new Date(receipt.start).toISOString(), end: new Date(receipt.end).toISOString(),
+          from: fromName, to: toName, fromModel: receipt.fromModel, toModel: receipt.toModel,
+          matched: receipt.matched === true || fallback.has(receipt),
+        };
+      });
       const readiness = [...stored.readiness].sort((left, right) => right.observedAt - left.observedAt).slice(0, 100)
         .map(row => ({ accountKey: row.account, state: row.state, observedAt: new Date(row.observedAt).toISOString() }));
       return capacityHistorySchema.parse({
         ...data,
-        routeEvidence: { state: "recorded", events, readiness,
-          partial: stored.partial || inPeriod.length > 100 || stored.readiness.length > 100 },
+        routeEvidence: { state: "recorded", events, receipts, readiness,
+          partial: stored.partial || inPeriod.length > 100 || overlappingReceipts.length > 100 || stored.readiness.length > 100 },
       });
     });
   });

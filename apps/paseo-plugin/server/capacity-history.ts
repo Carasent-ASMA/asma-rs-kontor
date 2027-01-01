@@ -365,11 +365,11 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
       const storedBySeries = new Map<string, StorePoint[]>();
       for (const point of store.points) {
         const series = store.series[point.s];
-        if (!series || series.host !== hostId || point.a > to) continue;
+        if (!series || series.host !== hostId) continue;
         const stored = storedBySeries.get(point.s);
         if (stored) stored.push(point);
         else storedBySeries.set(point.s, [point]);
-        if (point.a < from || point.a === to) continue;
+        if (point.a < from || point.a >= to) continue;
         const list = bySeries.get(point.s) ?? [];
         list.push({
           at: iso(point.a), collectedAt: iso(point.c),
@@ -380,9 +380,10 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         });
         bySeries.set(point.s, list);
       }
-      // The exclusive end reading is coverage evidence only. It may extend a
-      // continuous same-cycle run to `to`; it never supplies in-period usage
-      // or events and is never synthesized after the last real observation.
+      // The exclusive end reading is coverage evidence only. A real observation
+      // at `to`, or the first real observed bracket after `to` within allowed
+      // cadence and the same reset cycle, may extend coverage to `to`; it never
+      // supplies in-period usage or events. A bracketing value is never exposed.
       const maxGap = coverageGapMs(sampleIntervalMs);
       for (const [seriesKey, points] of bySeries) {
         const sorted = sortPoints(points);
@@ -390,17 +391,22 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         if (!last || last.endpoint) continue;
         const all = [...(storedBySeries.get(seriesKey) ?? [])].sort((left, right) => left.a - right.a);
         const previous = all.filter(point => point.a < to).at(-1);
-        const endpoint = all.find(point => point.a === to && point.q === "observed");
+        const atOrAfter = all.find(point => point.a >= to);
+        const exact = atOrAfter?.a === to && atOrAfter.q === "observed" ? atOrAfter : undefined;
+        const bracket = !all.some(point => point.a === to) && atOrAfter !== undefined && atOrAfter.a > to &&
+          atOrAfter.q === "observed" ? atOrAfter : undefined;
+        const continuation = exact ?? bracket;
         // The last stored point before `to` must be the last returned observed
         // point and must continue the same reset cycle within the cadence.
-        if (endpoint && previous && previous.a === Date.parse(last.at) && previous.q === "observed" &&
+        if (continuation && previous && previous.a === Date.parse(last.at) && previous.q === "observed" &&
           last.quality === "observed" && sameReset(previous.r !== null ? iso(previous.r) : null,
-          endpoint.r !== null ? iso(endpoint.r) : null) && to - previous.a <= maxGap) {
+          continuation.r !== null ? iso(continuation.r) : null) && continuation.a - previous.a <= maxGap) {
           bySeries.set(seriesKey, [...sorted, {
-            at: iso(endpoint.a), collectedAt: iso(endpoint.c),
-            used: endpoint.u, reset: endpoint.r !== null ? iso(endpoint.r) : null,
-            quality: endpoint.q, endpoint: true as const,
-            ...(endpoint.f !== null ? { observedFrom: iso(endpoint.f) } : {}),
+            at: iso(to), collectedAt: iso(continuation.c),
+            used: bracket ? previous.u : continuation.u,
+            reset: continuation.r !== null ? iso(continuation.r) : null,
+            quality: "observed", endpoint: true as const,
+            ...(!bracket && continuation.f !== null ? { observedFrom: iso(continuation.f) } : {}),
           }]);
         }
       }
