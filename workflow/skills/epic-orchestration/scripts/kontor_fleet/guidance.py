@@ -1177,10 +1177,10 @@ def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
                 if outcome == "verified" and (state.get("delivery") or {}).get("lifecycle"):
                     from . import handoff
                     handoff.retain(db, goal, state, fields, payload)
-                if (outcome == "failed" and state.get("phase") == "accepted"
-                        and (state.get("delivery") or {}).get("lifecycle") and not state["delivery"].get("review")):
+                if (outcome == "failed" and state.get("phase") == "accepted" and state.get("attempts")
+                        and not (state.get("delivery") or {}).get("review")):
                     from . import review_history
-                    review_history.retain_review(db, state, fields)
+                    review_history.retain_review(db, state, fields, writer_goal=goal)
                 if (state.get("delivery") or {}).get("review"):
                     from . import quality
                     quality.capture(db, identity, state, payload)

@@ -206,6 +206,10 @@ class PriorWriter(unittest.TestCase):
         findings = "Correct the mobile ordering."
         _, digest = h.record(root, outcome="failed", executor=worker,
                              evidence=dict(revision=self.commit, findings=findings))
+        with delivery._snapshot(h.project) as db:
+            stored = db.execute("SELECT evidence,action FROM delivery_receipts WHERE assignment_id=?",
+                                (self.assignment,)).fetchone()
+            self.assertEqual(stored, (str(h.root / (root + ".evidence.json")), None))
         history = [dict(assignment_id=self.assignment, goal_id=root, evidence=digest,
                         rejected_commit=self.commit, findings=findings, round=1)]
         job, place, _ = h.native_bundle_and_intent(
@@ -249,7 +253,19 @@ class PriorWriter(unittest.TestCase):
             pin = lifecycle.extension(identity)["prior_writers"][task]
             other = dict(lineage=[[pin["assignment"], root, "0" * 64]])
             self.assertFalse(prior_writer.follows(db, pin, other))
-        self.finish_review("mobile-fix")
+        previous = h.root / (root + ".evidence.json")
+
+        def inspect_fix(state):
+            pending = state["delivery"]["review_findings"]
+            key, = pending
+            self.assertEqual(pending[key]["source"], digest)
+            self.assertEqual(json.loads(previous.read_bytes())["evidence"]["findings"], findings)
+            self.assertEqual(h.git_at(self.frozen, "show", self.commit + ":fixed.txt"), "fixed")
+            checks = {key: dict(outcome="fixed", check="Read fixed.txt at " + self.commit,
+                                observed="The correction marker contains fixed.")}
+            return "Review dispositions: " + json.dumps(checks) + "\nPASS"
+
+        self.finish_review("mobile-fix", report=inspect_fix)
 
     def test_check_then_audit(self):
         self.check_then_audit(started=False)
@@ -277,7 +293,7 @@ class PriorWriter(unittest.TestCase):
             h.record(f.case.root, outcome="verified", executor=f.case.worker, evidence=dict(revision=commit))
         return self.finish_review(f.case.root, complete=complete)
 
-    def finish_review(self, writer, *, complete=True, reject=False):
+    def finish_review(self, writer, *, complete=True, reject=False, report=None):
         f, h, frozen, commit = self.f, self.h, self.frozen, self.commit
         base = h.root if complete else h.root / ("review-" + writer)
         if not complete:
@@ -316,9 +332,10 @@ class PriorWriter(unittest.TestCase):
             h.world.process_requests()
             with patch.dict(os.environ, PASEO_AGENT_ID=reviewer):
                 self.assertEqual(delegation.accept(h.root, goal, f.watch)["executor"], reviewer)
-            f.suite.terminal(job, place, proposal["binding"], "pass")
+            answer = report(h.state(goal)) if report else "PASS"
+            f.suite.terminal(job, place, proposal["binding"], "pass", answer=answer)
         h.record(goal, outcome="verified", executor=reviewer,
-                 evidence=dict(revision=commit, role="QA", verdict="pass", answer="PASS"))
+                 evidence=dict(revision=commit, role="QA", verdict="pass", answer=answer))
         qa = h.root / (goal + ".evidence.json")
         self.assertEqual(h.state(f.case.root), self.state)
         settled, _ = h.record(writer, outcome="verified", executor=f.case.worker, verifier=reviewer,
@@ -336,7 +353,7 @@ class PriorWriter(unittest.TestCase):
         f.suite.commit = commit
         with self.assertRaises(ValueError):
             fixture.lead_goal.release_check(f.watch, "SYN-2", commit, [str(qa)])
-        audit = f.checked("AUD", "reject") if reject else f.checked("AUD")
+        audit = f.checked("AUD", "reject") if reject else f.checked("AUD", report=report)
         if not complete:
             return dict(writer=str(f.suite.receipt), checks=[str(qa), str(audit)])
         for place in (None, "this Mac"):

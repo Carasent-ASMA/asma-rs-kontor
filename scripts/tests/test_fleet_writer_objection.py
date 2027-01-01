@@ -13,8 +13,19 @@ task = settlement.task
 
 
 def test_corrected_writer_needs_a_disposition_even_after_qa_passed(task):
+    verify_correction(task, reserved=False)
+
+
+def test_writer_reassessed_after_sealed_pass(task):
+    verify_correction(task, reserved=True)
+
+
+def verify_correction(task, *, reserved):
     reviewer, digest = task.verify("QA", "pass")
     h = task.h
+    if reserved:
+        stale = settlement.issue(task, "PASS")
+        charges = task.case.charges()
     original = json.loads(task.receipt.read_bytes())
     failure = dict(assignment_id=original["assignment_id"], executor=original["executor"],
                    verifier=reviewer, outcome="failed",
@@ -24,6 +35,18 @@ def test_corrected_writer_needs_a_disposition_even_after_qa_passed(task):
     request = h.root / "direct.json"
     request.write_text(json.dumps(dict(failure, original_evidence_path=str(task.receipt), evidence_path=str(path))))
     assert guidance.record(h.root, request)["recorded"]
+    if reserved:
+        with pytest.raises(guidance.GuidanceError):
+            settlement.record(task, stale, "PASS", retire=False)
+        assert settlement.record(task, stale, "PASS")
+        assert not settlement.record(task, stale, "PASS")
+        assert task.case.charges() == charges
+        attempt = h.state(stale)["attempts"][-1]
+        with delivery._snapshot(h.project) as db:
+            assert db.execute("SELECT outcome FROM results WHERE assignment_id=?",
+                              (attempt["assignment_id"],)).fetchone() == ("inconclusive",)
+        h.world.close_worker(attempt["agent_id"])
+        h.world.write()
     task.case.now += 301
     with patch.object(task, "reassess", return_value=(original, path)):
         task.correct(reviewer, digest, "Repair reset")

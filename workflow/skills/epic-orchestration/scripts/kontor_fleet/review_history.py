@@ -13,15 +13,27 @@ def _exists(db, table):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
 
 
-def retain_review(db, state, fields):
+def retain_review(db, state, fields, *, writer_goal=None):
     """Use the handoff receipt index for failures and non-verdict reports. Never schedule an action."""
     from . import reply
 
-    token = state["delivery"]
-    goal = token["goal"]
+    token = state.get("delivery") or {}
+    goal = writer_goal if writer_goal is not None else token["goal"]
     if not _exists(db, "supervised") or not db.execute("SELECT 1 FROM supervised WHERE goal=?", (goal,)).fetchone():
         return
-    request = reply._registered(db, goal, state["watch_intent"])
+    if writer_goal is not None and not token.get("lifecycle"):
+        # A pre-Goal writer can be taken up later. Only retain a locator
+        # for a registered writer. Never turn a failed result into a send.
+        attempt = state["attempts"][-1]
+        key = attempt.get("work_key") or []
+        if len(key) != 2 or key[0] not in ("SWE", "DEV") or "writer_epic" not in attempt:
+            return
+        try:
+            request = reply._registered(db, goal, state["watch_intent"])
+        except (KeyError, ValueError):
+            return  # Do not suppress a negative receipt if supervision moved.
+    else:
+        request = reply._registered(db, goal, state["watch_intent"])
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
         assignment_id TEXT PRIMARY KEY, writer TEXT NOT NULL, request TEXT NOT NULL,
         evidence TEXT NOT NULL, adverse TEXT, action TEXT)""")
@@ -75,10 +87,10 @@ def capture_route(db, review, route):
             raise d.Hold("review_capture", "Use an independent working capture route for this review.")
 
 
-def _lineage(db, review):
+def _correction(db, review):
     row = db.execute("SELECT body FROM dispatch JOIN pins ON goal=goal_id WHERE assignment_id=?",
                      (review["writer"],)).fetchone()
-    return (json.loads(row[0]).get("correction_proof") or {}).get("lineage", []) if row else []
+    return (json.loads(row[0]).get("correction_proof") or {}) if row else {}
 
 
 def _reports(db, review):
@@ -87,7 +99,7 @@ def _reports(db, review):
     for key, state in _predecessors(db, review):
         seen.add(key)
         yield key, state
-    for writer, *_ in _lineage(db, review):
+    for writer, *_ in _correction(db, review).get("lineage", []):
         for key, body, outcome in db.execute("""
             SELECT p.assignment_id,d.body,r.outcome FROM dispatch d JOIN pins p ON d.goal=p.goal_id
             JOIN results r USING(assignment_id) WHERE json_extract(d.body,'$.delivery.review.writer')=?
@@ -197,10 +209,17 @@ def obligations(db, review, bundle):
             reports.append(dict(assignment=key, sha256=sha, revision=original["revision"], findings=keys, answer=answer))
     _ancestor_objections(db, review, bundle, reports, pending)
     covered = {item["source"] for item in pending.values()}
+    checkpoint = _correction(db, review).get("checkpoint") or {}
     for key, sha, late in _failures(db, review, covered):
         objection = _receipt(db, bundle, key, sha, late=late)
         d._require(objection["assignment_id"] == key and objection["outcome"] == "failed", "checkpoint_mismatch")
-        _objection(review, reports, pending, objection, sha, objection["evidence"].get("revision"))
+        revision = objection["evidence"].get("revision")
+        # Legacy failure receipts can omit the revision. Only the independently
+        # admitted checkpoint for this exact assignment and receipt can supply it.
+        if (revision is None and checkpoint.get("assignment_id") == key
+                and checkpoint.get("evidence") == sha and checkpoint.get("review_sha256")):
+            revision = checkpoint["revision"]
+        _objection(review, reports, pending, objection, sha, revision)
     return reports, pending
 
 
@@ -255,7 +274,7 @@ def _objection(review, reports, pending, objection, sha, revision):
 
 def _failures(db, review, covered):
     """Keep the writer's own failure unless its entire payload names a covered report."""
-    for key, goal, sha in _lineage(db, review):
+    for key, goal, sha in _correction(db, review).get("lineage", []):
         row = db.execute("""SELECT r.outcome, r.evidence_hash, a.original_evidence_hash, a.evidence_hash,
                                    coalesce(a.payload_hash, r.payload_hash)
                             FROM pins p JOIN results r USING(assignment_id)
@@ -288,6 +307,11 @@ def _failures(db, review, covered):
 
 def current(db, token):
     """A PASS cannot settle obligations outside the original assignment."""
+    # The writer can be challenged between the sealed reply and its
+    # settlement. A review of that result cannot certify a later correction.
+    writer = token["review"]["writer"]
+    if db.execute("SELECT 1 FROM reassessments WHERE assignment_id=?", (writer,)).fetchone():
+        raise guidance.GuidanceError("The reviewed writer result was reassessed. Review its correction.")
     if "review_findings" not in token:
         # Pre-upgrade orders did not bind prior reports. Accept a legacy
         # PASS only if authenticated history establishes no open findings.
