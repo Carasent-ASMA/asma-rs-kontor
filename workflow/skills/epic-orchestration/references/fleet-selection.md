@@ -762,6 +762,13 @@ older revision in the same repository must reach the next writer and
 both independent reviewers. Recover the exact evidence named in the
 assignment and verify the correction on a new revision.
 
+A verified review receipt proves the reviewer answered. Fleet retains
+the verdict even for older epic tasks outside quality reporting. If an
+earlier reader retained no verdict, keep dependent sends on hold. Recover
+the original review files. Use the checked successor procedure above for
+a new integration after confirmed passes, or correct a rejected revision.
+Never infer approval from receipt alone.
+
 If a new adverse report invalidates a linked writer’s starting revision
 before the first commit, stop and independently confirm that failure.
 Record the failed assignment with exactly two evidence fields. Use

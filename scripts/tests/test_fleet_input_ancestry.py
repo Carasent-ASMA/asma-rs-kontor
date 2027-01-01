@@ -12,6 +12,82 @@ class InputAncestry(unittest.TestCase):
     def test_late_ancestor_review_and_replacement(self):
         self.check_replacement(current=False)
 
+    def test_untracked_rejection(self):
+        """Old epic tasks have review obligations outside quality reporting."""
+        from unittest.mock import patch
+        from kontor_fleet import quality
+
+        case = support.Refresh()
+        self.addCleanup(case.doCleanups)
+        # Reproduce a pre-quality epic and then use the current reader.
+        with patch.object(quality, "plan", return_value={}):
+            case.setUp()
+        x, h = case.x, case.h
+        first = case.original(0)
+        checked = case.c.checked
+        files = None
+
+        def late_reject(role, verdict="pass"):
+            nonlocal files
+            if role == "QA":
+                files = x.files("integrate", "cli", follows=first)
+                case.interrupt(files)
+                return checked(role, "reject")
+            return checked(role, verdict)
+
+        with patch.object(case.c, "checked", late_reject):
+            case.move_module(case.module, "derived")
+        receipt = json.loads(Path(case.module["checks"][0]).read_text())
+        review = h.state(receipt["evidence"]["order"])
+        self.assertIn("reply_proof", review)
+        self.assertNotIn("review_end", review)
+        self.assertNotIn("quality_tracking", review["delivery"])
+        self.assertEqual(receipt["outcome"], "verified")
+        self.assertEqual(receipt["evidence"]["verdict"], "reject")
+        self.assertEqual(quality.report(h.project)["tasks"], [])
+        token = h.state("integrate")["delivery"]
+        record = delivery._read(token["id"], envelope=True)
+        part = integration.current(record, support.pair.TASK, "cli")
+        before = x.counts()
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(db.execute(
+                "SELECT verdict, details FROM review_measures WHERE assignment_id=?",
+                (receipt["assignment_id"],)).fetchone(), ("reject", "{}"))
+            inputs = token["follows"]["inputs"]
+            successor._validate_history(db, record, token, inputs)
+            with self.subTest("new"), self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                integration.inputs(db, token["id"], record, support.pair.TASK, part)
+            with self.subTest("reserved"), self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                successor._validate_history(db, record, token, inputs, sending=True)
+        with self.subTest("send"), self.assertRaisesRegex(ValueError, "writer_unsettled"):
+            h.deliver(*files)
+        self.assertEqual(x.counts(), before)
+
+
+    def test_unmeasured_history(self):
+        """Reconcile an ambiguous old receipt through a checked successor."""
+        from unittest.mock import patch
+        from kontor_fleet import quality
+
+        case = support.Refresh()
+        self.addCleanup(case.doCleanups)
+        with patch.object(quality, "plan", return_value={}), patch.object(quality, "capture"):
+            case.setUp()
+        x, h = case.x, case.h
+        identity = h.state(case.c.case.root)["delivery"]["id"]
+        record = delivery._read(identity, envelope=True)
+        part = integration.current(record, support.pair.TASK, "cli")
+        before = x.counts()
+        with delivery._snapshot(h.project) as db:
+            with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                integration.inputs(db, identity, record, support.pair.TASK, part)
+        self.assertEqual(x.counts(), before)
+        case.move_module(case.module, "reconciled")
+        with delivery._snapshot(h.project) as db:
+            current = integration.inputs(db, identity, record, support.pair.TASK, part)
+        self.assertEqual(current["module"]["revision"], case.module_head())
+        self.assertEqual(quality.report(h.project)["tasks"], [])
+
     def test_current_review(self):
         self.check_replacement(current=True)
 

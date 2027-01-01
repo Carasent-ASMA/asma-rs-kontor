@@ -414,10 +414,12 @@ def capture(db, identity, state, payload):
         )
     ):
         return
-    # Leave pre-upgrade tickets outside the cohort. Never reopen their goal to save a result.
-    if not token.get("quality_tracking"):
+    # Preserve the verdict for dependent orders even on older epic tasks.
+    # An empty cohort cannot match any epic or ticket in reports or escalation.
+    cohort = token.get("quality_tracking", "")
+    if not cohort and payload["verdict"] not in ("pass", "reject"):
         return
-    data = _annotations(payload["answer"], review["role"])
+    data = _annotations(payload["answer"], review["role"]) if cohort else {}
     db.execute("""CREATE TABLE IF NOT EXISTS review_measures (
         assignment_id TEXT PRIMARY KEY, epic TEXT, task TEXT, role TEXT,
         revision TEXT, verdict TEXT, details TEXT)""")
@@ -425,7 +427,7 @@ def capture(db, identity, state, payload):
         "INSERT INTO review_measures VALUES (?,?,?,?,?,?,?)",
         (
             identity,
-            token["quality_tracking"],
+            cohort,
             token["task"],
             review["role"],
             review["revision"],

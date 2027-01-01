@@ -147,10 +147,14 @@ def disputed_input(db, writer):
         WHERE json_extract(d.body, '$.delivery.review.writer')=?""", (writer,)):
         if revised or adverse or outcome in ("failed", "intervention"):
             return True
-        if measured and db.execute("""
-                SELECT 1 FROM review_measures WHERE assignment_id=? AND verdict='reject'
-                """, (assignment,)).fetchone():
-            return True
+        if outcome == "verified":
+            # Verified means the reviewer answered. Old receipts without a
+            # retained verdict cannot distinguish a PASS from a REJECT.
+            verdict = measured and db.execute("""
+                SELECT verdict FROM review_measures WHERE assignment_id=?
+                """, (assignment,)).fetchone()
+            if not verdict or verdict[0] != "pass":
+                return True
     return False
 
 
