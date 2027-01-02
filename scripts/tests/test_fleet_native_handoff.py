@@ -1205,6 +1205,7 @@ else:
                 if account in unavailable_accounts:
                     continue
                 return dict(
+                    binding_key=binding,
                     provider=provider,
                     account=account,
                     model="a/b",
