@@ -322,6 +322,8 @@ struct TrialStart {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 struct PrState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<origin::Binding>,
     chat: Option<String>,
     /// Whether this pull request currently holds one of the two work slots.
     #[serde(default)]
@@ -855,6 +857,8 @@ async fn fetch_exact(
     }
 }
 
+mod origin;
+
 fn role_allowed(agent: &PaseoAgent) -> bool {
     agent
         .labels
@@ -1006,6 +1010,17 @@ async fn find_lead(
     state: &PrState,
     folder: &Path,
 ) -> Res<Option<(LeadBinding, &'static str)>> {
+    if let Some(binding) = &state.origin {
+        ensure(!state.retired.contains(&binding.lead.chat), LEAD_UNPROVEN)?;
+        let lead = fetch_exact(paseo, &binding.lead.chat, folder)
+            .await?
+            .ok_or(LEAD_UNPROVEN)?;
+        ensure(binding.matches(&lead, key, reference), LEAD_UNPROVEN)?;
+        return Ok(Some((
+            binding.lead.clone(),
+            "verified_implementation_parent",
+        )));
+    }
     let mut conflicting = false;
     let mut role = state.selected.as_ref().map(|s| s.role.clone());
     let mut saved = None;
@@ -1050,6 +1065,7 @@ async fn find_lead(
         .filter_map(PaseoAgent::parent_agent_id)
         .filter(|id| !state.retired.contains(*id))
         .collect();
+    let exact_builder = !parents.is_empty();
     if parents.is_empty()
         && let Some(id) = builders
             .iter()
@@ -1114,6 +1130,12 @@ async fn find_lead(
     if active {
         eligible.retain(|(a, _)| a.archived_at.is_none());
     } else {
+        // A PR-specific builder link is stronger than archived ticket history.
+        // Wait for its active parent instead of reviving a retired assignment.
+        ensure(
+            !exact_builder || (eligible.is_empty() && saved.is_none()),
+            LEAD_UNPROVEN,
+        )?;
         ensure(!conflicting, LEAD_UNPROVEN)?;
         if let Some(binding) = saved {
             return Ok(Some((binding, "previous_handover")));
@@ -2310,6 +2332,7 @@ fn pending_subject_ids(p: &Pending) -> Vec<String> {
 struct Keeper<'a> {
     // Fresh GitHub evidence for every send, including retries and notices.
     tickets: BTreeMap<String, String>,
+    lead_claims: Option<BTreeMap<String, BTreeSet<String>>>,
     cfg: &'a Settings,
     paseo: &'a dyn PaseoTransport,
     now: Timestamp,
@@ -2842,6 +2865,11 @@ impl<'a> Keeper<'a> {
     }
 
     async fn verified_lead(&self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
+        if self.state.prs.get(key).is_some_and(|p| {
+            p.retired.contains(chat) && p.origin.as_ref().is_some_and(|o| o.lead.chat != chat)
+        }) {
+            return Ok(None);
+        }
         let agent = fetch_exact(self.paseo, chat, &self.cfg.folder)
             .await?
             .filter(possible_lead);
@@ -2858,7 +2886,10 @@ impl<'a> Keeper<'a> {
             ensure(
                 self.tickets
                     .get(key)
-                    .is_some_and(|ticket| owns_pull(a, ticket, key)),
+                    .is_some_and(|ticket| match self.ps_or_default(key).origin {
+                        Some(binding) => binding.matches(a, ticket, key),
+                        None => owns_pull(a, ticket, key),
+                    }),
                 LEAD_UNPROVEN,
             )?;
         }
@@ -2867,7 +2898,11 @@ impl<'a> Keeper<'a> {
 
     async fn fetch_agent_tracked(&mut self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
         let agent = self.verified_lead(key, chat).await?;
-        self.end_lookup_unknown(key, "lookup_confirmed")?;
+        // A listed archive can still lose selection. Do not clear the owner's
+        // question (or reset its timer) before the winner is confirmed.
+        if agent.as_ref().is_none_or(|a| a.archived_at.is_none()) {
+            self.end_lookup_unknown(key, "lookup_confirmed")?;
+        }
         Ok(agent)
     }
 
@@ -2918,6 +2953,7 @@ impl<'a> Keeper<'a> {
         let choice = self
             .archived_winner(key, &LeadBinding::from_agent(a))
             .await?;
+        self.end_lookup_unknown(key, "lookup_confirmed")?;
         if choice.chat == a.id {
             return Ok(false);
         }
@@ -4508,6 +4544,7 @@ fn merge_pr_state(dst: &mut PrState, src: PrState) {
         && dst.lookup_unknown_since.is_none()
         && !dst.needs_baseline
         && dst.retired.is_empty()
+        && dst.origin.is_none()
         && dst.selected.is_none()
         && !dst.admitted;
     if blank {
@@ -4568,6 +4605,7 @@ fn merge_pr_state(dst: &mut PrState, src: PrState) {
     dst.start_unconfirmed = dst.start_unconfirmed || src.start_unconfirmed;
     dst.admitted = dst.admitted || src.admitted;
     dst.needs_baseline = dst.needs_baseline || src.needs_baseline;
+    dst.origin = dst.origin.take().or(src.origin);
     dst.selected = dst.selected.take().or(src.selected);
     for chat in src.retired {
         dst.retired.insert(chat);
@@ -4623,6 +4661,7 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
     let (state, reset) = load_state(&cfg.folder, state_file, log_file, now)?;
     let first_live = cfg.send && !cfg.folder.join(STATE).exists() && !cfg.folder.join(LOG).exists();
     let mut k = Keeper {
+        lead_claims: None,
         tickets: BTreeMap::new(),
         cfg,
         paseo,
@@ -4768,9 +4807,21 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
 
     let open: BTreeSet<String> = ready.iter().map(Pull::reference).collect();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    // Bind on first sight of a published PR, even before its first comment.
+    for pr in &ready {
+        if let Err(error) = k.bind_origin(pr).await {
+            if error == STOP_MSG {
+                return Err(error);
+            }
+            failed.insert(pr.reference(), error);
+        }
+    }
 
     if cfg.send {
         for pr in &ready {
+            if failed.contains_key(&pr.reference()) {
+                continue;
+            }
             if let Err(error) = stop_check(&cfg.folder) {
                 k.save()?;
                 return Err(error);
@@ -4786,6 +4837,9 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
         }
     } else {
         for pr in &ready {
+            if failed.contains_key(&pr.reference()) {
+                continue;
+            }
             if let Err(error) = stop_check(&cfg.folder) {
                 k.save()?;
                 return Err(error);
@@ -4831,7 +4885,12 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
             } else {
                 None
             };
+            let ps = k.ps_or_default(&key);
             if let Some(why) = lookup
+                && (!pr.comments.is_empty()
+                    || !ps.active.is_empty()
+                    || ps.pending.is_some()
+                    || !ps.undelivered.is_empty())
                 && let Err(ask_error) = k.note_lookup_unknown(&key, why).await
             {
                 k.trouble(&key, Some(ask_error))?;
@@ -5280,6 +5339,9 @@ mod tests {
             "id": agent.id, "provider": "claude", "model": "m", "cwd": "/work",
             "status": agent.status, "labels": agent.labels,
         });
+        if let Some(cwd) = agent.labels.get("test.cwd") {
+            value["cwd"] = json!(cwd);
+        }
         if let Some(title) = &agent.title {
             value["title"] = json!(title);
         }
@@ -13459,6 +13521,7 @@ mod tests {
         let r = rig(true);
         let key = "example/demo#1";
         let k = Keeper {
+            lead_claims: None,
             tickets: BTreeMap::from([(key.into(), "KEY-1".into())]),
             cfg: &r.cfg,
             paseo: &r.paseo,
@@ -14397,6 +14460,7 @@ mod tests {
     fn r2_failed_update_runs_candidate_and_keeps_memory_unchanged() {
         let r = rig(true);
         let mut k = Keeper {
+            lead_claims: None,
             tickets: BTreeMap::new(),
             cfg: &r.cfg,
             paseo: &r.paseo,
@@ -16439,5 +16503,704 @@ mod tests {
         assert!(ps.pending.is_none());
         assert_eq!(ps.undelivered, vec!["c1".to_owned()]);
         assert_eq!(ps.refusals, 0);
+    }
+
+    fn restart_keeper(r: Rig) -> Rig {
+        let Rig { home, cfg, paseo } = r;
+        assert!(
+            cfg.folder.join("keeper.json").exists(),
+            "keeper state must be persisted before a restart"
+        );
+        // Every cycle already builds a fresh Keeper from keeper.json; rebuilding
+        // the rig drops all test-side handles and models a keeper restart over
+        // the same persisted state folder and fake Paseo daemon.
+        Rig { home, cfg, paseo }
+    }
+
+    #[tokio::test]
+    async fn implementation_missing_parent_lookup_unknown_then_verified_parent_after_restart() {
+        let mut r = rig(true);
+        r.cfg.only = vec!["example/demo#7".to_owned()];
+
+        // A matching archived chat must never be selected, messaged or reopened.
+        r.paseo.agent(
+            "lead-archived",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
+            None,
+            Some("2026-01-20T11:59:00Z"),
+            true,
+        );
+        // An active but mismatched PR keeps lead ownership ambiguous.
+        r.paseo.agent(
+            "lead-wrong-pr",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#8")],
+            None,
+            Some("2026-01-20T11:30:00Z"),
+            false,
+        );
+        // Exact original parent evidence points at a chat that is not present yet.
+        r.paseo.agent(
+            "builder-orig",
+            "idle",
+            &[("task", "KEY-1"), ("role", "SWE"), ("pr", "example/demo#7")],
+            Some("lead-orig"),
+            Some("2026-01-20T11:00:00Z"),
+            false,
+        );
+
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(
+            &mut pr,
+            entry("c1", "alice", at(1), "Please fix this.", "MEMBER"),
+        );
+        r.write(vec![pr.clone()]);
+
+        for minute in [2, 3, 5, 8, 11] {
+            r.cyc(minute).await.unwrap();
+            assert!(
+                r.paseo.calls().is_empty(),
+                "no handover before the lead is verified: {:?}",
+                r.paseo.calls()
+            );
+            assert!(r.paseo.delivered().is_empty());
+            assert!(
+                r.paseo
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .agents
+                    .get("lead-archived")
+                    .unwrap()
+                    .archived,
+                "the archived chat was reopened"
+            );
+            let ps = &r.state().prs["example/demo#7"];
+            assert!(
+                ps.owner_ask.is_none(),
+                "asked before the bounded lookup wait: {ps:?}"
+            );
+        }
+
+        r.cyc(12).await.unwrap();
+        let ps = r.state().prs["example/demo#7"].clone();
+        let ask = ps.owner_ask.clone().expect("lookup_unknown owner question");
+        assert_eq!(ask.reason, AskReason::LookupUnknown);
+        assert_eq!(ps.lookup_unknown_since, Some(at(2)));
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.delivered().is_empty());
+        let asked_lookup = |r: &Rig| {
+            r.logs()
+                .iter()
+                .filter(|l| l["event"] == "owner_asked" && l["reason"] == "lookup_unknown")
+                .count()
+        };
+        assert_eq!(asked_lookup(&r), 1);
+
+        // Restart while the lookup question is open: keep the exact prior
+        // question and do not guess from the archived or mismatched chat.
+        let r = restart_keeper(r);
+        r.cyc(13).await.unwrap();
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert_eq!(ps.owner_ask.as_ref(), Some(&ask));
+        assert_eq!(asked_lookup(&r), 1, "the held question was repeated");
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.delivered().is_empty());
+
+        // Evidence improves on later polling: the mismatched active lead
+        // retires and the exact original implementation parent becomes visible
+        // with the verified ticket and pull-request labels.
+        r.paseo.archive("lead-wrong-pr");
+        r.paseo.agent(
+            "lead-orig",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
+            None,
+            Some("2026-01-20T11:00:00Z"),
+            false,
+        );
+        r.cyc(14).await.unwrap();
+
+        let delivered = r.paseo.delivered();
+        assert_eq!(delivered.len(), 1, "calls={:?}", r.paseo.calls());
+        assert_eq!(delivered[0].chat, "lead-orig");
+        assert!(delivered[0].text.contains("#comment-c1"));
+        assert_eq!(handovers(&r.logs()), vec![vec!["c1".to_owned()]]);
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert!(ps.owner_ask.is_none(), "{ps:?}");
+        assert_eq!(ps.decisions.get("c1").map(String::as_str), Some("handed"));
+        assert_eq!(ps.chat.as_deref(), Some("lead-orig"));
+        assert!(r.paseo.calls().iter().all(|m| m.chat == "lead-orig"));
+        {
+            let inner = r.paseo.inner.lock().unwrap();
+            assert!(inner.agents.get("lead-archived").unwrap().archived);
+            assert!(inner.agents.get("lead-wrong-pr").unwrap().archived);
+        }
+        assert_eq!(asked_lookup(&r), 1);
+
+        // Restart after the verified handover: never deliver the same batch
+        // again, and keep later work on the same verified lead.
+        let r = restart_keeper(r);
+        r.cyc(15).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 1);
+        assert_eq!(r.paseo.calls().len(), 1);
+        assert_eq!(handovers(&r.logs()).len(), 1);
+
+        add_comment(
+            &mut pr,
+            entry("c2", "alice", at(16), "And this one.", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        r.cyc(17).await.unwrap();
+        let delivered = r.paseo.delivered();
+        assert_eq!(delivered.len(), 2, "calls={:?}", r.paseo.calls());
+        assert!(delivered.iter().all(|m| m.chat == "lead-orig"));
+        assert!(delivered[1].text.contains("#comment-c2"));
+        assert!(!delivered[1].text.contains("#comment-c1"));
+        assert_eq!(
+            handovers(&r.logs()),
+            vec![vec!["c1".to_owned()], vec!["c2".to_owned()]]
+        );
+        assert!(
+            r.paseo
+                .calls()
+                .iter()
+                .all(|m| m.chat != "lead-archived" && m.chat != "lead-wrong-pr")
+        );
+    }
+
+    #[tokio::test]
+    async fn implementation_archived_verified_lead_is_not_reopened() {
+        let mut r = rig(true);
+        r.cfg.only = vec!["example/demo#7".to_owned()];
+        r.paseo.agent(
+            "builder",
+            "idle",
+            &[("task", "KEY-1"), ("role", "SWE"), ("pr", "example/demo#7")],
+            Some("lead-orig"),
+            Some("2026-01-20T11:00:00Z"),
+            false,
+        );
+        r.paseo.agent(
+            "lead-orig",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
+            None,
+            Some("2026-01-20T11:00:00Z"),
+            false,
+        );
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(
+            &mut pr,
+            entry("c1", "alice", at(1), "Please fix this.", "MEMBER"),
+        );
+        r.write(vec![pr.clone()]);
+        r.cyc(2).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 1);
+        assert_eq!(r.paseo.delivered()[0].chat, "lead-orig");
+
+        // Archive the verified lead, restart, and add new work. The archived
+        // chat must not be messaged, reopened, or re-bound.
+        r.paseo.archive("lead-orig");
+        let r = restart_keeper(r);
+        add_comment(&mut pr, entry("c2", "alice", at(4), "Also this.", "MEMBER"));
+        r.write(vec![pr]);
+        for minute in [5, 8, 11, 14] {
+            r.cyc(minute).await.unwrap();
+        }
+
+        let calls = r.paseo.calls();
+        assert_eq!(calls.len(), 1, "archived chat got new work: {calls:#?}");
+        assert_eq!(calls[0].chat, "lead-orig");
+        assert!(!calls[0].text.contains("#comment-c2"));
+        let delivered = r.paseo.delivered();
+        assert_eq!(delivered.len(), 1);
+        assert!(!delivered[0].text.contains("#comment-c2"));
+        assert_eq!(handovers(&r.logs()), vec![vec!["c1".to_owned()]]);
+        assert!(
+            r.paseo
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get("lead-orig")
+                .unwrap()
+                .archived,
+            "the archived chat was reopened"
+        );
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert_eq!(ps.decisions.get("c1").map(String::as_str), Some("handed"));
+        assert_ne!(
+            ps.decisions.get("c2").map(String::as_str),
+            Some("handed"),
+            "c2 was handed to an archived chat"
+        );
+        assert!(
+            ps.active.iter().any(|a| a.id == "c1"),
+            "prior handed work was lost: {ps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn implementation_ambiguous_lead_holds_until_exact_parent_and_pr_verify() {
+        let mut r = rig(true);
+        r.cfg.only = vec!["example/demo#7".to_owned()];
+        for (id, role, updated) in [
+            ("lead-lsa", "LSA", "2026-01-20T11:00:00Z"),
+            ("lead-tpm", "TPM", "2026-01-20T11:30:00Z"),
+        ] {
+            r.paseo.agent(
+                id,
+                "idle",
+                &[("task", "KEY-1"), ("role", role), ("pr", "example/demo#7")],
+                None,
+                Some(updated),
+                false,
+            );
+        }
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(
+            &mut pr,
+            entry("c1", "alice", at(1), "Please fix this.", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        for minute in [2, 5, 8, 11] {
+            r.cyc(minute).await.unwrap();
+            assert!(r.paseo.calls().is_empty());
+            assert!(r.paseo.delivered().is_empty());
+            let ps = &r.state().prs["example/demo#7"];
+            assert!(ps.owner_ask.is_none(), "{ps:?}");
+        }
+        r.cyc(12).await.unwrap();
+        let ps = r.state().prs["example/demo#7"].clone();
+        let ask = ps.owner_ask.clone().expect("lookup_unknown owner question");
+        assert_eq!(ask.reason, AskReason::LookupUnknown);
+        let asked_lookup = |r: &Rig| {
+            r.logs()
+                .iter()
+                .filter(|l| l["event"] == "owner_asked" && l["reason"] == "lookup_unknown")
+                .count()
+        };
+        assert_eq!(asked_lookup(&r), 1);
+
+        // Restart with the conflicting roles still present: keep the prior
+        // question and never deliver to either chat.
+        let r = restart_keeper(r);
+        r.cyc(13).await.unwrap();
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert_eq!(ps.owner_ask.as_ref(), Some(&ask));
+        assert_eq!(asked_lookup(&r), 1);
+        assert!(r.paseo.calls().is_empty());
+
+        // The conflicting role archives and exact parent evidence verifies the
+        // LSA chat as the original lead.
+        r.paseo.archive("lead-tpm");
+        r.paseo.agent(
+            "builder",
+            "idle",
+            &[("task", "KEY-1"), ("role", "SWE"), ("pr", "example/demo#7")],
+            Some("lead-lsa"),
+            Some("2026-01-20T11:45:00Z"),
+            false,
+        );
+        r.cyc(14).await.unwrap();
+        let delivered = r.paseo.delivered();
+        assert_eq!(delivered.len(), 1, "calls={:?}", r.paseo.calls());
+        assert_eq!(delivered[0].chat, "lead-lsa");
+        assert!(delivered[0].text.contains("#comment-c1"));
+        assert_eq!(handovers(&r.logs()), vec![vec!["c1".to_owned()]]);
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert!(ps.owner_ask.is_none(), "{ps:?}");
+        assert_eq!(ps.chat.as_deref(), Some("lead-lsa"));
+        assert!(
+            r.paseo.calls().iter().all(|m| m.chat == "lead-lsa"),
+            "a conflicting or archived chat was messaged: {:?}",
+            r.paseo.calls()
+        );
+        assert!(
+            r.paseo
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get("lead-tpm")
+                .unwrap()
+                .archived
+        );
+        assert_eq!(asked_lookup(&r), 1);
+
+        // Restart after handover: no duplicate delivery.
+        let r = restart_keeper(r);
+        r.cyc(15).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 1);
+        assert_eq!(r.paseo.calls().len(), 1);
+        assert_eq!(handovers(&r.logs()).len(), 1);
+    }
+    fn origin_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn ownership_room() -> (Rig, PathBuf, PathBuf, Value) {
+        let mut r = rig(true);
+        r.cfg.only = vec!["example/demo#7".into()];
+        let root = fs::canonicalize(r.home.path()).unwrap();
+        let path = root.join(".worktrees/key-1/demo");
+        fs::create_dir_all(&path).unwrap();
+        let git = origin_git;
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["remote", "add", "origin", "git@github.com:example/demo.git"],
+        );
+        git(&root, &["commit", "--allow-empty", "-m", "baseline"]);
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/KEY-1-add",
+                path.to_str().unwrap(),
+            ],
+        );
+        let head = git(&path, &["rev-parse", "HEAD"]);
+        let mut pr = qa_pr(7, "KEY-1", &head);
+        add_comment(&mut pr, entry("c1", "alice", at(1), "Fix", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        (r, root, path, pr)
+    }
+
+    fn origin_seat(r: &Rig, root: &Path, path: &Path, id: &str, exact: bool) {
+        let mut labels = vec![
+            ("test.cwd", root.to_str().unwrap()),
+            ("role", "LSA"),
+            ("jira.issue", "KEY-2"),
+        ];
+        if exact {
+            labels.extend([("task", "KEY-1"), ("pr", "example/demo#7")]);
+        }
+        r.paseo.agent(id, "idle", &labels, None, None, false);
+        r.paseo.agent(
+            &format!("builder-{id}"),
+            "closed",
+            &[
+                ("test.cwd", path.to_str().unwrap()),
+                ("role", "SWE"),
+                ("epic", "KEY-2"),
+                ("task", "KEY-1"),
+                ("orchestration", "paseo-direct"),
+            ],
+            Some(id),
+            None,
+            true,
+        );
+    }
+
+    #[tokio::test]
+    async fn originating_builder_requires_fresh_checkout_after_the_head_changes() {
+        let (r, root, path, mut pr) = ownership_room();
+        origin_seat(&r, &root, &path, "original", false);
+        r.cyc(2).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        add_comment(&mut pr, entry("c2", "alice", at(3), "Second", "MEMBER"));
+        pr["headRefOid"] = json!("a".repeat(40));
+        r.write(vec![pr.clone()]);
+        r.cyc(4).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        origin_git(&path, &["commit", "--allow-empty", "-m", "next"]);
+        pr["headRefOid"] = json!(origin_git(&path, &["rev-parse", "HEAD"]));
+        r.write(vec![pr]);
+        origin_git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:example/other.git",
+            ],
+        );
+        r.cyc(5).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        origin_git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:example/demo.git",
+            ],
+        );
+        origin_git(&path, &["branch", "-m", "feat/KEY-1-different"]);
+        r.cyc(6).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        origin_git(&path, &["branch", "-m", "feat/KEY-1-add"]);
+        let r = restart_keeper(r);
+        for n in [7, 8] {
+            r.cyc(n).await.unwrap();
+        }
+        let sent = r.paseo.delivered();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].chat, "original");
+    }
+
+    #[tokio::test]
+    async fn originating_builder_does_not_alert_on_an_empty_pr() {
+        let (r, root, path, pr) = ownership_room();
+        let head = pr["headRefOid"].as_str().unwrap();
+        r.write(vec![qa_pr(7, "KEY-1", head)]);
+        origin_seat(&r, &root, &path, "old", false);
+        r.paseo.archive("old");
+        for n in [1, 14] {
+            r.cyc(n).await.unwrap();
+        }
+        assert!(
+            r.state()
+                .prs
+                .get("example/demo#7")
+                .is_none_or(|p| p.owner_ask.is_none())
+        );
+        assert!(r.paseo.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn originating_builder_preserves_a_unique_active_label_on_first_discovery() {
+        for mode in ["shared", "unpushed", "archived", "missing"] {
+            let (r, root, path, _) = ownership_room();
+            if matches!(mode, "shared" | "unpushed") {
+                origin_seat(
+                    &r,
+                    if mode == "shared" { &path } else { &root },
+                    &path,
+                    "current",
+                    true,
+                );
+                if mode == "unpushed" {
+                    origin_git(&path, &["commit", "--allow-empty", "-m", "local"]);
+                }
+            } else {
+                origin_seat(&r, &root, &path, "former", false);
+                if mode == "archived" {
+                    r.paseo.archive("former");
+                } else {
+                    r.paseo.inner.lock().unwrap().agents.remove("former");
+                }
+                r.paseo.agent(
+                    "current",
+                    "idle",
+                    &[("task", "KEY-1"), ("pr", "Example/Demo#7"), ("role", "LSA")],
+                    None,
+                    None,
+                    false,
+                );
+            }
+            r.cyc(2).await.unwrap();
+            let r = restart_keeper(r);
+            r.cyc(3).await.unwrap();
+            let sent = r.paseo.delivered();
+            assert_eq!(sent.len(), 1, "{mode}");
+            assert_eq!(sent[0].chat, "current");
+            assert!(r.state().prs["example/demo#7"].origin.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_stale_checkout_cannot_revive_or_choose_between_claimants() {
+        for archived in [true, false] {
+            let (r, _, path, _) = ownership_room();
+            origin_seat(&r, &path, &path, "former", true);
+            if archived {
+                r.paseo.archive("former");
+            } else {
+                r.paseo.agent(
+                    "rival",
+                    "idle",
+                    &[("task", "KEY-1"), ("pr", "Example/Demo#7"), ("role", "LSA")],
+                    None,
+                    None,
+                    false,
+                );
+            }
+            r.cyc(2).await.unwrap();
+            assert!(r.paseo.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_skips_inactive_history_for_one_explicit_successor() {
+        for archived in [true, false] {
+            let (r, root, path, _) = ownership_room();
+            origin_seat(&r, &root, &path, "former", false);
+            if archived {
+                r.paseo.archive("former");
+            } else {
+                r.paseo.inner.lock().unwrap().agents.remove("former");
+            }
+            origin_seat(&r, &root, &path, "current", true);
+            r.cyc(2).await.unwrap();
+            let r = restart_keeper(r);
+            r.cyc(3).await.unwrap();
+            let sent = r.paseo.delivered();
+            assert_eq!(sent.len(), 1, "archived={archived}");
+            assert_eq!(sent[0].chat, "current");
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_allows_proven_successor_after_departure_only() {
+        for archived in [true, false] {
+            let (r, root, path, mut pr) = ownership_room();
+            origin_seat(&r, &root, &path, "former", false);
+            r.cyc(2).await.unwrap();
+            assert_eq!(r.paseo.delivered()[0].chat, "former");
+            origin_seat(&r, &root, &path, "current", true);
+            add_comment(&mut pr, entry("c2", "alice", at(3), "Next", "MEMBER"));
+            r.write(vec![pr]);
+            r.cyc(4).await.unwrap();
+            assert_eq!(r.paseo.calls().len(), 1);
+            if archived {
+                r.paseo.archive("former");
+            } else {
+                r.paseo.inner.lock().unwrap().agents.remove("former");
+            }
+            let r = restart_keeper(r);
+            for n in [5, 6, 7] {
+                r.cyc(n).await.unwrap();
+            }
+            let state = r.state();
+            let ps = &state.prs["example/demo#7"];
+            assert!(ps.retired.contains("former"));
+            assert_eq!(ps.origin.as_ref().unwrap().lead.chat, "current");
+            let sent = r.paseo.delivered();
+            assert!(sent.len() > 1);
+            assert!(sent[1..].iter().all(|m| m.chat == "current"));
+            assert_eq!(
+                sent[1..].iter().filter(|m| m.text.contains("Next")).count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_competing_pr_ignores_repository_case() {
+        let (r, root, path, _) = ownership_room();
+        origin_seat(&r, &root, &path, "current", false);
+        r.paseo.agent(
+            "rival",
+            "idle",
+            &[("role", "TPM"), ("task", "KEY-1"), ("pr", "Example/Demo#7")],
+            None,
+            None,
+            false,
+        );
+        r.cyc(2).await.unwrap();
+        assert!(r.paseo.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn originating_builder_proves_an_epic_lead_and_survives_restart() {
+        let (r, root, path, mut pr) = ownership_room();
+        let builder = |id: &str, parent: &str| {
+            r.paseo.agent(
+                id,
+                "closed",
+                &[
+                    ("test.cwd", path.to_str().unwrap()),
+                    ("role", "SWE"),
+                    ("epic", "KEY-2"),
+                    ("task", "KEY-1"),
+                    ("orchestration", "paseo-direct"),
+                ],
+                Some(parent),
+                None,
+                true,
+            )
+        };
+        let lead = |id: &str| {
+            r.paseo.agent(
+                id,
+                "idle",
+                &[
+                    ("test.cwd", root.to_str().unwrap()),
+                    ("role", "LSA"),
+                    ("jira.issue", "KEY-2"),
+                ],
+                None,
+                None,
+                false,
+            )
+        };
+        builder("maker", "parent");
+        for n in [2, 13] {
+            r.cyc(n).await.unwrap();
+        }
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .unwrap()
+                .reason,
+            AskReason::LookupUnknown
+        );
+        lead("parent");
+        lead("other");
+        builder("duplicate", "other");
+        r.cyc(14).await.unwrap();
+        assert!(r.paseo.calls().is_empty());
+        r.paseo.inner.lock().unwrap().agents.remove("duplicate");
+        r.cyc(15).await.unwrap();
+        assert!(r.state().prs["example/demo#7"].origin.is_some());
+        assert_eq!(r.paseo.delivered()[0].chat, "parent");
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_none());
+        r.paseo.inner.lock().unwrap().agents.remove("maker");
+        let r = restart_keeper(r);
+        r.cyc(16).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        add_comment(&mut pr, entry("c2", "alice", at(17), "Next", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        r.cyc(18).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 2);
+        assert_eq!(r.paseo.delivered()[1].chat, "parent");
+        qa_lead(&r, "rival", "KEY-1", 7);
+        let mut conflict = pr.clone();
+        add_comment(
+            &mut conflict,
+            entry("c3", "alice", at(19), "Wait", "MEMBER"),
+        );
+        r.write(vec![conflict]);
+        r.cyc(20).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 2);
+        r.paseo.inner.lock().unwrap().agents.remove("rival");
+        r.paseo.archive("parent");
+        add_comment(&mut pr, entry("c3", "alice", at(19), "No", "MEMBER"));
+        r.write(vec![pr]);
+        r.cyc(20).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 2);
     }
 }

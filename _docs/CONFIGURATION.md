@@ -1886,14 +1886,36 @@ an older question about obsolete work is open. A person's newer comment or the
 accepted condition resumes an owner-paused pull request only when a slot is
 free, and its waiting work remains saved until then.
 
-Lead lookup requires the exact requested chat id in the fetched answer. A
-verified lead has role `LSA` or `TPM`, the ticket as `task` (or `epic` when
+Lead lookup requires the exact requested chat id in the fetched answer. When
+a PR first appears, the keeper also looks for a direct implementation
+worktree. For a labelled SWE it checks the task on the branch, the exact
+GitHub origin, local branch and commit against the open PR, and the linked
+checkout under the parent workspace at `.worktrees/<lowercase ticket>/<repo>`.
+The native parent must be an active LSA or TPM whose task or epic matches the
+builder. The keeper stores the parent, builder, role, ticket, branch, full PR
+reference and commit in that PR's record before handing over any comment.
+It checks the recorded parent again before sending and requires fresh checkout
+evidence after a commit change. A competing active lead, changed ticket or
+incomplete lookup pauses that PR. After a confirmed departure the keeper
+requires a unique active successor with the same role and epic, an explicit
+claim to the ticket and PR, and an independently verified builder checkout.
+Old archived builders cannot veto that proof. Before an origin is bound, a
+missing or stale checkout still permits the existing explicit-label route
+when just one active lead claims this PR and passes the ticket and role
+checks. That route does not establish a checkout binding or override a
+previously recorded one. Repository names are compared
+without regard to case. The keeper accounts for outstanding messages before
+handing over work. It retries its lookup even after asking the owner, and
+does not ask about an empty PR. No chat is renamed or relabelled.
+
+For the existing explicit-label route a verified lead has role `LSA` or `TPM`, the ticket as `task` (or `epic` when
 there is no task), and `pr` equal to the exact full `owner/name#number`.
 Repository matching ignores case. Role is part of identity: a chat of another
 role, a consultation/child, a chat without the exact PR label and a chat for
 another ticket or repository are not eligible leads. New leads get the same
-labels. Archived matching chats are eligible because the stock queue can
-reopen them; their archived state does not relax the role, ticket or PR proof.
+labels. If a PR-specific builder identifies the original
+parent, the keeper waits for an active lead. On the older label-only route,
+the stock queue may still reopen a verified matching archive.
 
 The keeper remembers the chosen chat and role across restarts. It reuses an
 active saved lead while that lead owns the PR. A matching active lead of the
