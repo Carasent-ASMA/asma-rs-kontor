@@ -617,6 +617,20 @@ class NativeEvent(unittest.TestCase):
                     self.assertNotIn("reply_proof", state)
                     self.assertNotIn("review_end", state)
 
+    def test_an_unlisted_chat_can_only_retire_without_a_witness(self):
+        self.observed = self.event("claude", "ordinary", verdict="REJECT")
+        path = self.case.cli / "page.json"
+        doc = json.loads(path.read_text())
+        for agent in (doc["agent"], doc["page"]["agent"]):
+            del agent["backgroundWork"]
+        path.write_text(json.dumps(doc))
+        result, state = self.scan(closed=True)
+        self.assertEqual(result["status"], "history_unconfirmed")
+        self.assertNotIn("reply_proof", state)
+        result, state = self.scan(closed=True, witnessed=False)
+        self.assertEqual(result["status"], "review_unconfirmed", result.get("note"))
+        self.assertTrue(state["review_end"]["adverse"])
+
     @patch.object(review_processes, "_starts", return_value=({1: 100}, {}, set()))
     @patch.object(review_processes.sys, "platform", "darwin")
     def test_paired_terminal_results_survive_compaction_without_erasing_failures(self, starts):
@@ -642,7 +656,11 @@ class NativeEvent(unittest.TestCase):
         lifecycle.verify_reply(state, self.case.attempt, dict(verdict="unconfirmed_reject", answer="Review\n"+report))
         self.assertEqual(self.scan(closed=True)[1]["review_end"], state["review_end"])
         self.assertEqual(review_witness.read(json.loads(json.dumps(state))), self.observed)
-        self.assertEqual(self.scan(closed=True, witnessed=False)[0]["status"], "history_unconfirmed")
+        # Without the witness a closed rejection still retires. No wording is judged, so no process census runs.
+        result, unwitnessed = self.scan(closed=True, witnessed=False)
+        self.assertEqual(result["status"], "review_unconfirmed", result.get("note"))
+        self.assertTrue(unwitnessed["review_end"]["adverse"] and unwitnessed["review_end"]["cleanup"])
+        self.assertNotIn("review_processes_sha256", unwitnessed["review_end"])
         starts.return_value = ({1: 100, 2: 1577836808}, {2: 1}, set())
         self.assertEqual(self.scan(closed=True)[0]["status"], "history_unconfirmed")
 
@@ -940,7 +958,8 @@ class NativeEvent(unittest.TestCase):
                     self.assertNotIn("reply_proof", state)
                     end = state["review_end"]
                     self.assertTrue(end["cleanup"])
-                    self.assertIn("review_processes_sha256", end)
+                    # Only an unwitnessed rejection skips the command wording, and with it the census.
+                    self.assertEqual("review_processes_sha256" in end, witnessed or verdict == "PASS")
                     self.assertNotIn("terminal_event_sha256", end)
                     self.assertEqual(self.scan(closed=True, witnessed=witnessed)[1]["review_end"], end)
                     payload = dict(answer="Review\n"+verdict,

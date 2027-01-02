@@ -42,6 +42,29 @@ def test_live_event_cannot_validate_reversed_compaction():
         host.doCleanups()
 
 
+def notice(task="b1", call="toolu_long", status="completed", detail="plain_text", **meta):
+    return dict(type="tool_call", name="task_notification", callId=f"task_notification_{task}_{status}",
+                status="failed" if status == "failed" else "completed",
+                error=dict(message="slow") if status == "failed" else None,
+                detail=dict(type=detail, label="slow", text="slow"),
+                metadata=dict(dict(synthetic=True, source="claude_task_notification", taskId=task,
+                                   toolUseId=call, status=status), **meta))
+
+
+def shell(command, provider="claude", output="done"):
+    """One completed foreground command, as each provider records it."""
+    row = dict(type="tool_call", name="Bash", callId="toolu_shell", status="completed", error=None,
+               detail=dict(type="shell", command=command, output=output))
+    if provider == "codex":
+        row["detail"]["exitCode"] = 0
+    if provider == "opencode":
+        row.update(name="shell", metadata=dict(status="completed", exit=0))
+    return row
+
+
+PIPED = "$PY -m unittest 2>&1 | head"  # Ended, but its wording does not show that.
+
+
 class ReviewEnd(unittest.TestCase):
     def setUp(self):
         self.cli = native.fake_cli(self)
@@ -128,6 +151,85 @@ class ReviewEnd(unittest.TestCase):
             self.state, self.attempt, self.place, self.title, self.labels, self.rows
         )
 
+    def finished(self, *rows, verdict="REJECT", closed=True, provider="claude", work={"runningCount": 0}):
+        """Review one finished chat. work=... is a chat that lists no background work at all."""
+        self.attempt["provider"] = self.a["info"]["Provider"] = provider
+
+        def alter(doc):
+            for agent in (doc["agent"], doc["page"]["agent"]):
+                if closed:
+                    agent.update(status="closed", attentionReason="finished")
+                if work is ...:
+                    del agent["backgroundWork"]
+                else:
+                    agent["backgroundWork"] = work
+
+        native.NativeReply.write(self, *rows, native.answer("Report\n" + verdict), alter=alter)
+        rows = [dispatch._parent_input(r, PARENT) if reply.peer(r) else r for r in self.a["rows"]]
+        return reply.review_end(self.state, self.attempt, self.place, self.title, self.labels, rows, closed=closed)
+
+    def test_closed_claude_rejection_is_retired_without_judging_wording(self):
+        for command in (PIPED, "sleep 60 &", "cat notes …[truncated 9 KB]", "ls"):
+            for work in ({"runningCount": 0}, ...):
+                with self.subTest(command=command, work=work):
+                    end = self.finished(shell(command), work=work)
+                    self.assertTrue(end["adverse"] and end["cleanup"])
+
+    def test_wording_and_an_unlisted_chat_still_hold_every_other_review(self):
+        others = (dict(verdict="PASS"), dict(verdict="HOLD"), dict(closed=False),
+                  dict(provider="codex"), dict(provider="opencode"))
+        for provider in ("codex", "opencode"):  # The same chats are accepted without either problem.
+            self.assertTrue(self.finished(shell("ls", provider), provider=provider)["adverse"])
+        for changes in others:
+            provider = changes.get("provider", "claude")
+            with self.subTest(wording=changes), self.assertRaisesRegex(reply.ReviewRefusal, "may still be running"):
+                self.finished(shell(PIPED, provider), **changes)
+            with self.subTest(unlisted=changes), self.assertRaisesRegex(reply.ReviewRefusal, "pending input"):
+                self.finished(shell("ls", provider), work=..., **changes)
+        for work in (None, {}, {"runningCount": 1}, {"count": 1, "runningCount": 0}):
+            # An active job can already fail the earlier check of the seat.
+            with self.subTest(work=work), self.assertRaisesRegex(reply.ReviewRefusal, "pending input|reserved turn"):
+                self.finished(shell("ls"), work=work)
+
+    def test_closed_claude_rejection_keeps_the_other_checks(self):
+        with self.assertRaisesRegex(ValueError, "Background review activity"):
+            self.finished(shell("slow", output="Command running in background with ID: a1"), work=...)
+        killed = failure()
+        killed["error"]["content"] = "Exit code 137\nkilled"
+        for row in (
+            dict(type="tool_call", name="Task", callId="toolu_task", status="completed", error=None,
+                 detail=dict(type="unknown")),
+            dict(shell("ls"), status="running"), dict(shell("ls"), metadata=dict(timedOut=True)), killed,
+        ):
+            with self.subTest(row=row), self.assertRaises(reply.ReviewRefusal):
+                self.finished(row, success(), work=...)
+
+    def test_only_an_ordinary_failed_command_explains_a_late_notice(self):
+        late = notice(call=failure()["callId"], status="failed")
+        for verdict in ("REJECT", "PASS"):
+            end = self.finished(failure(), late, success(), verdict=verdict, closed=False)
+            self.assertTrue(end["cleanup"])
+            self.assertFalse(reply.clean_pass(end))
+
+        def changed(**error):
+            row = failure()
+            row["error"].update(error)
+            return row
+
+        for row in (
+            changed(type="permission"), changed(is_error=False), changed(tool_use_id="other"),
+            changed(content="Failed: exit code 1"), changed(content="Exit code 124\n"),
+            changed(content="Exit code 137\n"),
+            changed(content="Exit code 1\nCommand running in background with ID: a1"),
+            dict(failure(), detail=dict(failure()["detail"], exitCode=1)), dict(failure(), status="canceled"),
+        ):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Unknown review activity"):
+                self.finished(row, late, success(), closed=False)
+        # Plan consultations and plan retirement keep their stricter rule.
+        for rule in ({}, dict(require_launch=True, failed_exits=True)):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                reply._ended_commands([failure(), late], **rule)
+
     def test_completed_search_preserves_exact_report(self):
         end = self.read()
         self.assertEqual(end["message_id"], "return")
@@ -206,14 +308,6 @@ class ReviewEnd(unittest.TestCase):
         def moved(task="b1", call="toolu_long", text="Command did not complete within its 120s timeout and was moved to the background (ID: %s). Output"):
             return dict(type="tool_call", name="Bash", callId=call, status="completed", error=None,
                         detail=dict(type="shell", command="slow", output="Part one\n" + text % task))
-
-        def notice(task="b1", call="toolu_long", status="completed", detail="plain_text", **meta):
-            return dict(type="tool_call", name="task_notification", callId=f"task_notification_{task}_{status}",
-                        status="failed" if status == "failed" else "completed",
-                        error=dict(message="slow") if status == "failed" else None,
-                        detail=dict(type=detail, label="slow", text="slow"),
-                        metadata=dict(dict(synthetic=True, source="claude_task_notification", taskId=task,
-                                           toolUseId=call, status=status), **meta))
 
         def stop(task="b1"):
             return dict(type="tool_call", name="TaskStop", callId="toolu_stop", status="completed", error=None,

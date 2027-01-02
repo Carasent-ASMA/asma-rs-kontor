@@ -1954,7 +1954,11 @@ try {
     const intermediate=operation.intermediate ?? reviewTrace;
     if (reviewTrace) {
       reviewStage='queue';
-      if ([agent,page.agent,head.agent].some(a=>!emptyReviewInventory(a))) throw Error();
+      // A closed Claude rejection only retires. A chat not loaded since Paseo
+      // restarted lists no background work at all.
+      const unlisted=a=>reviewEnd && closed && turnProvider==="claude" && a.backgroundWork===undefined &&
+        last.text.trim().split(/\r?\n/).at(-1)==="REJECT";
+      if ([agent,page.agent,head.agent].some(a=>!emptyReviewInventory(a) && !unlisted(a))) throw Error();
       reviewStage='trace';
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
           !["claude","codex","opencode"].includes(turnProvider) ||

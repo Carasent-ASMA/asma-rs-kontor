@@ -625,6 +625,8 @@ def pending(db, identity, task, assignment, revision):
                        == guidance._hash(state) and not db.execute("SELECT 1 FROM results WHERE assignment_id=?",
                                                                   (assignment,)).fetchone(), "writer_unsettled")
         else:
+            d._require(not db.execute("SELECT 1 FROM results WHERE assignment_id=?", (assignment,)).fetchone(),
+                       "writer_unsettled")
             dispatch._check_reservation(db, goal, state["slot"], state)
         d.check_notice(
             record["terms"]["project"],
@@ -678,6 +680,17 @@ def pending(db, identity, task, assignment, revision):
     if findings := token.get("follows", {}).get("reassessments"):
         review["reassessments"] = findings
     return lifecycle._next(db, identity, review)
+
+
+def rejected(db, place, review):
+    """Keep the original initial check of a writer since settled as failed, to record its rejection. Admits no work."""
+    d._require(review.get("initial") and review["role"] == "QA" and not review.get("component")
+               and (review["writer"], review["revision"]) == (place["pending_writer"], place["commit"]),
+               "writer_unsettled")
+    row = db.execute("""SELECT body FROM dispatch JOIN pins ON goal=goal_id JOIN results USING(assignment_id)
+        WHERE assignment_id=? AND outcome='failed'""", (review["writer"],)).fetchone()
+    d._require(row and guidance._hash(json.loads(row[0])) == review["writer_state"], "writer_unsettled")
+    return review
 
 
 def _hinted(attempt, owner, accepted, latest):
