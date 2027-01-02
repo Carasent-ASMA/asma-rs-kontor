@@ -50,6 +50,14 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, actions, clos
   const [size, resize] = useState(width), [more, showMore] = useState(false);
   const [, redraw] = useState(0), [busy, setBusy] = useState(false);
   const [selection, select] = useState<Selection>();
+  // Keep the original press target mounted through release. Otherwise touch
+  // browsers send the follow-up click to the checkbox now under the finger.
+  const held = useRef<Selection | null>(null);
+  const releaseHold = () => {
+    const pending = held.current;
+    held.current = null;
+    if (pending) setTimeout(() => select(pending), 50);
+  };
   const list = useRef<NativeScroll>(null), detail = useRef<NativeScroll>(null);
   const update = (patch: Partial<TeamMemory>) => {
     if (patch.screen) m.focusedSeat = undefined;
@@ -88,7 +96,11 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, actions, clos
   };
   const seats = (run: TeamRun, pane: "list" | "roster") =>
     <TeamSeats run={run} colors={c} pane={pane} focused={m.focusedSeat} busy={busy}
-      actions={actions} select={(slot, single) => select({ runs, ids: [slot.agentId!], single })}
+      actions={actions} releaseHold={releaseHold} select={(slot, single) => {
+        const pending = { runs, ids: [slot.agentId!], single };
+        if (single) select(pending);
+        else held.current = pending;
+      }}
       onFocusSeat={focusedSeat => update({ focusedSeat })} onOpen={open} />;
   const repeated = (r: TeamRun) => runs.some(other => r.id !== other.id && r.ticket === other.ticket);
   const keyLine = (r: TeamRun) => [r.title && r.title !== r.ticket && r.ticket, r.template, repeated(r) && new Date(r.started).toLocaleTimeString(),
@@ -99,7 +111,8 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, actions, clos
     return <View key={r.id} style={{ ...border, paddingHorizontal: 16, paddingVertical: 7, gap: 2,
       backgroundColor: wide && selected === r ? c.surface2 : c.surface1 }}>
       <Pressable testID={"team-" + r.id} accessibilityRole="button" accessibilityLabel={[(r.title || r.ticket), keyLine(r), states[state], r.id].join(", ")}
-        onLongPress={actions && !busy && closedSeats([r]).length ? () => select({ runs, ids: closedSeats([r]) }) : undefined}
+        onLongPress={actions && !busy && closedSeats([r]).length ? () => { held.current = { runs, ids: closedSeats([r]) }; } : undefined}
+        onPressOut={releaseHold}
         onPress={() => pick(r)} style={{ ...row, minHeight: Math.max(touchHeight, 46), gap: 10 }}>
         <View style={{ ...hit, minHeight: 34, minWidth: 34, borderRadius: 10, backgroundColor: tint(textPrimary(c), c) }}>
           {icon(state === "needs" ? "ShieldCheck" : "Layers", textPrimary(c), 18)}</View>

@@ -94,7 +94,9 @@ export async function archiveMember(api: PaseoApi, lead: string, host: string, s
     if (row?.children.length) return skipped("Has child sessions. Review them in Sessions.");
     if (!row?.eligible || signal.aborted) return skipped(reason);
     const result = await service.execute(review.id, seat.agentId);
-    if (result.outcome === "archived" && result.runtime === "closed") return { outcome: "archived", message: "Archived" };
+    if (result.outcome === "archived" && result.runtime !== "unconfirmed") return {
+      outcome: "archived", message: result.runtime === "closed" ? "Session archived." : "Session archived. Paseo did not report runtime closure.",
+    };
     if (result.outcome === "already_archived") return skipped("Already archived.");
     if (result.outcome === "blocked" && !result.reconcileReviewId) return skipped(reason);
     return { outcome: "uncertain", message: "Check the archive receipt in Sessions before retrying." };

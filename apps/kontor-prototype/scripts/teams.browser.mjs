@@ -136,6 +136,22 @@ async function verify(width, theme, scale, state = "") {
         await hold(swe, "Review 1 session");
         await hold("team-seats", "Review 9 sessions");
       }
+      if (touch) {
+        const input = await page.context().newCDPSession(page);
+        for (const key of ["role-seats-native-4", "role-seats-native-8", "team-seats"]) {
+          await id(key).scrollIntoViewIfNeeded();
+          const box = await id(key).boundingBox();
+          const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          await input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+          await page.waitForTimeout(770);
+          await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          await id("archive-primary").waitFor();
+          assert.equal(await page.getByRole("checkbox", { checked: true }).count(), key === "team-seats" ? 9 : 1);
+          assert.equal(await id(key === "team-seats" ? "select-seats-native-8" : key.replace("role-", "select-")).getAttribute("aria-checked"), "true");
+          await press("archive-cancel");
+        }
+        await input.detach();
+      }
       await press("archive-many");
       assert.equal(await id("archive-primary").innerText(), "Select sessions");
       await press("archive-closed");

@@ -90,7 +90,7 @@ export function TeamsDemo() {
                 if (seat.state === "blocked") return { outcome: "skipped", message: "Seat changed or protected. Review it again." };
                 setData(prev => ({ ...prev, runs: prev.runs.map(r => ({ ...r,
                   slots: r.slots.filter(s => s.agentId !== seat.agentId) })).filter(r => r.slots.length) }));
-                return { outcome: "archived", message: "Archived" };
+                return { outcome: "archived", message: "Session archived." };
               },
               refresh: async () => {},
             }}

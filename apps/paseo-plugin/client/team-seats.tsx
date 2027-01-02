@@ -56,7 +56,7 @@ const roles = new Map<string, [string, string, string, string]>([
 
 type Props = {
   run: TeamRun; colors: Colors; pane: "list" | "roster"; busy: boolean; focused?: string;
-  actions?: TeamActions; select(slot: Specialist, single?: boolean): void;
+  actions?: TeamActions; releaseHold(): void; select(slot: Specialist, single?: boolean): void;
   onFocusSeat(key?: string): void; onOpen(id: string): void;
 };
 
@@ -168,6 +168,7 @@ export function TeamSeats(props: Props) {
         return <Pressable key={slot.id} testID={(pane === "list" ? "" : "roster-") + "role-" + run.id + "-" + slot.id}
           accessibilityRole="button" aria-expanded={active} accessibilityState={{ expanded: active, disabled }} disabled={disabled}
           accessibilityLabel={[run.ticket, label, title !== label && title, caption, states[state]].filter(Boolean).join(", ")}
+          onPressOut={props.releaseHold}
           onLongPress={props.actions && selectable(run, slot) ? () => props.select(slot) : undefined}
           onPress={() => onFocusSeat(active ? undefined : key(slot))}
           style={{ ...hit, flexBasis: cell, flexGrow: 1 }}>

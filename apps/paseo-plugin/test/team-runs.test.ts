@@ -64,7 +64,7 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   expect(await call(reserve)).toEqual(run);
   const operation = run.slots[0].operation;
   const labels = { role: "QA", task: reserve.ticket, orchestration: "paseo-direct", "paseo.parent-agent-id": lead, "team.placement": "wrong" };
-  const child = { id, labels, workspaceId: "ticket", createdAt: new Date().toISOString(), provider: "fixture", status: "idle", lastSettledTurnId: "ready", archivedAt: null as string | null };
+  const child = { id, labels, pendingPermissions: [], workspaceId: "ticket", createdAt: new Date().toISOString(), provider: "fixture", status: "idle", lastSettledTurnId: "ready", archivedAt: null as string | null };
   agents.set(id, child);
   const bind = { request, action: "bind", revision: 1, slot: "first", operation, agentId: id };
   expect(await call(bind)).toBeNull();
@@ -174,12 +174,22 @@ it("reserves from selected Fleet, binds idle children, rechecks owner, workspace
   expect((await call({ request, action: "decision", decision, revision: 2 })).revision).toBe(3);
   expect((await read()).runs[0]!.decision).toEqual(decision);
   expect((await discover()).runs.find(r => r.ticket === "DEMO-2")).toMatchObject({ id: run.id, revision: 3, decision });
+  writeFileSync(join(goalFolder(), lead + ".json"), "{");
+  const unreadable = (await read()).runs[0]!;
+  expect(unreadable.decision).toBeNull();
+  expect(unreadable.slots[0]!.protected).toBe(true);
+  const { reference } = await import("../shared/team-runs");
+  const seat = reference(unreadable, unreadable.slots[0]!)!;
+  expect(await handlers.get("teams.archive")!({ serverId: "local", lead, workspaceId: "desk", seat, confirmed: true }, context))
+    .toMatchObject({ outcome: "skipped", message: expect.stringMatching(/protected/) });
+  write();
   const answer = { agentId: lead, ...question, text: "Device", team: { serverId: "local", workspaceId: "desk", revision: 3, runId: run.id } };
   const reply = (input = answer) => handlers.get("goals.reply")!(input, context);
   const goals = start(); cleanup.push(goals.stop);
   expect(await reply({ ...answer, text: "Other" })).toMatchObject({ sent: false });
   expect(await reply({ ...answer, team: { ...answer.team, revision: 1 } })).toMatchObject({ sent: false });
   goal.now = "Changed"; write();
+  expect((await read()).runs[0]!.slots[0]!.protected).toBeUndefined();
   expect(await reply()).toMatchObject({ sent: false });
   goal.now = question.question; write();
   bound = false;

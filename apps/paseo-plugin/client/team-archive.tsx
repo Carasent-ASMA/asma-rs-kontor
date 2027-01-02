@@ -83,6 +83,7 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
   const warning = selected.some(s => s.state === "blocked") &&
     text("Blocked sessions may still need follow-up. Check their chats before archiving.", true, c.statusWarning);
   const notice = text("History and files stay available. The lead stays open. You can’t undo this here.", false, c.foregroundMuted);
+  const childNotice = text("Paseo may also archive a child created after the final check.", false, c.foregroundMuted, 13);
   if (selection.single) {
     const seat = selected[0]!;
     const run = runs.find(r => r.id === seat.run)!;
@@ -93,7 +94,8 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
         {text(label + " · " + run.ticket + " · " + states[seat.state], true, c.foreground, 16)}
         {!results && warning}
         {!results && notice}
-        {result && text(result.outcome === "archived" ? "Session archived." :
+        {!results && childNotice}
+        {result && text(result.outcome === "archived" ? result.message :
           (result.outcome === "skipped" ? "Skipped. " : "Unconfirmed. ") + result.message)}
         <View style={row}>
           {!results && button("archive-cancel", "Cancel", close)}
@@ -160,7 +162,7 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
         </View>;
       })}
       {!review && text("Only closed sessions are selected automatically. Changed or busy sessions are skipped.", false, c.foregroundMuted)}
-      {review && !results && text("Paseo may also archive a child created after the final check.", false, c.foregroundMuted, 13)}
+      {review && !results && childNotice}
     </ScrollView>
     <View style={{ ...row, padding: 14, borderTopWidth: 1, borderColor: c.border }}>
       {review && !results && button("archive-back", "Back", () => setReview(false))}

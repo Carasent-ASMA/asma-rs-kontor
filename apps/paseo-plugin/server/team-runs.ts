@@ -143,7 +143,7 @@ function liveQuestion(s: Scope, d: TeamDecision) {
     const goal = goalSchema.parse(raw);
     return !raw.halted && goal.owner === s.lead && goal.id === d.goalId && goal.version === d.version &&
       goal.now === d.question && canReplyToGoal(goal);
-  } catch { return false; }
+  } catch { return null; }
 }
 
 export function placementTool(owner: Owner) {
@@ -259,9 +259,12 @@ export async function projectRuns(api: PaseoApi, query: Query, candidates: strin
     const ok = await project(r.target.workspace, r.ticket) === r.target.projectId;
     if (!ok) return null;
     const slots = await Promise.all(r.slots.map(async slot => projectSlot(s, r, slot, slot.binding && await get(slot.binding.agentId))));
-    const decision = r.decision && slots.some(slot => slot.id === r.decision!.slot && slot.agentId) && liveQuestion(s, r.decision) ? r.decision : null;
-    // A ticket can combine several runs, each with a separate open question.
-    for (const slot of slots) if (decision?.slot === slot.id) slot.protected = true;
+    // An unreadable Goal cannot authorize a reply or release a decision seat.
+    // Protect before grouping because a ticket can have several pending runs.
+    const seat = r.decision && slots.find(slot => slot.id === r.decision!.slot && slot.agentId);
+    const live = seat && r.decision && liveQuestion(s, r.decision);
+    if (seat && live !== false) seat.protected = true;
+    const decision = live ? r.decision! : null;
     return { id: r.id, revision: r.revision, started: r.started, ticket: r.ticket, title: r.title, template: r.template,
       templateId: r.templateId, templateRevision: r.templateRevision, slots, decision };
   }));

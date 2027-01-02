@@ -130,3 +130,13 @@ it("keeps an uncertain dispatch fenced instead of repeating it or claiming succe
   expect(await s.send()).toMatchObject({ outcome: "uncertain" });
   expect(s.archive).toHaveBeenCalledOnce();
 });
+
+it("distinguishes observed archive membership from unreported runtime closure", async () => {
+  const s = await setup();
+  s.archive.mockImplementationOnce(async agentId => {
+    s.member.status = "idle";
+    s.member.archivedAt = "2026-10-22";
+    return { agentId, archivedAt: s.member.archivedAt };
+  });
+  expect(await s.send()).toMatchObject({ outcome: "archived", message: expect.stringMatching(/did not report runtime closure/) });
+});
