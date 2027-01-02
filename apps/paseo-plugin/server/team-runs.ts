@@ -1,3 +1,4 @@
+import { archiveMember, inactive, seatInfo, seatStamp } from "./team-seat";
 import { routeModel } from "../shared/model-vendor";
 import { byTicket, directChildren, ticketRole, type Observation } from "./ticket-teams";
 import { homedir } from "node:os";
@@ -9,7 +10,8 @@ import type { PaseoApi, PaseoAgentListResult } from "@getpaseo/client";
 import { parse } from "yaml";
 import { z } from "zod";
 import { canReplyToGoal, goalSchema } from "../shared/goal";
-import { teamDisplay, mobileMembers, teamIndex, readTeamRuns, teamScope, type TeamSnapshot, type Specialist, type TeamDecision } from "../shared/team-runs";
+import { archiveSeat, readSeat, selectable, teamDisplay, mobileMembers, teamIndex, readTeamRuns, teamScope,
+  type SeatRef, type TeamSnapshot, type Specialist, type TeamDecision } from "../shared/team-runs";
 import { belongsToProject } from "../shared/tracker-key";
 import { placedLeads, command, placements, digest, requirePlacement as check, scopeKey, type Scope, type Template, type Placement, type Evidence, type PlacementSlot } from "./team-placement";
 import { projectIdentity } from "./project-identity";
@@ -141,7 +143,7 @@ function liveQuestion(s: Scope, d: TeamDecision) {
     const goal = goalSchema.parse(raw);
     return !raw.halted && goal.owner === s.lead && goal.id === d.goalId && goal.version === d.version &&
       goal.now === d.question && canReplyToGoal(goal);
-  } catch { return false; }
+  } catch { return null; }
 }
 
 export function placementTool(owner: Owner) {
@@ -231,7 +233,7 @@ function projectActivity(base: Pick<Specialist, "id" | "role" | "caption">, agen
   const raw = (typeof reported === "string" && reported.trim()) || runtime?.model?.trim() || agent.model?.trim() || null;
   const model = raw?.startsWith("[") ? routeModel(raw)?.model ?? null : raw;
   const effort = agent.effectiveThinkingOptionId?.trim() || agent.thinkingOptionId?.trim() || runtime?.thinkingOptionId?.trim();
-  return { ...base, agentId: agent.id, model, ...(effort && { effort }), state, detail };
+  return { ...base, agentId: agent.id, stamp: seatStamp(agent), ...(!inactive(agent) && { protected: true }), model, ...(effort && { effort }), state, detail };
 }
 
 type Query = z.infer<typeof teamScope>;
@@ -257,7 +259,12 @@ export async function projectRuns(api: PaseoApi, query: Query, candidates: strin
     const ok = await project(r.target.workspace, r.ticket) === r.target.projectId;
     if (!ok) return null;
     const slots = await Promise.all(r.slots.map(async slot => projectSlot(s, r, slot, slot.binding && await get(slot.binding.agentId))));
-    const decision = r.decision && slots.some(slot => slot.id === r.decision!.slot && slot.agentId) && liveQuestion(s, r.decision) ? r.decision : null;
+    // An unreadable Goal cannot authorize a reply or release a decision seat.
+    // Protect before grouping because a ticket can have several pending runs.
+    const seat = r.decision && slots.find(slot => slot.id === r.decision!.slot && slot.agentId);
+    const live = seat && r.decision && liveQuestion(s, r.decision);
+    if (seat && live !== false) seat.protected = true;
+    const decision = live ? r.decision! : null;
     return { id: r.id, revision: r.revision, started: r.started, ticket: r.ticket, title: r.title, template: r.template,
       templateId: r.templateId, templateRevision: r.templateRevision, slots, decision };
   }));
@@ -300,7 +307,33 @@ export async function projectRuns(api: PaseoApi, query: Query, candidates: strin
     allChildrenListed, mobileCoverage, ungrouped: sessions(false), backgroundSessions: sessions(true) };
 }
 
+async function resolveSeat(api: PaseoApi, scope: Query, seat: SeatRef, archive: boolean) {
+  check(seat.agentId !== scope.lead);
+  const snapshot = await projectRuns(api, scope, [seat.agentId], true);
+  const run = snapshot.runs.find(r => r.id === seat.run && r.ticket === seat.ticket);
+  const slot = run?.slots.find(s => s.id === seat.slot && s.agentId === seat.agentId);
+  check(run && slot && slot.role === seat.role && slot.stamp === seat.stamp && slot.state === seat.state);
+  check(!archive || selectable(run, slot));
+  const a = (await api.agents.ref(seat.agentId).refresh())?.agent;
+  check(a && a.id === seat.agentId && seatStamp(a) === seat.stamp && (!archive || inactive(a)));
+  return { a, slot };
+}
+
 export function contributeTeamRuns(server: PluginServerContext) {
+  server.handle(readSeat, async (input, context) => {
+    check(personalSession.safeParse(context).success);
+    const { seat, ...scope } = readSeat.input.parse(input);
+    const { a, slot } = await resolveSeat(context.paseo, scope, seat, false);
+    return seatInfo(context.paseo, a, slot);
+  });
+  server.handle(archiveSeat, async (input, context) => {
+    check(personalSession.safeParse(context).success);
+    const { seat, confirmed, ...scope } = archiveSeat.input.parse(input);
+    const verify = () => resolveSeat(context.paseo, scope, seat, true);
+    try { await verify(); }
+    catch { return { outcome: "skipped" as const, message: "Seat changed or protected. Review it again." }; }
+    return archiveMember(context.paseo, scope.lead, scope.serverId, seat, verify);
+  });
   server.handle(teamDisplay, async (input, context) => {
     check(personalSession.safeParse(context).success);
     const request = teamDisplay.input.parse(input);

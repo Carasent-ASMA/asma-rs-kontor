@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { modelVendor, routeModel } from "../shared/model-vendor";
-import type { Specialist, TeamRun } from "../shared/team-runs";
+import { reference, selectable, type SeatInfo, type Specialist, type TeamRun } from "../shared/team-runs";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { SessionStatusIcon } from "./session-state-marker";
 import { readableInk, sessionStatusInk, surfaceIsDark, textPrimary } from "./session-status-ink";
+import { modelAlias, routeLabel } from "./session-usage";
+import type { TeamActions } from "./team-archive";
 import { VendorMark, vendorName } from "./vendor-mark";
 
 export const states = {
@@ -54,23 +56,34 @@ const roles = new Map<string, [string, string, string, string]>([
 
 type Props = {
   run: TeamRun; colors: Colors; pane: "list" | "roster"; busy: boolean; focused?: string;
+  actions?: TeamActions; releaseHold(): void; select(slot: Specialist, single?: boolean): void;
   onFocusSeat(key?: string): void; onOpen(id: string): void;
 };
 
-function seatNames(run: TeamRun, slot: Specialist) {
+export function seatNames(run: TeamRun, slot: Specialist) {
   const peers = run.slots.filter(s => s.role === slot.role);
   const suffix = peers.length > 1 ? " " + (peers.indexOf(slot) + 1) : "";
   const title = (roles.get(slot.role)?.[0] ?? slot.role) + suffix;
   const label = slot.role + suffix;
   const placement = !slot.id.startsWith("native-") && slot.id.toLowerCase() !== slot.role.toLowerCase()
     ? slot.id.replace(/[-_]/g, " ") : null;
-  const caption = slot.caption?.trim() || placement;
+  const parts = slot.caption?.trim().split(/\s*[·•]\s*/);
+  const redundant = parts && [slot.role, label, title].includes(parts[0]!) && parts[1] === run.ticket;
+  const caption = redundant ? null : slot.caption?.trim() || placement;
   return { title, label, caption: caption && ![title, label, slot.role, "Specialist"].includes(caption) ? caption : null };
 }
 
-const seatState = (run: TeamRun, slot: Specialist) => run.decision?.slot === slot.id ? "needs" : slot.state;
+export const seatState = (run: TeamRun, slot: Specialist) => run.decision?.slot === slot.id ? "needs" : slot.state;
 
-function SeatDetails({ slot, run, colors: c, onOpen, busy }: Props & { slot: Specialist }) {
+function SeatDetails({ slot, run, colors: c, onOpen, busy, actions, select }: Props & { slot: Specialist }) {
+  const [info, setInfo] = useState<SeatInfo>();
+  const ref = reference(run, slot);
+  useEffect(() => {
+    if (!actions || !ref) return;
+    let live = true;
+    void actions.inspect(ref).then(result => { if (live) setInfo(result); }, () => {});
+    return () => { live = false; };
+  }, [slot.stamp, slot.agentId]);
   const { title, label, caption } = seatNames(run, slot);
   const state = seatState(run, slot);
   const role = roles.get(slot.role);
@@ -95,24 +108,40 @@ function SeatDetails({ slot, run, colors: c, onOpen, busy }: Props & { slot: Spe
       </View>
       <StateBadge colors={c} state={state} />
     </View>
-    <View testID="seat-config" style={{ ...row, flexWrap: "wrap" }}>
-      <View style={row}>
-        <VendorMark vendor={vendor} colors={c} size={16} />
-        {text(vendorName(vendor))}
+    <View testID="seat-config" style={{ ...row, gap: 10, minHeight: 44 }}>
+      <VendorMark vendor={vendor} colors={c} size={20} />
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        {text(info?.modelLabel || model || "Model unknown", true)}
+        <View style={{ ...row, flexWrap: "wrap", gap: 4 }}>
+          {text(info ? routeLabel(info.provider, info.providerLabel) : vendorName(vendor), false, c.foregroundMuted, 13)}
+          {text("·", false, c.foregroundMuted, 13)}
+          {text("@ " + (info?.effortLabel || slot.effort?.trim() || "Effort unknown"), true, c.foreground, 13)}
+        </View>
       </View>
-      <View style={{ ...row, maxWidth: "100%" }}>{text("/", false, c.foregroundMuted)}{text(model || "Model unknown", true)}</View>
-      <View style={{ ...row, maxWidth: "100%" }}>
-        {text("@", false, c.foregroundMuted)}{text(slot.effort?.trim() || "Effort unknown", true)}
-      </View>
+      {!!model && <Text style={{ maxWidth: "30%", color: c.foreground, fontSize: 12, paddingHorizontal: 6,
+        paddingVertical: 2, borderWidth: 1, borderColor: c.border, borderRadius: 4 }}>{modelAlias(model)}</Text>}
     </View>
-    {!!caption && text(caption, false, c.foregroundMuted)}
+    {!!caption && caption !== run.title && text(caption, false, c.foregroundMuted)}
+    {!!info?.report && info.report !== detail && <View style={{ gap: 4, borderTopWidth: 1, borderColor: c.border, paddingTop: 9 }}>
+      {text("Last report", true, c.foregroundMuted, 12)}
+      {text(info.report)}
+    </View>}
     {!!detail && text(detail, false, ink(state, c))}
-    {agentId && <Pressable accessibilityRole="button" testID={"member-" + slot.id} disabled={busy}
+    {agentId && <View style={{ ...row, flexWrap: "wrap" }}>
+    <Pressable accessibilityRole="button" testID={"member-" + slot.id} disabled={busy}
       accessibilityLabel={"Open " + label + " chat"} onPress={() => onOpen(agentId)}
-      style={({ pressed }) => ({ ...hit, ...row, borderRadius: 9, backgroundColor: pressed ? c.surface1 : tint(accent, c) })}>
+      style={({ pressed }) => ({ ...hit, ...row, flexGrow: 1, paddingHorizontal: 8, borderRadius: 9, backgroundColor: pressed ? c.surface1 : tint(accent, c) })}>
       <Icon name="MessageSquare" color={accent} size={16} />
       {text("Open " + label + " chat", true, surfaceIsDark(c) ? "#74dfb0" : "#136443")}
+    </Pressable>
+    {actions && selectable(run, slot) && <Pressable testID="archive-seat" accessibilityRole="button"
+      accessibilityLabel={"Archive " + label + " session"} disabled={busy} onPress={() => select(slot, true)}
+      style={({ pressed }) => ({ ...hit, ...row, paddingHorizontal: 10, flexGrow: 1, borderWidth: 1,
+        borderColor: c.border, borderRadius: 9, backgroundColor: pressed ? c.surface1 : c.surface2 })}>
+      <Icon name="Archive" color={c.foreground} size={16} />
+      {text("Archive…", true)}
     </Pressable>}
+    </View>}
   </View>;
 }
 
@@ -139,6 +168,8 @@ export function TeamSeats(props: Props) {
         return <Pressable key={slot.id} testID={(pane === "list" ? "" : "roster-") + "role-" + run.id + "-" + slot.id}
           accessibilityRole="button" aria-expanded={active} accessibilityState={{ expanded: active, disabled }} disabled={disabled}
           accessibilityLabel={[run.ticket, label, title !== label && title, caption, states[state]].filter(Boolean).join(", ")}
+          onPressOut={props.releaseHold}
+          onLongPress={props.actions && selectable(run, slot) ? () => props.select(slot) : undefined}
           onPress={() => onFocusSeat(active ? undefined : key(slot))}
           style={{ ...hit, flexBasis: cell, flexGrow: 1 }}>
           {({ pressed }) => <View style={{ ...row, justifyContent: "center", minHeight: 30, gap: dense ? 2 : 5,
@@ -152,6 +183,6 @@ export function TeamSeats(props: Props) {
         </Pressable>;
       })}
     </View>
-    {current && <SeatDetails {...props} slot={current} />}
+    {current && <SeatDetails key={key(current) + current.stamp} {...props} slot={current} />}
   </View>;
 }
