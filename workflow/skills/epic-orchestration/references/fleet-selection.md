@@ -939,10 +939,15 @@ the witnessed commit is still an ancestor and later changes are disjoint
 from the delivered paths. A rewrite, rollback or overlapping edit requires
 reconciliation. Keep the witnessed commit as the receipt.
 
-When the ticket branch has merged its target before review, Fleet
-counts the delivered change from the merge base of the reviewed revision
-and the squash commit's parent, not from the original baseline. That
-merge base must be unique and descend from the baseline. Without
+When a single-parent squash is checked after the ticket branch merged
+its target before review, Fleet counts the delivered change from the
+merge base of the reviewed revision and the squash commit's parent, not
+from the original baseline. That merge base must be unique and descend
+from the baseline. Every file the ticket itself touched must still have
+the reviewed content and mode in the squash and at the current tip. A
+complete re-application after a rollback is accepted. A rebased ticket
+is held when the target later changes a file from the commits below the
+rebased work. This applies to every single-parent squash. Without
 `merged_tree`, a single-parent squash is accepted only when its parent
 is that merge base and its tree matches the reviewed tree.
 

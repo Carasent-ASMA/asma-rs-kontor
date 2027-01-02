@@ -50,13 +50,68 @@ def _squash_at(h, other, revision):
     return h.git_at(other, "rev-parse", "HEAD")
 
 
-def _merge_outcome(case, revision, baseline, merged, tree, *, merged_tree=None):
+class _History:
+    """Small disposable histories built in one detached worktree."""
+
+    def __init__(self, h, name, baseline):
+        self.h = h
+        self.root = h.root / name
+        h.git_at(h.cwd, "worktree", "add", "--detach", str(self.root), baseline)
+
+    def checkout(self, commit):
+        h = self.h
+        h.git_at(self.root, "checkout", "-q", "--force", "--detach", commit)
+        h.git_at(self.root, "clean", "-qfd")
+
+    def commit(self, parent, message, *, extra=(), **files):
+        h = self.h
+        self.checkout(parent)
+        for name, content in files.items():
+            path = self.root / name
+            if content is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+        h.git_at(self.root, "add", "-A")
+        tree = h.git_at(self.root, "write-tree")
+        parents = ["-p", parent]
+        for other in extra:
+            parents += ["-p", other]
+        return h.git_at(self.root, "commit-tree", tree, *parents, "-m", message)
+
+    def merge(self, parent, other, message="merge"):
+        h = self.h
+        self.checkout(parent)
+        h.git_at(self.root, "merge", "-q", "--no-ff", "--no-edit", "-m", message, other)
+        return h.git_at(self.root, "rev-parse", "HEAD")
+
+    def squash(self, parent, revision, message="squash", **edits):
+        h = self.h
+        self.checkout(parent)
+        h.git_at(self.root, "merge", "--squash", revision)
+        for name, content in edits.items():
+            path = self.root / name
+            if content is None:
+                path.unlink()
+            else:
+                path.write_text(content)
+        h.git_at(self.root, "add", "-A")
+        h.git_at(self.root, "commit", "-qm", message)
+        return h.git_at(self.root, "rev-parse", "HEAD")
+
+
+def _tree(h, commit):
+    return h.git_at(h.cwd, "rev-parse", commit + "^{tree}")
+
+
+def _merge_outcome(case, revision, baseline, merged, tree, *, merged_tree=None, tip=None):
     h = case.h
     scope = "scope"
     observed = dict(scope=scope, branch="staging", revision=revision, merged=merged, tree=tree)
     if merged_tree is not None:
         observed["merged_tree"] = merged_tree
-    h.git_at(h.cwd, "update-ref", TRACKED, merged)
+    h.git_at(h.cwd, "update-ref", TRACKED, merged if tip is None else tip)
     qa = dict(answer="Outcome scope: " + scope + "\nPASS", assignment="qa",
               revision=revision, digest="a" * 64)
     aud = dict(answer="Outcome evidence: " + json.dumps(observed) + "\nPASS",
@@ -386,3 +441,150 @@ def test_witness_still_requires_parent_at_merge_base(case):
     assert not _merge_outcome(case, revision, baseline, squash, reviewed_tree)
     assert _merge_outcome(case, revision, baseline, squash, reviewed_tree,
                           merged_tree=reviewed_tree)
+
+
+def test_partial_delivery_rollback_and_reapply(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "partial", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    s1 = hist.squash(baseline, t1, "S1 landed")
+    update = hist.merge(t1, s1, "branch update")
+    revision = hist.commit(update, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(s1, "rollback a", **{"a.txt": None})
+    lost = hist.squash(rolled, revision, "H1 squash")
+    assert not _merge_outcome(case, revision, baseline, lost, _tree(h, revision),
+                              merged_tree=_tree(h, lost))
+    reapplied = hist.squash(rolled, revision, "C2 squash", **{"a.txt": "a1"})
+    assert _merge_outcome(case, revision, baseline, reapplied, _tree(h, revision),
+                          merged_tree=_tree(h, reapplied))
+    extra = hist.squash(rolled, revision, "H5 squash", **{"a.txt": "a1", "e.txt": "e"})
+    assert not _merge_outcome(case, revision, baseline, extra, _tree(h, revision),
+                              merged_tree=_tree(h, extra))
+
+    t1c = hist.commit(baseline, "T1c", **{"a.txt": "a1", "c.txt": "c1"})
+    s1c = hist.squash(baseline, t1c, "S1c landed")
+    update_c = hist.merge(t1c, s1c, "branch update c")
+    revision_c = hist.commit(update_c, "T2c changes a", **{"a.txt": "a2"})
+    rolled_c = hist.commit(s1c, "rollback c a", **{"a.txt": None})
+    final_c = hist.commit(rolled_c, "C3 squash", **{"a.txt": "a2"})
+    assert _merge_outcome(case, revision_c, baseline, final_c, _tree(h, revision_c),
+                          merged_tree=_tree(h, final_c))
+
+
+def test_landed_ticket_paths_survive_squash_and_tip(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "landed", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    s1 = hist.squash(baseline, t1, "S1 landed")
+    update = hist.merge(t1, s1, "branch update")
+    revision = hist.commit(update, "T2 add b", **{"b.txt": "b1"})
+    intact = hist.squash(s1, revision, "H3 intact")
+    assert _tree(h, intact) == _tree(h, revision)
+    later_ok = hist.commit(intact, "later unrelated", **{"other.txt": "o"})
+    assert _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                          merged_tree=_tree(h, intact), tip=later_ok)
+    deleted = hist.commit(intact, "tip deletes a", **{"a.txt": None})
+    overwritten = hist.commit(intact, "tip overwrites a", **{"a.txt": "a0"})
+    for tip in (deleted, overwritten):
+        assert not _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                                  merged_tree=_tree(h, intact), tip=tip)
+        assert not _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                                  tip=tip)
+
+    ordinary = hist.merge(baseline, t1, "ordinary target merge")
+    rolled_ordinary = hist.commit(ordinary, "rollback a", **{"a.txt": None})
+    revision_h2 = hist.commit(t1, "H2 T2", **{"b.txt": "b1"})
+    lost_h2 = hist.squash(rolled_ordinary, revision_h2, "H2 squash")
+    assert not _merge_outcome(case, revision_h2, baseline, lost_h2, _tree(h, revision_h2),
+                              merged_tree=_tree(h, lost_h2))
+
+    t1_h4 = hist.commit(baseline, "H4 T1", **{"a.txt": "a1"})
+    revision_h4 = hist.commit(t1_h4, "H4 T2", **{"b.txt": "b1"})
+    changed_target = hist.commit(t1_h4, "target changes a", **{"a.txt": "a0"})
+    lost_h4 = hist.squash(changed_target, revision_h4, "H4 squash")
+    assert not _merge_outcome(case, revision_h4, baseline, lost_h4, _tree(h, revision_h4),
+                              merged_tree=_tree(h, lost_h4))
+
+    t1_h6 = hist.commit(baseline, "H6 T1", **{"a.txt": "a1"})
+    target_own = hist.commit(baseline, "target own file", **{"target.txt": "t1"})
+    update_h6 = hist.merge(t1_h6, target_own, "H6 branch update")
+    revision_h6 = hist.commit(update_h6, "H6 T2", **{"b.txt": "b1"})
+    rolled_own = hist.commit(target_own, "target rolls back own", **{"target.txt": None})
+    restored = hist.squash(rolled_own, revision_h6, "H6 squash", **{"target.txt": "t1"})
+    assert not _merge_outcome(case, revision_h6, baseline, restored, _tree(h, revision_h6),
+                              merged_tree=_tree(h, restored))
+    kept = hist.squash(rolled_own, revision_h6, "C5 squash")
+    assert _merge_outcome(case, revision_h6, baseline, kept, _tree(h, revision_h6),
+                          merged_tree=_tree(h, kept))
+
+    ticket_h7 = hist.commit(baseline, "H7 ticket", **{"base.txt": "ticket\n", "ticket.txt": "t1"})
+    target_h7 = hist.commit(baseline, "H7 target", **{"base.txt": "target\n"})
+    resolved = hist.commit(ticket_h7, "H7 resolved", extra=[target_h7],
+                           **{"base.txt": "resolved\n"})
+    lost_h7 = hist.squash(target_h7, resolved, "H7 squash", **{"base.txt": "target\n"})
+    assert not _merge_outcome(case, resolved, baseline, lost_h7, _tree(h, resolved),
+                              merged_tree=_tree(h, lost_h7))
+
+
+def test_rebased_ticket_and_side_history(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "rebased", baseline)
+    target_first = hist.commit(baseline, "target first", **{"t.txt": "t1"})
+    ticket = hist.commit(target_first, "ticket on top", **{"z.txt": "z1"})
+    newer = hist.commit(target_first, "newer target other files", **{"n.txt": "n1"})
+    good = hist.squash(newer, ticket, "C4 squash")
+    assert _merge_outcome(case, ticket, baseline, good, _tree(h, ticket),
+                          merged_tree=_tree(h, good))
+    changed = hist.commit(target_first, "target edits lower file", **{"t.txt": "t2"})
+    bad = hist.squash(changed, ticket, "rebased held")
+    assert not _merge_outcome(case, ticket, baseline, bad, _tree(h, ticket),
+                              merged_tree=_tree(h, bad))
+
+    side1 = hist.commit(baseline, "side adds newline path", **{"line\nbreak.txt": "side"})
+    side2 = hist.commit(side1, "side removes newline path", **{"line\nbreak.txt": None})
+    target_base = hist.commit(baseline, "target base z", **{"z.txt": "z1"})
+    ticket_first = hist.commit(target_base, "ticket t", **{"t.txt": "t1"})
+    branch = hist.merge(ticket_first, side2, "merge side history")
+    target_path = hist.commit(target_base, "target newline path", **{"line\nbreak.txt": "target"})
+    side_bad = hist.squash(target_path, branch, "side squash")
+    assert not _merge_outcome(case, branch, baseline, side_bad, _tree(h, branch),
+                              merged_tree=_tree(h, side_bad))
+
+
+def test_install_partial_rollback_at_tip_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    scope = "scope"
+    hist = _History(h, "install-h3", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    s1 = hist.squash(baseline, t1, "S1 landed")
+    update = hist.merge(t1, s1, "branch update")
+    source = hist.commit(update, "T2 plugin", **{
+        "apps/paseo-plugin/scripts/install.mjs": "// fixture installer",
+        "b.txt": "b1"})
+    reviewed_tree = _tree(h, source)
+    intact = hist.squash(s1, source, "H3 squash")
+    installed = hist.commit(intact, "tip rolls back a", **{"a.txt": None})
+    assert _tree(h, intact) == reviewed_tree
+    current = h.root / "installed/apps/paseo-plugin"
+    (current / "scripts").mkdir(parents=True)
+    (current / "scripts/install.mjs").write_text("// fixture installer")
+    data = releases._observe(h, current, installed, scope)
+    data.update(merged=intact, merged_tree=_tree(h, intact),
+                reviewed_revision=source, reviewed_tree=reviewed_tree)
+    task = "SYN-2"
+    record = dict(terms=dict(project=h.project,
+                             tasks={task: dict(cwd=str(h.cwd), baseline=baseline)}))
+    goal = dict(result=fixtures.REQUEST,
+                outcomes={task: dict(fixtures.INSTALL, scope=scope, implicit=False)})
+    qa = dict(answer="Outcome scope: " + scope + "\nPASS", assignment="qa",
+              revision=source, digest="a" * 64)
+    aud = dict(answer="Outcome evidence: " + json.dumps(data) + "\nPASS",
+               assignment="aud", revision=source, digest="b" * 64)
+    with patch.object(publication, "_running_plugin", return_value=current):
+        done, waiting, repeat = outcome.compare(case.watch, goal, record,
+                                                {task: dict(QA=qa, AUD=aud)})
+    assert not done and waiting and set(waiting) == set(repeat) == {task}

@@ -252,3 +252,87 @@ def test_companion_merged_revision_needs_no_witness():
                                 merged_tree=reviewed_tree)[2] == {task: "aud"}
     finally:
         pair.doCleanups()
+
+
+class _History:
+    """Small disposable histories in the companion repository."""
+
+    def __init__(self, h, anchor, root, baseline):
+        self.h = h
+        self.root = root
+        h.git_at(anchor, "worktree", "add", "--detach", str(root), baseline)
+
+    def checkout(self, commit):
+        h = self.h
+        h.git_at(self.root, "checkout", "-q", "--force", "--detach", commit)
+        h.git_at(self.root, "clean", "-qfd")
+
+    def commit(self, parent, message, **files):
+        h = self.h
+        self.checkout(parent)
+        for name, content in files.items():
+            path = self.root / name
+            if content is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+        h.git_at(self.root, "add", "-A")
+        tree = h.git_at(self.root, "write-tree")
+        return h.git_at(self.root, "commit-tree", tree, "-p", parent, "-m", message)
+
+    def merge(self, parent, other, message="merge"):
+        h = self.h
+        self.checkout(parent)
+        h.git_at(self.root, "merge", "-q", "--no-ff", "--no-edit", "-m", message, other)
+        return h.git_at(self.root, "rev-parse", "HEAD")
+
+    def squash(self, parent, revision, message="squash", **edits):
+        h = self.h
+        self.checkout(parent)
+        h.git_at(self.root, "merge", "--squash", revision)
+        for name, content in edits.items():
+            path = self.root / name
+            if content is None:
+                path.unlink()
+            else:
+                path.write_text(content)
+        h.git_at(self.root, "add", "-A")
+        h.git_at(self.root, "commit", "-qm", message)
+        return h.git_at(self.root, "rev-parse", "HEAD")
+
+
+def test_companion_partial_rollback_and_intact():
+    from kontor_fleet import integration
+
+    pair = fixtures.Components()
+    try:
+        pair.setUp()
+        h, cli, task = pair.h, pair.cli, fixtures.TASK
+        part = dict(pair.plan["cli"], **pair.origins["cli"], checkout=integration.checkout(cli))
+        record = dict(lifecycle=dict(components={task: dict(parts={"cli": part})}))
+        baseline = part["baseline"]
+        hist = _History(h, cli, h.root / "companion-history", baseline)
+        t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+        s1 = hist.squash(baseline, t1, "S1 landed")
+        update = hist.merge(t1, s1, "branch update")
+        revision = hist.commit(update, "T2 add b", **{"b.txt": "b1"})
+        rolled = hist.commit(s1, "rollback a", **{"a.txt": None})
+        lost = hist.squash(rolled, revision, "companion H1")
+        h.git_at(cli, "update-ref", part["upstream"], lost)
+        claim = dict(revision=revision, merged=lost, branch="main", scope="scope",
+                     tree=h.git_at(cli, "rev-parse", revision + "^{tree}"))
+        lost_tree = h.git_at(cli, "rev-parse", lost + "^{tree}")
+        assert _check_companion(record, task, revision, claim,
+                                merged_tree=lost_tree)[2] == {task: "aud"}
+
+        intact = hist.squash(s1, revision, "companion C1")
+        h.git_at(cli, "update-ref", part["upstream"], intact)
+        intact_tree = h.git_at(cli, "rev-parse", intact + "^{tree}")
+        claim = dict(claim, merged=intact)
+        delivered, _, _ = _check_companion(record, task, revision, claim,
+                                           merged_tree=intact_tree)
+        assert delivered[task]["components"]["cli"]["merged"] == intact
+        assert delivered[task]["components"]["cli"]["merged_tree"] == intact_tree
+    finally:
+        pair.doCleanups()
