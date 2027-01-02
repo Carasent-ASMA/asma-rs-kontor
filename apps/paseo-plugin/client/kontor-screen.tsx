@@ -1,3 +1,4 @@
+import { ComposerChipsCard } from "./composer-chips";
 import { ProjectSettings } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
@@ -23,9 +24,6 @@ import { WorkstreamAssignmentCard } from "./workstream-assignment-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
 import { TopicOfferSettingsCard } from "./topic-offer-settings";
 import { FleetPage } from "./fleet-page";
-import { ShowGoalCard } from "./goal-chip";
-import { ShowKontorCard } from "./kontor-chip";
-import { ShowTeamsCard } from "./show-teams";
 import { MobileHideCard, HideSubagentsCard } from "./hide-subagents";
 import { HideChatTabsCard } from "./hide-chat-tabs";
 import { useReadSources } from "./use-read-sources";
@@ -443,9 +441,7 @@ function HostScreen(props: ScreenProps) {
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
-    showKontor={<ShowKontorCard colors={colors} supported={!!props.teamPills} />}
-    showGoal={<ShowGoalCard colors={colors} supported={!!props.teamPills} />}
-    showTeams={<ShowTeamsCard colors={colors} supported={!!props.teamPills} />}
+    composerChips={<ComposerChipsCard colors={colors} supported={!!props.teamPills} />}
     hideSubagents={props.mobileClient ? <MobileHideCard colors={colors} client={props.mobileClient} /> : <HideSubagentsCard colors={colors} supported={!!props.webPills} />}
     hideChatTabs={<HideChatTabsCard colors={colors} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}

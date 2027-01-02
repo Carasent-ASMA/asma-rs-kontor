@@ -966,19 +966,27 @@ chat is open and the Kontor sidebar view is shown; the row returns for a file or
 terminal, and when the sidebar is collapsed or another view is chosen. This
 works in the desktop and web app.
 
-**Show Kontor chip.** In **More → Settings**, turn this on to open **Start or
+**Composer chips.** In **More → Settings → Composer chips**, drag a handle or
+use the arrows to order Teams, Goal, Plan and Kontor on this device. A hidden
+chip keeps its position. **Reset order** restores that sequence without
+changing any switches. Paseo and other plugins manage their own chips.
+
+**Plan** starts on. Open plan appears only in chats with linked plans.
+Hiding it leaves the links and the Plan page available.
+
+**Kontor.** In **More → Settings**, turn this on to open **Start or
 switch** from the chat composer. It starts off on each device, including
 upgrades. Off leaves the sidebar, **Open Kontor**, **Back to Kontor** and
 **Start or switch Kontor session…** commands available. This setting is
 independent of Teams and Subagents and needs declarative composer support.
 
-**Show Goal chip.** In **More → Settings**, turn this on to show the Goal
+**Goal.** In **More → Settings**, turn this on to show the Goal
 shortcut in lead chats on this device. It starts off, including on upgrade.
 Chat and ordinary lead work need no Goal with either setting. Hiding the
 shortcut leaves existing Goals, review cards, notifications and managed
 delivery requirements in place. Turn it back on to open the full Goal controls.
 
-**Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
+**Teams.** Turn this on in **More → Settings** to see Teams in lead
 chats with eligible specialists. Viewing a closed, unarchived lead also shows
 its team without restarting the session. The switch starts off on each device, including after
 an upgrade. It works on mobile, desktop and web with Paseo’s declarative
@@ -2947,7 +2955,7 @@ Record before starting:
   distinguishable without relying on the title.
 
 On each device first confirm that the Kontor chip starts off, then enable
-**More → Settings → Show Kontor chip** for the following checks.
+**More → Settings → Composer chips → Kontor** for the following checks.
 
 Desktop steps:
 
@@ -4020,7 +4028,7 @@ no bulk provider launch or permanent-death inference is performed.
 
 ## Teams in lead chats
 
-Turn on **More → Settings → Show Teams chip** on this device. Teams then
+Turn on **More → Settings → Composer chips → Teams** on this device. Teams then
 appears automatically in lead chats with eligible specialists.
 Within this host, project and lead, one Jira key means one team.
 Matching task labels are normalized and checked against the selected project.

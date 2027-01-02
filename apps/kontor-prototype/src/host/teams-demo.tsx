@@ -1,5 +1,6 @@
+import { ComposerChipsCard } from "../../../paseo-plugin/client/composer-chips";
 import { useState } from "react";
-import { Modal, Pressable, Text, View, useWindowDimensions } from "react-native-web";
+import { ScrollView, Modal, Pressable, Text, View, useWindowDimensions } from "react-native-web";
 import { TeamsView, createTeamMemory, teamChip } from "../../../paseo-plugin/client/teams-view";
 import type { TeamRun } from "../../../paseo-plugin/shared/team-runs";
 import { afterDecision, teamSnapshot } from "../fixtures/team-runs";
@@ -36,6 +37,9 @@ export function TeamsDemo() {
     setSpecialist(agentId);
     return null;
   };
+  if (state === "chips") return <ScrollView contentContainerStyle={{ padding: 12, maxWidth: 560, width: "100%", alignSelf: "center" }}>
+    <ComposerChipsCard colors={colors} supported />
+  </ScrollView>;
   if (specialist) return <View style={{ padding: 16, gap: 14 }}>
     <Pressable accessibilityRole="button" testID="return-lead" style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setSpecialist(null)}>
       <Text style={{ color: colors.foreground }}>Back to lead chat</Text>

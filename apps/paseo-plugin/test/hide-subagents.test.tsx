@@ -1,11 +1,13 @@
+import { ChipSwitch } from "../client/composer-chips";
+import { planDisplay, chipOrder, contributeChipOrder } from "../client/chip-settings";
 import { isValidElement, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TeamSnapshot } from "../shared/team-runs";
 import { MobileSubagentDisplay, MobileHideCard, HideSubagentsCard, SubagentDisplay, covered, subagentDisplay, webPills, hideRule, type Tab } from "../client/hide-subagents";
-import { ShowGoalCard, goalDisplay } from "../client/goal-chip";
-import { ShowKontorCard, kontorDisplay } from "../client/kontor-chip";
-import { ShowChipCard, ShowTeamsCard, teamsDisplay } from "../client/show-teams";
+import { goalDisplay } from "../client/goal-chip";
+import { kontorDisplay } from "../client/kontor-chip";
+import { teamsDisplay } from "../client/show-teams";
 import { Action } from "../client/page-controls";
 import { readSessionSubagents } from "../shared/session-subagents";
 
@@ -19,7 +21,7 @@ vi.mock("react", async original => ({ ...await original<typeof import("react")>(
   useState: (x: unknown) => mock.harness.react.useState(x),
   useEffect: (fn: () => void, deps: unknown[]) => mock.harness.react.useEffect(fn, deps) }));
 vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() }));
-vi.mock("react-native", () => ({ Easing: { linear: (v: number) => v }, View: "View" }));
+vi.mock("react-native", () => ({ Easing: { linear: (v: number) => v }, View: "View", Pressable: "Pressable" }));
 vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 40, Action: "Action", Card: "Card", Copy: "Copy" }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useSettings: (setting: unknown) => { mock.readSetting(setting); return mock.settings; },
@@ -41,7 +43,6 @@ const render = (s: TeamSnapshot) => mock.harness.render(() => SubagentDisplay({ 
 function actions(node: ReactNode): Record<string, unknown>[] {
   if (Array.isArray(node)) return node.flatMap(actions);
   if (!isValidElement<Record<string, unknown>>(node)) return [];
-  if (node.type === ShowChipCard) return actions(ShowChipCard(node.props as Parameters<typeof ShowChipCard>[0]));
   return node.type === Action ? [node.props] : actions(node.props.children as ReactNode);
 }
 const card = (supported = true) => actions(HideSubagentsCard({ colors: {} as never, supported }));
@@ -243,40 +244,26 @@ it("rejects even an otherwise valid provider answer arriving past the deadline",
 });
 
 it.each([
-  { name: "Goal", Card: ShowGoalCard, setting: goalDisplay },
-  { name: "Teams", Card: ShowTeamsCard, setting: teamsDisplay },
-  { name: "Kontor", Card: ShowKontorCard, setting: kontorDisplay },
-])("saves Show $name independently on this device, including without a browser", ({ name, Card, setting }) => {
+  { name: "Goal", setting: goalDisplay },
+  { name: "Teams", setting: teamsDisplay },
+  { name: "Kontor", setting: kontorDisplay },
+  { name: "Plan", setting: planDisplay },
+] as const)("saves Show $name independently on this device, including without a browser", ({ name, setting }) => {
   vi.stubGlobal("document", undefined);
   expect(setting).toMatchObject({ scope: "device", id: `show-${name.toLowerCase()}-chip` });
-  expect(setting.schema.parse({})).toEqual({ show: false });
-  const showCard = (supported = true) => {
-    const element = Card({ colors: {} as never, supported });
-    expect(element.props.setting).toBe(setting);
-    mock.readSetting.mockClear();
-    const options = actions(element);
-    expect(mock.readSetting).toHaveBeenCalledExactlyOnceWith(setting);
-    return options;
-  };
-  expect(showCard(false)).toEqual([]);
+  expect(setting.schema.parse({})).toEqual({ show: name === "Plan" });
+  const toggle = (state: unknown) => ChipSwitch({ colors: {} as never, name, state: state as never }).props;
   for (const show of [false, true]) {
     const state = { ...ready(false), values: { show } };
-    mock.settings = state;
-    const options = showCard();
-    expect(options[Number(show)]?.selected).toBe(true);
-    const toggle = options[Number(!show)]!;
-    expect(toggle.accessibilityLabel).toBe(`Show ${name} chip: ` + (show ? "Off" : "On"));
-    (toggle.onPress as () => void)();
+    const button = toggle(state);
+    expect(button.accessibilityLabel).toBe(`Show ${name} chip`);
+    expect(button.accessibilityState.checked).toBe(show);
+    button.onPress();
     expect(state.save).toHaveBeenCalledExactlyOnceWith({ show: !show }, "rev");
   }
-  for (const state of [{ status: "loading" }, { status: "error" }, { ...ready(false), saving: true }]) {
-    mock.settings = state;
-    expect(showCard().map(a => a.disabled)).toEqual([true, true]);
+  for (const state of [{ status: "loading" }, { status: "error" }, { status: "invalid" }, { ...ready(false), saving: true }]) {
+    expect(toggle(state).disabled).toBe(true);
   }
-  const reset = vi.fn();
-  mock.settings = { status: "invalid", reset };
-  (showCard()[2]!.onPress as () => void)();
-  expect(reset).toHaveBeenCalledOnce();
 });
 
 const mobile = () => ({ ...snapshot(), mobileCoverage: true });
@@ -378,4 +365,31 @@ it("does not cancel an in-flight provider check on a fresh snapshot of the same 
   await vi.advanceTimersByTimeAsync(1);
   expect(rpc).toHaveBeenCalledTimes(3);
   expect(rpc).toHaveBeenLastCalledWith(teamDisplay, expect.objectContaining({ action: "renew" }));
+});
+
+it("validates device permutations and applies the saved order to mounted composers", () => {
+  expect(chipOrder).toMatchObject({ scope: "device", id: "composer-chip-order" });
+  expect(chipOrder.schema.parse({}).order).toEqual(["Teams", "Goal", "Plan", "Kontor"]);
+  for (const order of [["Goal"], ["Plan", "Goal", "Teams", "Teams"], ["Foreign", "Teams", "Plan", "Goal"]]) {
+    expect(chipOrder.schema.safeParse({ order }).success).toBe(false);
+  }
+  const remove = vi.fn();
+  let display!: () => null;
+  const names: string[] = [];
+  const ordered = contributeChipOrder({
+    addComposerPillItem(item: { Component: () => null }) { display = item.Component; return remove; },
+    addComposerPill({ id }: { id: string }) {
+      names.push(id);
+      return { remove: () => names.splice(names.indexOf(id), 1), update: vi.fn() };
+    },
+  } as unknown as PluginClientContext);
+  for (const name of ["Teams", "Plan", "Goal"] as const)
+    ordered.forChip(name).addComposerPill({ id: name, workspaceId: "w", agentId: "a" } as never);
+  mock.settings = { status: "ready", values: { order: ["Goal", "Plan", "Teams", "Kontor"], show: false } };
+  mock.harness.render(display);
+  expect(mock.readSetting).toHaveBeenCalledWith(chipOrder);
+  expect(mock.readSetting).toHaveBeenCalledWith(planDisplay);
+  expect(names).toEqual(["Goal", "Teams"]);
+  ordered.stop();
+  expect(remove).toHaveBeenCalledOnce();
 });
