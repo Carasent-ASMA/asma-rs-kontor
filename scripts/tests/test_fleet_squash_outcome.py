@@ -588,3 +588,17 @@ def test_install_partial_rollback_at_tip_is_held(case):
         done, waiting, repeat = outcome.compare(case.watch, goal, record,
                                                 {task: dict(QA=qa, AUD=aud)})
     assert not done and waiting and set(waiting) == set(repeat) == {task}
+
+
+def test_squash_without_branch_update_keeps_every_delivered_file(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "dropped", baseline)
+    revision = hist.commit(baseline, "ticket", **{"a.txt": "a1", "b.txt": "b1"})
+    target = hist.commit(baseline, "unrelated target change", **{"other.txt": "o"})
+    dropped = hist.squash(target, revision, "squash without b", **{"b.txt": None})
+    assert not _merge_outcome(case, revision, baseline, dropped, _tree(h, revision),
+                              merged_tree=_tree(h, dropped))
+    complete = hist.squash(target, revision, "complete squash")
+    assert _merge_outcome(case, revision, baseline, complete, _tree(h, revision),
+                          merged_tree=_tree(h, complete))
