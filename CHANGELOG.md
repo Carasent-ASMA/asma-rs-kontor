@@ -36,7 +36,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the auditor confirms the original change survived intact.
 - Fleet can confirm a squash after the ticket branch was updated from its
   target. The same now works for companion repositories when the auditor
-  records `merged_tree`.
+  records `merged_tree`. A squash that lacks an earlier part of the same
+  ticket, for example after a rollback, is held.
+- The lead can still record a tester's rejection after the builder's order
+  was recorded as failed. Late failed notices, unclear wording of finished
+  commands and a background list missing after a Paseo restart no longer hold
+  a closed Claude rejection. The next independent check can then start.
 
 ### Upgrade
 

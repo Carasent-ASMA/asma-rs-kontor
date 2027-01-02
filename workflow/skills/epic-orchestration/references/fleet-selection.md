@@ -1407,6 +1407,14 @@ result with that QA executor as verifier, the same `evidence.revision`
 and the absolute QA evidence path in `evidence.initial_qa_receipt`.
 A failed, inconclusive, unsealed or reassessed review cannot support
 success. Preserve all further QA, audit, security and release gates.
+After a rejection, repeat the check order and record it first, then record the
+builder's order. If the builder's order was recorded first, repeating the
+original check order still keeps the rejection. A late notice for a foreground
+command that failed with an ordinary exit allows retirement only. As an
+exception to the command rules below, a closed Claude check ending in `REJECT`
+retires despite unclear wording of finished commands, with no process
+snapshot, and without the background list that Paseo omits after a restart.
+Background tasks without an end still hold it.
 After the accepted turn is complete, the runtime can open one extra turn
 by itself when a background job ends. Kontor also accepts the session when
 every entry after that complete turn is only reasoning or assistant text
