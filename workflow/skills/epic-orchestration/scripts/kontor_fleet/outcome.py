@@ -224,16 +224,49 @@ def _retained(root, baseline, revision, merged, tip, *, squash=False):
         d._require(not fields.pop() and len(fields) % 2 == 0)
         return dict(zip(fields[1::2], fields[::2]))
 
-    delivered = changes(baseline, revision)
+    def touched(parent):
+        """Files of the ticket's own commits. A merge of the target brings in other people's work."""
+        target = set(git(root, "rev-list", "--first-parent", parent).decode().split())
+        rows = git(root, "rev-list", "--parents", "^" + baseline, revision).decode().splitlines()
+        parents = {row[0]: row[1:] for row in map(str.split, rows)}
+        mine, queue = set(), [revision]
+        while queue:
+            commit = queue.pop()
+            if commit in parents and commit not in mine:
+                mine.add(commit)
+                first, others = parents[commit][:1], parents[commit][1:]
+                queue += first + [other for other in others if other not in target]
+        raw = git(root, "log", "--no-walk", "-z", "--format=", "--name-only", "--no-renames",
+                  "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                  "--no-show-signature", "--diff-merges=combined", *sorted(mine), "--")
+        return {name for name in raw.split(b"\0") if name}
+
+    start = changes(baseline, revision)
+    delivered = start
+    own = set()
     if merged != revision:
         parents = git(root, "rev-list", "--parents", "--no-walk", merged).decode().split()[1:]
         if len(parents) == 1:
             # The parent may advance on other paths. Every changed path
             # must still have the reviewed preimage and exact resulting blob.
             parent, = parents
-            d._require(squash or parent == baseline)
-            git(root, "merge-base", "--is-ancestor", baseline, parent)
-            d._require(delivered and changes(parent, merged) == delivered)
+            bases = git(root, "merge-base", "--all", revision, parent).decode().split()
+            d._require(len(bases) == 1)
+            base, = bases
+            git(root, "merge-base", "--is-ancestor", baseline, base)
+            d._require(squash or parent == base)
+            delivered = changes(base, revision)
+            d._require(delivered)
+            own = touched(parent)
+            landed = changes(parent, merged)
+            d._require(
+                delivered
+                and delivered.keys() <= landed.keys()
+                and all(entry == delivered.get(name)
+                        or (name in own and entry == start.get(name))
+                        for name, entry in landed.items())
+            )
+            d._require(own.isdisjoint(changes(revision, merged)))
         else:
             # Preserve ordinary merges only with actual writer ancestry.
             d._require(not squash and len(parents) > 1)
@@ -243,7 +276,8 @@ def _retained(root, baseline, revision, merged, tip, *, squash=False):
     later = changes(merged, tip)
     d._require(delivered or not later)
     # A path replaced by a directory (or vice versa) also overlaps.
-    for names, other in ((delivered, later), (later, delivered)):
+    protected = set(delivered) | own
+    for names, other in ((protected, later), (later, protected)):
         for name in names:
             while name:
                 d._require(name not in other)

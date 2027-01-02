@@ -504,15 +504,22 @@ def companion_outcomes(record, companions, delivered, waiting, repeat):
                 d._require(data.get("scope") == result["scope"] and data.get("branch") == branch
                            and data.get("revision") == revision and data.get("tree") == tree)
                 merged = data["merged"]
-            outcome._merged(root, part["baseline"], revision, tree, merged, branch)
+            merged_tree = data.get("merged_tree", tree)
+            if "merged_tree" in data:
+                d._require(merged != revision)
+            outcome._merged(root, part["baseline"], revision, merged_tree, merged, branch,
+                            squash="merged_tree" in data)
         except (OSError, ValueError, RuntimeError):
             waiting[task] = f"Check the reviewed {name} revision against its registered origin/{branch}."
             repeat[task] = audit["assignment"]
             del delivered[task]
             continue
-        result.setdefault("components", {})[name] = dict(
+        facts = dict(
             repository=slug(part["origin"]), revision=revision, tree=tree, merged=merged,
             branch=branch, review=qa["assignment"], observation=audit["assignment"], evidence=audit["digest"])
+        if "merged_tree" in data:
+            facts["merged_tree"] = merged_tree
+        result.setdefault("components", {})[name] = facts
 
 
 def publication_target(record: dict, task: str, repository: str | None,

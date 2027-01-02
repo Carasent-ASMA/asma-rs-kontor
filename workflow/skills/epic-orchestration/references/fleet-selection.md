@@ -939,6 +939,30 @@ the witnessed commit is still an ancestor and later changes are disjoint
 from the delivered paths. A rewrite, rollback or overlapping edit requires
 reconciliation. Keep the witnessed commit as the receipt.
 
+When a single-parent squash is checked after the ticket branch merged
+its target before review, Fleet counts the delivered change from the
+merge base of the reviewed revision and the squash commit's parent, not
+from the original baseline. That merge base must be unique and descend
+from the baseline. Fleet also counts the files the ticket's commits
+touched, including a change that was undone again, and everything that
+came in on the branch's own first-parent line since the start. For a
+branch cut from the target or fast-forwarded to it, that includes other
+work that landed there. Files that came in when the ticket branch merged
+the target are not counted. Every counted file must have the reviewed
+content and mode in the squash and at the current tip. If the target
+later changes a counted file, the ticket is held and reconciliation is
+needed. Merging the target into the branch just before the final review
+avoids most of this. A complete re-application after a rollback is
+accepted. It needs at least one new commit on the branch. A part that
+landed from another branch of the same ticket, and came into this branch
+only through a merge of the target, cannot be told apart from other
+people's work. The auditor must withhold PASS whenever such a part
+exists, also when it is still intact, with or without `merged_tree`, and
+for companions too. The way out is to rebuild the ticket branch on the
+current target. This applies to every single-parent squash. Without
+`merged_tree`, a single-parent squash is accepted only when its parent
+is that merge base and its tree matches the reviewed tree.
+
 When a squash lands on a newer base, the independent auditor must also
 supply `merged_tree` for the resulting commit. Verify the exact paths,
 file modes and old and new object IDs against the reviewed change.
@@ -952,8 +976,11 @@ to the integration owner for a fresh review of the combined result.
 For a multi-repository delivery, check each companion against its own
 registered upstream. Keep each QA scope tied to the same task. For a
 squash, the companion auditor records the exact reviewed revision and
-tree, merged commit, branch and scope. Publication checks can run before
-the merge. Completion requires the companion to have landed too.
+tree, merged commit, branch and scope. When the companion squash lands
+on a newer base, the auditor also supplies `merged_tree` for the
+resulting commit, exactly as for the primary merge. Publication checks
+can run before the merge. Completion requires the companion to have
+landed too.
 
 For installation, read the registered running plugin. Keep the review on
 the original writer revision. Report the actual installed revision, tree,
