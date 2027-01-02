@@ -533,6 +533,44 @@ class NativeResume(unittest.TestCase):
             )
         self.assert_sent_once()
 
+    def test_legacy_lead_switch_across_projected_page_boundary(self):
+        # The SDK can fold the completion of a tool on the next page into its earlier row.
+        sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
+        sdk.write_text(sdk.read_text().replace("async()=>load().page,",
+                                               "async(id,opts)=>load()[opts.direction],"))
+        a = self.agent
+        a.update(provider="claude", model="newer", createdAt="2027-01-01T12:00:00Z")
+        for part in ("persistence", "runtimeInfo"):
+            a[part].update(provider="claude", sessionId="new")
+        old = d.guidance._hash(["host", "agent", "first", a["workspaceId"], a["cwd"], "codex", "old"])
+
+        def row(item, *numbers):
+            return dict(seqStart=numbers[0], seqEnd=numbers[-1], item=item,
+                        sourceSeqRanges=[dict(startSeq=n, endSeq=n) for n in numbers])
+
+        first = row(dict(type="provider_switch", fromProvider="codex", fromModel="old", fromSessionId="first",
+                         toProvider="opencode", toModel="m", toSessionId="middle"), 1)
+        second = row(dict(type="provider_switch", fromProvider="opencode", fromModel="m2", fromSessionId="middle",
+                          toProvider="claude", toModel="new", toSessionId=None), 2)
+        tool = row(dict(type="tool_call"), 3, 5)
+        common = dict(agentId="agent", agent=a, epoch="epoch", activeSegmentStartSeq=2, projection="projected",
+                      retirements=[], error=None, reset=False, gap=False, staleCursor=False,
+                      window=dict(minSeq=1, maxSeq=6, nextSeq=7))
+        tail = dict(common, entries=[row(dict(type="tool_call"), 4), row(dict(type="tool_call"), 6)],
+                    direction="tail", hasOlder=True, hasNewer=False, startCursor=dict(epoch="epoch", seq=4))
+        before = dict(common, entries=[first, second, tool], direction="before", hasOlder=False, hasNewer=True)
+
+        def read():
+            (self.cli / "page.json").write_text(json.dumps(dict(agent=a, tail=tail, before=before)))
+            return d.supervision.parent_identity("agent", old)
+
+        self.assertEqual(read(), old)
+        for target, change in ((before, dict(epoch="other")), (first["item"], dict(toSessionId="foreign")),
+                               (first, dict(rejected=True)), (tool, dict(sourceSeqRanges=tool["sourceSeqRanges"][:1])),
+                               (a, dict(cwd="/elsewhere")), (a, dict(parentAgentId="foreign"))):
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertNotEqual(read(), old)
+
     def test_parent_step_accepts_waiting_and_missing_runtime_session(self):
         def proof(agent):
             (self.cli / "page.json").write_text(
@@ -1213,7 +1251,7 @@ else:
             env_parent.start()
             self.addCleanup(env_parent.stop)
             for module, attr, value in (
-                (d.supervision, "parent_identity", lambda parent: fixture.DIGEST),
+                (d.supervision, "parent_identity", lambda parent, expected=None: fixture.DIGEST),
                 (d.follow, "subscribe", lambda *args, **kwargs: True),
                 (d, "_SEND_READBACK_SECONDS", 0),
             ):

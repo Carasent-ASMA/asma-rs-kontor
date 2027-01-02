@@ -60,7 +60,7 @@ candidates; **no mutation** until resolved.
 | Seat finished, awaiting the next dispatch | Reuse the seat through the owning dispatch procedure ([idle seats are reusable](../epic-orchestration/references/paseo-direct-native-placement.md#idle-seat-reuse)); not takeover |
 | Supported same-session recovery / compaction | **Resume**; preserve native identity |
 | Confirmed unusable occupant or explicit replacement authority | **Takeover** sequence below |
-| Planned brain change (same or different vendor) | See [seat-handoff](../seat-handoff/SKILL.md) (brain-change handoff); same-work replacement after failure or explicit user authorization follows this skill |
+| Model, provider or effort changes in the same chat | [Continue with the same occupant](../seat-handoff/SKILL.md#brain-change-handoff). Check the next turn's authority and retain previous evidence. |
 | Context pressure alone | Not sufficient for takeover |
 
 Reconcile the same occupant first. Automatic recovery requires an authorized

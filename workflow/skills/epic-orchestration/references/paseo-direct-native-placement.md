@@ -343,8 +343,9 @@ and its desk layout amendment.
   new-work naming card.
 - Promotion is conditional (supersedes the 2026-10-24 handoff-only rule). When
   a confirmed epic has no canonical epic LSA, promote the same native ADHOC LSA
-  in place: preserve its native ID, conversation, model and operator title,
-  bind the authoritative epic context, and project it under the epic's logical
+  in place. Preserve its native ID, conversation and operator title across
+  [model or provider changes](../../seat-handoff/SKILL.md#brain-change-handoff).
+  Bind the authoritative epic context and project it under the epic's logical
   LSA node. The native `ADHOC` origin is retained; never claim a native
   workspace move. When a distinct canonical epic LSA exists, write the durable
   handoff summary through [seat-handoff](../../seat-handoff/SKILL.md) and

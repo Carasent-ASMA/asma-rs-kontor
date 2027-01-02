@@ -147,7 +147,7 @@ def prepare(terms, goal, raw, checks, *, quality):
     if not names:
         return prior
     team.validate_checkouts(terms, checks)
-    parent = supervision.parent_identity(terms["owner"])
+    parent = supervision.parent_identity(terms["owner"], (raw or {}).get("lifecycle", {}).get("parent_proof"))
     with d._snapshot(terms["project"]) as db:
         if "dispatch" not in lead_goal._tables(db):
             return prior

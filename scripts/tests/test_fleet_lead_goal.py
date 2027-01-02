@@ -1351,12 +1351,14 @@ class LeadGoal(unittest.TestCase):
         self.addCleanup(db.close)
         db.executescript("""CREATE TABLE dispatch(goal); CREATE TABLE results(assignment_id,outcome);
                             CREATE TABLE reassessments(assignment_id);""")
-        review, state = dict(role="QA", revision="a" * 40), dict(attempts=[dict(assignment_id="first")])
+        review = dict(role="QA", revision="a" * 40)
+        state = dict(attempts=[dict(assignment_id="first")], delivery=dict(task="SYN-2"))
+        record = dict(terms=self.terms)
 
         def later(change=(), **more):
             return lifecycle._later(db, "f" * 64, {**review, **dict(change)}, {**state, **more}, 1)
 
-        with patch.object(delivery, "_raw", return_value={}), patch.object(lead_goal, "outdated", return_value=True) as outdated:
+        with patch.object(delivery, "_raw", return_value=record), patch.object(lead_goal, "outdated", return_value=True) as outdated:
             self.assertFalse(later())
             db.execute("INSERT INTO results VALUES ('first','inconclusive')")
             self.assertFalse(later())

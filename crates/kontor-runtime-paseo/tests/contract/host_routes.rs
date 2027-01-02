@@ -138,7 +138,34 @@ async fn frozen_hosted_route_survives_restart_and_refuses_native_substitution() 
     assert_eq!(preview.model_rung, route.canonical_rung());
     assert!(!format!("{preview:?}").contains(&route.native_alias));
     let before = restarted.daemon.mutations().len();
-    agent["agent"]["provider"] = serde_json::json!(changed_host.native_alias);
+    // A live seat can switch providers without authorizing a different launch or claim.
+    agent["agent"]["provider"] = serde_json::json!("claude");
+    agent["agent"]["model"] = serde_json::json!("changed-model");
+    agent["agent"]["effectiveThinkingOptionId"] = serde_json::json!("high");
+    agent["agent"]["currentModeId"] = serde_json::json!("bypassPermissions");
+    restarted
+        .daemon
+        .set_answer_rpc("fetch_agent_request", agent.clone());
+    restarted
+        .adapter
+        .inspect_hosted_seat(&inspect)
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.adapter.preview_hosted_seat_claim(&claim).await,
+        Err(RuntimeError::CorrelationFailed)
+    ));
+    let mut wrong_mode = agent.clone();
+    wrong_mode["agent"]["currentModeId"] = serde_json::json!("auto");
+    restarted
+        .daemon
+        .set_answer_rpc("fetch_agent_request", wrong_mode);
+    assert!(matches!(
+        restarted.adapter.inspect_hosted_seat(&inspect).await,
+        Err(RuntimeError::PermissionModeMismatch { .. })
+    ));
+    agent["agent"]["labels"]["kontor.launch_intent"] =
+        serde_json::json!(ContentHash::of(&serde_json::to_vec(&changed_host).unwrap()).as_str());
     restarted
         .daemon
         .set_answer_rpc("fetch_agent_request", agent);
@@ -273,7 +300,23 @@ async fn frozen_delivery_uses_native_transport_and_restarts_without_remapping() 
         .await
         .unwrap();
     let before = plane.daemon.mutations().len();
-    agent["agent"]["provider"] = serde_json::json!("opaque-host-b");
+    agent["agent"]["provider"] = serde_json::json!("claude");
+    agent["agent"]["model"] = serde_json::json!("changed-model");
+    agent["agent"]["effectiveThinkingOptionId"] = serde_json::json!("high");
+    agent["agent"]["currentModeId"] = serde_json::json!("auto");
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agent_request", agent.clone());
+    restarted.inspect(&inspect).await.unwrap();
+    restarted
+        .resume(&ResumeRequest {
+            binding: outcome.snapshot.clone(),
+            requested_at: request.requested_at(),
+            resolved_route: Some(route.clone()),
+        })
+        .await
+        .unwrap();
+    agent["agent"]["id"] = serde_json::json!("foreign-agent");
     plane.daemon.set_answer_rpc("fetch_agent_request", agent);
     assert!(matches!(
         restarted.inspect(&inspect).await,
@@ -294,4 +337,124 @@ async fn frozen_delivery_uses_native_transport_and_restarts_without_remapping() 
         before,
         "substitution refuses before reload"
     );
+}
+
+#[tokio::test]
+async fn delivery_chat_follows_multiple_model_and_provider_changes() {
+    let (plane, binding) = launched().await;
+    let original = plane.adapter.seat_record(binding.binding_id()).unwrap();
+    let mut agent = v(AGENT);
+    for (provider, model, effort, mode) in [
+        ("claude", "sonnet", "high", "auto"),
+        ("codex", "gpt", "xhigh", "auto-review"),
+        ("claude", "opus", "max", "auto"),
+    ] {
+        agent["agent"]["provider"] = serde_json::json!(provider);
+        agent["agent"]["model"] = serde_json::json!(model);
+        agent["agent"]["effectiveThinkingOptionId"] = serde_json::json!(effort);
+        agent["agent"]["currentModeId"] = serde_json::json!(mode);
+        agent["agent"]["runtimeInfo"] = serde_json::json!({
+            "provider":provider, "model":model, "modeId":mode, "sessionId": format!("session-{model}")
+        });
+        agent["agent"]["persistence"] = serde_json::json!({
+            "provider":provider, "sessionId":format!("session-{model}")
+        });
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agent_request", agent.clone());
+        let resumed = plane
+            .adapter
+            .resume(&ResumeRequest {
+                binding: binding.clone(),
+                resolved_route: None,
+                requested_at: at("2026-08-10T09:20:00Z"),
+            })
+            .await
+            .expect("the existing chat still owns the role");
+        assert_eq!(resumed.identity, *binding.identity());
+        let evidence = serde_json::from_str::<serde_json::Value>(resumed.evidence.json()).unwrap();
+        assert_eq!(evidence["read"]["provider"], provider);
+        assert_eq!(evidence["read"]["model"], model);
+        assert_eq!(evidence["read"]["effective_thinking"], effort);
+        assert_eq!(
+            evidence["read"]["provider_session_id"],
+            format!("session-{model}")
+        );
+        let mut turn = message(&binding, "continue");
+        turn.message_id = MessageId::generate();
+        plane
+            .adapter
+            .send(&turn)
+            .await
+            .expect("continue the same chat");
+        assert_eq!(
+            plane.adapter.seat_record(binding.binding_id()).unwrap(),
+            original
+        );
+    }
+    assert_eq!(plane.daemon.count("rpc send_agent_message_request"), 3);
+    for key in [
+        "kontor.role_slot_id",
+        "kontor.role",
+        "kontor.agent-run",
+        "kontor.team_run",
+    ] {
+        let mut wrong = agent.clone();
+        wrong["agent"]["labels"][key] = serde_json::json!("another");
+        plane.daemon.set_answer_rpc("fetch_agent_request", wrong);
+        assert!(matches!(
+            plane
+                .adapter
+                .send(&message(&binding, "not for this role"))
+                .await,
+            Err(RuntimeError::CorrelationFailed)
+        ));
+    }
+    assert_eq!(plane.daemon.count("rpc send_agent_message_request"), 3);
+}
+
+#[tokio::test]
+async fn hosted_wake_after_a_switch_settles_only_on_the_original_chat() {
+    let seat = SeatBindingId::generate();
+    let route = frozen_route();
+    let mut agent = v(AGENT);
+    agent["agent"]["labels"] = serde_json::json!({
+        "kontor.seat_binding_id":seat.to_string(), "kontor.hosted_seat":"true",
+        "kontor.launch_intent":ContentHash::of(&serde_json::to_vec(&route).unwrap()).as_str(),
+    });
+    let recorded = RecordedPaseo::new()
+        .answering(&PaseoCommand::version(), VERSION)
+        .announcing(&v(SERVER_INFO))
+        .answering_rpc("fetch_agent_request", agent.clone())
+        .answering_rpc("fetch_agent_timeline_request", v(TIMELINE_MESSAGE_LANDED));
+    let plane = Plane::fresh(recorded);
+    let wake = HostedSeatMessageRequest {
+        resolved_route: Some(route),
+        seat_binding_id: seat,
+        identity: NativeRuntimeIdentity {
+            runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).unwrap(),
+            host: name(HOST_KEY),
+            generation: 1,
+            native_id: external(AGENT_ID),
+        },
+        message_id: MessageId::parse(MESSAGE).unwrap(),
+        body: text("completion wake"),
+        sent_at: at("2026-08-20T05:10:00Z"),
+    };
+    let sending = Plane::fresh(daemon().answering_rpc("fetch_agent_request", agent.clone()));
+    let accepted = sending.adapter.message_hosted_seat(&wake).await.unwrap();
+    let result = plane.adapter.message_hosted_seat(&wake).await.unwrap();
+    assert_eq!(accepted.message_id, result.message_id);
+    assert_eq!(sending.daemon.count("rpc send_agent_message_request"), 1);
+    assert_eq!(result.position.sequence, 1);
+    for key in ["kontor.seat_binding_id", "kontor.launch_intent"] {
+        let mut wrong = agent.clone();
+        wrong["agent"]["labels"][key] = serde_json::json!("different");
+        plane.daemon.set_answer_rpc("fetch_agent_request", wrong);
+        assert!(matches!(
+            plane.adapter.message_hosted_seat(&wake).await,
+            Err(RuntimeError::CorrelationFailed)
+        ));
+    }
+    assert_eq!(plane.daemon.count("rpc send_agent_message_request"), 0);
 }

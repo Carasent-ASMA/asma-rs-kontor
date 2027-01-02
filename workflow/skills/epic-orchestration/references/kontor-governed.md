@@ -164,7 +164,9 @@ to shrink context. After each bounded role turn:
 1. persist the handoff/verdict/evidence;
 2. settle it through `turn-settle` or the appropriate gate surface;
 3. apply the [context policy](autonomous-tpm-operation.md#context-policy);
-4. confirm agent-run and native session identities are unchanged;
+4. confirm the same agent run, owner, role and native Paseo chat. Record each
+   turn's effective route across [provider or model changes](../../seat-handoff/SKILL.md#brain-change-handoff),
+   including a change of provider session ID within the same chat.
 5. leave the seat reusable.
 
 Wait for seat finished and end the TPM turn. The stalled-turn watchdog follows

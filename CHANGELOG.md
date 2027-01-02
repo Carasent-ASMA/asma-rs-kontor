@@ -7,6 +7,21 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+### Fixed
+
+- The same assigned Paseo chat can change model or provider repeatedly.
+  Keep the Goal, prior orders and charges. Fleet rechecks eligibility for
+  new work and retains the actual contributors for independent review.
+- Fleet checks the requested outcome before closing a Goal. A review can
+  finish review-only work. Installation work also needs evidence of the
+  correct release running on the intended target.
+- When a tracker update fails, Fleet keeps the delivery evidence so the
+  owner can retry the missing update without repeating the release.
+- Separate plans under the same Goal retain their own review and
+  completion evidence.
+
 ## [0.9.0] - 2027-01-02
 
 ### Fixed
@@ -1438,7 +1453,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.6.0...v0.7.0

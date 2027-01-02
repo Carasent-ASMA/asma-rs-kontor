@@ -39,7 +39,7 @@ def claim(place, fields, binding, owner, watch):
            and _matches(job, place)
            and lead_goal._KEY.fullmatch(place["task"])
            and watch and watch.get("parent") == owner
-           and supervision.parent_identity(owner) == watch.get("parent_proof"),
+           and supervision.parent_identity(owner, watch.get("parent_proof")) == watch.get("parent_proof"),
            "Use the current started Goal and original parent.")
     d._time(place["expires_at"])
     until = (job.get("limit") or {}).get("until")
@@ -188,7 +188,7 @@ def evidence(terms, key, request, digest, supervisor=None, *, enrolled=None):
         _check(scope and job and state.get("parent_delivery") and state["phase"] == "accepted"
                and scope["owner"] == owner and scope["goal"] == job["id"] == attempt.get("goal_run")
                and scope["result"] == guidance._hash([job["result"], job["mark"]])
-               and scope["parent"] == supervision.parent_identity(owner) and scope["plan"] == digest
+               and scope["parent"] == supervision.parent_identity(owner, scope["parent"]) and scope["plan"] == digest
                and _scope_matches(terms, key, scope)
                and attempt["agent_id"] == advisor != owner and attempt["mode"] == "plan"
                and attempt["parent_input"]["owner"] == owner and attempt["parent_input"]["id"] == attempt["accepted_id"]

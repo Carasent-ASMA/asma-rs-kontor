@@ -1449,7 +1449,10 @@ def proof(
         or data["title"] != _digest(title)
         or data["workspace_id"] != place["workspace_id"]
         or data["cwd"] != continuation.session_cwd(place)
-        or any(data[key] != attempt[key] for key in ("provider", "model", "effort", "mode"))
+        or any(data[key] != attempt[key] for key in ("provider", "effort", "mode"))
+        or (data["model"] != attempt["model"] and not (
+            "reviewTrace" in operation and data.get("completedSession") is True
+        ))
         or data["input"] != active["accepted_id"]
         or data["input"] != inputs[-1][0]
         or data["prompt"] != active["prompt_hash"]

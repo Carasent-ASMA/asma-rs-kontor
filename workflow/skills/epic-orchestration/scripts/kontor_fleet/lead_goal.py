@@ -29,7 +29,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import delivery as d, direct, guidance, lifecycle, worker_resume
+from . import delivery as d, direct, guidance, lifecycle, outcome as delivery_outcome, worker_resume
 
 SCHEMA = "kontor/lead-goal@1"
 DRAFT = ("name", "result", "merge", "release", "limit")
@@ -368,6 +368,8 @@ def _result_changed(goal, supervisor):
     """Only a check that is ordered and passed after this moment proves the new result."""
     now = _mark(supervisor)
     goal["mark"].update(result=now["result"], asked=now["order"])
+    for key in ("outcomes", "delivered", "remaining", "outcome_check", "stale_observations"):
+        goal.pop(key, None)
 
 
 def _used(goal, count):
@@ -775,19 +777,27 @@ def _finish(root, owner, body, supervisor):
     goal, text = _working(root, owner), _line(body["text"], 300)
     if goal["status"] == "paused":
         raise _hold("goal_paused", "Wait until the operator taps Resume.", human=True)
+    if body["check"] and goal["status"] == "needs" and not goal.get("button"):
+        raise _hold("goal_waiting", "Keep the open decision on the Goal. Verify the outcome after it is resolved.")
     goal.pop("waiting", None)
     if not body["check"]:
         records = _records(goal)
         tasks = sorted({records[k]["terms"]["task"] for k in goal["audits"] if k in records})
         return _ask(root, goal, f"{text} Close without independent proof?"
                     + (" This stops audits for " + ", ".join(tasks) + "." if tasks else ""))
+    try:
+        project = _project(supervisor)
+    except (OSError, ValueError, direct.yaml.YAMLError) as error:
+        raise _hold("configuration_unavailable", "Ask the registered project owner to restore the selected configuration. "
+                    "Continue unrelated work and retry this check after restoration.") from error
     from . import integration
     scope = d.ticket_scope(goal["ticket"]) if goal.get("ticket") else goal["epic"] or ""
-    identity = d.goal_id(_project(supervisor), scope)
+    identity = d.goal_id(project, scope)
     record = _records(goal).get(identity)
     prepared = integration.prepare_publication(identity, record)
-    with d._reader(_project(supervisor), False) as db:
-        proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared)
+    with d._reader(project, False) as db:
+        reviews = {}
+        proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared, outcome_reviews=reviews)
         goal["runs"] = _count(db, goal)
         _, goal["revised"], goal["verified"], _ = _activity(db, goal["id"])
     if doubt:  # Only the operator can overrule an earlier verdict.
@@ -795,7 +805,42 @@ def _finish(root, owner, body, supervisor):
     components = (record or {}).get("lifecycle", {}).get("components", {})
     stopped = sorted(task for task, plan in components.items() if plan.get("retired") == "stopped")
     note = " This result excludes stopped tickets " + ", ".join(stopped) + "." if stopped else ""
+    # Release permission and review evidence cannot substitute for a live result.
+    d._require(record == _records(goal)[identity], "checkpoint_mismatch")
+    stale = set(goal.get("stale_observations", []))
+    delivered, waiting, repeat = delivery_outcome.compare(supervisor, goal, record, reviews, stale)
+    for task in delivered.keys() | repeat.keys():
+        d._require(record["status"] == "active", "missing_authority")
+        _live_plan(supervisor, goal, record, task)
+    if delivered or repeat:
+        # Independent readback may have taken time. Revalidate receipts and
+        # ownership after the read before granting credit or a further check.
+        d._require(_project(supervisor) == project, "checkpoint_mismatch")
+        prepared = integration.prepare_publication(identity, record)
+        with d._reader(project, False) as db:
+            current = {}
+            proof = _prove(db, goal, identity, body["check"], prepared=prepared, outcome_reviews=current)
+            d._require(proof == (proven, doubt) and current == reviews
+                       and record == _records(goal)[identity], "checkpoint_mismatch")
+    changed = goal.get("delivered") != delivered or goal.get("outcome_check") != repeat
+    if stale and sorted(stale) != goal.get("stale_observations"):
+        goal["stale_observations"] = sorted(stale)
+        changed = True
+    goal.update(delivered=delivered, outcome_check=repeat)
+    if waiting:
+        action = " ".join(f"{key} {what}" for key, what in sorted(waiting.items()))
+        if changed or goal.get("remaining") != waiting or goal["now"] != action:
+            goal.update(status="checking", now=action, button=None, remaining=waiting, version=goal["version"] + 1)
+            _save(root, goal, action)
+        return dict(status="checking", action=action, remaining=waiting, delivered=delivered)
+    goal.pop("remaining", None)
+    goal.pop("outcome_check", None)
     _set_records(goal, "completed", proven=proven)
+    if delivered:
+        observed = ", ".join(f"{task} {item.get('destination', item.get('branch', item['kind']))}"
+                             + (" (" + item["tracker"] + ")" if "tracker" in item else "")
+                             for task, item in sorted(delivered.items()))
+        text += " Verified " + observed + "."
     goal.update(status="done", proven=True, now=text + note, button=None, suggested=None, version=goal["version"] + 1)
     goal["proof_version"] = goal["version"]
     _save(root, goal, "Done. An independent tester confirmed it." + note)
@@ -850,7 +895,7 @@ def _live_plan(supervisor, goal, record, task):
     ext, terms = record["lifecycle"], record["terms"]
     d._require(_belongs(record, goal) and terms["owner"] == goal["owner"]
                and task in {**terms["tasks"], **ext.get("planned", {})}, "outside_goal")
-    d._require(supervision.parent_identity(goal["owner"]) == ext["parent_proof"], "parent_changed")
+    d._require(supervision.parent_identity(goal["owner"], ext["parent_proof"]) == ext["parent_proof"], "parent_changed")
     team._registered(supervisor._selected(), terms, supervisor, lifecycle.reviewers(ext, task), task)
     d._time(terms["deadline"] or d._NO_DEADLINE)
 
@@ -931,7 +976,8 @@ def release_check(supervisor, task, revision, receipts, destination=None, *, rep
                     **({"repository": repository} if repository else {}))
 
 
-def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=None, component=None):
+def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=None, component=None,
+           outcome_reviews=None):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
@@ -1052,6 +1098,18 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
             # Work that was checked before this goal keeps those checks.
             need(new or order <= mark["order"], f"The wanted result changed after the {role} check of {task} was ordered. "
                  "Order a new one of the same revision with the review command.")
+        # The ticket outcome names the primary checkout. Verify each
+        # companion independently above without overwriting that result.
+        if outcome_reviews is not None and part is None:
+            outcome_reviews[task] = delivery_outcome.reviewed(db, reviews, given, goal["owner"])
+            prior_evidence = goal.get("delivered", {}).get(task, {})
+            previous = prior_evidence.get("observation")
+            for order, state in orders:
+                if (previous and order not in newest and state["attempts"][-1]["assignment_id"] == previous
+                        and state["delivery"]["review"]["writer"] == writer and not _unproven(db, state, given)):
+                    saved = delivery_outcome.reviewed(db, dict(previous=(order, state)), given, goal["owner"])
+                    need(saved["previous"]["digest"] == prior_evidence["evidence"], "Delivery evidence changed.")
+                    outcome_reviews[task].update(saved)
         for order, state in orders:
             what = f"an earlier {state['delivery']['review']['role']} check of the same version of {task}"
             if (order not in newest and state["delivery"]["review"]["revision"] in newest.values()
@@ -1165,7 +1223,7 @@ def _plan(root, owner, body, supervisor):
     options = {"components", "routes", "excluded_vendors", "initial_qa", "quality", "required_audits", "audit_transfers"}
     standalone = "ticket_topic" in body
     required = {"ticket_topic" if standalone else "epic", "project_id", "tasks"}
-    d._require(required <= body.keys() <= required | options, "goal_invalid")
+    d._require(required <= body.keys() <= required | options | {"outcomes"}, "goal_invalid")
     if standalone:
         d._require(isinstance(body["tasks"], dict) and len(body["tasks"]) == 1, "goal_invalid")
         ticket, = body["tasks"]
@@ -1196,6 +1254,7 @@ def _plan(root, owner, body, supervisor):
     chosen["approved_goal"] = goal
     from . import quality
     chosen["quality"] = quality.plan(terms, body.get("quality", {}), raw, supervisor=supervisor)
+    commitments = delivery_outcome.plan(goal, terms, body.get("outcomes", {}), chosen["quality"])
     if standalone:
         chosen["dispositions"] = body["quality"][ticket].get("predecessors", {})
     if body.get("initial_qa"):
@@ -1210,6 +1269,7 @@ def _plan(root, owner, body, supervisor):
             _log(other, "Another approved goal continues this epic.")
             _write(path, other)
     record = d._read(identity, envelope=True)
+    goal["outcomes"] = commitments
     if standalone:
         goal["ticket"] = ticket
     elif goal["epic"] is None:
@@ -1632,6 +1692,8 @@ def status(supervisor, epic=None, task=None):
                   **({} if running else {"recovery": RESTORE}))
     state = goal and goal["status"]
     used = None
+    if goal:
+        answer["goal"].update({k: goal[k] for k in ("outcomes", "delivered", "remaining") if k in goal})
     if goal and goal.get("ticket"):
         answer["goal"]["ticket"] = goal["ticket"]
     objection = None

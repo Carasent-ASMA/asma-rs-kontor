@@ -67,18 +67,32 @@ pub(crate) fn bind_labels(
     Ok(())
 }
 
-pub(crate) fn verify_agent(
+/// The digest identifies the launch, even after the native chat switches models.
+pub(crate) fn verify_intent(
     agent: &crate::wire::PaseoAgent,
     route: Option<&ResolvedRoute>,
 ) -> RuntimeResult<()> {
     if let Some(route) = route {
         validate(&route.canonical_rung(), Some(route))?;
+        if agent.label(crate::wire::label::LAUNCH_INTENT) != Some(digest(route)?.as_str()) {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+    }
+    Ok(())
+}
+
+/// Consultation authority separately requires the independently selected reviewer route.
+pub(crate) fn verify_agent(
+    agent: &crate::wire::PaseoAgent,
+    route: Option<&ResolvedRoute>,
+) -> RuntimeResult<()> {
+    if let Some(route) = route {
+        verify_intent(agent, Some(route))?;
         if agent.provider != route.native_alias
             || agent.model != route.route_model_id
             || route.canonical_effort.is_some_and(|effort| {
                 agent.effective_thinking_option_id.as_deref() != Some(effort.as_str())
             })
-            || agent.label(crate::wire::label::LAUNCH_INTENT) != Some(digest(route)?.as_str())
         {
             return Err(RuntimeError::CorrelationFailed);
         }

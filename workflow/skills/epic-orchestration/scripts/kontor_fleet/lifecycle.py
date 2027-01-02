@@ -676,7 +676,7 @@ def _ended(state: dict, attempt: dict, goal: str) -> bool:
 
 
 def _later(db, identity, review, state, order):
-    """May the same revision be checked again after a final verdict? Only for a wanted result the operator changed or started since."""
+    """May the same revision be checked again after a final verdict? Only for a changed goal or its pending proof."""
     from . import lead_goal
 
     assignment = state["attempts"][-1]["assignment_id"]
@@ -692,7 +692,8 @@ def _later(db, identity, review, state, order):
         record = d._raw(identity)
     except d.Hold:
         return False  # Without its record no order can start either.
-    return (lead_goal.outdated(record, order, settled[0])
+    from . import outcome
+    return ((lead_goal.outdated(record, order, settled[0]) or outcome.followup(record, state, assignment))
             and not db.execute("SELECT 1 FROM reassessments WHERE assignment_id=?", (assignment,)).fetchone())
 
 
@@ -966,6 +967,9 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
     if "combination" in review:
         body += "\nCheck dependency pins and generated outputs for this exact combination: " + json.dumps(
             review["combination"], sort_keys=True)
+    from . import outcome
+    if scope := outcome.instruction(record, task):
+        body += "\n" + scope
     ending = ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
               "If unable to review, return only HOLD. Do not issue a verdict for another revision."
               f"\nReviewed revision: {commit}\n{line}")

@@ -549,7 +549,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
             review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
                                       place["writer_receipt"], reassessed=reassessed,
                                       keep=(reserved or {}).get("goal"), component=place.get("component"))
-        from . import lead_goal
+        from . import lead_goal, outcome
         # The original reservation stays pinned when the owner later edits the goal.
         expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
         if not reserved:
@@ -562,6 +562,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
                  and place["commit"] in fields["brief"]
+                 and (reserved or outcome.instruction(record, name) in fields["brief"])
                  and (reserved or note in fields["brief"])  # No lead can hide an earlier verdict.
                  and place["expires_at"] == expiry <= review["ceiling"])
         child.update(role=role, binding=spec["binding"], operation=lifecycle.OPERATIONS[role],

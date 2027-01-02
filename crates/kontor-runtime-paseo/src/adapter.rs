@@ -2627,13 +2627,22 @@ impl PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         if !agent.is_archived() {
-            Self::verify_frozen_agent_route(
-                &agent,
-                &request.model_rung,
-                None,
-                request.autonomy,
-                request.resolved_route.as_ref(),
-            )?;
+            // The original admission remains immutable. Recheck the current harness's
+            // permission mode without treating a new route as a different occupant.
+            let route = request.resolved_route.as_ref();
+            crate::launch_route::validate(&request.model_rung, route)?;
+            crate::launch_route::verify_intent(&agent, route)?;
+            let family = route
+                .filter(|r| r.native_alias == agent.provider)
+                .map_or(agent.provider.as_str(), |r| r.route_provider.as_str());
+            let expected = paseo_mode(family, request.autonomy)?;
+            if agent.current_mode_id.as_deref() != expected {
+                return Err(RuntimeError::PermissionModeMismatch {
+                    provider: request.model_rung.provider.0.clone(),
+                    expected: expected.map(str::to_owned),
+                    found: agent.current_mode_id.clone(),
+                });
+            }
         }
         Ok(Some(agent))
     }
@@ -3171,14 +3180,24 @@ impl PaseoAdapter {
             .fetch_workspace_in(&project, workspace_id.as_str())
             .await?;
         self.verify_workspace_placement(&workspace, &project, &expected_root)?;
-        // A live launch/adoption owns a full seat record and therefore freezes
-        // its route. Restart restoration deliberately reconstructs only facts
-        // Paseo can re-attest; its launch-time route remains in observation
-        // evidence rather than being fabricated into a new seat record.
+        self.verify_delivery_owner(binding, agent)
+    }
+
+    /// A seat survives changes to the provider, its session, model and effort.
+    /// Preserve the launch readback and record the actual route on each observation.
+    fn verify_delivery_owner(
+        &self,
+        binding: &RuntimeBindingSnapshot,
+        agent: &PaseoAgent,
+    ) -> RuntimeResult<()> {
+        let run = CorrelationLabel::for_run(binding.agent_run_id()).to_string();
+        if agent.label(label::AGENT_RUN) != Some(run.as_str()) {
+            return Err(RuntimeError::CorrelationFailed);
+        }
         if let Some(record) = self.seat_record(binding.binding_id())
-            && (agent.provider != record.provider
-                || agent.model != record.model
-                || agent.effective_thinking_option_id != record.thinking)
+            && (agent.label(label::ROLE) != Some(record.role_slot_id.as_str())
+                || !agent
+                    .matches_labels(&self.slot_labels(record.team_run_id, &record.role_slot_id)))
         {
             return Err(RuntimeError::CorrelationFailed);
         }
@@ -8359,7 +8378,7 @@ impl RuntimeAdapter for PaseoAdapter {
         {
             return Err(RuntimeError::CorrelationFailed);
         }
-        crate::launch_route::verify_agent(&agent, request.resolved_route.as_ref())?;
+        crate::launch_route::verify_intent(&agent, request.resolved_route.as_ref())?;
         // Hosted seats are deliberately absent from the ordinary issued-binding
         // registry, so their delivery evidence cannot live in that registry's
         // in-memory message ledger. Always settle the stable clientMessageId
@@ -8376,7 +8395,11 @@ impl RuntimeAdapter for PaseoAdapter {
                 position,
             });
         }
-        if request.resolved_route.is_none() {
+        if request
+            .resolved_route
+            .as_ref()
+            .is_none_or(|r| r.native_alias != agent.provider)
+        {
             self.ensure_provider_available(&agent.provider)?;
         }
         let declared = self.declared().await?;
@@ -9664,17 +9687,13 @@ impl RuntimeAdapter for PaseoAdapter {
         let fresh = self.fetch_agent(&native_id).await?;
         if let Some(route) = &request.resolved_route {
             crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
-            if fresh.provider != route.native_alias
-                || fresh.model != route.route_model_id
-                || route.canonical_effort.is_some_and(|effort| {
-                    fresh.effective_thinking_option_id.as_deref() != Some(effort.as_str())
-                })
-            {
-                return Err(RuntimeError::CorrelationFailed);
-            }
         }
         self.verify_seat_placement(&binding, &fresh).await?;
-        if request.resolved_route.is_none() {
+        if request
+            .resolved_route
+            .as_ref()
+            .is_none_or(|r| r.native_alias != fresh.provider)
+        {
             self.ensure_provider_available(&fresh.provider)?;
         }
         self.observe_permissions(binding.binding_id(), &fresh);
@@ -10497,14 +10516,7 @@ impl RuntimeAdapter for PaseoAdapter {
             .await?;
         if let Some(route) = &request.resolved_route {
             crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
-            if agent.provider != route.native_alias
-                || agent.model != route.route_model_id
-                || route.canonical_effort.is_some_and(|effort| {
-                    agent.effective_thinking_option_id.as_deref() != Some(effort.as_str())
-                })
-            {
-                return Err(RuntimeError::CorrelationFailed);
-            }
+            self.verify_delivery_owner(&binding, &agent)?;
         }
         // An inspect is also the cheapest honest look at the permission
         // lifecycle, which on this wire lives in the agent snapshot rather than

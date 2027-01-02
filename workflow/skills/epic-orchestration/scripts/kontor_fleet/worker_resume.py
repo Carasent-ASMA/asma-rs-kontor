@@ -141,7 +141,8 @@ def _legacy(db, project, goal, task, seat, supervisor, *, linked=None):
         if linked:
             d.check_notice(project, order, state, request)
         grant = guidance._sha(request["grant"])
-        d._require(request["parent"] == owner and request["parent_proof"] == proof
+        d._require(request["parent"] == owner and request["parent_proof"] == supervision.parent_identity(
+                       owner, request["parent_proof"])
                    and grant == supervisor.registration(Path(request["config"]), request["binding"],
                                                         Path(request["host"]), retained=True), "missing_authority")
     used = g._used(goal, g._count(db, goal))

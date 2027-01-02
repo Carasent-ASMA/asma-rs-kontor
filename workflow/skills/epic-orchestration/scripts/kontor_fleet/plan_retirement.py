@@ -98,7 +98,7 @@ def witness(config, project, fields, payload):
         if db.execute("SELECT 1 FROM results WHERE assignment_id=?", (identity,)).fetchone():
             return None
         watch = reply._registered(db, order, state["watch_intent"])
-    _require(scope["parent"] == supervision.parent_identity(scope["owner"]))
+    _require(scope["parent"] == supervision.parent_identity(scope["owner"], scope["parent"]))
     _authority(config, watch, scope)
     from . import plan_history
 

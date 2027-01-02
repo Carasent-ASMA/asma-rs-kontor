@@ -69,8 +69,8 @@ epic has no canonical epic LSA, promote the source ADHOC LSA in place and keep
 its native origin; otherwise hand the approved plan and durable summary to that
 exact existing epic LSA and require its exact-revision acknowledgement. Do not
 create a fresh replacement. Follow the [conditional promotion rule](../epic-orchestration/references/paseo-direct-native-placement.md#desks-and-lead-workspaces-2026-10-24)
-and the [brain-change handoff](../seat-handoff/SKILL.md#brain-change-handoff)
-only when the change is actually a brain/provider change.
+for the lead. A [model or provider change](../seat-handoff/SKILL.md#brain-change-handoff)
+keeps the same role and chat, even across several changes.
 
 ## Configuration and skill handoff (both surfaces)
 

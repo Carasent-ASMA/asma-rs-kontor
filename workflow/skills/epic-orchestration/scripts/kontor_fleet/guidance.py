@@ -1012,8 +1012,19 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
         owner = _text(fields["owner"])
         if owner != os.environ.get("PASEO_AGENT_ID"):
             raise GuidanceError("The live audit parent must confirm this decision.")
-        # Verify the same native session as dispatch before locking the ledger.
-        parent = supervision.parent_identity(owner)
+        # Use the historical commitment only for its original review and owner.
+        # The locked comparison below still requires the very same pin.
+        from . import delivery
+        expected = None
+        with delivery._snapshot(project) as db:
+            if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+                row = db.execute("""SELECT d.body FROM pins p JOIN dispatch d ON d.goal=p.goal_id
+                                    WHERE p.assignment_id=?""", (_sha(fields["review_assignment_id"]),)).fetchone()
+                if row:
+                    job = direct._mapping(json.loads(row[0], object_pairs_hook=direct._unique))
+                    if job.get("audit_owner") == _hash(owner.casefold()):
+                        expected = job.get("audit_parent_proof")
+        parent = supervision.parent_identity(owner, expected)
     with _history(project) as db:
         row = db.execute("SELECT scope,brief_hash,prompt_hash FROM pins WHERE assignment_id=? AND goal_id=?",
                          (identity, goal)).fetchone()

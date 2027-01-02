@@ -140,12 +140,13 @@ def _commands() -> argparse.ArgumentParser:
         epilog="The guide epic-orchestration/references/fleet-selection.md, section \"Work under the goal of the lead chat\", "
                "has a complete example of the file. Repeat the command with more tickets when the work grows.",
     ).add_argument("--order", type=Path, required=True, action=_Once,
-                   help="Private JSON file with epic or ticket_topic, project_id, tasks and quality, or with audit for one older check.")
+                   help="Private JSON file with epic or ticket_topic, project_id, tasks, quality and optional per-task outcomes, or with audit for one older check.")
     finish = steps.add_parser("finish", help="Lead: the result is reached.")
     finish.add_argument("--result", required=True, action=_Once, help="One sentence: what is true now.")
     finish.add_argument("--check", type=Path, action="append", metavar="RECEIPT",
                         help="Receipt of an independent QA or audit PASS. Repeat it for each ticket and role. "
-                             "Without it the operator confirms.")
+                             "Include observed target, journeys and any tracker confirmation in the sealed answer. "
+                             "Missing evidence leaves the goal checking. Without receipts the operator confirms.")
     publication = steps.add_parser("publication", help="Publication tools only. Check the actual head or installed plugin.")
     source = publication.add_mutually_exclusive_group(required=True)
     source.add_argument("--title", action=_Once)

@@ -361,6 +361,57 @@ class PriorWriter(unittest.TestCase):
             self.assertEqual(approval["status"], "verified")
         self.assertEqual(f.finish(qa, audit)["status"], "done")
 
+    def test_switch_keeps_lead_and_earlier_writer_when_adding_orders(self):
+        # Simulate an existing plan written by the historical route-bound reader.
+        def original_key(owner, expected=None):
+            lead = self.h.world.parents[owner]
+            return guidance._hash(["host", owner, lead["persistence"]["sessionId"], lead["workspaceId"],
+                                   lead["cwd"], lead["provider"], lead["model"]])
+
+        with patch.object(dispatch.supervision, "parent_identity", original_key):
+            self.prepare(started=True)
+            f, world = self.f, self.h.world
+            key = f.plan(self.order)["delivery_id"]
+        original = f.saved(key)
+        lead = world.parents[f.lead]
+        marker = dict(type="provider_switch", fromProvider=lead["provider"], fromModel=lead["model"],
+                      fromSessionId=lead["persistence"]["sessionId"], toProvider="claude",
+                      toModel="new-model", toSessionId=None)
+        lead.update(provider="claude", model="new-model", runtimeInfo=dict(provider="claude", sessionId="new"),
+                    persistence=dict(provider="claude", sessionId="new"))
+        page = dict(agentId=f.lead, agent=lead, epoch="one", activeSegmentStartSeq=1,
+                    entries=[dict(seqStart=1, seqEnd=1, item=marker, sourceSeqRanges=[dict(startSeq=1, endSeq=1)])],
+                    projection="projected", direction="tail", retirements=[], error=None, reset=False, gap=False,
+                    staleCursor=False, hasOlder=False, hasNewer=False, window=dict(minSeq=1, maxSeq=1, nextSeq=2))
+        write = world.write
+
+        def switched():
+            write()
+            host = world.cli / "page.json"
+            doc = json.loads(host.read_bytes())
+            doc["pages"][f.lead] = page
+            host.write_text(json.dumps(doc))
+
+        more = dict(f.order, tasks=f.second_task())
+        with patch.object(world, "write", switched):
+            for target, changes in ((marker, dict(fromSessionId="other")), (marker, dict(toSessionId="other")),
+                                    (page, dict(gap=True)), (lead, dict(workspaceId="other"))):
+                with self.subTest(changes=changes), patch.dict(target, changes):
+                    switched()
+                    self.assertNotEqual(f.plan(more)["status"], "active")
+                    self.assertEqual(f.saved(key), original)
+            switched()
+            result = f.plan(more)
+            self.assertEqual(result["status"], "active", result)
+            self.assertEqual(result["delivery_id"], key)
+            saved = f.saved(key)
+            for field in ("parent_proof", "prior_writers", "authorization"):
+                self.assertEqual(saved["lifecycle"][field], original["lifecycle"][field])
+            self.assertEqual(f.plan(more)["status"], "active")
+            self.assertEqual(f.saved(key), saved)
+            self.assertEqual(team.inspect(self.h.root, "SYN-1", "SYN-3", f.watch)["status"], "proposal")
+            self.assertEqual(self.h.state(f.case.root), self.state)
+
     def test_extend_after_direct_order_under_this_goal(self):
         self.prepare(started=True)
         f = self.f
