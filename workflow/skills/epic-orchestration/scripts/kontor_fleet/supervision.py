@@ -13,11 +13,14 @@ from pathlib import Path
 from . import delivery, follow, guidance, recovery_events
 
 
-def parent_identity(parent: str) -> str:
-    """Read the native parent session without inheriting its effective identity."""
+def parent_identity(parent: str, expected: str | None = None) -> str:
+    """Read the assigned Paseo chat. Only legacy pins need a route history check."""
     from . import continuation
 
-    proof = continuation._native({"agent_id": parent}, {"step": "parent"})
+    operation = {"step": "parent"}
+    if expected:
+        operation["expected"] = guidance._sha(expected)
+    proof = continuation._native({"agent_id": parent}, operation)
     return guidance._sha(proof.get("parent"))
 
 
@@ -218,7 +221,7 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
     if state.get("delivery") and saved != (lead, worker):
         _verified(verify)
         delivery.check_notice(project, goal, state, request)
-        if parent_identity(lead) != request["parent_proof"]:
+        if parent_identity(lead, request["parent_proof"]) != request["parent_proof"]:
             return False
     if saved == (lead, worker):
         confirmed = True

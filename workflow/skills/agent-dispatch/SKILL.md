@@ -201,8 +201,10 @@ Existing epics keep their names, seats and placement.
 8. **Read back** effective model/effort, permission posture, native ID, parent,
    workspace/cwd, checkout and, on Paseo-direct work, the four session labels
    before accepting task effects or verdicts. Compare the effective provider,
-   account route, model and effort to the resolved fleet binding; a mismatch or
-   unavailable readback blocks task effects and requires correction.
+   account route, model and effort to the resolved fleet binding for the
+   admitted turn. An unauthorized route or unavailable readback blocks task
+   effects and requires correction. Keep the same role and native chat through
+   [model or provider changes](../seat-handoff/SKILL.md#brain-change-handoff).
 9. **Record** dispatch evidence: discovered / supplied / read / behaviorally
    exercised loading is classified separately; file presence is not activation.
 

@@ -223,6 +223,8 @@ pub mod label {
     /// neighbouring seat, a similarly-labelled leftover — is not mistaken for
     /// the one this launch created. A hash, never the values.
     pub const LAUNCH_INTENT: &str = "kontor.launch_intent";
+    /// Delivery route bound to the original create intent and seat, for cold readback.
+    pub const DELIVERY_ROUTE: &str = "kontor.delivery_route";
 
     /// ASMA-8280 G-3: the activated fleet policy that chose this seat's route.
     ///

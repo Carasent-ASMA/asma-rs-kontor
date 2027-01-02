@@ -191,10 +191,10 @@ When completion review rejects the epic candidate:
 
 ## Conditional ADHOC promotion
 
-Promotion into an epic is not a brain change by default.
+Promotion into an epic keeps the current chat when it becomes the lead.
 
 - If authoritative discovery finds no canonical epic LSA, promote the same native
-  ADHOC LSA in place. Preserve its ID, history, model and operator title; bind the
+  ADHOC LSA in place. Keep its native ID, history and operator title. Bind the
   epic context and project the logical LSA node while retaining and reporting the
   native `ADHOC` origin. Do not claim a workspace move and do not create a seat.
 - If a distinct canonical epic LSA exists, use the normal handoff procedure with
@@ -209,7 +209,7 @@ Promotion into an epic is not a brain change by default.
 
 <a id="brain-change-handoff"></a>
 
-## Brain-change handoff (new work)
+## Changing model or provider in the same chat
 
 Start recovery with [seat takeover](../seat-takeover/SKILL.md) and the
 current occupant's native timeline. Reconcile existing work before sending
@@ -218,24 +218,24 @@ The TPM cadence profile is `{{ project.supervision }}`. Governed recovery
 also respects the daemon's optional `<config-dir>/paseo-supervision.yml`.
 Its absence grants no automatic succession.
 
-A planned brain change follows this rule:
+Every role, including a lead, builder or reviewer, can change model,
+provider or reasoning effort repeatedly in the same native Paseo chat.
+The native chat ID, role and owner identify the occupant. Provider session
+IDs can rotate. Keep the assignment, history, findings, budget charges,
+permissions and stop state. A switch alone requires no handoff, new seat,
+phase boundary or renewed answer from the human team.
 
-First apply [selected fleet enforcement](../epic-orchestration/references/fleet-selection.md).
-Select the target route from the receiving role's fleet binding and verify its
-effective readback before task effects. A handoff or promotion cannot authorize
-an off-fleet model; preserve identity and work while resolving a mismatch.
+Apply [selected fleet enforcement](../epic-orchestration/references/fleet-selection.md)
+when selecting a route or authorizing new effects. Verify the observed
+route and permissions for that turn. Preserve the original launch evidence
+and each prior turn's actual route. Reconcile outstanding sends and tool
+work before continuing. Hold any effect that lacks authority or proof.
 
-- **Same vendor:** change the model of the same session at a clear boundary.
-  Keep the native identity; do not create a seat.
-- **Different vendors:** do a phase handoff at plan approval, before any child
-  exists. Start the successor through [agent-dispatch](../agent-dispatch/SKILL.md) with the full seat
-  card.
-- [seat-takeover](../seat-takeover/SKILL.md) handles same-work recovery or explicitly authorized
-  replacement. The planned phase-boundary brain change above uses handoff.
-
-A new epic's brainstorm is not a handoff when no canonical epic LSA exists: the
-same ADHOC LSA is promoted in place under the conditional promotion rule.
-For the ADHOC-to-epic promotion case only, use this handoff when a distinct canonical epic LSA already exists; the planned provider/brain-change procedure above remains governed by its own conditions.
+Changing the model gives the same reviewer no additional vote or
+independence. Check required separation against the actual contributors
+and review routes. Use [seat takeover](../seat-takeover/SKILL.md) for
+same-work recovery or authorized replacement. When a distinct canonical
+epic LSA already exists, use the conditional promotion rule above.
 
 ## Refuse premature closure
 

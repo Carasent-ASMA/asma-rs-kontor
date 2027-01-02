@@ -507,6 +507,10 @@ struct LaunchPlace {
 /// The whole correlation chain one seat is persisted under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaseoSeatRecord {
+    /// Digest of the complete delivery create frame, when the launch used one.
+    pub launch_intent: Option<String>,
+    /// Original route digest, independent of the chat's current settings.
+    pub launch_route: Option<ContentHash>,
     /// The Kontor mini-project.
     pub mini_project_id: ExternalId,
     /// The Jira epic.
@@ -1771,6 +1775,11 @@ impl PaseoAdapter {
             label::LAUNCH_INTENT,
         ];
         KEYS.iter()
+            .chain(
+                labels
+                    .contains_key(label::DELIVERY_ROUTE)
+                    .then_some(&label::DELIVERY_ROUTE),
+            )
             .map(|key| {
                 let value = labels.get(*key).ok_or(RuntimeError::DeliveryConfirmationUnknown {
                     rule: "a launch attempt's identity labels are incomplete, so it is not proved",
@@ -2627,13 +2636,22 @@ impl PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         if !agent.is_archived() {
-            Self::verify_frozen_agent_route(
-                &agent,
-                &request.model_rung,
-                None,
-                request.autonomy,
-                request.resolved_route.as_ref(),
-            )?;
+            // The original admission remains immutable. Recheck the current harness's
+            // permission mode without treating a new route as a different occupant.
+            let route = request.resolved_route.as_ref();
+            crate::launch_route::validate(&request.model_rung, route)?;
+            crate::launch_route::verify_intent(&agent, route)?;
+            let family = route
+                .filter(|r| r.native_alias == agent.provider)
+                .map_or(agent.provider.as_str(), |r| r.route_provider.as_str());
+            let expected = paseo_mode(family, request.autonomy)?;
+            if agent.current_mode_id.as_deref() != expected {
+                return Err(RuntimeError::PermissionModeMismatch {
+                    provider: request.model_rung.provider.0.clone(),
+                    expected: expected.map(str::to_owned),
+                    found: agent.current_mode_id.clone(),
+                });
+            }
         }
         Ok(Some(agent))
     }
@@ -3171,15 +3189,75 @@ impl PaseoAdapter {
             .fetch_workspace_in(&project, workspace_id.as_str())
             .await?;
         self.verify_workspace_placement(&workspace, &project, &expected_root)?;
-        // A live launch/adoption owns a full seat record and therefore freezes
-        // its route. Restart restoration deliberately reconstructs only facts
-        // Paseo can re-attest; its launch-time route remains in observation
-        // evidence rather than being fabricated into a new seat record.
+        self.verify_delivery_owner(binding, agent)
+    }
+
+    /// A seat survives changes to the provider, its session, model and effort.
+    /// Preserve the launch readback and record the actual route on each observation.
+    fn verify_delivery_owner(
+        &self,
+        binding: &RuntimeBindingSnapshot,
+        agent: &PaseoAgent,
+    ) -> RuntimeResult<()> {
+        let run = CorrelationLabel::for_run(binding.agent_run_id()).to_string();
+        if agent.label(label::AGENT_RUN) != Some(run.as_str()) {
+            return Err(RuntimeError::CorrelationFailed);
+        }
         if let Some(record) = self.seat_record(binding.binding_id())
-            && (agent.provider != record.provider
-                || agent.model != record.model
-                || agent.effective_thinking_option_id != record.thinking)
+            && (agent.label(label::LAUNCH_INTENT) != record.launch_intent.as_deref()
+                || agent.label(label::ROLE) != Some(record.role_slot_id.as_str())
+                || !agent
+                    .matches_labels(&self.slot_labels(record.team_run_id, &record.role_slot_id)))
         {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        Ok(())
+    }
+
+    fn verify_delivery_route(
+        &self,
+        binding: &RuntimeBindingSnapshot,
+        agent: &PaseoAgent,
+        route: &kontor_core::launch_route::ResolvedRoute,
+    ) -> RuntimeResult<()> {
+        crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+        let expected = crate::launch_route::digest(route)?;
+        let intent = agent
+            .label(label::LAUNCH_INTENT)
+            .filter(|value| ContentHash::parse(value).is_ok())
+            .ok_or(RuntimeError::CorrelationFailed)?;
+        let slot = agent
+            .label(label::ROLE_SLOT)
+            .ok_or(RuntimeError::CorrelationFailed)?;
+        if agent.parent_agent_id().is_some() || agent.label(label::ROLE) != Some(slot) {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        let record = self.seat_record(binding.binding_id());
+        if let Some(record) = &record
+            && (record.launch_route.as_ref() != Some(&expected)
+                || record.launch_intent.as_deref() != Some(intent))
+        {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        if let Some(proof) = agent.label(label::DELIVERY_ROUTE) {
+            let digest = crate::launch_route::delivery_digest(
+                &binding.binding_id().to_string(),
+                slot,
+                intent,
+                &expected,
+            );
+            if proof != digest.as_str() {
+                return Err(RuntimeError::CorrelationFailed);
+            }
+        } else if record.is_none()
+            && (agent.provider != route.native_alias
+                || agent.model != route.route_model_id
+                || route.canonical_effort.is_some_and(|effort| {
+                    agent.effective_thinking_option_id.as_deref() != Some(effort.as_str())
+                }))
+        {
+            // Older delivery labels only commit to the whole create frame.
+            // Without that record, require exact native readback.
             return Err(RuntimeError::CorrelationFailed);
         }
         Ok(())
@@ -5537,6 +5615,11 @@ impl PaseoAdapter {
             role_slot_id: request.role_slot_id().clone(),
             agent_run_id: request.agent_run_id(),
             binding_id: request.binding_id(),
+            launch_intent: agent.label(label::LAUNCH_INTENT).map(str::to_owned),
+            launch_route: request
+                .resolved_route()
+                .map(crate::launch_route::digest)
+                .transpose()?,
             placement_binding_id: place.binding.clone(),
             canonical_worktree_cwd: task_scope.worktree.clone(),
             host_key: self.config.host_key.clone(),
@@ -8359,7 +8442,7 @@ impl RuntimeAdapter for PaseoAdapter {
         {
             return Err(RuntimeError::CorrelationFailed);
         }
-        crate::launch_route::verify_agent(&agent, request.resolved_route.as_ref())?;
+        crate::launch_route::verify_intent(&agent, request.resolved_route.as_ref())?;
         // Hosted seats are deliberately absent from the ordinary issued-binding
         // registry, so their delivery evidence cannot live in that registry's
         // in-memory message ledger. Always settle the stable clientMessageId
@@ -8376,7 +8459,11 @@ impl RuntimeAdapter for PaseoAdapter {
                 position,
             });
         }
-        if request.resolved_route.is_none() {
+        if request
+            .resolved_route
+            .as_ref()
+            .is_none_or(|r| r.native_alias != agent.provider)
+        {
             self.ensure_provider_available(&agent.provider)?;
         }
         let declared = self.declared().await?;
@@ -9663,18 +9750,14 @@ impl RuntimeAdapter for PaseoAdapter {
         let native_id = binding.identity().native_id.as_str().to_owned();
         let fresh = self.fetch_agent(&native_id).await?;
         if let Some(route) = &request.resolved_route {
-            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
-            if fresh.provider != route.native_alias
-                || fresh.model != route.route_model_id
-                || route.canonical_effort.is_some_and(|effort| {
-                    fresh.effective_thinking_option_id.as_deref() != Some(effort.as_str())
-                })
-            {
-                return Err(RuntimeError::CorrelationFailed);
-            }
+            self.verify_delivery_route(&binding, &fresh, route)?;
         }
         self.verify_seat_placement(&binding, &fresh).await?;
-        if request.resolved_route.is_none() {
+        if request
+            .resolved_route
+            .as_ref()
+            .is_none_or(|r| r.native_alias != fresh.provider)
+        {
             self.ensure_provider_available(&fresh.provider)?;
         }
         self.observe_permissions(binding.binding_id(), &fresh);
@@ -9696,6 +9779,10 @@ impl RuntimeAdapter for PaseoAdapter {
             // same provider session. A reload that came back as anything else is
             // a different session wearing the id.
             let after = self.fetch_agent(&native_id).await?;
+            self.verify_delivery_owner(&binding, &after)?;
+            if let Some(route) = &request.resolved_route {
+                self.verify_delivery_route(&binding, &after, route)?;
+            }
             if after.workspace_id != fresh.workspace_id
                 || after.parent_agent_id() != fresh.parent_agent_id()
                 || (fresh.provider_session_id().is_some()
@@ -10496,15 +10583,8 @@ impl RuntimeAdapter for PaseoAdapter {
             .fetch_agent_with_archive(&native_id, &correlation)
             .await?;
         if let Some(route) = &request.resolved_route {
-            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
-            if agent.provider != route.native_alias
-                || agent.model != route.route_model_id
-                || route.canonical_effort.is_some_and(|effort| {
-                    agent.effective_thinking_option_id.as_deref() != Some(effort.as_str())
-                })
-            {
-                return Err(RuntimeError::CorrelationFailed);
-            }
+            self.verify_delivery_route(&binding, &agent, route)?;
+            self.verify_delivery_owner(&binding, &agent)?;
         }
         // An inspect is also the cheapest honest look at the permission
         // lifecycle, which on this wire lives in the agent snapshot rather than
@@ -10677,6 +10757,8 @@ impl RuntimeAdapter for PaseoAdapter {
             role_slot_id: intent.role_slot_id.clone(),
             agent_run_id: request.agent_run_id,
             binding_id: request.binding_id,
+            launch_intent: after.label(label::LAUNCH_INTENT).map(str::to_owned),
+            launch_route: None,
             placement_binding_id: prepared.binding_id().to_string(),
             canonical_worktree_cwd: task_scope.worktree.clone(),
             host_key: self.config.host_key.clone(),

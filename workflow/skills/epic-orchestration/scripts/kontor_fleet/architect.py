@@ -39,7 +39,7 @@ def claim(place, fields, binding, owner, watch):
            and _matches(job, place)
            and lead_goal._KEY.fullmatch(place["task"])
            and watch and watch.get("parent") == owner
-           and supervision.parent_identity(owner) == watch.get("parent_proof"),
+           and supervision.parent_identity(owner, watch.get("parent_proof")) == watch.get("parent_proof"),
            "Use the current started Goal and original parent.")
     d._time(place["expires_at"])
     until = (job.get("limit") or {}).get("until")
@@ -145,8 +145,8 @@ def _checkout(place, state):
            "Restore the original read-only architect checkout before continuing.")
 
 
-def receive(pin, fields, place, state, request):
-    """Confirm the registered route and the effective child permissions independently."""
+def _issued_route(pin, fields, place, state, request):
+    """Check the pinned assignment, including its original vendor exclusion."""
     from . import dispatch
 
     attempt = state["attempts"][-1]
@@ -160,7 +160,18 @@ def receive(pin, fields, place, state, request):
     route = direct.resolve_direct(pin, host, binding, unavailable_accounts=tuple(request["unavailable"]),
                                   excluded_vendors=tuple(request["excluded"]))
     _check(all(route[k] == attempt[k] for k in ("provider", "account", "model", "effort"))
-           and route_mode(route, host_data, definition, owner, request["excluded"]) == attempt["mode"],
+           and route["receipt"]["body"]["selected"]["vendor"] not in request["excluded"],
+           "The architect route has changed.")
+    return route, host_data, definition
+
+
+def receive(pin, fields, place, state, request):
+    """A worker intake, unlike a historical read, needs current eligibility and Plan Mode."""
+    from . import dispatch
+
+    attempt, owner = state["attempts"][-1], request["parent"]
+    route, host_data, definition = _issued_route(pin, fields, place, state, request)
+    _check(route_mode(route, host_data, definition, owner, request["excluded"]) == attempt["mode"],
            "The architect route has changed.")
     info = dispatch._paseo("inspect", attempt["agent_id"])
     check_mode(info)
@@ -188,7 +199,7 @@ def evidence(terms, key, request, digest, supervisor=None, *, enrolled=None):
         _check(scope and job and state.get("parent_delivery") and state["phase"] == "accepted"
                and scope["owner"] == owner and scope["goal"] == job["id"] == attempt.get("goal_run")
                and scope["result"] == guidance._hash([job["result"], job["mark"]])
-               and scope["parent"] == supervision.parent_identity(owner) and scope["plan"] == digest
+               and scope["parent"] == supervision.parent_identity(owner, scope["parent"]) and scope["plan"] == digest
                and _scope_matches(terms, key, scope)
                and attempt["agent_id"] == advisor != owner and attempt["mode"] == "plan"
                and attempt["parent_input"]["owner"] == owner and attempt["parent_input"]["id"] == attempt["accepted_id"]
@@ -325,6 +336,34 @@ def receipt_activity(items):
     return calls
 
 
+def original_reviewer(info, attempt):
+    """The completed reply binds its issued model. Later settings cannot change that provenance."""
+    return (all(info.get(k.title()) == attempt[k] for k in ("provider", "mode"))
+            and info.get("Thinking") == attempt["effort"]
+            and isinstance(info.get("Model"), str) and bool(info["Model"].strip()))
+
+
+def completed_turn(items, info, attempt):
+    """Separate a settings-only tail. The SDK must independently authenticate the exact chain."""
+    from . import continuation
+
+    end = len(items)
+    while end and items[end - 1]["type"] == "provider_switch":
+        end -= 1
+    if end == len(items):
+        check_mode(info)
+        _check(original_reviewer(info, attempt), "The original architect route changed without a switch.")
+        return items, None
+    _check(attempt.get("accepted_id") and attempt["provider"] == "claude"
+           and attempt["mode"] == "plan" and attempt["effort"] == "xhigh"
+           and info.get("Status") in ("idle", "closed") and info.get("PendingPermissions") == []
+           and end >= 4 and items[end - 1]["type"] == "assistant_message"
+           and items[end].get("fromProvider") == attempt["provider"]
+           and items[-1].get("toProvider") == info.get("Provider"),
+           "Reconcile the original architect turn before reading a changed session.")
+    return items[:end], continuation.pool_hash(items[end:])
+
+
 def _report(state, *, enrolled=False):
     from . import dispatch, lead_goal, reply
 
@@ -337,8 +376,7 @@ def _report(state, *, enrolled=False):
     _checkout(place, state)
     dispatch._workspace(place)
     info = dispatch._paseo("inspect", advisor)
-    check_mode(info)
-    items = dispatch._worker_timeline(advisor)["items"]
+    items, moves = completed_turn(dispatch._worker_timeline(advisor)["items"], info, attempt)
     # Only callers that already verified the pinned receipt may replay an
     # unloaded standalone turn. First acknowledgment still requires idle.
     closed = enrolled and "epic" not in scope and info.get("Status") == "closed"
@@ -351,15 +389,13 @@ def _report(state, *, enrolled=False):
     _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner
            and (info.get("Status") == "idle" or closed)
            and info.get("Cwd") == scope["cwd"] and not info.get("Archived")
-           and all(info.get(k.title()) == attempt[k] for k in ("provider", "model", "mode"))
-           and info.get("Thinking") == attempt["effort"]
            and items and items[-1].get("type") == "assistant_message"
            and hashlib.sha256(items[-1]["text"].encode()).hexdigest() == proof["result_sha256"]
            and items[-1].get("messageId") == proof["message_id"],
            "The native architect reply has changed. Reconcile the exact original turn.")
     if "epic" not in scope:
         _check("intermediate_tools_sha256" not in proof, "A failed lookup cannot earn a consultation receipt.")
-    if "epic" not in scope or "plan_end_turn_sha256" in proof:
+    if moves or "epic" not in scope or "plan_end_turn_sha256" in proof:
         # Normalize the two parent envelopes before checking the actual calls.
         # Repeat the native read even for a live standalone completion.
         labels = dict(task=scope["task"], role="LSA", operation=proof["goal_id"], orchestration="paseo-direct")
@@ -368,7 +404,7 @@ def _report(state, *, enrolled=False):
         rows = [dispatch._parent_input(r, owner) if reply.peer(r) else r
                 for r in items if r.get("type") != "reasoning"]
         _check(reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True,
-                           closed_plan=closed) == proof,
+                           closed_plan=closed, plan_moves=moves) == proof,
                "The original provider evidence has changed.")
     return _answer(scope, items[-1]["text"])
 
@@ -590,7 +626,12 @@ def _live(pin, supervisor, project, order, state, watch):
     place = dispatch._resolved_place(Path(watch["placement"]), settings, project=project, role="LSA", observed=state)
     _check(job["goal_id"] == order and attempt["brief_hash"] == guidance._hash(job["brief"])
            and binding in settings.get("watch_bindings", []), "The consultation has changed.")
-    receive(pin, job, place, state, watch)
+    # Never authorize new work from the historical route. Recheck its exact
+    # provider record below instead of testing the availability of a fresh seat.
+    if {"plan_end_turn_sha256", "standalone_provider_sha256"} & state["reply_proof"].keys():
+        _issued_route(pin, job, place, state, watch)
+    else:
+        receive(pin, job, place, state, watch)
     answer = _report(state)
     host = Path(watch["host"])
     _check(supervisor.registration(retained, binding, host, retained=True) == scope["grant"]

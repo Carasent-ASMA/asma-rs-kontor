@@ -554,9 +554,75 @@ try {
   const pluginHash = item => hash(JSON.stringify(item, (_key, value) =>
     value && typeof value==="object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value));
+  // A Paseo chat owns the role. Its provider session can be replaced in place.
+  // Older hosts without a chat creation stamp can prove only the current session.
+  const roleKey=a=>hash(JSON.stringify(["kontor/paseo-role@1",instance.serverId,id,
+    a.createdAt || ["session",a.persistence.sessionId],a.workspaceId,a.cwd,
+    a.labels?.["paseo.parent-agent-id"]??a.parentAgentId??null,
+    a.labels?.["paseo.parent-server-id"]??null,a.labels?.operation??null,a.labels?.role??null]));
+  const oldKey=(a,sid,provider,model)=>hash(JSON.stringify(
+    [instance.serverId,id,sid,a.workspaceId,a.cwd,provider,model]));
+  async function parentKey(a,expected) {
+    const key=roleKey(a);
+    if (!expected || key===expected) return key;
+    // Pre-upgrade orders committed the complete route. Compare that historical
+    // commitment without imposing it on the destination or rewriting any order.
+    const sid=a.persistence.sessionId;
+    if (oldKey(a,sid,a.provider,a.model)===expected) return expected;
+    if (a.parentAgentId || a.labels?.["paseo.parent-agent-id"] || a.labels?.["paseo.parent-server-id"] ||
+        a.runtimeInfo?.sessionId!==sid || a.runtimeInfo.provider!==a.provider ||
+        a.persistence.provider!==a.provider) return key;
+    let cursor,snapshot,session=sid,provider=a.provider,boundary;
+    const ranges=[];
+    for (let n=0;n<32;n++) {
+      const direction=cursor?"before":"tail";
+      const page=await client.fetchAgentTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
+      const {agent,epoch,window,activeSegmentStartSeq:segment,entries}=page;
+      const stamp=pluginHash([epoch,window,segment,agent?.updatedAt]);
+      if (page.agentId!==id || agent?.id!==id || agent.updatedAt!==a.updatedAt ||
+          agent.persistence?.sessionId!==sid || agent.provider!==a.provider || roleKey(agent)!==key ||
+          !epoch || page.direction!==direction || page.projection!=="projected" || page.error!==null ||
+          page.hasNewer!==!!cursor || page.retirements?.length!==0 || !Number.isSafeInteger(segment) ||
+          segment<1 || segment>window?.maxSeq || window.nextSeq!==window.maxSeq+1 ||
+          [page.gap,page.staleCursor,page.reset].some(v=>v!==false) || (cursor && snapshot!==stamp)) return key;
+      snapshot=stamp;
+      // A projected tool row can cover events on both sides of a page break.
+      // Verify the combined ranges down to the matching switch, never each page alone.
+      for (const e of entries) for (const r of e.sourceSeqRanges) ranges.push(r);
+      for (const e of entries.filter(e=>e.item.type==="provider_switch").reverse()) {
+        const m=e.item;
+        if (e.rejected || e.seqStart!==e.seqEnd || e.sourceSeqRanges.length!==1 ||
+            e.seqStart!==e.sourceSeqRanges[0].startSeq || e.seqEnd!==e.sourceSeqRanges[0].endSeq ||
+            (boundary===undefined ? e.seqStart!==segment : e.seqStart>=boundary) ||
+            m.toProvider!==provider || (m.toSessionId!=null && m.toSessionId!==session) ||
+            !m.fromProvider || !m.fromModel || !m.fromSessionId || m.fromSessionId===session) return key;
+        if (oldKey(a,m.fromSessionId,m.fromProvider,m.fromModel)===expected) {
+          let next=window.nextSeq;
+          for (const r of ranges.sort((a,b)=>b.endSeq-a.endSeq)) {
+            if (r.endSeq!==next-1 || !Number.isSafeInteger(r.startSeq) || r.startSeq<1 || r.startSeq>r.endSeq)
+              return key;
+            next=r.startSeq;
+            if (next===e.seqStart) return expected;
+          }
+          return key;
+        }
+        boundary=e.seqStart;
+        session=m.fromSessionId;
+        provider=m.fromProvider;
+      }
+      const next=page.startCursor?.seq;
+      if (!page.hasOlder || !Number.isSafeInteger(next) || next<=1 || next>=(cursor?.seq??window.nextSeq) ||
+          !entries.length || next!==entries[0].seqStart ||
+          page.startCursor.epoch!==epoch) return key;
+      cursor=page.startCursor;
+    }
+    return key;
+  }
+
   const reuse=operation?.predecessor!==undefined;
   if (reuse!==(operation?.nextInput!==undefined) || (reuse &&
-      (!["resume","reply"].includes(operation.step) || !operation.predecessor ||
+      (!["resume","reply"].includes(operation.step) && !(operation.step==="session" && operation.moves) ||
+       !operation.predecessor ||
        ["reviewId","reviewResult","reviewerSession","queueResponseFor","window","through",
         "following","closed","pool"].some(k=>Object.hasOwn(operation,k))))) throw Error();
 
@@ -839,10 +905,28 @@ try {
       !calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd);
   }
 
+  function linked(suffix,source,provider,session) {
+    const valid=s=>typeof s==="string" && !!s.trim();
+    if (!contiguous(suffix) || suffix[0].item.fromProvider!==source) return false;
+    return suffix.every((e,i)=>{
+      const s=e.item, next=suffix[i+1]?.item;
+      // Paseo can record a switch before allocating the new session. Its
+      // destination is witnessed by the next switch or the stable live seat.
+      const destination=next?next.fromSessionId:session;
+      return !e.rejected && e.seqStart===e.seqEnd && e.turnId==null && e.turnMetrics==null &&
+        valid(s.fromSessionId) && valid(destination) && valid(s.fromProvider) && valid(s.toProvider) &&
+        s.fromProvider!==s.toProvider && s.fromSessionId!==destination &&
+        s.messageId==null && s.clientMessageId==null && s.agentMessage==null && s.callId==null &&
+        s.toProvider===(next?next.fromProvider:provider) &&
+        (s.toSessionId===null || s.toSessionId===destination);
+    });
+  }
+
   // Reuse is anchored to the last sealed exchange, never to the first READY in
   // the session. Prove it on both send reads and again on the returned turn.
   function reuseBoundary(page,agent) {
-    const {predecessor:p,nextInput,labels}=operation, sending=operation.step==="resume";
+    const {predecessor:p,nextInput,labels,moves}=operation, sending=operation.step==="resume";
+    const checking=operation.step==="session";
     const rows=page.entries, sid=agent.runtimeInfo?.sessionId;
     const named=s=>typeof s==="string" && !!s.trim();
     const idle=a=>a.status==="idle" && a.parentAgentId==null && !a.internal && !a.providerUnavailable &&
@@ -861,7 +945,13 @@ try {
     // the entire projection exactly once, with no overlap across the anchor.
     const start=rows.findIndex(e=>e.seqStart===p.first);
     const end=rows.findIndex(e=>e.seqEnd===p.through);
-    const first=rows[start], last=rows[end], next=rows[end+1];
+    const first=rows[start], last=rows[end];
+    let after=end+1;
+    while (moves && rows[after]?.item.type==="provider_switch") after++;
+    const next=rows[after], chain=rows.slice(end+1,after);
+    if (moves && (!chain.length || pluginHash(chain.map(e=>e.item))!==moves ||
+        chain[0].seqStart!==p.through+1 || chain.at(-1).seqEnd!==page.activeSegmentStartSeq ||
+        !linked(chain,first.provider,agent.provider,sid))) throw Error();
     if (start<0 || end<=start || first.item.type!=="user_message" || first.item.images?.length ||
         first.item.messageId!==p.input_id || hash(first.item.text)!==p.input_sha256 ||
         (first.item.clientMessageId!=null && first.item.clientMessageId!==p.input_id) ||
@@ -913,21 +1003,22 @@ try {
     const moved=switches.find(e=>e.seqStart>p.through);
     const original=moved?moved.item.fromSessionId:sid;
     const destination=switches.at(-1)?.item;
-    if (moved && (operation.inputs?.length<3 || rows.at(-1).seqStart<=page.activeSegmentStartSeq ||
+    if (moved && !moves && (operation.inputs?.length<3 || rows.at(-1).seqStart<=page.activeSegmentStartSeq ||
         destination.toProvider!==agent.provider ||
         destination.toSessionId!=null && destination.toSessionId!==sid)) throw Error();
     if (page.activeSegmentStartSeq!==(switches.at(-1)?.seqStart ?? 0) ||
         !named(original) || first.provider!==(moved?moved.item.fromProvider:agent.provider) ||
         hash(JSON.stringify([instance.serverId,id,original,page.epoch,prior]))!==p.session_sha256)
       throw Error();
-    if (sending) {
+    if (sending || checking) {
       // A peer send projects as a tool, not the required attributed user row.
-      if (process.env.PASEO_AGENT_ID || next || operation.messageId!==nextInput || operation.error!==null ||
-          operation.seq!==p.through || operation.session!==p.session_sha256) throw Error();
-    } else if (operation.ready!==p.through || next?.seqStart!==p.through+1 ||
+      if (process.env.PASEO_AGENT_ID || next || (sending && (
+          operation.messageId!==nextInput || operation.error!==null || operation.seq!==p.through ||
+          (!moves && operation.session!==p.session_sha256)))) throw Error();
+    } else if (operation.ready!==p.through || next?.seqStart!==p.through+chain.length+1 ||
         next.item.type!=="user_message" || next.item.messageId!==nextInput ||
         next.item.clientMessageId!==nextInput || !named(next.turnId) ||
-        next.provider!==first.provider || rows.slice(0,end+1).some(e=>e.turnId===next.turnId))
+        next.provider!==(moves?agent.provider:first.provider) || rows.slice(0,after).some(e=>e.turnId===next.turnId))
       throw Error();
     return start;
   }
@@ -999,7 +1090,7 @@ try {
     return {intent};
   }
   if (operation?.step==="parent") {
-    // Validate the parent without entering its session or reading its messages.
+    // Only pre-upgrade commitments can need native switch metadata.
     const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
     const sid = parent?.persistence?.sessionId;
     const runtimeSid = parent?.runtimeInfo?.sessionId;
@@ -1009,12 +1100,11 @@ try {
         parent.pendingPermissions?.length!==0 ||
         typeof sid!=="string" || !sid.trim() ||
         (runtimeSid!=null && runtimeSid!==sid) ||
-        !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
+        !parent.workspaceId || !parent.cwd || !parent.provider) throw Error();
     const owner=parent.labels?.["paseo.parent-agent-id"]??parent.parentAgentId??null;
     if (parent.parentAgentId!=null && parent.parentAgentId!==owner) throw Error();
-    console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:hash(JSON.stringify(
-      [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
-    ))}));
+    const key=await parentKey(parent,operation.expected);
+    console.log(JSON.stringify({owner,operation:parent.labels?.operation,parent:key}));
   } else if (operation?.step==="readiness") {
     const page=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
     const now=await readDaemonInstance(home);
@@ -1056,17 +1146,15 @@ try {
       !a.lastError && !a.providerUnavailable);
     // Delivery recovery carries only the original parent commitment.
     // A fresh session with the same native ID cannot inherit an old wake.
-    const bound=a=>{
+    const bound=async a=>{
       const sid=a.persistence?.sessionId;
       if (!named(sid) || a.runtimeInfo?.sessionId!==sid) return false;
       if (operation.parentProof===undefined) return named(session) && sid===session;
-      return session===undefined && named(a.workspaceId) && named(a.cwd) && named(a.model) &&
-        operation.parentProof===hash(JSON.stringify(
-          [instance.serverId,id,sid,a.workspaceId,a.cwd,a.provider,a.model]
-        ));
+      return session===undefined && named(a.workspaceId) && named(a.cwd) &&
+        operation.parentProof===await parentKey(a,operation.parentProof);
     };
-    const owner=a=>a?.id===id && !a.archivedAt && !a.internal && (ready(a) || a.status==="running") &&
-      bound(a) &&
+    const owner=async a=>a?.id===id && !a.archivedAt && !a.internal && (ready(a) || a.status==="running") &&
+      await bound(a) &&
       named(a.provider) && a.runtimeInfo.provider===a.provider && a.persistence.provider===a.provider &&
       (!sending || (ready(a) && !a.lastError && !a.providerUnavailable &&
         !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 && a.pendingPermissions?.length===0 &&
@@ -1084,7 +1172,7 @@ try {
         const page=await readTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
         const {agent,window,epoch,activeSegmentStartSeq:segment,entries}=page;
         const key=pluginHash([epoch,window,segment,agent?.provider,agent?.updatedAt]);
-        if (!owner(agent) || page.agentId!==id || !named(epoch) || !Number.isSafeInteger(segment) ||
+        if (!await owner(agent) || page.agentId!==id || !named(epoch) || !Number.isSafeInteger(segment) ||
             page.direction!==direction || page.projection!=="projected" || page.error!==null ||
             [page.reset,page.gap,page.staleCursor].some(v=>v!==false) || page.retirements?.length!==0 ||
             !Number.isSafeInteger(window?.maxSeq) || window.nextSeq!==window.maxSeq+1 ||
@@ -1120,7 +1208,7 @@ try {
         const inbox=await client.listAgentQueue(id,{timeout:5000});
         const latest=(await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
         const now=await readDaemonInstance(home);
-        if (!now || !isSameDaemonInstance(instance,now) || !owner(latest) ||
+        if (!now || !isSameDaemonInstance(instance,now) || !await owner(latest) ||
             latest.provider!==agent.provider || latest.updatedAt!==agent.updatedAt ||
             !Array.isArray(inbox?.items) || (sending ? inbox.items.length || inbox.held!==false :
               inbox.items.some(i=>!named(i.id) || i.id===messageId))) return;
@@ -1525,7 +1613,44 @@ try {
     direction,limit:1000,projection:"projected",timeout:5000,...(cursor?{cursor}:{}),
     ...(requested?{queueResponseFor:responseFor}:{})
   });
-  const head = await fetchPage("tail");
+  // A setting change after a finished input is not another work input.
+  // Preserve the entire actual timeline for all sends. For reads, require an
+  // unbroken chain of native switch records back to the original session.
+  const liveHead=await fetchPage("tail");
+  const original=operation?.completedRoute;
+  function completedSegment(page) {
+    const entries=page.entries;
+    let at=entries.length;
+    while (at && entries[at-1].item.type==="provider_switch") at--;
+    const plan=operation?.planEnd!==undefined || operation?.retirePlan!==undefined;
+    if (plan && ((at!==entries.length)!==(operation.planMoves!==undefined))) throw Error();
+    if (!original || at===entries.length) return page;
+    const suffix=entries.slice(at), end=entries[at-1];
+    const valid=s=>typeof s==="string" && !!s.trim();
+    if (operation.window!==undefined || operation.following!==undefined ||
+        page.direction!=="tail" || page.hasNewer!==false || page.hasOlder!==false ||
+        page.projection!=="projected" || page.error!==null || page.retirements?.length ||
+        page.gap!==false || page.reset!==false || page.staleCursor!==false ||
+        page.window.maxSeq!==suffix.at(-1).seqEnd || page.window.nextSeq!==page.window.maxSeq+1 ||
+        page.activeSegmentStartSeq!==suffix.at(-1).seqStart ||
+        end?.item.type!=="assistant_message" || !end.turnMetrics?.length || !valid(end.turnId) ||
+        end.seqEnd+1!==suffix[0].seqStart || end.provider!==original.provider ||
+        !linked(suffix,original.provider,page.agent.provider,page.agent.runtimeInfo.sessionId))
+      throw Error();
+    if (plan && (!parent || operation.step!=="reply" || original.provider!=="claude" ||
+        original.mode!=="plan" || original.effort!=="xhigh" ||
+        page.planSource?.length!==entries.length || pluginHash(page.planSource.slice(at))!==pluginHash(suffix) ||
+        pluginHash(suffix.map(e=>e.item))!==operation.planMoves ||
+        suffix.some(e=>e.provider!==e.item.toProvider || e.turnCompletionSha256!=null)))
+      throw Error();
+    const first=suffix[0].item;
+    const prior=entries.slice(0,at);
+    return {...page,entries:prior,sourceSession:first.fromSessionId,
+      planSource:plan?page.planSource.slice(0,at):page.planSource,
+      activeSegmentStartSeq:prior.findLast(e=>e.item.type==="provider_switch")?.seqStart??0,
+      window:{...page.window,maxSeq:end.seqEnd,nextSeq:end.seqEnd+1} };
+  }
+  const head=completedSegment(liveHead);
   // A saved receipt has an exact end cursor. If no receipt exists and the
   // original exchange was displaced, read from the start to the next input.
   const initial=operation?.step==="prefix";
@@ -1633,7 +1758,11 @@ try {
   const boundary = following ? history.filter(e=>e.item.type==="user_message")[2] : undefined;
   if (following && (!operation.commit || through!==undefined || !boundary || boundary.rejected ||
       boundary.item.messageId!==following[0] || hash(boundary.item.text)!==following[1])) throw Error();
-  const interval = boundary ? history.slice(0,history.indexOf(boundary)) : history;
+  // Keep the full native rows for reuseBoundary and the final send fence.
+  // Before a fresh input, the causal answer still ends at the prior cursor.
+  const preparingMove=reuse && operation.moves && operation.step!=="reply";
+  const interval = boundary ? history.slice(0,history.indexOf(boundary)) : preparingMove ?
+    history.slice(0,history.findIndex(e=>e.seqEnd===operation.predecessor.through)+1) : history;
   const tail = interval.at(-1);
   const reply = inspectPool ? history.at(-2) : cause(interval);
   const accepted = interval.findLast(isInput);
@@ -1642,7 +1771,18 @@ try {
   checkParent(agent);
   const queue = await client.listAgentQueue(id,{timeout:5000});
   const now = await readDaemonInstance(home);
-  const sid = agent?.runtimeInfo?.sessionId;
+  const currentSession = agent?.runtimeInfo?.sessionId;
+  const sid = head===liveHead ? currentSession : head.sourceSession;
+  const turnProvider=head===liveHead ? agent.provider : original.provider;
+  if (original) {
+    const named=s=>typeof s==="string" && !!s.trim();
+    const settled=a=>["idle","closed"].includes(a.status) && a.status===agent.status &&
+      !a.internal && !a.providerUnavailable && !a.lastError;
+    if (!named(currentSession) || !named(agent.model) || !named(agent.provider) ||
+        turnProvider!==original.provider || accepted?.provider!==turnProvider || tail?.provider!==turnProvider ||
+        !sameSeat(agent,agent,currentSession,settled) || !sameSeat(liveHead.agent,agent,currentSession,settled))
+      throw Error();
+  }
   // OpenCode can end one turn twice: failed, then succeeded without any work.
   // Paseo reads the second end and shows no error. Only this exact pair counts.
   let cut;
@@ -1674,11 +1814,11 @@ try {
       agent?.id!==id || agent.archivedAt || agent.activeTurn || agent.nextTurnPending ||
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
-      !sid || sid!==agent.persistence?.sessionId) throw Error();
+      !sid || currentSession!==agent.persistence?.sessionId) throw Error();
   // Paseo unloads a finished session after a while. Both views must agree on that end.
   // "finished" is also the unread mark, so the last entry must carry the completion marker.
   const unloaded=a=>a?.status==="closed" && a.attentionReason==="finished" && !a.archivedAt && !a.internal &&
-    a.runtimeInfo?.sessionId===sid;
+    a.runtimeInfo?.sessionId===currentSession;
   if (operation?.requireIdle && (!(agent.status==="idle" || unloaded(agent) && unloaded(page.agent) &&
         typeof tail.turnId==="string" && !!tail.turnId.trim() &&
         Array.isArray(tail.turnMetrics) && tail.turnMetrics.length>0) ||
@@ -1740,7 +1880,13 @@ try {
       !e.rejected && !e.item.images?.length).map(e=>e.item.messageId),
     quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
-  if (operation?.step==="session" && operation?.requireIdle) evidence.inert=inert;
+  if (operation?.step==="session" && operation?.requireIdle) {
+    evidence.inert=inert;
+    if (original) {
+      evidence.completedSession=true;
+      evidence.provider=turnProvider;
+    }
+  }
   if (operation?.step==="reply") {
     // The logs CLI omits native provider, turn and sequence provenance.
     const rows=interval, segment=rows.slice(rows.indexOf(accepted));
@@ -1777,7 +1923,7 @@ try {
     const settled=a=>closed ?
       a.status==="closed" && a.attentionReason==="finished" && !a.providerUnavailable &&
       !a.internal && Array.isArray(a.pendingPermissions) : a.status==="idle";
-    const same=a=>sameSeat(a,agent,sid,settled);
+    const same=a=>sameSeat(a,agent,currentSession,settled);
     if (page.projection!=="projected" || page.direction!==(prefix?"after":earlier?"before":"tail") ||
         [page.gap,page.staleCursor,page.reset,firstPage.hasOlder].some(v=>v!==false) ||
         page.error!==null || page.retirements?.length ||
@@ -1811,14 +1957,18 @@ try {
       if ([agent,page.agent,head.agent].some(a=>!emptyReviewInventory(a))) throw Error();
       reviewStage='trace';
       if (operation.intermediate || reuse || !parent || inputs.length!==2 ||
-          !["claude","codex","opencode"].includes(agent.provider) ||
+          !["claude","codex","opencode"].includes(turnProvider) ||
           (operation.reviewTrace && reviewEnd) || input.messageId!==parent.id ||
           input.clientMessageId!=null || segment.some(e=>e.turnCompletionSha256!=null) ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Preserve the trace separately from any live event.
       if (operation.reviewNotices) evidence.reviewNotices=operation.reviewNotices;
       if (reviewEnd) evidence.reviewEnd=reviewEnd;
-      else evidence.reviewTrace=reviewTrace;
+      else {
+        evidence.reviewTrace=reviewTrace;
+        // A witnessed trace independently binds the original issued route.
+        if (original) Object.assign(evidence,{provider:turnProvider,completedSession:true});
+      }
       if (closed) evidence.attentionReason=agent.attentionReason;
       if (reviewEnd) Object.assign(evidence,await reviewShells(agent,sid,segment,accepted,tail));
       if (operation.comparisons) {
@@ -1828,7 +1978,7 @@ try {
           return Date.parse(stamp);
         };
         const start=millis(accepted), end=millis(tail);
-        if (!closed || agent.provider!=="claude" || !(start<end && end<=Date.now()) ||
+        if (!closed || turnProvider!=="claude" || !(start<end && end<=Date.now()) ||
             !operation.comparisons.every(id=>segment.some(({item:i})=>i.type==="tool_call" &&
               i.name==="Bash" && i.callId===id && i.status==="completed" && i.error==null)) ||
             segment.map(millis).some(t=>t<start || t>end)) throw Error();
@@ -1864,11 +2014,18 @@ try {
     // A complete context compaction preserves the turn. Bind both markers to
     // CLI activity above. Sorting spans alone cannot prove marker order.
     reviewStage='sequence';
+    const terminalReads=operation.retirePlanVersion===2;
+    if (operation.retirePlanVersion!==undefined || operation.retireActivity!==undefined) {
+      const activity=segment.filter(e=>["tool_call","compaction"].includes(e.item.type));
+      if (!terminalReads || !operation.retirePlan || operation.standalonePlan!==undefined ||
+          operation.planEnd!==undefined || pluginHash(activity.map(e=>e.item))!==operation.retireActivity)
+        throw Error();
+    }
     const spans=[];
     let compacting=false, markerEnd=accepted.seqEnd;
     for (const e of segment) {
       if (e.item.type==="compaction") {
-        if (!(reviewEnd || evidence.compacted) || e.item.status!==(compacting?"completed":"loading") ||
+        if (!(reviewEnd || evidence.compacted || terminalReads) || e.item.status!==(compacting?"completed":"loading") ||
             e.sourceSeqRanges?.length!==1 || e.seqStart!==e.seqEnd ||
             e.seqStart<=markerEnd || (compacting && e.seqStart!==markerEnd+1)) throw Error();
         markerEnd=e.seqEnd;
@@ -1877,7 +2034,7 @@ try {
       const item=e.item, ranges=e.sourceSeqRanges;
       if (operation.diagnoseReview && operation.commit && item.type==="tool_call" &&
           item.status==="failed") reviewStage='failed';
-      if (e.rejected || e.turnId!==accepted.turnId || e.provider!==agent.provider ||
+      if (e.rejected || e.turnId!==accepted.turnId || e.provider!==turnProvider ||
           !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
           !ranges?.length || ranges[0].startSeq!==e.seqStart || ranges.at(-1).endSeq!==e.seqEnd ||
           (e!==tail && e.seqEnd>=tail.seqStart) ||
@@ -1905,18 +2062,20 @@ try {
       // Replay the public commitment using the prompt digest reserved before the send.
       // The native SDK never returns provider-private handoff text.
       const binding=["paseo.completed-turn.v1",id,page.epoch,page.activeSegmentStartSeq,
-        sid,agent.provider,agent.model,accepted.turnId,accepted.seqStart,
+        sid,turnProvider,original?.model??agent.model,accepted.turnId,accepted.seqStart,
         input.messageId,input.clientMessageId,input.text,commit,
         tail.seqStart,tail.seqEnd,last.messageId,last.text,
         tail.turnMetrics.map(m=>[m.label,m.value,m.tone??null])];
       const committed=hash(JSON.stringify(binding));
       if (tail.turnCompletionSha256!==committed) throw Error();
       evidence.committed=committed;
+      // Only this exact host commitment attests the model used by the turn.
+      if (original) Object.assign(evidence,{provider:turnProvider,model:original.model});
       if (closed) evidence.attentionReason=agent.attentionReason;
     }
     if (operation.standalonePlan!==undefined) {
       const tools=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
-      if (!parent || agent.provider!=="claude" || agent.currentModeId!=="plan" ||
+      if (!parent || turnProvider!=="claude" ||
           operation.retirePlan!==undefined || operation.planEnd===undefined ||
           [agent,page.agent,head.agent].some(a=>!(received && a.backgroundWork==null) &&
             (a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0)) ||
@@ -1925,7 +2084,7 @@ try {
       evidence.standalonePlan=operation.standalonePlan;
     }
     if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
-      // Retirement can explain a failed foreground lookup. Never emit planEnd for it.
+      // A settled consultation can explain a failed read. It never earns planEnd.
       const retiring=operation.retirePlan!==undefined;
       const activity=retiring ? operation.retirePlan : operation.planEnd;
       if (retiring && (operation.planEnd!==undefined || [agent,page.agent,head.agent].some(a=>
@@ -1935,9 +2094,11 @@ try {
       if (!parent || reuse || (closed && !closedPlan) || boundary || intermediate || rechecked || commit ||
           operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
           input.clientMessageId!=null || page.planSource?.length!==rows.length ||
-          agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
+          turnProvider!=="claude" || agent.providerUnavailable ||
+          (head===liveHead && (agent.currentModeId!=="plan" || evidence.effort!=="xhigh")) ||
           agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
-          (retiring ? !calls.some(c=>c.status==="failed") : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
+          (retiring ? !calls.some(c=>c.status==="failed" || terminalReads && c.name==="task_notification")
+                    : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Resolve only the SDK installed with the qualified local server, never the checkout.
       const {createRequire}=await import("node:module");
@@ -1952,7 +2113,7 @@ try {
             !named(x.uuid) || (x.type==="system" ? x.message!=null :
               !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
               !Array.isArray(x.message.content) || !x.message.content.length ||
-              x.type==="assistant" && x.message.model!==agent.model))) throw Error();
+              x.type==="assistant" && x.message.model!==(original?.model??agent.model)))) throw Error();
       // Older, already enrolled plans may contain completed task notices
       // and SDK fields outside today's allowlist. Require the exact old seal.
       const standalone=retiring || (operation.standalonePlan!==undefined && !received);
@@ -1978,6 +2139,14 @@ try {
         if (block.name!==c.name || !input || typeof input!=="object" || Array.isArray(input) ||
             Object.keys(block).some(k=>!["type","id","name","input","status","caller"].includes(k)) ||
             block.caller!=null && block.caller.type!=="direct") throw Error();
+        if (terminalReads && ["ToolSearch","TaskStop"].includes(c.name)) {
+          const field=c.name==="ToolSearch"?"query":"task_id";
+          if (!named(input[field]) || pluginHash(input)!==pluginHash(c.detail.input) ||
+              Object.keys(input).some(k=>k!==field && !(field==="query" && k==="max_results")) ||
+              ("max_results" in input && (!Number.isSafeInteger(input.max_results) || input.max_results<1)))
+            throw Error();
+          return;
+        }
         const [key,field,options]={
           Bash:["command","command",["description","timeout","run_in_background"]],
           Read:["file_path","filePath",["offset","limit","pages"]],
@@ -2013,9 +2182,14 @@ try {
         if (Array.isArray(parts) && (!parts.length || parts.some(b=>b.type!=="text" ||
             typeof b.text!=="string" || Object.keys(b).some(k=>!["type","text"].includes(k))))) throw Error();
         const text=Array.isArray(parts) ? parts.map(b=>b.text).join("\n") : parts;
+        let output=c.detail.output;
+        if (terminalReads && c.name==="TaskStop" && typeof output!=="string") {
+          if (pluginHash(output)!==pluginHash({output:{message:"stopped"} })) throw Error();
+          output="stopped";
+        }
         if (typeof text!=="string" || /…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]$/.test(text) ||
             (c.name==="Bash" && /^Exit code [1-9]\d*(?:\r?\n|$)/.test(text)) ||
-            (c.detail.output!==undefined && text!==c.detail.output)) throw Error();
+            ((terminalReads || output!==undefined) && text!==output)) throw Error();
       }
       // Claude can stream a single terminal message as a thinking-only
       // block followed by its text. Match only this adjacent same-ID pair at
@@ -2049,7 +2223,10 @@ try {
           !exact(main[1],ready,"assistant",ready.item.text) ||
           !exact(main[2],accepted,"user",envelope(accepted)) ||
           !exact(main.at(-1),tail,"assistant",last.text)) throw Error();
-      const toolIds=calls.filter(x=>x.name!=="task_notification").map(x=>x.callId);
+      // Synthetic notices have no SDK tool_use. Python matches each notice to
+      // its original task and call. Keep them in the sealed native activity.
+      const tools=calls.filter(x=>x.name!=="task_notification");
+      const toolIds=tools.map(x=>x.callId);
       const pending=new Set(), issued=new Set();
       const tool=id=>calls.find(c=>c.callId===id);
       for (const {type,message:m} of main.slice(3,-1)) {
@@ -2067,11 +2244,12 @@ try {
           } else if (block.type==="tool_use") {
             if (!named(block.id) || issued.has(block.id)) throw Error();
             if (standalone) {
-              const c=calls[issued.size];
+              const c=(terminalReads?tools:calls)[issued.size];
               if (!c || c.callId!==block.id) throw Error();
               checkTool(block,c);
             }
-            if (retiring && Object.keys(block.input).some(k=>!["command","description"].includes(k))) throw Error();
+            if (retiring && !terminalReads &&
+                Object.keys(block.input).some(k=>!["command","description"].includes(k))) throw Error();
             pending.add(block.id);
             issued.add(block.id);
           } else if (!["thinking","text"].includes(block.type)) throw Error();
@@ -2079,16 +2257,20 @@ try {
       }
       if (pending.size || issued.size!==toolIds.length || new Set(toolIds).size!==issued.size ||
           toolIds.some(key=>!issued.has(key))) throw Error();
-      const tag=retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
+      const tag=terminalReads ? "kontor.retire-plan.v2" :
+        retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
       evidence[retiring ? "retirePlan" : "planEnd"]=pluginHash([tag,evidence.session,parent.owner,
-        accepted.turnId,accepted.seqStart,tail.seqEnd,activity,history]);
+        accepted.turnId,accepted.seqStart,tail.seqEnd,activity,...(terminalReads?[operation.retireActivity]:[]),history]);
       if (received && evidence.planEnd!==operation.receivedPlanEnd) throw Error();
+      // Preserve the completed turn's issued route, never the new settings.
+      if (head!==liveHead) Object.assign(evidence,{mode:original.mode,effort:original.effort});
+      if (original) Object.assign(evidence,{provider:turnProvider,model:original.model,completedSession:true});
     }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)
         throw Error();
       evidence.reviewTurn=pluginHash([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq,
-        agent.provider,agent.model,accepted.turnId,accepted.seqStart,input.messageId,
+        evidence.provider,evidence.model,accepted.turnId,accepted.seqStart,input.messageId,
         input.clientMessageId,input.text]);
     }
     if (responseFor!==undefined) {
@@ -2204,14 +2386,15 @@ try {
     // causal input and reply boundaries must be strictly ordered.
     const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
       Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
+    const preceding=preparingMove ? earlier.provider : agent.provider;
     if (![earlier,entries[prior],ended,accepted,tail].every(valid) ||
         (operation.silent ? ended!==earlier && ended.item.type!=="tool_call" :
           earlier.seqEnd>=ended.seqStart || ended.item.type!=="assistant_message" ||
           hash(ended.item.text)!==operation.last) || typeof earlier?.turnId!=="string" ||
-        !earlier.turnId.trim() || ended.provider!==agent.provider ||
+        !earlier.turnId.trim() || ended.provider!==preceding ||
         (ended.turnId!==earlier.turnId && (ended.turnId!=null || operation.error===null)) ||
-        tail.provider!==agent.provider ||
-        earlier.item.messageId!==priorInput || earlier.provider!==agent.provider ||
+        tail.provider!==preceding ||
+        earlier.item.messageId!==priorInput || earlier.provider!==preceding ||
         earlier.item.messageId===messageId) throw Error();
     if (step==="resume-proof") {
       const resumed=entries[prior+1], later=entries.slice(prior+2).filter(isInput);
@@ -2511,6 +2694,17 @@ def foreground(attempt, operation, recheck, *, ready_fd=None):
 
 
 def _native(attempt, operation=None, *, reserve=None):
+    if operation and "predecessor" in operation and (moves := attempt.get("reuse", {}).get("moves")):
+        operation = dict(operation, moves=guidance._sha(moves))
+    if (reserve is None and operation and attempt.get("accepted_id") and (
+            operation.get("step") == "session" and operation.get("requireIdle")
+            or operation.get("step") == "reply" and (
+                operation.get("commit") or operation.get("reviewTrace")
+                or operation.get("planEnd") or operation.get("retirePlan")))):
+        keys = ("provider", "model", "mode", "effort") if operation.get("planMoves") else ("provider", "model")
+        operation = {"labels": {}, **operation,
+                     "completedRoute": {k: attempt[k] for k in keys},
+                     }
     operation = _with_parent(attempt, operation)
     cli, command = _client(attempt)
     try:
@@ -2675,7 +2869,13 @@ def session_cwd(place: dict) -> str:
 def session(
     place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None, own=()
 ) -> tuple[str, int]:
-    if pool is None:
+    reuse = attempt.get("reuse", {})
+    if pool is None and reuse.get("moves") and input_id == reuse["anchor"]["input_id"]:
+        evidence = _native(attempt, dict(
+            step="session", labels=reuse["labels"], predecessor=reuse["anchor"],
+            nextInput=reuse["message_id"],
+        ))
+    elif pool is None:
         evidence = _native(attempt)
     else:
         evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))

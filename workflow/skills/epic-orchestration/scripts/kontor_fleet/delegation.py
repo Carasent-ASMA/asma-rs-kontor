@@ -125,7 +125,7 @@ def renew(project, goal, state, request, verify):
         project=project, role=role, observed=state,
     )
     _native(attempt, state["recovery"], dispatch._writer_session(place), step="reconcile")
-    _require(supervision.parent_identity(request["parent"]) == request["parent_proof"])
+    _require(supervision.parent_identity(request["parent"], request["parent_proof"]) == request["parent_proof"])
     verify()
     with guidance._history(project, wait=False) as db:
         current, watch, _ = _read(db, project, goal, attempt["agent_id"], reconcile=True)
@@ -173,7 +173,7 @@ def accept(pin: Path, goal: str, watcher) -> dict:
         delivery.bind(project, fields, place, binding, request, state, observe=False)
     dispatch._require_clean_checkout(place)
     _native(attempt, state["recovery"], dispatch._writer_session(place))
-    _require(supervision.parent_identity(request["parent"]) == request["parent_proof"])
+    _require(supervision.parent_identity(request["parent"], request["parent_proof"]) == request["parent_proof"])
     _require(
         watcher.registration(pin, binding, Path(request["host"]), retained=True)
         == guidance._sha(request["grant"])

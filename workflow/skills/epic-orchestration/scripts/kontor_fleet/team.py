@@ -184,7 +184,7 @@ def publish(
         for task in terms["tasks"]:
             _registered(pin, terms, supervisor, lifecycle.reviewers(extension, task), task)
         d._require(
-            supervision.parent_identity(terms["owner"]) == extension["parent_proof"]
+            supervision.parent_identity(terms["owner"], extension["parent_proof"]) == extension["parent_proof"]
         )
         with guidance._history(project, wait=False) as db:
             # A private narrow migration can precede first dispatch. Do not
@@ -303,7 +303,7 @@ def _audit_transfer(record, terms, approved, authorization, requests, audits):
                and requests.keys() <= old["tasks"].keys() and record["status"] == "active" and approved
                and lead_goal._authorization(approved) == authorization == ext["authorization"]
                and old["owner"] == terms["owner"] and old["grant"] == terms["grant"]
-               and ext["parent_proof"] == supervision.parent_identity(old["owner"]), "missing_authority")
+               and ext["parent_proof"] == supervision.parent_identity(old["owner"], ext["parent_proof"]), "missing_authority")
     task, = requests
     request = requests[task]
     d._require(audits == [task] and isinstance(request, dict)
@@ -396,7 +396,10 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(pinned["authorization"] != authorization, record["status"])
     grown = dict(old, tasks=tasks, owner=terms["owner"], grant=terms["grant"])
     pin = supervisor._selected()
-    parent = supervision.parent_identity(grown["owner"])
+    # An approved successor has its own chat. Only the original owner can
+    # reconcile an older proof through that chat's provider history.
+    expected = pinned.get("parent_proof") if old["owner"] == grown["owner"] else None
+    parent = supervision.parent_identity(grown["owner"], expected)
     retained = (old["tasks"].keys() - terms["tasks"].keys()
                 if record["status"] == "active" and old["owner"] == grown["owner"]
                 and old["grant"] == grown["grant"] and pinned["authorization"] == authorization
@@ -502,7 +505,7 @@ def inspect(pin, epic, task, supervisor):
     d._require(writer)
     roster = lifecycle.reviewers(extension, task)
     roles = {role: spec["binding"] for role, spec in roster.items()}
-    proof = supervision.parent_identity(owner)
+    proof = supervision.parent_identity(owner, extension.get("parent_proof"))
     _registered(pin, terms, supervisor, roster, task)
     d._require(extension.get("parent_proof", proof) == proof)
     with d._snapshot(project) as db:
@@ -742,9 +745,8 @@ def idle(state, terms):
         )
         and proof.get("workspace_id") == source["workspace_id"]
         and (token or (proof.get("cwd") == source["cwd"] and not proof.get("error")))
-        and all(
-            proof.get(k) == attempt[k] for k in ("provider", "model", "mode", "effort")
-        ),
+        and all(proof.get(k) == attempt[k] for k in ("provider", "mode", "effort"))
+        and (proof.get("model") == attempt["model"] or proof.get("completedSession") is True),
         "writer_unsettled",
     )
     complete = proof.get("started") is True or proof.get("inert") is True
@@ -803,7 +805,7 @@ def witness(config, project, assignment):
     d._require(
         terms["project"] == project and os.environ.get("PASEO_AGENT_ID") == owner
     )
-    d._require(supervision.parent_identity(owner) == ext["parent_proof"])
+    d._require(supervision.parent_identity(owner, ext["parent_proof"]) == ext["parent_proof"])
     supervisor = _supervisor(config)
     _registered(
         supervisor._selected(),

@@ -1316,14 +1316,25 @@ class LeadGoal(unittest.TestCase):
         self.tap("start")
         self.assertIn("changed after the QA check of SYN-2", self.finish(qa)["action"])
 
+    def test_source_checks_cannot_confirm_a_working_phone_installation(self):
+        self.built()
+        old = self.checked("QA")
+        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        new = self.checked("QA")
+        waiting = self.finish(old, new)
+        self.assertEqual(waiting["status"], "checking")
+        self.assertIn("Name the requested outcome", waiting["action"])
+        self.assertFalse(self.goal().get("proven"))
+
     def test_a_new_wanted_result_allows_a_new_check_of_the_same_revision(self):
         self.built()
         first = self.suite.propose("QA")
         qa = self.checked("QA")
         self.assertEqual(self.suite.propose("QA"), first)  # Nothing changed, so nobody may ask again.
-        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        self.tap("save", draft=dict(DRAFT, result="The independent review also covers the phone layout."))
         self.assertIn("Order a new one", self.finish(qa)["action"])
         second = self.suite.propose("QA")
+        self.assertIn("The independent review also covers the phone layout.", second["assignment"]["brief"])
         self.assertNotEqual(second["assignment"]["goal_id"], first["assignment"]["goal_id"])
         note = next(line for line in second["assignment"]["brief"].splitlines() if "That verdict does not count" in line)
         cut = json.loads(json.dumps(second))
@@ -1351,12 +1362,14 @@ class LeadGoal(unittest.TestCase):
         self.addCleanup(db.close)
         db.executescript("""CREATE TABLE dispatch(goal); CREATE TABLE results(assignment_id,outcome);
                             CREATE TABLE reassessments(assignment_id);""")
-        review, state = dict(role="QA", revision="a" * 40), dict(attempts=[dict(assignment_id="first")])
+        review = dict(role="QA", revision="a" * 40)
+        state = dict(attempts=[dict(assignment_id="first")], delivery=dict(task="SYN-2"))
+        record = dict(terms=self.terms)
 
         def later(change=(), **more):
             return lifecycle._later(db, "f" * 64, {**review, **dict(change)}, {**state, **more}, 1)
 
-        with patch.object(delivery, "_raw", return_value={}), patch.object(lead_goal, "outdated", return_value=True) as outdated:
+        with patch.object(delivery, "_raw", return_value=record), patch.object(lead_goal, "outdated", return_value=True) as outdated:
             self.assertFalse(later())
             db.execute("INSERT INTO results VALUES ('first','inconclusive')")
             self.assertFalse(later())
@@ -1388,7 +1401,7 @@ class LeadGoal(unittest.TestCase):
         order = self.suite.propose("QA")
         qa = self.checked("QA")
         self.assertEqual(self.finish(qa)["status"], "done")
-        self.begin(name="Second goal", result="It also works on the phone.")
+        self.begin(name="Second goal", result="The independent review also covers the phone layout.")
         with self.assertRaisesRegex(ValueError, "completed"):  # The epic belongs to the new goal only after its plan.
             self.suite.propose("QA")
         self.plan()
@@ -1534,7 +1547,7 @@ class LeadGoal(unittest.TestCase):
     def test_an_earlier_check_that_failed_without_an_answer_is_no_rejection(self):
         self.built()
         old = self.checked("QA")
-        self.tap("save", draft=dict(DRAFT, result="It also works on the phone."))
+        self.tap("save", draft=dict(DRAFT, result="The independent review also covers the phone layout."))
         new = self.checked("QA")
         self.ledger("UPDATE results SET outcome='failed' WHERE assignment_id=?", old)
         self.assertEqual(self.finish(new)["status"], "done")

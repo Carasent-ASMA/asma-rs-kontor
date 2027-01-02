@@ -1271,6 +1271,18 @@ impl PaseoRpc {
 
         let mut labels = parts.labels.clone();
         labels.insert(crate::wire::label::LAUNCH_INTENT.to_owned(), digest.clone());
+        if let Some(route) = parts.resolved_route {
+            let proof = crate::launch_route::delivery_digest(
+                parts.binding_id,
+                parts.role_slot_id,
+                &digest,
+                &crate::launch_route::digest(route)?,
+            );
+            labels.insert(
+                crate::wire::label::DELIVERY_ROUTE.to_owned(),
+                proof.to_string(),
+            );
+        }
         message["labels"] = serde_json::json!(labels);
 
         // Keyed creation is added *after* the digest on purpose. The key and the

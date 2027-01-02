@@ -93,6 +93,25 @@ class WorkstationRelease(unittest.TestCase):
         self.assertEqual(self.release().returncode, 0)
         self.assertEqual(self.effect.read_text(), "rollback")
 
+    def test_two_plans_must_reconcile_before_install_in_either_order(self):
+        # Each command starts a separate lock owner. Both plans saw the same
+        # version before the first command ran. Nothing in memory can arbitrate.
+        for first, second in (("open", "trace"), ("trace", "open")):
+            self.plugin.write_bytes(b"bundle")
+            self.files[-1] = hashlib.sha256(self.plugin.read_bytes()).hexdigest()
+            prepared = self.prepared
+            def change(*features):
+                return self.command[:3] + [
+                    "from pathlib import Path;import sys;Path('plugin').write_text(' '.join(sys.argv[1:]))",
+                    *features,
+                ]
+            self.assertEqual(self.release(*prepared, *change(first)).returncode, 0)
+            self.assertIn("installed file changed", self.release(*prepared, *change(second)).stderr)
+            self.assertEqual(self.plugin.read_text(), first)
+            self.files[-1] = hashlib.sha256(self.plugin.read_bytes()).hexdigest()
+            self.assertEqual(self.release(*self.prepared, *change(first, second)).returncode, 0)
+            self.assertEqual(set(self.plugin.read_text().split()), {"open", "trace"})
+
     def test_second_checkout_must_match_the_prepared_revision(self):
         self.heads[-1] = self.heads[2]
         result = self.release()

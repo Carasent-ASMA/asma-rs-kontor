@@ -625,12 +625,16 @@ def _ledger_check(
             all(origin_route.get(key) == route[key] for key in _ROUTE_KEYS)
             and (
                 previous_route is None
-                or all(route[key] == previous_route[key] for key in _ROUTE_KEYS)
+                or all(
+                    route[key] == previous_route[key]
+                    for key in dispatch._ROUTE_CONTINUITY
+                )
             ),
             "standalone_mismatch",
             "The correction route history changed.",
         )
-        previous_route = effective_route
+        # Each correction proves the preceding failed assignment's exact route.
+        failed_route, previous_route = previous_route, effective_route
         _require(
             attempt.get("assignment_id") == entry["assignment_id"]
             and attempt.get("agent_id") == record["worker"]
@@ -773,7 +777,7 @@ def _ledger_check(
             and isinstance(proof.get("intent_id"), str)
             and bool(proof["intent_id"])
             and state.get("correction_intent_id") == proof["intent_id"]
-            and all(proof.get(key) == route[key] for key in _ROUTE_KEYS),
+            and all(proof.get(key) == failed_route[key] for key in _ROUTE_KEYS),
             "standalone_mismatch",
             "The correction history proof changed.",
         )

@@ -3415,7 +3415,7 @@ class NativeRecovery(unittest.TestCase):
         self.grant = DIGEST
         for module, attr, value in (
             (d.supervision, "registration", lambda *args: self.grant),
-            (d.supervision, "parent_identity", lambda parent: self.parent_proof),
+            (d.supervision, "parent_identity", lambda parent, expected=None: self.parent_proof),
             (d, "_SWITCH_READBACK_SECONDS", 0),
         ):
             mock = patch.object(module, attr, value)

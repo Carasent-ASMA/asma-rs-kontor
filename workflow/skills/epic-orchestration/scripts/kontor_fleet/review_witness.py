@@ -237,7 +237,7 @@ def _listen(fd):
         def anchor():
             check()
             dispatch.require(
-                supervision.parent_identity(parent["owner"]) == watch["parent_proof"]
+                supervision.parent_identity(parent["owner"], watch["parent_proof"]) == watch["parent_proof"]
                 and continuation.snapshot(place) == (recovery["checkout"], recovery["initial"]),
                 "Original review owner or checkout changed.",
             )

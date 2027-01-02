@@ -549,7 +549,7 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
             review = lifecycle.anchor(db, place["delivery_id"], name, role, place["commit"],
                                       place["writer_receipt"], reassessed=reassessed,
                                       keep=(reserved or {}).get("goal"), component=place.get("component"))
-        from . import lead_goal
+        from . import lead_goal, outcome
         # The original reservation stays pinned when the owner later edits the goal.
         expiry = reserved["ceiling"] if reserved else lead_goal.review_expiry(record, review["ceiling"])
         if not reserved:
@@ -557,8 +557,14 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
             # An authenticated empty set is distinct from an older order
             # that never checked predecessor or correction history.
             child["review_findings"] = findings
+            instruction = outcome.instruction(record, name)
+            if instruction:
+                _require(instruction in fields["brief"])
+                child["outcome_brief"] = guidance._hash(instruction)
         elif "review_findings" in reserved:
             child["review_findings"] = reserved["review_findings"]
+            if "outcome_brief" in reserved:
+                child["outcome_brief"] = reserved["outcome_brief"]
         _require(review["slot"] == guidance._hash([place["project_id"], place["workspace_id"]])
                  and fields["goal_id"] == lifecycle.child_id(place["delivery_id"], review)
                  and place["commit"] in fields["brief"]
@@ -712,7 +718,7 @@ def bind(project, fields, place, binding, watch, state, *, observe, adverse_only
         if not prior and "review" not in terms and "lifecycle" in terms:
             from . import integration
             token["checkout"] = integration.checkout(Path(place["cwd"]))
-        for key in ("lifecycle", "review", "component", "follows", "review_findings"):
+        for key in ("lifecycle", "review", "component", "follows", "review_findings", "outcome_brief"):
             if key in terms and (not prior or key in token):
                 _require(token.setdefault(key, terms[key]) == terms[key], "goal_changed")
             else:

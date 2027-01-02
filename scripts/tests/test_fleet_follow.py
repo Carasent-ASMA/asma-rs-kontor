@@ -619,7 +619,7 @@ def watched_case(case, parent=None):
     config.write_text(config.read_text() + "  watch_bindings: [team/example/make]\n")
     for module, attr, value in (
         (d.supervision, "registration", lambda *args: fixture.DIGEST),
-        (d.supervision, "parent_identity", lambda value: fixture.DIGEST),
+        (d.supervision, "parent_identity", lambda value, expected=None: fixture.DIGEST),
         (d.continuation, "snapshot", lambda *args, **kwargs: ("checkout", d._sha(""))),
         (d.continuation, "session", lambda *args: (d._sha("session"), 2)),
         (d.reply, "wait", lambda *args, **kwargs: None),

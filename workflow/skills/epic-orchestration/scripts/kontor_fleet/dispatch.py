@@ -143,11 +143,16 @@ def require(ok: object, reason: str) -> None:
         raise DispatchError(reason)
 
 
-def _parent_proof(parent: str) -> str:
+def _parent_proof(parent: str, identity=None) -> str:
+    expected = None
+    if identity:
+        record = delivery._raw(guidance._sha(identity))
+        if record["terms"]["owner"] == parent:
+            expected = record.get("lifecycle", {}).get("parent_proof")
     deadline = time.monotonic() + _PARENT_IDENTITY_SECONDS
     while True:
         try:
-            return supervision.parent_identity(parent)
+            return supervision.parent_identity(parent, expected)
         except (ValueError, OSError):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1059,7 +1064,8 @@ def _correction_validate(
             mode=mode,
         )
     if route is not None:
-        for key in ("account", "provider", "model", "effort"):
+        # The failed assignment retains its original model in the immutable work pin.
+        for key in ("account", "provider", "effort"):
             if route.get(key) != intent[key]:
                 raise DispatchError("Correction original route changed.")
         if mode != intent["mode"]:
@@ -1230,7 +1236,7 @@ def _restore_parent_link(project, *, goal=None, state=None, worker=None, owner=N
             if (request.get("goal_id") != item_goal or request.get("parent") != owner or item_state.get("watch_intent") != guidance._hash(request)):
                 continue
             try:
-                if supervision.parent_identity(owner) != request.get("parent_proof"):
+                if supervision.parent_identity(owner, request.get("parent_proof")) != request.get("parent_proof"):
                     continue
             except (ValueError, OSError):
                 continue
@@ -1419,6 +1425,8 @@ def _correction_scope(
 
 
 _ROUTE_KEYS = ("account", "provider", "model", "mode", "effort")
+# Each new assignment selects a model. Authenticate each original selection in its own proof.
+_ROUTE_CONTINUITY = ("account", "provider", "mode", "effort")
 
 
 def _admitted_route(row, intent):
@@ -1483,7 +1491,7 @@ def _switch_chain(orders, proof, route, settings, binding):
             require(prior.get("lineage") == proof["lineage"][:index]
                     and prior.get("failed_goal_id") == proof["lineage"][index-1][1]
                     and prior.get("failed_assignment_id") == proof["lineage"][index-1][0]
-                    and all(original.get(k) == active[k] for k in _ROUTE_KEYS), reason)
+                    and all(original.get(k) == active[k] for k in _ROUTE_CONTINUITY), reason)
             if "switch_chain" in prior:
                 require(prior["switch_chain"] == witnesses and prior.get("retired") == retired, reason)
             else:
@@ -1501,7 +1509,7 @@ def _switch_chain(orders, proof, route, settings, binding):
             require(active["account"] not in retired, reason)
             witnesses.append([goal, guidance._hash(recovery)])
     if active is not None:
-        require(all(route.get(k) == active[k] for k in _ROUTE_KEYS), reason)
+        require(all(route.get(k) == active[k] for k in _ROUTE_CONTINUITY), reason)
     return witnesses, retired
 
 
@@ -1793,7 +1801,6 @@ def _original_worker_seat(
         and isinstance(info.get("Name"), str)
         and bool(info["Name"].strip())
         and info.get("Provider") == validated["intent"]["provider"]
-        and info.get("Model") == validated["intent"]["model"]
         and info.get("Mode") == validated["intent"]["mode"]
         and info.get("Thinking") == validated["intent"]["effort"]
     ):
@@ -1958,7 +1965,7 @@ def _explicit_worker_check(
     require(
         all(
             info.get(key.title()) == attempt[key]
-            for key in ("provider", "model", "mode")
+            for key in ("provider", "mode")
         )
         and info.get("Thinking") == attempt["effort"],
         "The original engineer route changed.",
@@ -3857,8 +3864,8 @@ def _reuse(project, state, seat, pin):
         previous["seat_scope"] == state["seat_scope"]
         and previous["seat_labels"] == guidance._hash(seat["labels"])
         and prior["agent_id"] == seat["id"]
-        and all(prior[k] == pin[k] for k in ("provider", "account", "model", "effort", "mode")),
-        "Existing seat belongs to a different owner, role or route.",
+        and (prior["provider"] != pin["provider"] or prior["account"] == pin["account"]),
+        "Existing seat belongs to a different owner, role or account.",
     )
     proof = previous["reply_proof"]
     anchor = {k: proof[k] for k in (
@@ -3903,7 +3910,7 @@ def _never_sent(state: dict) -> bool:
 
 
 def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
-    """The worker's newest job is settled and matches this lead and route."""
+    """Prove the previous owner and work. Fresh selection governs the next assignment."""
     with guidance._history(project, wait=False) as db:
         rows = (
             db.execute(
@@ -3965,10 +3972,7 @@ def _settled(project, state, seat, pin, owner, goal, *, verified_only=False):
                 and result[1] == prior.get("prompt_hash")
                 and isinstance(parent, dict)
                 and parent.get("owner") == owner
-                and all(
-                    prior.get(k) == pin[k]
-                    for k in ("account", "provider", "model", "effort", "mode")
-                ),
+                and (prior["provider"] != pin["provider"] or prior["account"] == pin["account"]),
                 _WORKER_FRESH,
             )
             if verified_only and "operation" not in seat["labels"]:
@@ -4010,6 +4014,7 @@ def _interval(rows, anchor):
 def _reuse_ready(info, rows, attempt):
     require(
         info["Status"] == "idle" and info["placement_unchanged"] and len(rows) == 2
+        and info.get("retained_moves") == attempt["reuse"].get("moves")
         and rows == _interval(rows, attempt["reuse"]["anchor"]),
         "Reconcile activity on the retained seat.",
     )
@@ -4028,7 +4033,7 @@ def _send_reused(place, attempt, title, prompt, release):
         nextInput=reuse["message_id"], messageId=reuse["message_id"], text=prompt,
         workspace=place["workspace_id"], cwd=_session_cwd(place),
         source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
-        session=anchor["session_sha256"], seq=anchor["through"],
+        session=reuse.get("session", anchor["session_sha256"]), seq=anchor["through"],
         priorInput=anchor["input_id"], last=anchor["result_sha256"], error=None,
         expiry=int(expiry.timestamp() * 1000),
     )
@@ -4388,8 +4393,7 @@ def _inspect(
         and info.get("Thinking") == attempt["effort"]
     )
     if "lsa_bundle" in place:
-        architect.check_mode(info)
-        require(ready and info.get("ParentAgentId") == owner, "Original architect or parent changed.")
+        require(info.get("ParentAgentId") == owner, "Original architect or parent changed.")
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
@@ -4407,6 +4411,10 @@ def _inspect(
     )
     info["full_log_page"] = not complete and len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
+    if "lsa_bundle" in place:
+        rows, info["plan_moves"] = architect.completed_turn(rows, info, attempt)
+        if info["plan_moves"]:
+            ready = info["placement_unchanged"] = False
     if retiring_confirmation or retiring_review:
         # Reject collisions before settle can coalesce duplicate call IDs.
         notices = {row["callId"] for row in rows if _end_notice(row)}
@@ -4467,6 +4475,31 @@ def _inspect(
         )
     if reuse:
         rows = _interval(rows, reuse["anchor"])
+        # Preserve an exact contiguous setting-only boundary after the sealed
+        # predecessor. The SDK verifies it before enrollment, send and reread.
+        end = 2
+        while end < len(rows) and rows[end].get("type") == "provider_switch":
+            end += 1
+        info["retained_moves"] = continuation.pool_hash(rows[2:end]) if end > 2 else None
+        if "ready_id" in attempt:
+            require(info["retained_moves"] == reuse.get("moves"), "Retained boundary changed.")
+        rows = rows[:2] + rows[end:]
+    # Selection and all send fences still inspect the actual current route.
+    # A finished input can be read on its own original segment after a change
+    # of settings. Only the independent native proof may establish completion.
+    if ("ready_id" in attempt and info.get("Status") in ("idle", "closed")
+            and info.get("PendingPermissions") == [] and len(rows) >= 4
+            and ("lsa_bundle" in place and info.get("plan_moves") or
+                 info.get("Mode") == attempt["mode"] and info.get("Thinking") == attempt["effort"])):
+        end = len(rows)
+        while end and rows[end - 1].get("type") == "provider_switch":
+            end -= 1
+        if end >= 4 and rows[end - 1].get("type") == "assistant_message":
+            rows = rows[:end]
+            info["completed_read"] = True
+    if "lsa_bundle" in place and not ready:
+        # Only the already accepted terminal transcript can proceed to independent proof.
+        require(attempt.get("accepted_id") and info.get("completed_read"), "Original architect or parent changed.")
     if "unissued" in attempt:
         # Only the original ready exchange can authorize another preflight.
         # A replacement readiness refusal cannot justify launching another seat.
@@ -4920,7 +4953,7 @@ def _closed_reply(
         and recovery.get("attempts") == []
         and "checkpoint_proof" not in state
         and info["Status"] == "closed"
-        and info["placement_unchanged"]
+        and (info["placement_unchanged"] or info.get("completed_read"))
         and rows
         and rows[-1].get("type") == "assistant_message"
         and not any(row.get("type") in ("plugin", "provider_switch") for row in rows)
@@ -5250,7 +5283,7 @@ def _supervise(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
                     issuing_final=issued_event and not requested,
-                    parent_final=bool(parent_watched and not requested),
+                    parent_final=bool(parent_watched and not requested), plan_moves=info.get("plan_moves"),
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
@@ -5273,6 +5306,13 @@ def _supervise(
                     receipt["note"] = str(error)
                 elif (state.get("delivery") or {}).get("review"):
                     receipt["note"] = "Review answer, checkout or native session changed."
+                elif (state.get("plan_challenge") and "epic" not in state["plan_challenge"]
+                      and not state.get("reply_proof")):
+                    receipt["note"] = (
+                        "Keep the original consultation and all findings. Reconcile its history first. "
+                        "For terminal read-only lookups ask an independent checker to assess retire-plan-v2. "
+                        "This grants no approval. Uncertain work stays reserved."
+                    )
                 # Never convert a missing event into a verdict. A registered
                 # observer can retain a separate end marker for the owner.
                 if (parent_watched and not observe and not terminal and not checkpoint and not requested
@@ -5821,7 +5861,9 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             accept()
         require(attempt["accepted_id"] == message_id, "Accepted message identity changed.")
         receipt.update(state, status="accepted", message_id=message_id)
-        if not info["placement_unchanged"]:
+        if not info["placement_unchanged"] and not (
+            info.get("completed_read") and state.get("recovery") and state["phase"] in ("sending", "accepted")
+        ):
             pending = state["phase"] == "resuming" and (state.get("recovery") or {}).get(
                 "attempts", []
             )
@@ -6040,7 +6082,7 @@ def dispatch(
                     and binding in _policy(path, binding, fields["role"]).get("watch_bindings", [])):
                 with supervision.owner(project, goal) as acquired:
                     if acquired and not _has_reservation(project, goal):
-                        refused(decision["reason"], parent, _parent_proof(parent), watch_grant(path, binding))
+                        refused(decision["reason"], parent, _parent_proof(parent, candidate.get("delivery_id")), watch_grant(path, binding))
             raise DispatchError(decision["reason"] + ". " + decision["action"])
     lease = (project, goal)
     with supervision.owner(project, goal) as acquired, _order_status(project, fields, candidate) as deliver:
@@ -6089,12 +6131,12 @@ def dispatch(
         if agent_new:
             if not grant:
                 if candidate.get("delivery_id") and watch_grant:
-                    refused("missing_grant", parent, _parent_proof(parent), None)
+                    refused("missing_grant", parent, _parent_proof(parent, candidate.get("delivery_id")), None)
                 raise DispatchError(
                     "Missing watcher grant for supervised dispatch; nothing was started."
                 )
             try:
-                parent_proof = _parent_proof(parent)
+                parent_proof = _parent_proof(parent, candidate.get("delivery_id"))
             except (ValueError, OSError):
                 raise DispatchError(
                     "Cannot verify the parent Paseo agent; nothing was started."
@@ -6109,7 +6151,7 @@ def dispatch(
             request["grant"] = grant
             if parent:
                 try:
-                    request.update(parent=parent, parent_proof=supervision.parent_identity(parent))
+                    request.update(parent=parent, parent_proof=_parent_proof(parent, candidate.get("delivery_id")))
                 except (ValueError, OSError):
                     grant = None
         require(not require_watch or grant, "Missing watcher grant or verified parent.")
@@ -6579,7 +6621,7 @@ def _dispatch(
         if watch and owner:
             require(
                 owner == watch.get("parent")
-                and supervision.parent_identity(owner) == watch.get("parent_proof"),
+                and supervision.parent_identity(owner, watch.get("parent_proof")) == watch.get("parent_proof"),
                 "Original parent changed.",
             )
         check_owner = authorize()
@@ -7195,7 +7237,7 @@ def _dispatch(
             and route["account"] not in rejected
             and (
                 switching
-                or all(route[k] == active[k] for k in ("account", "model", "effort", "provider"))
+                or all(route[k] == active[k] for k in ("account", "effort", "provider"))
             ),
             "Original route is unavailable.",
         )
@@ -7609,7 +7651,7 @@ def _dispatch(
                 if orphan is not None:
                     authorize()
                 require(
-                    supervision.parent_identity(owner) == watch.get("parent_proof"),
+                    supervision.parent_identity(owner, watch.get("parent_proof")) == watch.get("parent_proof"),
                     "Original parent changed.",
                 )
                 retry_proof = bool(state.get("correction_proof")) or correction_retry
@@ -7721,7 +7763,7 @@ def _dispatch(
                 require(
                     state["phase"] == "accepted"
                     and sealed_review == state.get("reply_proof")
-                    and info["placement_unchanged"]
+                    and (info["placement_unchanged"] or info.get("completed_read"))
                     and info.get("Status") in ("idle", "closed")
                     and not state["recovery"]["attempts"],
                     "Original review changed.",
@@ -7978,7 +8020,7 @@ def _dispatch(
                             and current.get("Cwd") == _session_cwd(place)
                             and all(
                                 current.get(key.title()) == attempt[key]
-                                for key in ("provider", "model", "mode")
+                                for key in ("provider", "mode")
                             )
                             and current.get("Thinking") == attempt["effort"]
                             and isinstance(current.get("Name"), str)
@@ -8004,13 +8046,18 @@ def _dispatch(
                     reuse = _reuse(project, state, seat, pin)
                     attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
                     current, events = _inspect(place, attempt, labels, title, owner)
+                    if current["retained_moves"]:
+                        reuse["moves"] = current["retained_moves"]
                     _reuse_ready(current, events, attempt)
                     _same_checkout(place, reuse)
+                    session, through = continuation.session(
+                        _native_place(place), attempt, "idle", events[-1], events[0]["messageId"]
+                    )
+                    if "moves" in reuse:
+                        reuse["session"] = session
                     require(
-                        continuation.session(
-                            _native_place(place), attempt, "idle", events[-1], events[0]["messageId"]
-                        )
-                        == (reuse["anchor"]["session_sha256"], reuse["anchor"]["through"]),
+                        (session, through) == (reuse.get("session", reuse["anchor"]["session_sha256"]),
+                                               reuse["anchor"]["through"]),
                         "Retained native session changed.",
                     )
             attempts.append(attempt)
@@ -8245,7 +8292,7 @@ def _dispatch(
             anchor = attempt["reuse"]["anchor"]
             require(
                 enrolled and state["recovery"]["checkout"] == attempt["reuse"]["checkout"]
-                and state["recovery"]["session"] == anchor["session_sha256"]
+                and state["recovery"]["session"] == attempt["reuse"].get("session", anchor["session_sha256"])
                 and state["recovery"]["seq"] == anchor["through"],
                 "New supervision must match the retained session.",
             )

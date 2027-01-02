@@ -7,6 +7,41 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+### Fixed
+
+- The same assigned Paseo chat can change model or provider repeatedly.
+  Keep the Goal, prior orders and charges. Fleet rechecks eligibility for
+  new work and retains the actual contributors for independent review.
+- Fleet checks the requested outcome before closing a Goal. A review can
+  finish review-only work. Installation work also needs evidence of the
+  correct release running on the intended target.
+- When a tracker update fails, Fleet keeps the delivery evidence so the
+  owner can retry the missing update without repeating the release.
+- Separate plans under the same Goal retain their own review and
+  completion evidence.
+- A failed read-only lookup can be reconciled after an architecture
+  consultation ends. The independent checker must verify both histories
+  and all effects. Preserve findings and request a fresh challenge on the
+  same Goal. The old attempt grants no approval.
+- QA receives the original request even when a plan omits the outcome.
+  A request to review release notes can finish with a review. Shipping
+  the change still needs independent delivery evidence.
+- A restarted daemon can verify a delivery chat from its saved binding
+  and launch evidence. New chats retain that evidence through model
+  changes. Older chats without a route proof need their original
+  route on a cold restart.
+- Fleet can verify a squash on a newer base and the later installation
+  when the auditor confirms the original change survived intact.
+
+### Upgrade
+
+Update all Fleet readers together. Keep a compatible reader after the
+first role-based parent proof (`kontor/paseo-role@1`), `retire-plan-v2`
+record or new outcome record. Before a downgrade check every intervening
+assignment and active resume. Preserve existing reservations and history.
+
 ## [0.9.0] - 2027-01-02
 
 ### Fixed
@@ -1438,7 +1473,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.6.0...v0.7.0

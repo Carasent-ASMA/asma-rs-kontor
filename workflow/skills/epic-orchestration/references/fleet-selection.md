@@ -1,9 +1,33 @@
 # Selected fleet enforcement
 
-Apply before launching, reusing, resuming, changing the brain of, or replacing
-any workflow seat, including supervisors, advisors and reviewers. Recovery and
-release authority do not grant model-selection authority. The selected fleet
-owns provider, account route, model, effort, chain order and eligibility.
+## Keep the assigned role through model changes
+
+A lead, builder, supervisor, advisor or reviewer can change model or
+provider repeatedly in the same Paseo chat. Keep the role, Goal, epic,
+orders, evidence, charges and remaining limits. A switch alone requires
+no new epic, successor, approval or resend. Reconcile an uncertain send
+against the original order before taking another action.
+
+Verify the chat, assignment, workspace, authority and current registration.
+For orders saved by older Fleet versions, use the original commitment
+and Paseo switch history to establish continuity. If that history is
+incomplete, keep only the affected operation on hold and reconcile it
+with the original owner. A new chat with the same role name cannot
+inherit the old chat's grants.
+
+After restart the daemon checks the original delivery route against its
+binding, slot and creation evidence. New launches carry that proof on
+the chat so a later model change does not invalidate it. For a legacy
+launch with neither that proof nor a retained launch record, the daemon
+still needs the original route readback. Reconcile missing evidence
+before resuming. When an approved successor takes over a finished or
+stopped Goal, verify the successor's own chat. An open Goal retains its
+owner, including while that owner is busy.
+
+When choosing a route for new work, apply the selected fleet's account,
+model, effort and eligibility rules. Preserve evidence of the route that
+actually performed each step. Changing the current model cannot erase
+a prior contribution or make a reviewer independent of their own work.
 
 ## Declare the fleet before placing seats
 
@@ -381,6 +405,10 @@ both parent inputs and the full Paseo turn to the provider's original
 QA or audit. A changed session, missing native history or unresolved
 activity keeps the order on hold. Preserve the evidence and reconcile
 the existing order without sending another prompt or replacing the advisor.
+After the final answer, a model change or a verified sequence of provider
+switches can leave that turn intact. Check both histories through the last
+switch. A new message or unaccounted activity still needs reconciliation.
+Keep the original role and independent review evidence for that turn.
 
 For a standalone consultation, a live completion and a recovered
 completion use the same activity checks. Every tool must match the
@@ -389,8 +417,9 @@ result. The supported projections are Bash, Read, Grep, Glob, WebFetch
 and WebSearch. Preserve every consultation's complete provider history,
 including turns with no visible native tools. A provider-only call or
 unsupported result metadata keeps the order on hold. An unknown, stopped,
-delegated, detached or failed call cannot earn a receipt. Reconcile missing
-evidence on the original order.
+delegated, detached or failed call cannot earn a receipt. If the advisor
+finished with a failed lookup, keep the findings and use the independent
+intervention below. Reconcile missing evidence on the original order.
 
 New standalone reply proofs bind the checked activity in
 `standalone_provider_sha256`. The acknowledgment request is unchanged.
@@ -500,12 +529,26 @@ Before ordering that challenge, account for every earlier consultation.
 
 For an intervention the checker must independently inspect the original
 registered assignment, native and provider histories, all commands and
-effects. This procedure supports only complete foreground `ls` listings
-with literal paths, including a failed missing-path lookup. It requires
-both original inputs, the provider's final stop, matching tool calls and
-results, no background work, unchanged checkout and the original report.
-Other commands and incomplete or disputed histories stay held. Preserve
-every reservation, watch and charge until the normal readers reconcile it.
+effects. Use `retire-plan-v2` to account for a completed read-only
+consultation with a failed lookup or a background task that has ended.
+For example, a successful read and a search with no matches can occur
+in the same report. Check the actual command and outcome. An exit code
+alone cannot establish what ran or what it changed.
+
+Require both original inputs, the final provider response, matching tool
+calls and results, an unchanged checkout and the complete report. Match
+each background task to its original call, task ID and terminal notice.
+A stop request alone is insufficient. Require an empty background
+inventory. Compaction markers must pair without a gap in the history.
+If evidence conflicts or a read might resume work, keep the affected
+order reserved. Identify the missing observation and ask the original
+owner to reconcile it. Do not resend the consultation.
+
+Keep existing `retire-plan-v1` evidence, the `foreground-listings-only`
+scope and its original `RETIRE-PLAN-V1` marker for exact replays of the
+literal directory listing procedure. Never reinterpret an older result
+as a new decision. Preserve every reservation, watch and charge until
+the normal readers reconcile it.
 
 Use the standard result request and evidence file above with the original
 assignment, advisor as executor, independent checker as verifier and
@@ -513,8 +556,8 @@ assignment, advisor as executor, independent checker as verifier and
 
 ```json
 {
-  "kind": "retire-plan-v1",
-  "effects": "foreground-listings-only",
+  "kind": "retire-plan-v2",
+  "effects": "terminal-read-only",
   "result_sha256": "SHA-256 of the complete final UTF-8 report",
   "calls_sha256": "canonical digest of all tool call items after the work input"
 }
@@ -523,7 +566,7 @@ assignment, advisor as executor, independent checker as verifier and
 Canonical digests use SHA-256 of UTF-8 JSON with sorted keys, ASCII
 escaping, no whitespace separators and no non-finite numbers. Before
 recording, the checker must issue a standalone assistant message containing
-only `RETIRE-PLAN-V1 ` followed by the canonical digest of
+only `RETIRE-PLAN-V2 ` followed by the canonical digest of
 `[assignment_id, executor, verifier, evidence]`. Record with the standard
 `result` command from that same direct native session while this is its
 latest assistant message. Keep that session separate from the lead,
@@ -843,6 +886,119 @@ answer. The reply is a chat message. Never offer permission changes,
 a worker restart or a release approval through this field. Keep those
 decisions on their own controls. Omit the suggestion for a handoff or
 when only the operator knows the answer.
+
+**Prove the requested result**
+
+At planning, keep the last observable result of each independently useful
+ticket in the existing order. The lead derives it from the original request
+and each ticket’s quality plan. A merge or release permission alone adds no
+deliverable. For example, a dashboard on this Mac might require both opening
+the view and showing the earlier trace.
+
+```json
+"outcomes": {
+  "SYN-2": {
+    "kind": "install",
+    "destination": "this Mac",
+    "journeys": ["open-view", "trace"],
+    "tracker": "Done"
+  }
+}
+```
+
+Use `kind` equal to `review` for checked source, or `merge` plus `branch`
+for an observed merge. Keep earlier promises when extending the plan. Include
+existing journeys at risk unless the operator authorized their removal. Add
+`tracker` only for a promised status. Every new QA brief includes the approved Goal,
+even for a plan without an explicit outcome. For an implicit scope, PASS
+confirms that review alone meets the request for this ticket. If the Goal
+asks for delivery or the outcome is unclear, hold the affected ticket and
+name the outcome on the existing plan. Review of release notes can finish
+with source review. A released product needs delivery evidence.
+Checking a release candidate or a merged result requests a review.
+A separate instruction to merge or install requires that outcome too.
+The independent comparison of the full request is essential when the
+wording does not identify the intended outcome directly. When an
+earlier reviewer never received the original request, repeat the comparison
+on the same revision. Never replay the delivery to replace missing proof.
+For an earlier target request, recover its wording and plan and supply the
+specific outcome in the same order. Resolve a narrower interpretation in
+scope. Use one `goal say --needs` only if two readings change delivery.
+
+QA compares the planned outcome with the original wording in the review
+brief, including the target and earlier behavior. Reject a mismatch. On a
+match copy the brief’s `Outcome scope: <digest>` line into the final answer.
+Keep the existing review data and final verdict. The independent auditor,
+or QA when no audit was ordered, adds one `Outcome evidence: ` line with a
+single JSON object for an observed delivery. Use the actual scope, reviewed
+Git commit as `revision`, and its full Git `tree` ID. For a merge, verify the
+published branch with the repository owner and include `branch` and
+`merged` (result commit). Fleet rechecks the corresponding tracking ref
+and tree. A subsequent merge to the branch can keep this evidence when
+the witnessed commit is still an ancestor and later changes are disjoint
+from the delivered paths. A rewrite, rollback or overlapping edit requires
+reconciliation. Keep the witnessed commit as the receipt.
+
+When a squash lands on a newer base, the independent auditor must also
+supply `merged_tree` for the resulting commit. Verify the exact paths,
+file modes and old and new object IDs against the reviewed change.
+For an installation from a squash, the auditor supplies `reviewed_revision`
+and `reviewed_tree` for the original review, plus `merged` and `merged_tree`
+for the squash. Keep `revision` and `tree` for the actual running build.
+The published commit must still be reachable from that build. An
+overlapping edit, including an edit to a shared changelog, goes back
+to the integration owner for a fresh review of the combined result.
+
+For a multi-repository delivery, check each companion against its own
+registered upstream. Keep each QA scope tied to the same task. For a
+squash, the companion auditor records the exact reviewed revision and
+tree, merged commit, branch and scope. Publication checks can run before
+the merge. Completion requires the companion to have landed too.
+
+For installation, read the registered running plugin. Keep the review on
+the original writer revision. Report the actual installed revision, tree,
+artifact and journeys together. When a later build contains that revision,
+verify its ancestry and check for changes to the delivered paths. A new
+build requires fresh evidence. A later revision cannot reuse an earlier
+observation. Include `destination`,
+`artifact` (SHA-256 of the active RELEASE.json), `running` (actual `path`,
+`revision` and `status`), and `journeys` keyed by every planned name, each
+with `passed` true and `observed` describing the result. Fleet independently
+compares the running path, release manifest and committed file bytes and
+modes on this Mac. The installer must retain the release manifest with
+`released` true, both `commit` and `installed_content_commit` set to the
+running revision, the `plugin_tree` object ID, the file count in `paths`
+and sorted `installed_content_paths` pairs of relative path and Git blob
+ID. Other destinations need their own supported reader and
+stay open. For external delivery the reviewer must verify the outside receipt
+and record `source` equal to `external` and its SHA-256 in `receipt`. Keep the
+original receipt private. Advice or an installer exit code proves no journey.
+Where policy still requires operator confirmation, keep it. Never create a
+replacement native order to claim that earlier external work was enrolled.
+
+For a project selection trial add `configuration` true to the planned
+installation. Include `configuration.components` for `cli`, `daemon`, `fleet`
+and `plugin` in the observation. Each must show the intended Fleet project
+identity in `project`, effective policy SHA-256 in `revision`, the activated
+digest in `activation` and actual `ready` and `active` booleans. Verify each
+component independently. Record the hashes of the default selection and
+operational state as `selection` and `state` in both `configuration.before`
+and `configuration.after`. Route unavailable configuration to its existing
+project owner and continue unrelated work. Recheck after restoration.
+
+Run `goal finish` with the original sealed checks. A `checking` response
+names missing observations by ticket. The release owner reads the target
+before any retry. Continue authorized release work under the existing
+publication controls and workstation lock. Compare the prepared checkout
+heads and installed file hashes again inside the lock. Reconcile a newer
+installation, verify both journeys and collect a fresh answer after rollback.
+Use the ordinary review command for a pending independent check. Its earlier
+receipt stays required. For a tracker-only failure, verify the current issue,
+reconcile only the missing status change under existing authority and include
+one `Outcome projection: ` JSON line with `scope`, `task`, `revision` and
+`status`. Keep any outstanding communication open. Reuse the delivery receipt
+with the new check. Read `goal status` for `delivered` and `remaining`.
+The Goal card shows the same next action or verified result.
 
 **When a setting prevents completion**
 
@@ -2073,7 +2229,7 @@ queue and delivery history before rechecking eligibility.
 Fleet restores the exact parent link its ledger proves when both Paseo
 parent labels are missing after a lead chat is archived and reopened.
 It sends nothing and changes no order, cost or deadline; another parent,
-a changed lead session or a refused update stays refused.
+a different lead chat or a refused update stays refused.
 An operator intervention in a worker chat holds further corrections to
 that worker. Use `kontor-fleet goal resume-worker --task KEY --worker UUID`
 only when the original work should continue. The operator can choose

@@ -1246,7 +1246,7 @@ def validate_inconclusive(db, project, qa_goal, state, fields, payload, digest):
     from . import dispatch, reply, supervision
 
     try:
-        parent_proof = supervision.parent_identity(binding["owner"])
+        parent_proof = supervision.parent_identity(binding["owner"], request["parent_proof"])
     except (OSError, ValueError):
         raise ConfirmationError(
             "Cannot verify the original live parent session."

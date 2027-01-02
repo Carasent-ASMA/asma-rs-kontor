@@ -76,7 +76,7 @@ def _authority(config, request, state, project):
     supervisor = team._supervisor(config)
     _require(supervisor._selected() == config
              and supervisor.registration(config, request["binding"], Path(request["host"])) == request["grant"]
-             and supervision.parent_identity(request["parent"]) == request["parent_proof"])
+             and supervision.parent_identity(request["parent"], request["parent_proof"]) == request["parent_proof"])
 
 
 def _initial_writer(token, attempt, task):

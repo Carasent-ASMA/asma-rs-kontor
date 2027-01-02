@@ -208,9 +208,32 @@ class RecoveryEvents(unittest.TestCase):
         self.assertNotIn("prepare", self.sent()[0]["text"])
         self.assertEqual(self.tick(), [])
 
+    def test_notice_follows_same_lead_through_repeated_model_and_provider_changes(self):
+        host = self.host
+        host.agent["createdAt"] = "2027-01-01T00:00:00.000Z"
+        host.page["agent"] = deepcopy(host.agent)
+        host.write()
+        proof = supervision.parent_identity(host.owner)
+        for n, provider in enumerate(("claude", "codex", "claude")):
+            session = dict(provider=provider, sessionId=f"new-{n}")
+            host.agent.update(model=f"new-model-{n}", provider=provider, persistence=session, runtimeInfo=session)
+            host.write()
+            self.assertEqual(supervision.parent_identity(host.owner), proof)
+        host.agent.update(createdAt="2027-01-02T00:00:00.000Z")
+        host.write()
+        self.assertNotEqual(supervision.parent_identity(host.owner), proof)
+
+    def test_model_change_preserves_pending_notice(self):
+        self.settle()
+        self.host.agent["model"] = "another"
+        self.host.page["agent"] = deepcopy(self.host.agent)
+        self.host.write()
+        self.tick()
+        self.assertEqual(len(self.sent()), 1)
+
     def test_new_session_does_not_inherit_prior_grant(self):
         self.settle()
-        for key in ("model", "workspaceId", "cwd"):
+        for key in ("workspaceId", "cwd"):
             self.host.write(agent=dict(self.host.agent, **{key: "changed"}))
             self.tick()
             self.assertEqual(self.sent(), [])

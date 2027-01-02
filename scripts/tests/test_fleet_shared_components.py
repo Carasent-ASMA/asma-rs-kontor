@@ -45,7 +45,7 @@ class OneTicket:
     def limit(self, runs):
         goal = self.c.goal()
         draft = {key: goal[key] for key in ("name", "result", "merge", "release")}
-        draft["result"] = "Build two independent changes and require both reviewed revisions for release."
+        draft["result"] = "Build two independent changes and verify both reviewed revisions before release."
         self.c.tap("save", draft=dict(draft, limit=dict(runs=runs)))
 
     def exercise(self, finishes):

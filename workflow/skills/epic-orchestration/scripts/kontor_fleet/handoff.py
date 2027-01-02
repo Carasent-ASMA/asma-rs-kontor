@@ -146,7 +146,7 @@ def _run(project, request, check_handoff, check_authority, registration, scan_un
         delivery._require(not os.environ.get("PASEO_AGENT_ID")
                           and guidance._config(pin)[0] == project and request["grant"] and check_authority() == request["grant"]
                           and registration(pin, binding, host) == request["grant"]
-                          and supervision.parent_identity(request["parent"]) == request["parent_proof"],
+                          and supervision.parent_identity(request["parent"], request["parent_proof"]) == request["parent_proof"],
                           "watch_changed")
         _mandate(request)
         return True
@@ -642,7 +642,7 @@ def _derive(project, assignment, check_authority, registration, *, pending_write
             renewed(source["state"], request, terms["grant"])
         delivery._require(check_authority() == terms["grant"]
                           and registration(Path(request["config"]), request["binding"], Path(request["host"]))
-                          == terms["grant"] and supervision.parent_identity(request["parent"]) == request["parent_proof"],
+                          == terms["grant"] and supervision.parent_identity(request["parent"], request["parent_proof"]) == request["parent_proof"],
                           "watch_changed")
     digests = [report["digest"] for report in reports]
     key = guidance._hash([assignment, digests]) if len(reports) > 1 else assignment
@@ -684,7 +684,7 @@ def adverse(project, goal, state, request, verify):
                    answer=answers[0], verdict="reject")
     lifecycle.verify_reply(state, attempt, payload)
     verify()
-    delivery._require(supervision.parent_identity(request["parent"]) == request["parent_proof"])
+    delivery._require(supervision.parent_identity(request["parent"], request["parent_proof"]) == request["parent_proof"])
     delivery.check_notice(project, goal, state, request)
     root = _folder(project, attempt["assignment_id"])
     record = dict(assignment_id=attempt["assignment_id"], outcome="verified", executor=worker,

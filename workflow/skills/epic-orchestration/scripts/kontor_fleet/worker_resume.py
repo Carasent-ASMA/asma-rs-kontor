@@ -70,11 +70,29 @@ def _linked(db, project, goal, task, seat, supervisor, order, state, record):
     return dict(id=identity, record=guidance._hash(record))
 
 
+def _order_proof(db, order, state, owner, grant):
+    """Reopen only the parent proof committed by this order's watch, including after retirement."""
+    from . import lead_goal as g, supervision
+
+    row = db.execute("SELECT request FROM supervised WHERE goal=?", (order,)).fetchone()
+    if not row and "delivery_receipts" in g._tables(db):
+        assignment = state["attempts"][-1]["assignment_id"]
+        row = db.execute("SELECT request FROM delivery_receipts WHERE assignment_id=? AND writer=?",
+                         (assignment, assignment)).fetchone()
+    if not row:
+        # Some direct orders retained no watch. Never guess their old provider/session.
+        return supervision.parent_identity(owner)
+    request = json.loads(row[0])
+    d._require(isinstance(request, dict) and request.get("goal_id") == order
+               and guidance._hash(request) == state["watch_intent"] == state["recovery"]["watch"]
+               and request.get("parent") == owner and request.get("grant") == grant
+               and request.get("parent_proof") == supervision.parent_identity(owner, request.get("parent_proof")),
+               "outside_goal")
+    return request["parent_proof"]
+
+
 def matches_order(db, saved, state, owner, grant):
     """Match the approved assignment or a correction descended from it, even after settlement."""
-    from . import supervision
-
-    proof = supervision.parent_identity(owner)
     assignments = [state["attempts"][-1]["assignment_id"]]
     assignments.extend(item[0] for item in state.get("correction_proof", {}).get("lineage", []))
     for assignment in assignments:
@@ -87,6 +105,7 @@ def matches_order(db, saved, state, owner, grant):
         if not row:
             continue
         earlier, pin = json.loads(row[0]), row[1:]
+        proof = _order_proof(db, pin[0], earlier, owner, grant)
         # A result or reassessment may have arrived since Resume worker.
         for length in (7, 6, 4):
             then = pin[:length] + (None,) * (7 - length)
@@ -130,9 +149,9 @@ def _legacy(db, project, goal, task, seat, supervisor, *, linked=None):
                      (attempt["assignment_id"],)).fetchone()
     d._require(pin and pin[:4] == (order, attempt["prompt_hash"], attempt["brief_hash"], attempt["guidance_scope"])
                and pin[4] in (None, "failed", "verified"), "outside_goal")
-    proof = supervision.parent_identity(owner)
     if not linked and pin[4] and not db.execute("SELECT 1 FROM supervised WHERE goal=?", (order,)).fetchone():
         grant = _settled_binding(supervisor, attempt, labels)
+        proof = _order_proof(db, order, state, owner, grant)
     else:
         if not pin[4]:
             from . import dispatch
@@ -141,7 +160,8 @@ def _legacy(db, project, goal, task, seat, supervisor, *, linked=None):
         if linked:
             d.check_notice(project, order, state, request)
         grant = guidance._sha(request["grant"])
-        d._require(request["parent"] == owner and request["parent_proof"] == proof
+        proof = request["parent_proof"]
+        d._require(request["parent"] == owner and proof == supervision.parent_identity(owner, proof)
                    and grant == supervisor.registration(Path(request["config"]), request["binding"],
                                                         Path(request["host"]), retained=True), "missing_authority")
     used = g._used(goal, g._count(db, goal))

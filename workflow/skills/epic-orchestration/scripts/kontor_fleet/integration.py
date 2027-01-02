@@ -476,6 +476,45 @@ def published_inputs(parts: dict, inputs: dict) -> None:
                          "mainline before publishing its consumer.") from error
 
 
+def companion_outcomes(record, companions, delivered, waiting, repeat):
+    """A delivered ticket also needs each reviewed companion on its own registered mainline."""
+    from . import outcome, quality
+
+    for (task, name), reviews in companions.items():
+        result = delivered.get(task)
+        if not result or result["kind"] == "review":
+            continue
+        part = current(record, task, name)
+        branch = part["upstream"].removeprefix("refs/remotes/origin/")
+        root = Path(part["cwd"])
+        qa, audit = reviews["QA"], reviews["AUD"]
+        revision = qa["revision"]
+        scope = [line for line in qa["answer"].splitlines() if line.startswith("Outcome scope: ")]
+        if scope != ["Outcome scope: " + result["scope"]]:
+            waiting[task] = f"Have independent QA compare {name} with the original outcome."
+            repeat[task] = qa["assignment"]
+            del delivered[task]
+            continue
+        try:
+            tree = git(root, "rev-parse", revision + "^{tree}")
+            # Only an independently witnessed squash can substitute for the exact SHA.
+            data = quality._line(audit["answer"], "Outcome evidence: ")
+            merged = revision
+            if "merged" in data:
+                d._require(data.get("scope") == result["scope"] and data.get("branch") == branch
+                           and data.get("revision") == revision and data.get("tree") == tree)
+                merged = data["merged"]
+            outcome._merged(root, part["baseline"], revision, tree, merged, branch)
+        except (OSError, ValueError, RuntimeError):
+            waiting[task] = f"Check the reviewed {name} revision against its registered origin/{branch}."
+            repeat[task] = audit["assignment"]
+            del delivered[task]
+            continue
+        result.setdefault("components", {})[name] = dict(
+            repository=slug(part["origin"]), revision=revision, tree=tree, merged=merged,
+            branch=branch, review=qa["assignment"], observation=audit["assignment"], evidence=audit["digest"])
+
+
 def publication_target(record: dict, task: str, repository: str | None,
                        source_root, destination) -> str | None:
     """Match actual merge repository or install checkout to its approval."""
