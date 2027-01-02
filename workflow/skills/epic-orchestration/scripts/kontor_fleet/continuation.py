@@ -910,12 +910,15 @@ try {
     if (!contiguous(suffix) || suffix[0].item.fromProvider!==source) return false;
     return suffix.every((e,i)=>{
       const s=e.item, next=suffix[i+1]?.item;
+      // Paseo can record a switch before allocating the new session. Its
+      // destination is witnessed by the next switch or the stable live seat.
+      const destination=next?next.fromSessionId:session;
       return !e.rejected && e.seqStart===e.seqEnd && e.turnId==null && e.turnMetrics==null &&
-        valid(s.fromSessionId) && valid(s.toSessionId) && valid(s.fromProvider) && valid(s.toProvider) &&
-        s.fromProvider!==s.toProvider && s.fromSessionId!==s.toSessionId &&
+        valid(s.fromSessionId) && valid(destination) && valid(s.fromProvider) && valid(s.toProvider) &&
+        s.fromProvider!==s.toProvider && s.fromSessionId!==destination &&
         s.messageId==null && s.clientMessageId==null && s.agentMessage==null && s.callId==null &&
         s.toProvider===(next?next.fromProvider:provider) &&
-        s.toSessionId===(next?next.fromSessionId:session);
+        (s.toSessionId===null || s.toSessionId===destination);
     });
   }
 

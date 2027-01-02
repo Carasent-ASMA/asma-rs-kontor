@@ -182,11 +182,14 @@ class TestRoleWitness(Fixture):
 class TestStandaloneWorker(Fixture):
     factory = reuse.SettledSeat
 
-    def prepare(self):
+    def prepare(self, deferred=False):
         case = self.case
         case.prepare()
         doc = json.loads(case.page.read_bytes())
         moved(doc, [("claude", "b"), ("other", "c")])
+        if deferred:
+            for row in doc["page"]["entries"][-2:]:
+                row["item"]["toSessionId"] = None
         doc["agent"]["currentModeId"] = doc["page"]["agent"]["currentModeId"] = "auto"
         case.page.write_text(json.dumps(dict(doc, loseAck=True)))
         case.seat.a["info"].update(Provider="other", Model="c", Mode="auto")
@@ -199,6 +202,12 @@ class TestStandaloneWorker(Fixture):
 
         self.enterContext(patch.object(d.direct, "resolve_direct", route))
         return doc
+
+    def test_native_switch_before_destination_session_is_allocated(self):
+        self.prepare(deferred=True)
+        for _ in range(2):
+            self.assertEqual(self.case.seat.deliver()["status"], "uncertain")
+        self.assertEqual(len(self.case.request_rows()), 1)
 
     def test_changed_provider_fresh_assignment_no_duplicate_and_reread(self):
         doc = self.prepare()
