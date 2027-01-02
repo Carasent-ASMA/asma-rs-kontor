@@ -2174,7 +2174,7 @@ try {
         const text=Array.isArray(parts) ? parts.map(b=>b.text).join("\n") : parts;
         let output=c.detail.output;
         if (terminalReads && c.name==="TaskStop" && typeof output!=="string") {
-          if (pluginHash(output)!==pluginHash({output:{message:"stopped"}})) throw Error();
+          if (pluginHash(output)!==pluginHash({output:{message:"stopped"} })) throw Error();
           output="stopped";
         }
         if (typeof text!=="string" || /…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]$/.test(text) ||
