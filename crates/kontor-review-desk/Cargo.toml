@@ -13,11 +13,11 @@ workspace = true
 
 [dependencies]
 # The one Paseo transport and session vocabulary; the desk frames nothing itself.
-kontor-core = { path = "../kontor-core", version = "=0.8.0" }
-kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.8.0" }
+kontor-core = { path = "../kontor-core", version = "=0.9.0" }
+kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.9.0" }
 # The one fleet policy parser/resolver and activated policy reader.
-kontor-fleet = { path = "../kontor-fleet", version = "=0.8.0" }
-kontor-fleet-activation = { path = "../kontor-fleet-activation", version = "=0.8.0" }
+kontor-fleet = { path = "../kontor-fleet", version = "=0.9.0" }
+kontor-fleet-activation = { path = "../kontor-fleet-activation", version = "=0.9.0" }
 clap = { workspace = true }
 futures = { workspace = true }
 fs4 = { workspace = true }
@@ -36,6 +36,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 async-trait = { workspace = true }
-kontor-runtime = { path = "../kontor-runtime", version = "=0.8.0" }
-kontor-core = { path = "../kontor-core", version = "=0.8.0" }
+kontor-runtime = { path = "../kontor-runtime", version = "=0.9.0" }
+kontor-core = { path = "../kontor-core", version = "=0.9.0" }
 tokio = { workspace = true, features = ["test-util"] }

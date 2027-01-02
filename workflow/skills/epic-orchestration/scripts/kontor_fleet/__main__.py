@@ -970,6 +970,8 @@ def main() -> int:
         held = {"status": "held", "operation": args.action}
         if args.action in ("apply", "edit", "goal") or isinstance(error, (guidance.LedgerError, dispatch.OrderIOError)):
             held["reason"] = reason
+        if args.action == "result" and isinstance(error, dispatch.delivery.Hold):
+            held.update(error.fact)
         if args.action == "goal":
             # A person can read this after a tap.
             held["action"] = ("Check the order file: " if args.step == "plan" and not isinstance(error, SelectionError)

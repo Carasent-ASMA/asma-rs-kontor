@@ -764,15 +764,20 @@ def target(db, goal, state):
     current = state.get("swe_identity")
     if not current or not state.get("delivery"):
         return
-    rows = db.execute("""SELECT json_extract(body,'$.swe_identity') FROM dispatch
+    rows = db.execute("""SELECT goal,json_extract(body,'$.swe_identity') FROM dispatch
         WHERE goal!=? AND json_type(body,'$.swe_identity')='object'
           AND NOT EXISTS (SELECT 1 FROM pins JOIN results USING(assignment_id)
                           WHERE goal_id=dispatch.goal)""", (goal,))
-    for raw, in rows:
+    for order, raw in rows:
         other = json.loads(raw)
         if (delivery._checkout_key(current["root"]) == delivery._checkout_key(other["root"])
                 or current["ref"] == other["ref"] and delivery._checkout_key(Path(current["git_dir"]).parents[1])
                 == delivery._checkout_key(Path(other["git_dir"]).parents[1])):
+            # Exempt only the excluded original of this exact writer line.
+            from . import containment
+            prior = containment.fence(db, goal, state)
+            if prior and prior["original"] == order:
+                continue
             raise delivery.Hold("checkout_occupied", "Reconcile the active owner of this checkout or branch.")
 
 

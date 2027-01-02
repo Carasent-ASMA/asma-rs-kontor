@@ -364,7 +364,9 @@ def _writer(db, identity, task, *, reassessed=None, component=None, skip=None):
                        "writer_unsettled")
             prior = None
     for goal, body in rows:
+        from . import containment
         state = json.loads(body)
+        containment.fence(db, goal, state)
         if _settled_unsent(db, goal, state):
             continue
         attempt = state["attempts"][-1]

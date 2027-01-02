@@ -1875,9 +1875,14 @@ def _authorize_recovery(place, validated, proof, seat, fields, owner, retry, res
     if rows:
         peer = _structured_parent_text(rows[0])
         require(retry and peer and peer[0] == owner and peer[2] in reserved
-                and peer[1] == _probe_text(fields["brief"].splitlines()[0])
-                and (len(rows) == 1 or (len(rows) == 2 and rows[1].get("type") == "assistant_message"
-                                        and rows[1].get("text", "").strip() == "READY")),
+                and peer[1] == _probe_text(fields["brief"].splitlines()[0]),
+                "Replacement has prior activity.")
+        if any(r.get("type") == "compaction" for r in rows):
+            rows = [r for r in rows if r.get("type") != "reasoning"]
+            end = _compacted_ready(rows, 0, target, owner)
+            rows = [rows[0], *rows[end:]]
+        require(len(rows) == 1 or (len(rows) == 2 and rows[1].get("type") == "assistant_message"
+                                   and rows[1].get("text", "").strip() == "READY"),
                 "Replacement has prior activity.")
     proof.update(original_agent_id=validated["agent_id"], agent_id=target,
                  labels=labels, title=title, native=True)
@@ -2151,11 +2156,15 @@ def _native_predecessor(
             if matches and message_id in probes:
                 require(sender == owner and message_id not in reserved
                         and _sha(text) == probes.pop(message_id)
-                        and terminal and index + 1 < len(rows)
-                        and rows[index + 1].get("type") == "assistant_message"
-                        and guidance._text(rows[index + 1].get("text")).strip() == "READY",
+                        and terminal and index + 1 < len(rows),
                         "Unverified prior readiness exchange.")
-                ready.add(index)
+                end = index + 1
+                if rows[end].get("type") == "compaction":
+                    end = _compacted_ready(rows, index, validated["agent_id"], owner)
+                require(rows[end].get("type") == "assistant_message"
+                        and guidance._text(rows[end].get("text")).strip() == "READY",
+                        "Unverified prior readiness exchange.")
+                ready.update(range(index, end))
                 continue
             if matches and message_id in reserved:
                 # Stop at this correction's own reserved input. Only the
@@ -2629,6 +2638,9 @@ def _writer_admission(db, goal, state):
         from . import successor
         successor.ancestors(db, token)
         pending.difference_update(findings)
+    from . import containment
+    if prior := containment.fence(db, goal, state):
+        pending.discard(prior["assignment"])
     require(not pending, "Existing writer requires an explicit correction or reconciliation. "
             "Preserve the original worker and limits. The original owner must reconcile delivery "
             "and recover missing scope from the original evidence. Check prior assignments: "
@@ -2644,7 +2656,7 @@ def _verified_elsewhere(db, attempt, goal):
     return row is not None and _effective_result(*row)[0] == "verified"
 
 
-def _slot_orders(db, slot, current, role, task):
+def _slot_orders(db, slot, current, role, task, *, failed=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         return {}
     orders = {}
@@ -2656,6 +2668,12 @@ def _slot_orders(db, slot, current, role, task):
         (current, slot, task),
     ):
         row = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        if failed and row["phase"] == "sending" and row.get("slot") == slot:
+            # Unlike an accepted order, this attempt has no message to index.
+            from . import containment
+            prior = containment.ancestor(db, failed)
+            if prior and prior["original"] == goal:
+                continue
         if _settled_unsent(db, goal, row):
             continue
         if row.get("slot") != slot:
@@ -2774,10 +2792,17 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
+    failure = validated["failed_assignment_id"]
+
     def snapshot(db):
-        db.execute("BEGIN")
-        return _slot_orders(db, slot, current, role, task), _closed_orders(db)
-    orders, completed = _ledger_read(project, snapshot)
+        from . import containment
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        prior = containment.ancestor(db, failure)
+        excluded = prior["assignment"] if prior and prior["slot"] == slot else None
+        return _slot_orders(db, slot, current, role, task, failed=failure), _closed_orders(db), excluded
+
+    orders, completed, excluded = _ledger_read(project, snapshot)
     for prior_goal, digest in expected_chain:
         require(guidance._hash(orders.get(prior_goal, {}).get("recovery")) == digest,
                 "Provider switch changed during correction.")
@@ -2797,7 +2822,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         if attempt.get("supervisor_input"):
             supervised[message] = (attempt["agent_id"], attempt["parent_input"]["owner"])
             supervised[attempt["ready_id"]] = supervised[message]
-        if attempt.get("work_key", [role, task]) == [role, task] and attempt["assignment_id"] not in completed:
+        if (attempt.get("work_key", [role, task]) == [role, task]
+                and attempt["assignment_id"] not in completed and attempt["assignment_id"] != excluded):
             require(attempt["agent_id"] in agents, "Missing dispatched worker history proof.")
     timelines = {}
     operator = []
@@ -2816,10 +2842,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                if (inputs := [typed for row in rows if (typed := _operator_text(row)) is not None])}
 
     def read(db):
-        if not db.in_transaction:
-            db.execute("BEGIN")
-        require(orders == _slot_orders(db, slot, current, role, task), "Dispatch history changed during readback.")
-        closed = _closed_orders(db)
+        checked, closed, current_exclusion = snapshot(db)
+        require(orders == checked and excluded == current_exclusion, "Dispatch history changed during readback.")
         relevant_ids = set(deliveries.values()) | {item["assignment_id"] for item in validated["history"]}
         require(not ((closed ^ completed) & relevant_ids), "Changed closure history proof.")
         unresolved = _unresolved_work(db, role, task, current, closed, slot=slot, intent_id=validated["id"],
@@ -2829,6 +2853,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         # Seal only the relevant failures. A proven foreign order can be
         # settled or reindexed without invalidating an active correction.
         pending = unresolved.copy()
+        # Retain the unknown assignment in the sealed digest. Its worker cannot
+        # supply history, but the replacement and all other orders still must.
+        if excluded:
+            unresolved.discard(excluded)
         separate_pins = {}
         # Walk accepted transfers backwards. Only a sealed transfer can
         # attribute part of a rejection chain to a different session.
@@ -3284,7 +3312,8 @@ def _explicit_predecessor(
             watch=watch,
         )
     orders = _ledger_read(project, lambda db: _slot_orders(
-        db, validated["slot"], fields["goal_id"], validated["role"], place["task"]))
+        db, validated["slot"], fields["goal_id"], validated["role"], place["task"],
+        failed=validated["failed_assignment_id"]))
     chain, retired = _switch_chain(orders, proof, validated["intent"], settings, binding)
     if pin["retired"]:
         require(chain and chain[-1] == [validated["failed_goal_id"], guidance._hash(row["recovery"])],
@@ -3613,6 +3642,8 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
             if not revision:
                 handoff.priority(db, state)
             handoff.fence(db, state, enrollment or watch, placing=not revision)
+            from . import containment
+            containment.fence(db, goal, state, enrollment=enrollment)
             delivery.fence(db, project, state)
             _writer_admission(db, goal, state)
         for persist in pins:
@@ -4193,6 +4224,45 @@ def _parent_input(row, owner):
     return dict(type="parent_input", messageId=match[1], text=guidance._text(message.get("text")))
 
 
+def _supervised_input(row, expected):
+    require(row.get("type") == "user_message" and not reply.peer(row)
+            and not row.get("images") and expected and row.get("messageId") == expected,
+            "Unexpected delegated input.")
+    return dict(type="parent_input", messageId=expected, text=guidance._text(row.get("text")))
+
+
+def _compacted_ready(rows, start, agent, owner, *, supervised=None):
+    """Locate READY only when the native turn and CLI agree through the next input."""
+    if supervised:
+        # Read back only the supervisor's reserved pair, with its launch
+        # identity if present. Never infer delegation from a user message.
+        probe = _supervised_input(rows[start], supervised["correction"]["message_id"])
+    else:
+        probe = _parent_input(rows[start], owner)
+    end = start + 1
+    while end < len(rows) and rows[end].get("type") == "compaction":
+        end += 1
+    require(end < len(rows) and rows[end].get("type") == "assistant_message",
+            "Incomplete correction readiness.")
+    # For a settled unused probe the next input may belong to a later
+    # reservation. Its identity is checked separately by the caller.
+    if supervised:
+        following = (_supervised_input(rows[end + 1], supervised["parent_input"]["id"])
+                     if end + 1 < len(rows) else None)
+        receipt = continuation._native(dict(supervised, ready_id=probe["messageId"]),
+                                       dict(step="readiness"))
+    else:
+        following = _parent_input(rows[end + 1], owner) if end + 1 < len(rows) else None
+        parent = dict(owner=owner, probe=probe["messageId"], correction=True,
+                      id=following["messageId"] if following else None)
+        receipt = continuation._native(
+            {"agent_id": agent}, dict(step="readiness", parentInput=parent)
+        )
+    require(receipt["prefix"] == [probe, *rows[start + 1:end + 1]]
+            and receipt["work"] == following, "Correction readiness evidence changed.")
+    return end
+
+
 def _inspect(
     place: dict, attempt: dict, labels: dict, title: str, owner: str | None,
     *, listed: bool = True, retiring_confirmation: bool = False, retiring_review: bool = False,
@@ -4370,14 +4440,16 @@ def _inspect(
         )
     if parent := attempt.get("parent_input"):
         require(owner and owner == parent["owner"] and not reuse, "Parent changed.")
+        if (correction and correction.get("explicit") and len(rows) > 1
+                and rows[1].get("type") == "compaction"):
+            end = _compacted_ready(rows, 0, identity, owner,
+                                   supervised=attempt if attempt.get("supervisor_input") else None)
+            rows = [rows[0], *rows[end:]]
         # Keep end notices as turn boundaries. They never authorize a proof or a send.
         for index, row in enumerate(rows):
             if attempt.get("supervisor_input") and index in (0, 2):
                 identity = attempt.get("ready_id", rows[0].get("messageId")) if not index else parent["id"]
-                require(row.get("type") == "user_message" and not reply.peer(row)
-                        and not row.get("images") and identity and row.get("messageId") == identity,
-                        "Unexpected delegated input.")
-                rows[index] = dict(type="parent_input", messageId=identity, text=guidance._text(row.get("text")))
+                rows[index] = _supervised_input(row, identity)
                 continue
             if not reply.peer(row):
                 continue
@@ -6082,6 +6154,9 @@ def _correction_receipt(receipt: dict) -> dict:
 
 
 def _check_pending(db, goal, slot, state):
+    from . import containment
+
+    containment.fence(db, goal, state)
     _check_reservation(db, goal, slot, state)
     _check_inputs(db, goal, slot, state)
 
@@ -7036,7 +7111,8 @@ def _dispatch(
         rejected = set(unavailable + failed)
         prior = state.get("correction_proof") or {}
         if prior.get("retired") or prior.get("switch_chain"):
-            orders = _ledger_read(project, lambda db: _slot_orders(db, slot, goal, role, place["task"]))
+            orders = _ledger_read(project, lambda db: _slot_orders(
+                db, slot, goal, role, place["task"], failed=prior["failed_assignment_id"]))
             chain, retired_accounts = _switch_chain(orders, prior, state["attempts"][-1], settings, binding)
             require(chain and chain == prior.get("switch_chain") and retired_accounts == prior.get("retired"),
                     "Provider history must be reconciled before renewal.")

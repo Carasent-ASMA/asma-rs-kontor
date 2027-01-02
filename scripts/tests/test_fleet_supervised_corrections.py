@@ -4988,5 +4988,238 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertIn("order", [m["kind"] for m in self.world.agents[target]["messages"]])
 
 
+class InterruptedCorrectionVerification(unittest.TestCase):
+    """Real local dispatch and ledger, disposable worker, no product or service calls."""
+
+    def setUp(self):
+        import test_fleet_delivery as leases
+        lease = self.lease = leases.DeliveryTests()
+        lease.setUp()
+        self.addCleanup(lease.doCleanups)
+        self.h = h = lease.h
+        self.world = h.world
+        self.world.grant = "c" * 64
+        lease.grant = leases.authorize(h, lease.job, lease.place,
+                                      limits=dict(financial=[2, 0, 1], compute=[2, 0, 1]))
+        # Keep a distinct intervention and builder failure. Neither is a delivery acknowledgement.
+        goal = "synthetic-device-review"
+        job = h.write_assignment(goal, "QA", "independent-verification", "consequential",
+                                 "QA • SYN-2 • Device and migration review")
+        qa = d.guidance.prepare(h.root, h.route("team/example/check"), job)
+        self.obligations = dict(device="independent device verification pending",
+                                migration="dry run only, retain all identifiers and history")
+        h.record(goal, outcome="intervention", assignment_id=qa["assignment_id"], evidence=self.obligations)
+        _, self.job, self.place = lease.prepare_correction()
+        self.agent = self.world.agents[lease.worker]
+        self.offset = len(self.agent["messages"])
+        self.requests = len(self.world.requests())
+        self.evidence = self.results()
+        self.assertEqual([row[1] for row in self.evidence], ["intervention", "failed"])
+
+    def results(self):
+        with d.guidance._history(self.h.project) as db:
+            return db.execute("SELECT assignment_id,outcome,evidence_hash FROM results ORDER BY sequence").fetchall()
+
+    def deliver(self):
+        return self.h.deliver(self.job, self.place)
+
+    def state(self):
+        return self.h.state("fix")
+
+    def verify_boundary(self, sent):
+        self.world.process_requests()
+        state = self.state()
+        self.assertEqual(self.lease.charges(), 2)
+        self.assertEqual(len(state["attempts"]), 1)
+        self.assertEqual(state["attempts"][0]["agent_id"], self.lease.worker)
+        self.assertEqual(state["correction_proof"]["failed_assignment_id"], self.evidence[1][0])
+        self.assertEqual(set(self.world.agents), {self.lease.worker})
+        self.assertEqual(self.results()[:2], self.evidence)
+        self.assertEqual(sha_file(self.h.root / "synthetic-device-review.evidence.json"), self.evidence[0][2])
+        self.assertEqual(sha_file(self.h.root / (self.lease.root + ".evidence.json")), self.evidence[1][2])
+        self.assertEqual(len(self.world.requests()), self.requests + 1 + int(sent))
+        messages = self.agent["messages"][self.offset:]
+        expected = [("ready", self.reservation["correction_message_id"])]
+        if sent:
+            expected.append(("order", self.reservation["correction_order_message_id"]))
+        self.assertEqual([(m["kind"], m["message_id"]) for m in messages], expected)
+        self.assertEqual(state["delivery"]["effect"], self.reservation["delivery"]["effect"])
+        self.assertEqual(state["correction_intent_id"], self.reservation["correction_intent_id"])
+        self.assertEqual(state["correction_proof"], self.reservation["correction_proof"])
+        return state
+
+    def interrupted(self, *, sent=False, compact=True):
+        target, method = (d.reply, "send") if sent else (d, "_send_ready")
+        real = getattr(target, method)
+
+        def lost(*args, **kwargs):
+            real(*args, **kwargs)
+            self.world.process_requests()
+            raise RuntimeError("lost acknowledgement")
+
+        with patch.object(target, method, side_effect=lost), self.assertRaisesRegex(RuntimeError, "lost acknowledgement"):
+            self.deliver()
+        self.reservation = self.state()
+        self.assertEqual(self.reservation["phase"], "sending" if sent else "placing")
+        self.verify_boundary(sent)
+        if not sent:
+            self.lease.now += 301
+        entries = self.agent["entries"]
+        key = "paseo-agent-message:" + self.reservation["correction_message_id"]
+        index, = [i + 1 for i, row in enumerate(entries) if row["item"].get("callId") == key]
+        self.assertEqual(entries[index]["item"]["text"], "READY")
+        if compact:
+            # The same provider projection can be observed after a process restart.
+            tail = entries[index:]
+            del entries[index:]
+            turn = tail[0]["turnId"]
+            for status in ("loading", "completed"):
+                self.world.add_entry(self.agent, dict(type="compaction", status=status), turn)
+            for entry in tail:
+                self.world.add_entry(self.agent, entry["item"], entry["turnId"])
+            self.world.write()
+
+    def inspect(self):
+        previous = self.state()
+        before = self.results()
+        try:
+            return d.dispatch(self.h.root, self.h.host, BINDING_SWE, self.job, self.place,
+                              (), (), lambda *_: None, observe=True)
+        finally:
+            self.assertEqual(self.state(), previous)
+            self.assertEqual(self.results(), before)
+
+    def receive(self):
+        from unittest.mock import Mock
+        from kontor_fleet import delegation
+
+        watch = Mock()
+        watch.registration.return_value = self.world.grant
+        with patch.dict(os.environ, PASEO_AGENT_ID=self.lease.worker):
+            return delegation.accept(self.h.root, "fix", watch)
+
+    def reconcile(self, sent, compact):
+        self.interrupted(sent=sent, compact=compact)
+        with self.assertRaises(ValueError):
+            self.receive()
+        for _ in range(2):
+            self.assertEqual(self.inspect()["status"], "accepted" if sent else "ready")
+            self.verify_boundary(sent)
+        for _ in range(2):
+            self.assertEqual(self.deliver()["status"], "accepted")
+            state = self.verify_boundary(True)
+            self.assertEqual(state["phase"], "accepted")
+            self.assertEqual(state["attempts"][0]["accepted_id"], self.reservation["correction_order_message_id"])
+            self.assertEqual(self.results(), self.evidence)
+        self.assertEqual(self.inspect()["status"], "accepted")
+        accepted = self.receive()
+        self.assertEqual(accepted["status"], "accepted")
+        self.assertEqual(accepted["assignment_id"], state["attempts"][0]["assignment_id"])
+        self.assertEqual(accepted["revision"], json.loads(self.place.read_text())["commit"])
+        self.assertEqual(accepted["executor"], self.lease.worker)
+        self.assertEqual(accepted, self.receive())
+        self.verify_boundary(True)
+
+    def test_authorized_ready_control(self):
+        self.reconcile(False, False)
+
+    def test_acknowledgement_loss_control(self):
+        self.reconcile(True, False)
+
+    def test_authorized_after_compaction(self):
+        self.reconcile(False, True)
+
+    def test_acknowledgement_loss_after_compaction(self):
+        self.reconcile(True, True)
+
+    def test_competing_reply_or_incomplete_compaction_cannot_release(self):
+        self.interrupted()
+        entries = self.agent["entries"]
+        complete = deepcopy(entries)
+        for label in ("competing", "unfinished", "missing", "other"):
+            with self.subTest(change=label):
+                entries[:] = deepcopy(complete)
+                if label == "competing":
+                    self.world.add_entry(self.agent, entries[-1]["item"], entries[-1]["turnId"])
+                elif label == "unfinished":
+                    entries.pop(-2)
+                elif label == "missing":
+                    entries.pop()
+                else:
+                    self.world.add_entry(self.agent, self.world.peer(LEAD, "Changed request", str(uuid.uuid4())), "extra")
+                self.world.write()
+                with self.assertRaises(ValueError):
+                    self.inspect()
+                with self.assertRaises(ValueError):
+                    self.deliver()
+                self.verify_boundary(False)
+
+    def test_withdrawal_retires_only_proven_unsent_work(self):
+        self.interrupted()
+        self.lease.grant.write_text(json.dumps(dict(json.loads(self.lease.grant.read_text()), status="cancelled")))
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            self.deliver()
+        self.verify_boundary(False)
+        self.assertTrue(d._never_sent(self.state()))
+        verifier = str(uuid.uuid4())
+        revision = json.loads(self.place.read_text())["commit"]
+        for fresh in (True, False):
+            receipt, _ = self.h.record("fix", executor=self.lease.worker, verifier=verifier,
+                                       evidence=dict(check="Withdrawn before issuance", revision=revision))
+            self.assertEqual(receipt["recorded"], fresh)
+            self.assertEqual(receipt["outcome"], "failed")
+            state = self.state()
+            with d.guidance._history(self.h.project) as db:
+                self.assertEqual(d._settled_unsent(db, "fix", state)["assignment_id"], receipt["assignment_id"])
+            with self.assertRaises(ValueError):
+                self.deliver()
+            with self.assertRaises(ValueError):
+                self.receive()
+            self.verify_boundary(False)
+        self.assertEqual(len(self.results()), 3)
+
+    def test_unknown_delivery_stays_reserved_until_the_exact_order_is_visible(self):
+        self.world.drop_order = True
+        self.interrupted(sent=True, compact=False)
+        message = self.agent["messages"][-1]
+        self.assertEqual(message["kind"], "order")
+        for _ in range(2):
+            self.assertEqual(self.inspect()["status"], "uncertain")
+            self.assertEqual(self.deliver()["status"], "uncertain")
+            self.assertEqual(self.verify_boundary(True)["phase"], "sending")
+        # The original input becomes visible late. The transport is never called again.
+        turn = "delayed-input"
+        self.world.add_entry(self.agent, self.world.peer(LEAD, message["text"], message["message_id"]), turn)
+        self.agent.update(current_turn=turn, status="running")
+        self.world.write()
+        self.assertEqual(self.inspect()["status"], "accepted")
+        self.assertEqual(self.state()["phase"], "sending")
+        self.assertEqual(self.deliver()["status"], "accepted")
+        current = self.verify_boundary(True)
+        self.assertEqual(current["attempts"][0]["accepted_id"], message["message_id"])
+
+    def test_lost_reply_is_not_an_unused_reservation(self):
+        self.interrupted(sent=True)
+        self.assertFalse(d._never_sent(self.state()))
+        with self.assertRaises(ValueError):
+            self.h.record("fix", executor=self.lease.worker, evidence=dict(check="No reply"))
+        self.verify_boundary(True)
+        self.assertEqual(self.results(), self.evidence)
+
+    def test_changed_owner_cannot_issue_even_after_restart(self):
+        self.interrupted()
+        with patch.dict(os.environ, PASEO_AGENT_ID=lead.LEAD_OTHER):
+            with self.assertRaisesRegex(ValueError, "owner|parent|authority|mandate"):
+                self.deliver()
+        self.verify_boundary(False)
+
+    def test_closed_worker_stays_reserved_without_an_authorized_replacement(self):
+        self.interrupted()
+        self.world.close_worker(self.lease.worker)
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.verify_boundary(False)
+
+
 if __name__ == "__main__":
     unittest.main()

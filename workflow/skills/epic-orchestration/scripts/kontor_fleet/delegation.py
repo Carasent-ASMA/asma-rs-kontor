@@ -30,6 +30,8 @@ def _read(db, project, goal, child, *, reconcile=False):
     _require(
         state and state.get("phase") == "accepted" and state.get("parent_delivery")
     )
+    from . import containment
+    containment.fence(db, goal, state)
     token = state.get("delivery")
     consultation = "plan_challenge" in state
     _require(state.get("attempts") and (
