@@ -108,7 +108,7 @@ import { configureSessionGroupOrderStorage, GROUP_ORDER_STORAGE_KEY, moveGroup, 
 import { QUICK_FILTER_MEANINGS, quickFilterLabel } from "../client/mobile-quick-filter-options";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
 import { matchesQuery, matchesStatus } from "../client/session-view";
-import { Action, IconButton } from "../client/page-controls";
+import { Action, CONTROL_HEIGHT, IconButton } from "../client/page-controls";
 import { ProjectChip, ProjectPanel } from "../client/project-panel";
 import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
 import { SessionLayoutControl } from "../client/session-layout-control";
@@ -2831,6 +2831,127 @@ describe("Start or switch sheet", () => {
       s.render();
       expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
       expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+    });
+
+    const touchEvent = (active: Array<[number, number, number]>, changed: Array<[number, number, number]>) => ({
+      nativeEvent: {
+        touches: active.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+        changedTouches: changed.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+      },
+    });
+    const fireTouch = (s: ReturnType<typeof sheet>, group: string, prop: "onPressIn" | "onTouchEnd" | "onTouchCancel", active: Array<[number, number, number]>, changed: Array<[number, number, number]>) => {
+      const handler = groupLabel(s, group).props[prop] as ((event: object) => void) | undefined;
+      handler?.(touchEvent(active, changed));
+      s.render();
+    };
+    const gridNode = (s: ReturnType<typeof sheet>) => within(s.tree, "kontor-switch-more-grid").find((node) => node.props.testID === "kontor-switch-more-grid")!;
+    const liftedText = (s: ReturnType<typeof sheet>) => text(within(s.tree, "kontor-switch-more-lifted"));
+
+    it("clears the press and hold when the first finger lifts first, and the next hold lifts the right group", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20], [2, 60, 20]], [[2, 60, 20]]);
+        fireTouch(s, "recent", "onTouchEnd", [[2, 60, 20]], [[1, 10, 20]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+        expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+        fireTouch(s, "recent", "onTouchEnd", [], [[2, 60, 20]]);
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100]], [[3, 100, 100]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeDefined();
+        expect(byTestId(s.tree, "kontor-switch-more-placeholder-error")).toBeDefined();
+        expect(liftedText(s)).toContain("Errors");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("keeps the first finger's hold when the second finger lifts first, and clears it when the first lifts", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20], [2, 60, 20]], [[2, 60, 20]]);
+        fireTouch(s, "recent", "onTouchEnd", [[1, 10, 20]], [[2, 60, 20]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeDefined();
+        expect(liftedText(s)).toContain("Last visited");
+        fireTouch(s, "recent", "onTouchEnd", [], [[1, 10, 20]]);
+        expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeDefined();
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100]], [[3, 100, 100]]);
+        const grid = gridNode(s);
+        expect((grid.props.onMoveShouldSetResponderCapture as (event: object, gesture: object) => boolean)(touchEvent([[3, 108, 100]], [[3, 108, 100]]), { dx: 8, dy: 0 })).toBe(true);
+        s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-placeholder-error")).toBeDefined();
+        expect(liftedText(s)).toContain("Errors");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("cancels only when the tracked finger is cancelled and clears a stale press after any cancel", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        fireTouch(s, "recent", "onTouchCancel", [], [[1, 10, 20]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+        fireTouch(s, "error", "onPressIn", [[2, 100, 100]], [[2, 100, 100]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(liftedText(s)).toContain("Errors");
+        fireTouch(s, "error", "onTouchCancel", [], [[2, 100, 100]]);
+        expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+
+        // A second finger's cancel leaves the first finger's hold alone; lifting the first finger then clears it.
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100]], [[3, 100, 100]]);
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100], [4, 140, 100]], [[4, 140, 100]]);
+        fireTouch(s, "error", "onTouchCancel", [[3, 100, 100]], [[4, 140, 100]]);
+        fireTouch(s, "error", "onTouchEnd", [[4, 140, 100]], [[3, 100, 100]]);
+        fireTouch(s, "error", "onTouchEnd", [], [[4, 140, 100]]);
+        fireTouch(s, "activity", "onPressIn", [[5, 180, 140]], [[5, 180, 140]]);
+        const grid = gridNode(s);
+        expect((grid.props.onMoveShouldSetResponderCapture as (event: object, gesture: object) => boolean)(touchEvent([[5, 188, 140]], [[5, 188, 140]]), { dx: 8, dy: 0 })).toBe(true);
+        s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-placeholder-activity")).toBeDefined();
+        expect(liftedText(s)).toContain("Last activity");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("drops a pending hold when the panel closes during it, and the reopened panel holds cleanly", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        const pending = vi.getTimerCount();
+        expect(pending).toBeGreaterThan(0);
+        (byTestId(s.tree, "kontor-switch-filters")!.props.onClose as () => void)();
+        s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
+        // The panel's own cleanup runs on unmount and cancels its hold timer and refs.
+        const store = Object.entries(model.stores).find(([key]) => key.startsWith("MorePanel:"))?.[1];
+        for (const cleanup of store?.cleanups ?? []) cleanup?.();
+        store!.cleanups = [];
+        expect(vi.getTimerCount()).toBeLessThan(pending);
+        vi.advanceTimersByTime(500);
+        for (const key of Object.keys(model.stores)) if (key.startsWith("MorePanel:")) delete model.stores[key];
+        choose(s, "kontor-switch-more");
+        fireTouch(s, "error", "onPressIn", [[2, 100, 100]], [[2, 100, 100]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(liftedText(s)).toContain("Errors");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("lets the Open in Sessions row take the height its wrapped label needs", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+      const actionNodes = within(s.tree, "kontor-switch-more-actions");
+      // No fixed-height wrapper around the label: the control keeps the 40pt minimum but grows for wrapped text.
+      expect(actionNodes.some((node) => node.type === "View" && (node.props.style as { height?: unknown } | undefined)?.height === CONTROL_HEIGHT)).toBe(false);
+      expect(actionNodes.find((node) => node.props.testID === "kontor-switch-more-sessions")).toBeDefined();
     });
   });
 });

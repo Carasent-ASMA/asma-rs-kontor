@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { firstPointerId, pointerChanged, pointerIsActive, pointerIsTouching, pointerPosition } from "../client/group-drag-touch";
+import { firstPointerId, pointerPosition, touchIsDown } from "../client/group-drag-touch";
 
 const touch = (identifier: number | string, pageX: number, pageY: number) => ({ identifier, pageX, pageY });
 const event = (native: Record<string, unknown>) => ({ nativeEvent: native }) as Parameters<typeof pointerPosition>[0];
@@ -24,16 +24,31 @@ describe("ASMA-10001 first-touch tracking", () => {
     expect(pointerPosition(event({ touches: [], changedTouches: [touch(1, 14, 26)] }), 1)).toEqual({ x: 14, y: 26 });
   });
 
-  it("knows when the first finger is still down, has ended, or ended while the second stays", () => {
+  it("knows when the tracked first finger is still down, has ended, or another finger changed", () => {
     const firstEndedSecondStays = event({ touches: [touch(2, 350, 450)], changedTouches: [touch(1, 14, 26)] });
-    expect(pointerIsActive(firstEndedSecondStays, 1)).toBe(false);
-    expect(pointerIsActive(firstEndedSecondStays, 2)).toBe(true);
-    expect(pointerIsTouching(firstEndedSecondStays, 1)).toBe(false);
-    expect(pointerIsTouching(event({ touches: [touch(1, 14, 26), touch(2, 350, 450)] }), 1)).toBe(true);
+    expect(touchIsDown(firstEndedSecondStays, 1)).toBe(false);
+    expect(touchIsDown(firstEndedSecondStays, 2)).toBe(true);
     const secondEndedFirstStays = event({ touches: [touch(1, 14, 26)], changedTouches: [touch(2, 350, 450)] });
-    expect(pointerIsActive(secondEndedFirstStays, 1)).toBe(true);
-    expect(pointerChanged(secondEndedFirstStays, 1)).toBe(false);
-    expect(pointerChanged(firstEndedSecondStays, 1)).toBe(true);
-    expect(pointerChanged(event({ pageX: 1, pageY: 2 }), 1)).toBe(true);
+    expect(touchIsDown(secondEndedFirstStays, 1)).toBe(true);
+    expect(touchIsDown(event({ touches: [], changedTouches: [touch(2, 350, 450)] }), 1)).toBe(false);
+    expect(touchIsDown(event({ changedTouches: [touch(1, 14, 26)] }), 1)).toBe(false);
+    expect(touchIsDown(event({ changedTouches: [touch(2, 350, 450)] }), 1)).toBe(true);
+    expect(touchIsDown(event({ pageX: 1, pageY: 2 }), 1)).toBe(false);
+    expect(touchIsDown(event({ pageX: 1, pageY: 2 }), null)).toBe(false);
+  });
+
+  it("reads the browser's array-like TouchList and normalizes large identifiers as the responder system does", () => {
+    const arrayLike = (...items: Array<ReturnType<typeof touch>>) => ({ length: items.length, ...Object.fromEntries(items.map((item, index) => [index, item])) });
+    const browserStart = event({ touches: arrayLike(touch(42, 10, 20)), changedTouches: arrayLike(touch(42, 10, 20)) });
+    expect(firstPointerId(browserStart)).toBe(2);
+    expect(pointerPosition(browserStart, 2)).toEqual({ x: 10, y: 20 });
+    expect(touchIsDown(browserStart, 2)).toBe(true);
+    const firstLifted = event({ touches: arrayLike(touch(23, 300, 400)), changedTouches: arrayLike(touch(42, 10, 20)) });
+    expect(touchIsDown(firstLifted, 2)).toBe(false);
+    expect(touchIsDown(firstLifted, 3)).toBe(true);
+    expect(pointerPosition(firstLifted, 2)).toEqual({ x: 10, y: 20 });
+    const secondLifted = event({ touches: arrayLike(touch(42, 10, 20)), changedTouches: arrayLike(touch(23, 300, 400)) });
+    expect(touchIsDown(secondLifted, 2)).toBe(true);
+    expect(pointerPosition(secondLifted, 2)).toEqual({ x: 10, y: 20 });
   });
 });

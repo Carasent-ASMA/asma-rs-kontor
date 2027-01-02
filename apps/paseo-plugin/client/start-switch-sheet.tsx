@@ -40,7 +40,7 @@ import { ageInWords, useClock, type Clock } from "./session-time";
 import { matchesQuery, matchesStatus, type StatusFilter } from "./session-view";
 import { applyVisibleGroupOrder, moveGroup, saveSessionGroupOrder, STANDARD_GROUP_ORDER, useSessionGroupOrder } from "./session-group-order";
 import { GROUP_GRID_GAP, groupCellPosition, groupGridHeight, groupRowHeights, nearestGroupCell } from "./group-grid-layout";
-import { firstPointerId, pointerChanged, pointerIsActive, pointerIsTouching, pointerPosition } from "./group-drag-touch";
+import { firstPointerId, pointerPosition, touchIsDown } from "./group-drag-touch";
 import { useOrganizationSettings } from "./use-organization-settings";
 import { GoalQuestion } from "./goal-control";
 import { useGoalRows } from "./goal-store";
@@ -257,6 +257,7 @@ type DragState = {
 type MorePanelActions = {
   pressIn(group: StatusFilter, event: GestureResponderEvent): void;
   pressOut(group: StatusFilter, event?: GestureResponderEvent): void;
+  touchCancel(group: StatusFilter, event: GestureResponderEvent): void;
   touchMove(group: StatusFilter, event: GestureResponderEvent): void;
   press(group: StatusFilter): void;
   holdFired(group: StatusFilter): void;
@@ -488,28 +489,57 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     setTimeout(() => focusControl(tileRefs.current.get(selectedGroup) ?? null), 0);
   };
 
+  /** Ends the press, hold or drag for this tile when its first finger is no longer down. */
+  const endTracked = (group: StatusFilter, event: GestureResponderEvent | undefined, cancelled: boolean) => {
+    const drag = dragRef.current, press = pressRef.current;
+    if ((drag?.group ?? press?.group) !== group) return;
+    const touchId = drag?.touchId ?? press?.touchId ?? null;
+    if (drag) {
+      if (event && touchId !== null && touchIsDown(event, touchId)) return;
+      if (cancelled) endDrag(true);
+      else {
+        const point = pointerPosition(event, touchId);
+        if (point) updateDragPosition(point.x, point.y, false);
+        endDrag(false);
+      }
+      return;
+    }
+    if (!press || (event && touchId !== null && touchIsDown(event, touchId))) return;
+    stopHoldTimer();
+    pressRef.current = null;
+    if (cancelled) suppressClickRef.current = true;
+  };
+
   const actions: MorePanelActions = {
     pressIn(group, event) {
-      if (dragRef.current || pressRef.current) return;
       const touchId = firstPointerId(event);
       const point = pointerPosition(event, touchId) ?? { x: 0, y: 0 };
+      const drag = dragRef.current;
+      if (drag) {
+        if (drag.touchId !== null && touchIsDown(event, drag.touchId)) return;
+        endDrag(false);
+      }
+      const current = pressRef.current;
+      if (current) {
+        if (current.touchId !== null && touchIsDown(event, current.touchId)) return;
+        stopHoldTimer();
+        pressRef.current = null;
+      }
       stopHoldTimer();
       suppressClickRef.current = false;
       pressRef.current = { group, startX: point.x, startY: point.y, touchId, moved: false, held: false };
       if (!sortingRef.current) holdTimerRef.current = setTimeout(() => { actionsRef.current?.holdFired(group); }, GROUP_HOLD_MS);
     },
-    pressOut(group, event) {
-      const press = pressRef.current;
-      if (press?.group === group) {
-        if (event && !pointerChanged(event, press.touchId)) return;
-        stopHoldTimer(); pressRef.current = null;
-      }
-      const drag = dragRef.current;
-      if (drag && drag.group === group && !drag.captured && !drag.claiming) endDrag(false);
-    },
+    pressOut(group, event) { endTracked(group, event, false); },
+    touchCancel(group, event) { endTracked(group, event, true); },
     touchMove(group, event) {
       const press = pressRef.current;
       if (!press || press.group !== group || sortingRef.current || press.held) return;
+      if (press.touchId !== null && !touchIsDown(event, press.touchId)) {
+        stopHoldTimer();
+        pressRef.current = null;
+        return;
+      }
       const point = pointerPosition(event, press.touchId);
       if (!point) return;
       const distance = Math.hypot(point.x - press.startX, point.y - press.startY);
@@ -520,6 +550,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       if (sortingRef.current) activateTile(group); else onStatus(group);
     },
     holdFired(group) {
+      holdTimerRef.current = null;
       const press = pressRef.current;
       if (!press || press.group !== group || press.moved || sortingRef.current) return;
       press.held = true;
@@ -537,8 +568,13 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     moveCapture(event, gesture) {
       const press = pressRef.current, drag = dragRef.current;
       const anchor = drag ?? press;
+      if (anchor && anchor.touchId !== null && !touchIsDown(event, anchor.touchId)) {
+        endTracked(anchor.group, event, false);
+        return false;
+      }
       const point = anchor ? pointerPosition(event, anchor.touchId, gesture) : null;
-      const distance = point && anchor ? Math.hypot(point.x - anchor.startX, point.y - anchor.startY) : Math.hypot(gesture.dx, gesture.dy);
+      const distance = point && anchor ? Math.hypot(point.x - anchor.startX, point.y - anchor.startY)
+        : anchor && anchor.touchId === null ? Math.hypot(gesture.dx, gesture.dy) : 0;
       if (!sortingRef.current) {
         if (press && distance > 10) { stopHoldTimer(); press.moved = true; suppressClickRef.current = true; }
         return false;
@@ -568,32 +604,46 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     move(event, gesture) {
       const drag = dragRef.current;
       if (!drag) return;
+      if (drag.touchId !== null && !touchIsDown(event, drag.touchId)) {
+        endTracked(drag.group, event, false);
+        return;
+      }
       const point = pointerPosition(event, drag.touchId, gesture);
       if (point) updateDragPosition(point.x, point.y, true);
     },
     release(event, gesture) {
       const drag = dragRef.current;
-      if (drag && pointerIsTouching(event, drag.touchId)) return;
-      if (drag) {
-        const point = pointerPosition(event, drag.touchId, gesture);
-        if (point) updateDragPosition(point.x, point.y, false);
-      }
-      endDrag(false);
-    },
-    touchEnd(event) {
-      const drag = dragRef.current;
-      if (!drag || drag.touchId === null) return;
-      const native = event.nativeEvent as { touches?: readonly unknown[]; type?: string } | undefined;
-      // The last finger lifting is handled by release; a cancel is reverted by terminate. Only a first finger lifting
-      // while another finger keeps the gesture alive needs to end the drag here.
-      if (!Array.isArray(native?.touches) || native.touches.length === 0) return;
-      if (native.type === "touchcancel") return;
-      if (pointerIsActive(event, drag.touchId)) return;
-      const point = pointerPosition(event, drag.touchId);
+      if (!drag) return;
+      if (drag.touchId !== null && touchIsDown(event, drag.touchId)) return;
+      const point = pointerPosition(event, drag.touchId, gesture);
       if (point) updateDragPosition(point.x, point.y, false);
       endDrag(false);
     },
-    terminate() { endDrag(true); },
+    touchEnd(event) {
+      const drag = dragRef.current, press = pressRef.current;
+      const native = event.nativeEvent as { type?: string } | undefined;
+      if (native?.type === "touchcancel") return;
+      if (drag) {
+        if (drag.touchId !== null && touchIsDown(event, drag.touchId)) return;
+        const point = pointerPosition(event, drag.touchId);
+        if (point) updateDragPosition(point.x, point.y, false);
+        endDrag(false);
+        return;
+      }
+      if (press && (press.touchId === null || !touchIsDown(event, press.touchId))) {
+        stopHoldTimer();
+        pressRef.current = null;
+      }
+    },
+    terminate() {
+      stopHoldTimer();
+      stopAutoScroll();
+      if (dragRef.current) endDrag(true);
+      else {
+        pressRef.current = null;
+        suppressClickRef.current = true;
+      }
+    },
     autoScrollTick() {
       const drag = dragRef.current;
       if (!drag) { stopAutoScroll(); return; }
@@ -610,6 +660,10 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     },
     beginSort() {
       if (sortingRef.current) return;
+      stopHoldTimer();
+      stopAutoScroll();
+      pressRef.current = null;
+      if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
       const visible = visibleOf(order);
       sortBaseline.current = order;
       sortBaselineVisible.current = visible;
@@ -637,6 +691,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       if (!sortingRef.current) return;
       stopHoldTimer();
       stopAutoScroll();
+      pressRef.current = null;
       if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
       const standard = visibleOf(STANDARD_GROUP_ORDER);
       setDraftOrder(standard);
@@ -647,6 +702,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       if (!sortingRef.current) return;
       stopHoldTimer();
       stopAutoScroll();
+      pressRef.current = null;
       if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
       const full = remote ? applyVisibleGroupOrder(sortBaseline.current, sortBaselineVisible.current, draftRef.current) : [...draftRef.current];
       const saved = saveSessionGroupOrder(full);
@@ -729,7 +785,13 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     };
   }, []);
 
-  useEffect(() => () => { stopHoldTimer(); stopAutoScroll(); }, []);
+  useEffect(() => () => {
+    stopHoldTimer();
+    stopAutoScroll();
+    pressRef.current = null;
+    dragRef.current = null;
+    dragStartOrderRef.current = null;
+  }, []);
 
   const renderTile = (filter: StatusFilter, index: number) => <MoreItem key={filter} ref={tileRefFor(filter)} testID={`kontor-switch-more-${filter}`}
     label={quickFilterLabel(filter)} icon={QUICK_FILTER_ICONS[filter]} iconColor={groupStatusInk(filter, colors)}
@@ -740,6 +802,8 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     onPress={() => { actionsRef.current?.press(filter); }}
     onPressIn={(event) => { actionsRef.current?.pressIn(filter, event); }}
     onPressOut={(event) => { actionsRef.current?.pressOut(filter, event); }}
+    onTouchEnd={(event) => { actionsRef.current?.pressOut(filter, event); }}
+    onTouchCancel={(event) => { actionsRef.current?.touchCancel(filter, event); }}
     onTouchMove={(event) => { actionsRef.current?.touchMove(filter, event); }} />;
 
   const sortButton = (label: string, testID: string, onPress: () => void, primary = false) => <Pressable key={testID} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
@@ -816,7 +880,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
           {sortButton("Save", "kontor-switch-sort-save", () => actionsRef.current?.saveSort(), true)}
         </View>
       : <View testID="kontor-switch-more-actions" style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: CONTROL_HEIGHT, marginTop: 4, paddingHorizontal: GROUP_GRID_PADDING }}>
-          {remote ? <View style={{ flex: 1 }} /> : <View style={{ flex: 1, height: CONTROL_HEIGHT }}>
+          {remote ? <View style={{ flex: 1 }} /> : <View style={{ flex: 1, minHeight: CONTROL_HEIGHT }}>
             <MoreItem testID="kontor-switch-more-sessions" label="Open in Sessions" icon="List" help="Open this list in Sessions with the current filter and search."
               selected={false} colors={colors} onPress={onSessions} />
           </View>}
@@ -834,17 +898,25 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
   </View>;
 }
 
-function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref, sorting = false, position = 0, total = 0, selectedForMove = false, trailingWidth, onPressIn, onPressOut, onTouchMove }: {
+function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref, sorting = false, position = 0, total = 0, selectedForMove = false, trailingWidth, onPressIn, onPressOut, onTouchEnd, onTouchCancel, onTouchMove }: {
   label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View>;
   sorting?: boolean; position?: number; total?: number; selectedForMove?: boolean; trailingWidth?: number;
-  onPressIn?(event: GestureResponderEvent): void; onPressOut?(event: GestureResponderEvent): void; onTouchMove?(event: GestureResponderEvent): void;
+  onPressIn?(event: GestureResponderEvent): void; onPressOut?(event: GestureResponderEvent): void; onTouchEnd?(event: GestureResponderEvent): void;
+  onTouchCancel?(event: GestureResponderEvent): void; onTouchMove?(event: GestureResponderEvent): void;
 }) {
   const hint = useControlHelp(sorting ? "" : help, ref), active = sorting ? selectedForMove : selected, ink = active ? textPrimary(colors) : undefined;
   const labelText = sorting ? `${label}, position ${position + 1} of ${total}` : count ? `${label}, ${count}` : label;
   // Sort mode keeps the exact trailing room the count has in normal mode, so the label wraps and the row keeps its height.
   const trailing = sorting ? (trailingWidth && trailingWidth > 0 ? trailingWidth : 16) : 0;
   return <Pressable {...hint.bindings} {...NO_PRESS_DELAY} testID={testID} accessibilityRole="button" accessibilityLabel={labelText} aria-pressed={active} accessibilityState={{ selected: active }}
-    onPressIn={onPressIn} onPressOut={onPressOut} onPress={() => { hint.dismiss(); onPress(); }} onTouchMove={onTouchMove} onTouchCancel={onPressOut} onPointerCancel={(event) => { onPressOut?.(event as unknown as GestureResponderEvent); }}
+    onPressIn={onPressIn} onPressOut={onPressOut} onPress={() => { hint.dismiss(); onPress(); }} onTouchMove={onTouchMove}
+    onTouchEnd={onTouchEnd ?? onPressOut} onTouchCancel={onTouchCancel ?? onPressOut}
+    onPointerCancel={(event) => {
+      // A second finger's pointercancel must not end the first finger's press or drag.
+      const primary = (event as unknown as { nativeEvent?: { isPrimary?: boolean } }).nativeEvent?.isPrimary;
+      if (primary === false) return;
+      (onTouchCancel ?? onPressOut)?.(event as unknown as GestureResponderEvent);
+    }}
     style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: "100%", height: "100%", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
       borderRadius: 7, ...outlineFrame(colors, active || nativeFocus(focused), 8), backgroundColor: pressed || active ? colors.surface2 : colors.surface1 })}>
     {ink ? <Icon name={icon} size={16} color={ink} /> : iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
