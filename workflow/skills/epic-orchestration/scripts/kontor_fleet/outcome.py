@@ -231,8 +231,12 @@ def _retained(root, baseline, revision, merged, tip, *, squash=False):
             # The parent may advance on other paths. Every changed path
             # must still have the reviewed preimage and exact resulting blob.
             parent, = parents
-            d._require(squash or parent == baseline)
-            git(root, "merge-base", "--is-ancestor", baseline, parent)
+            bases = git(root, "merge-base", "--all", revision, parent).decode().split()
+            d._require(len(bases) == 1)
+            base, = bases
+            git(root, "merge-base", "--is-ancestor", baseline, base)
+            d._require(squash or parent == base)
+            delivered = changes(base, revision)
             d._require(delivered and changes(parent, merged) == delivered)
         else:
             # Preserve ordinary merges only with actual writer ancestry.

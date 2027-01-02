@@ -34,6 +34,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   route on a cold restart.
 - Fleet can verify a squash on a newer base and the later installation
   when the auditor confirms the original change survived intact.
+- Fleet can confirm a squash after the ticket branch was updated from its
+  target. The same now works for companion repositories when the auditor
+  records `merged_tree`.
 
 ### Upgrade
 
