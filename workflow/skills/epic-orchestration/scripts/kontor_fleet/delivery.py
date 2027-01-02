@@ -540,8 +540,11 @@ def task_terms(place, *, fields=None, db=None, reassessed=None, reserved=None):
         verified_qa.require_pin(place)
         if "pending_writer" in place:
             from . import team
-            _require(role == "QA" and "writer_receipt" not in place and reassessed is None)
-            review = team.pending(db, place["delivery_id"], name, place["pending_writer"], place["commit"])
+            _require(role == "QA" and "writer_receipt" not in place)
+            # A reassessment reads the reserved check back. The builder's checkout may have moved on.
+            review = (team.pending(db, place["delivery_id"], name, place["pending_writer"], place["commit"])
+                      if reassessed is None else
+                      team.rejected(db, place, (reserved or {}).get("review") or {}))
             _require(review.get("component") == place.get("component"), "checkpoint_mismatch")
             if not review.get("handover"):
                 child.update(extension["initial_qa"][name])

@@ -596,6 +596,207 @@ class Team(unittest.TestCase):
         self.assertFalse(settle()["recorded"])
         self.assertEqual(self.case.charges(), 2)
 
+    def _checked(self, verdict="REJECT"):
+        """An initial check of an open builder order. It finishes and its chat closes."""
+        from test_fleet_intermediate_tools import success
+        import test_fleet_lead_corrections as native
+        from kontor_fleet import dispatch
+
+        h = self.h
+        policy = h.config / "fleet.yml"
+        policy.write_text(policy.read_text().replace(
+            "check: [[check-model@high], [build-model@high]]", "check: [[claude-model@high]]"))
+        frozen, commit, assignment = self._frozen()
+        listed = dispatch._listed
+
+        def spaces(*args):
+            result = listed(*args)
+            if args == ("workspace", "ls"):
+                result.append(dict(name="ASW • SYN-2 • INITIAL QA", project=native.PROJECT_NAME,
+                                   workspaceId="w2", isolation="worktree", cwd=str(frozen)))
+            return result
+
+        self.enterContext(patch.object(dispatch, "_listed", side_effect=spaces))
+        proposal = self._propose_check(frozen, commit, assignment)
+        job, place = self.suite.files(proposal)
+        job, place = job.rename(h.root / "check-job"), place.rename(h.root / "check-place")
+        goal = proposal["assignment"]["goal_id"]
+
+        def repeat():
+            return h.deliver(job, place, binding=fixture.QA, excluded=("red",))
+
+        self.assertEqual(repeat()["status"], "accepted")
+        reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+        h.world.process_requests()
+        with patch.dict(os.environ, PASEO_AGENT_ID=reviewer):
+            delegation.accept(h.root, goal, self.watch)
+        agent = h.world.agents[reviewer]
+        h.world.add_entry(agent, success(), agent["current_turn"])
+        answer = "The value file is wrong.\n" + verdict
+        h.finish(reviewer, answer)
+        h.world.close_worker(reviewer)
+        h.world.write()
+        return dict(goal=goal, reviewer=reviewer, answer=answer, commit=commit, assignment=assignment,
+                    frozen=frozen, job=job, place=place, repeat=repeat)
+
+    def _propose_check(self, frozen, commit, assignment):
+        h = self.h
+        brief = h.root / ("brief-" + commit)
+        brief.write_text("QA • SYN-2 • Review the frozen result\nVerify the file.")
+        bundle = h.root / ("bundle-" + commit)
+        bundle.mkdir(mode=0o700)
+        (bundle / "links").mkdir(mode=0o700)
+        (bundle / "links/0001").symlink_to(os.path.relpath(brief, bundle / "links"))
+        # Earlier reports are read through the numbered links of the bundle.
+        for number, evidence in enumerate(sorted(h.root.glob("*.evidence.json")), 2):
+            (bundle / f"links/{number:04}").symlink_to(os.path.relpath(evidence, bundle / "links"))
+        read = ", ".join("links/" + link.name for link in sorted((bundle / "links").iterdir()))
+        (bundle / "QA.md").write_text(f"Verified QA v1\nCheckout: {frozen}\nCommit: {commit}\nRead {read}.\n")
+        (bundle / "QA.md").chmod(0o600)
+        return lifecycle.cycle(h.root, "SYN-1", "SYN-2", "QA", brief, bundle, None, pending_writer=assignment)
+
+    def _fail_builder_and_correct(self, check):
+        """Record the open builder order as failed, start its correction and let it commit."""
+        h, case = self.h, self.case
+        record, evidence = h.record(case.root, executor=case.worker, evidence={"revision": check["commit"]})
+        history = [dict(assignment_id=record["assignment_id"], goal_id=case.root, evidence=evidence,
+                        rejected_commit=check["commit"], findings="Repair the value", round=1)]
+        job, place, _ = h.native_bundle_and_intent(
+            goal="fix", original_goal=case.root, original_route=h.route(), worker=case.worker,
+            rejected_commit=check["commit"], original_commit=h.original_commit, findings="Repair the value",
+            title="SWE • SYN-2 • Repair", history=history, expires_seconds=1800,
+            workspace_digest="1" * 64, module_digest="2" * 64)
+        place.write_text(json.dumps(dict(json.loads(place.read_text()), delivery_id=self.suite.goal.stem)))
+        case.now += 400
+        self.assertEqual(h.deliver(job, place)["status"], "accepted")
+        h.world.process_requests()
+        return h.commit_file("value", "corrected")
+
+    def _effects(self):
+        """Everything a send, a renewal or a charge would change."""
+        h = self.h
+        return (len(h.world.requests()), len(h.world.agents), self.case.charges(),
+                sum(len(agent["messages"]) for agent in h.world.agents.values()))
+
+    def _record_rejection(self, check, *, lead=None, **changes):
+        facts = dict(role="QA", revision=check["commit"], answer=check["answer"],
+                     verdict="unconfirmed_reject")
+        lead = lead or self.terms["owner"]
+        with patch.dict(os.environ, PASEO_AGENT_ID=lead):
+            return self.h.record(check["goal"], outcome="intervention", verifier=lead,
+                                 executor=check["reviewer"], evidence={**facts, **changes})[0]
+
+    def test_rejection_is_recorded_after_the_builder_was_settled_as_failed(self):
+        h = self.h
+        check = self._checked()
+        corrected = self._fail_builder_and_correct(check)
+        order = h.state(check["goal"])
+        before = self._effects()
+        self.assertEqual(check["repeat"]()["status"], "review_unconfirmed")
+        self.assertEqual(check["repeat"]()["status"], "review_unconfirmed")
+        self.assertEqual(self._effects(), before)
+        kept = h.state(check["goal"])
+        self.assertTrue(kept["review_end"]["adverse"])
+        self.assertEqual((kept["delivery"], kept["attempts"]), (order["delivery"], order["attempts"]))
+        for change in (dict(answer="Another answer.\nREJECT"), dict(lead=str(uuid.uuid4()))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "independent|matching|exact"):
+                self._record_rejection(check, **change)
+        self.assertTrue(self._record_rejection(check)["recorded"])
+        self.assertFalse(self._record_rejection(check)["recorded"])
+        # The next check of the corrected revision gets the rejection as an earlier report.
+        h.finish(self.case.worker, "Corrected.")
+        h.git_at(check["frozen"], "reset", "--hard", corrected)
+        writer = h.state("fix")["attempts"][-1]["assignment_id"]
+        proposal = self._propose_check(check["frozen"], corrected, writer)
+        self.assertIn("The value file is wrong.", proposal["assignment"]["brief"])
+        job, place = self.suite.files(proposal)
+        self.assertEqual(h.deliver(job, place, binding=fixture.QA, excluded=("red",))["status"], "accepted")
+
+    def test_settled_builder_keeps_only_an_exact_rejection(self):
+        for verdict in ("PASS", "HOLD"):
+            with self.subTest(verdict=verdict):
+                self.doCleanups()
+                self.setUp()
+                check = self._checked(verdict)
+                self._fail_builder_and_correct(check)
+                order, before = self.h.state(check["goal"]), self._effects()
+                with self.assertRaisesRegex(ValueError, "Preserve the reassessed writer hold"):
+                    check["repeat"]()
+                self.assertEqual((self.h.state(check["goal"]), self._effects()), (order, before))
+
+    def test_settled_builder_refuses_another_lead_chat_revision_or_attempt(self):
+        h = self.h
+        check = self._checked()
+        corrected = self._fail_builder_and_correct(check)
+        order, before = h.state(check["goal"]), self._effects()
+
+        def refused(message):
+            with self.assertRaisesRegex(ValueError, message):
+                check["repeat"]()
+            self.assertEqual(self._effects(), before)
+
+        with patch.dict(os.environ, PASEO_AGENT_ID=str(uuid.uuid4())):
+            refused("watched supervised placement")
+        original = check["place"].read_text()
+        check["place"].write_text(json.dumps(dict(json.loads(original), commit=corrected)))
+        refused("header does not match")
+        check["place"].write_text(original)
+        self._rewrite(check["goal"], lambda state: state["attempts"].append(dict(state["attempts"][-1])))
+        refused("original watched review")
+        self._rewrite(check["goal"], lambda state: state.update(order))
+        agent = h.world.agents[check["reviewer"]]
+        saved = json.loads(json.dumps(agent))
+        h.world.add_entry(agent, h.world.peer(self.terms["owner"], "Look again.", str(uuid.uuid4())), "later")
+        h.world.write()
+        refused("input|reply")
+        agent.clear()
+        agent.update(saved)
+        h.world.write()
+        self.assertEqual(h.state(check["goal"]), order)
+        self.assertEqual(check["repeat"]()["status"], "review_unconfirmed")
+
+    def _rewrite(self, goal, change):
+        """Damage one stored order of the temporary ledger."""
+        with team.guidance._history(self.h.project) as db:
+            body, = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+            state = json.loads(body)
+            change(state)
+            db.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(state, sort_keys=True), goal))
+
+    def test_settled_builder_must_be_the_failed_unchanged_writer(self):
+        check = self._checked()
+        self._fail_builder_and_correct(check)
+        goal, writer = check["goal"], check["assignment"]
+        self.assertEqual(self.h.state(goal)["delivery"]["review"]["writer"], writer)
+        place = json.loads(check["place"].read_text())
+        review = self.h.state(goal)["delivery"]["review"]
+
+        def kept(db, *, placed=place, **changes):
+            return team.rejected(db, placed, {**review, **changes})
+
+        with team.guidance._history(self.h.project) as db:
+            self.assertEqual(kept(db), review)
+            for change in (dict(initial=False), dict(role="AUD"), dict(component="part"),
+                           dict(writer="0" * 64), dict(revision="0" * 40), dict(writer_state="0" * 64),
+                           dict(placed=dict(place, pending_writer="0" * 64))):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                    kept(db, **change)
+            # Open, verified or any other result gives no way past the normal check.
+            for outcome in (None, "verified", "inconclusive", "intervention"):
+                with self.subTest(outcome=outcome):
+                    db.execute("SAVEPOINT other")
+                    if outcome:
+                        db.execute("UPDATE results SET outcome=? WHERE assignment_id=?", (outcome, writer))
+                    else:
+                        db.execute("DELETE FROM results WHERE assignment_id=?", (writer,))
+                    with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+                        kept(db)
+                    db.execute("ROLLBACK TO other")
+        # The stored writer order must still be the one the check was placed on.
+        self._rewrite(self.case.root, lambda state: state.update(changed=True))
+        with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+            check["repeat"]()
+
     def test_frozen_scope_and_stops(self):
         frozen, commit, assignment = self._frozen()
         with delivery._snapshot(self.h.project) as db:

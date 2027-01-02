@@ -34,6 +34,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   route on a cold restart.
 - Fleet can verify a squash on a newer base and the later installation
   when the auditor confirms the original change survived intact.
+- The lead can still record a tester's rejection after the builder's order
+  was recorded as failed. The next independent check can then start.
 
 ### Upgrade
 
