@@ -1639,7 +1639,7 @@ try {
     const prior=entries.slice(0,at);
     return {...page,entries:prior,sourceSession:first.fromSessionId,
       activeSegmentStartSeq:prior.findLast(e=>e.item.type==="provider_switch")?.seqStart??0,
-      window:{...page.window,maxSeq:end.seqEnd,nextSeq:end.seqEnd+1}};
+      window:{...page.window,maxSeq:end.seqEnd,nextSeq:end.seqEnd+1} };
   }
   const head=completedSegment(liveHead);
   // A saved receipt has an exact end cursor. If no receipt exists and the
@@ -2661,7 +2661,8 @@ def _native(attempt, operation=None, *, reserve=None):
             operation.get("step") == "session" and operation.get("requireIdle")
             or operation.get("step") == "reply" and (operation.get("commit") or operation.get("reviewTrace")))):
         operation = {"labels": {}, **operation,
-                     "completedRoute": {k: attempt[k] for k in ("provider", "model")}}
+                     "completedRoute": {k: attempt[k] for k in ("provider", "model")},
+                     }
     operation = _with_parent(attempt, operation)
     cli, command = _client(attempt)
     try:
