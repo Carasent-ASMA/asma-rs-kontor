@@ -35,7 +35,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fleet can verify a squash on a newer base and the later installation
   when the auditor confirms the original change survived intact.
 - The lead can still record a tester's rejection after the builder's order
-  was recorded as failed. The next independent check can then start.
+  was recorded as failed. Late failed notices, unclear wording of finished
+  commands and a background list missing after a Paseo restart no longer hold
+  a closed Claude rejection. The next independent check can then start.
 
 ### Upgrade
 

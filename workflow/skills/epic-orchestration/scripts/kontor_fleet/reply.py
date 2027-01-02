@@ -458,7 +458,8 @@ def confirmation_proof_derivable(
     return True
 
 
-def _ended_commands(calls: list[dict], provider="claude", *, require_launch=False) -> tuple[list[dict], bool]:
+def _ended_commands(calls: list[dict], provider="claude", *, require_launch=False,
+                    failed_exits=False) -> tuple[list[dict], bool]:
     """Return the original calls and whether a matched task only permits retirement."""
     commands, waiting, stops, stopped = {}, set(), set(), set()
     foreground, notified, ended = set(), set(), set()
@@ -507,7 +508,8 @@ def _ended_commands(calls: list[dict], provider="claude", *, require_launch=Fals
         output = detail.get("output")
         if name == "Bash":
             commands[row["callId"]] = None
-            if detail["type"] == "shell" and row["status"] == "completed" and row.get("error") is None:
+            if detail["type"] == "shell" and (row["status"] == "completed" and row.get("error") is None
+                                              or failed_exits and _claude_exit(row)):
                 foreground.add(row["callId"])
             if output is not None and not isinstance(output, str):
                 raise ValueError("Unknown review activity.")
@@ -899,7 +901,20 @@ def _ordinary_exit(code):
     return type(code) is int and 0 <= code <= 128 and code not in (124, 125)
 
 
-def _review_shell(row, provider, *, comparisons=None, paired=False):
+def _claude_exit(row):
+    """A Claude command that reported an ordinary failed exit has ended."""
+    error = row.get("error")
+    if row["status"] != "failed" or not isinstance(error, dict) or row["detail"].get("exitCode") is not None:
+        return False
+    text = error.get("content", "")
+    return bool(error.get("type") == "tool_result" and error.get("is_error") is True
+                and error.get("tool_use_id") == row["callId"]
+                and isinstance(text, str) and (status := re.match(r"Exit code ([1-9][0-9]{0,2})(?:\r?\n|\Z)", text))
+                and _ordinary_exit(int(status[1]))
+                and not _BACKGROUND.search(text))
+
+
+def _review_shell(row, provider, *, comparisons=None, paired=False, unjudged=False):
     detail, error = row["detail"], row.get("error")
     command = guidance._text(detail["command"])
     meta = row.get("metadata", {})
@@ -914,12 +929,12 @@ def _review_shell(row, provider, *, comparisons=None, paired=False):
     scope = dict(closed_comparison=(comparisons is not None and provider == "claude"
                                     and row["name"] == "Bash" and row["status"] == "completed"
                                     and error is None and not _BACKGROUND.search(detail.get("output") or "")))
-    detached = not overlap and _detached(command, scope=scope)
+    detached = not (overlap or unjudged) and _detached(command, scope=scope)
     # An independently observed start and terminal result can establish an
     # ended command despite ambiguous syntax. Only retirement is possible,
     # and only after the closed turn passes the independent process census.
     runtime_end = (paired and scope["closed_comparison"] and row.get("callId") and detached)
-    if ("…[truncated " in command or (detached and not runtime_end)
+    if ("…[truncated " in command and not unjudged or (detached and not runtime_end)
             or any(obj.get("signal") is not None or obj.get("timedOut") or obj.get("canceled")
                    for obj in (meta, detail))
             or meta.get("status") not in (None, "completed", "running")
@@ -960,12 +975,7 @@ def _review_shell(row, provider, *, comparisons=None, paired=False):
                 return
     if row["status"] == "failed" and isinstance(error, dict):
         if provider == "claude":
-            text = error.get("content", "")
-            if (error.get("type") == "tool_result" and error.get("is_error") is True
-                    and error.get("tool_use_id") == row["callId"] and code is None
-                    and isinstance(text, str) and (status := re.match(r"Exit code ([1-9][0-9]{0,2})(?:\r?\n|\Z)", text))
-                    and _ordinary_exit(int(status[1]))
-                    and not _BACKGROUND.search(text)):
+            if _claude_exit(row):
                 return
         elif _ordinary_exit(code) and code != 0 and error == {"message": f"Command exited with code {code}"}:
             return
@@ -1009,7 +1019,8 @@ def _previous_reviewer(token, target):
             and attempt["assignment_id"] == review["predecessor"] and attempt["agent_id"] == target)
 
 
-def _review_activity(rows, provider, *, witnessed=False, comparisons=None, delivery=None, paired=False):
+def _review_activity(rows, provider, *, witnessed=False, comparisons=None, delivery=None, paired=False,
+                     rejected=False):
     """Bind the complete CLI tool trace. The SDK separately checks ordering, exits and shell inventory."""
     activity = [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")]
     calls = [r for r in activity if r["type"] == "tool_call"]
@@ -1017,7 +1028,7 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
         raise ReviewRefusal("Missing or repeated review tools.")
     tabs = set()
     predecessor_read = False
-    tools, retire_only = _ended_commands(calls, provider)
+    tools, retire_only = _ended_commands(calls, provider, failed_exits=True)
     for row in tools:
         detail, name, meta = row["detail"], row["name"], row.get("metadata", {})
         scoped_read = False
@@ -1074,7 +1085,7 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
         if not kind or kind != detail["type"] or (row.get("mcp") is not None and not scoped_read):
             raise ReviewRefusal("Unknown review tool. Check for outstanding work in the original session.")
         if kind == "shell":
-            if _review_shell(row, provider, comparisons=comparisons, paired=paired):
+            if _review_shell(row, provider, comparisons=comparisons, paired=paired, unjudged=rejected):
                 retire_only = True
         elif row["status"] != "completed" or row.get("error") is not None:
             if provider == "opencode" and _denied_local(row):
@@ -1092,7 +1103,7 @@ def _review_activity(rows, provider, *, witnessed=False, comparisons=None, deliv
     if comparisons and any(_scheduled(row["detail"]["command"]) for row in calls
                            if row.get("detail", {}).get("type") == "shell"):
         raise ReviewRefusal("Scheduled work cannot be excluded. Keep the original review pending.")
-    return continuation.pool_hash(activity), retire_only
+    return continuation.pool_hash(activity), retire_only or rejected
 
 
 def clean_pass(end):
@@ -1154,8 +1165,12 @@ def review_end(state, attempt, place, title, labels, rows, *, closed=False, noti
     if witnessed and not notices:
         raise ReviewRefusal("Reconcile the retained review witness before retirement.")
     comparisons = [] if closed else None
+    # A closed Claude rejection only retires. Once its known background tasks
+    # ended, the wording of its other commands no longer holds it.
+    rejected = (closed and attempt["provider"] == "claude"
+                and guidance._text(rows[-1]["text"]).strip().splitlines()[-1] == "REJECT")
     trace = None if witnessed else _review_activity(
-        rows, attempt["provider"], comparisons=comparisons, delivery=delivery)
+        rows, attempt["provider"], comparisons=comparisons, delivery=delivery, rejected=rejected)
     return proof(state, attempt, place, title, labels, rows, parent_final=witnessed,
                  end_trace=trace, comparisons=comparisons,
                  closed=closed, notices=notices)

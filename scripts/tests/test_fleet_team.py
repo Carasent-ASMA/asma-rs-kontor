@@ -12,6 +12,20 @@ from kontor_fleet import delivery, delegation, lifecycle, team, supervision
 BUILDER = "team/example/implement"
 
 
+def _finished_rows():
+    """Three ended commands as one real tester left them. The failed one has a late notice."""
+    from test_fleet_intermediate_tools import failure, success
+
+    lookup = failure()
+    late = dict(type="tool_call", name="task_notification", callId="task_notification_late", status="failed",
+                error=dict(message="lookup"), detail=dict(type="plain_text", label="lookup", text="lookup"),
+                metadata=dict(synthetic=True, source="claude_task_notification", taskId="late",
+                              toolUseId=lookup["callId"], status="failed"))
+    piped = dict(success(), callId="toolu_piped",
+                 detail=dict(type="shell", command="$PY -m unittest 2>&1 | head", output="OK"))
+    return [lookup, piped, late, success()]
+
+
 class Team(unittest.TestCase):
     def setUp(self):
         suite = self.suite = fixture.LifecycleTests()
@@ -596,7 +610,7 @@ class Team(unittest.TestCase):
         self.assertFalse(settle()["recorded"])
         self.assertEqual(self.case.charges(), 2)
 
-    def _checked(self, verdict="REJECT"):
+    def _checked(self, verdict="REJECT", *, rows=None, closed=True, unlisted=False):
         """An initial check of an open builder order. It finishes and its chat closes."""
         from test_fleet_intermediate_tools import success
         import test_fleet_lead_corrections as native
@@ -631,10 +645,23 @@ class Team(unittest.TestCase):
         with patch.dict(os.environ, PASEO_AGENT_ID=reviewer):
             delegation.accept(h.root, goal, self.watch)
         agent = h.world.agents[reviewer]
-        h.world.add_entry(agent, success(), agent["current_turn"])
+        for row in rows or [success()]:
+            h.world.add_entry(agent, row, agent["current_turn"])
         answer = "The value file is wrong.\n" + verdict
         h.finish(reviewer, answer)
-        h.world.close_worker(reviewer)
+        if closed:
+            h.world.close_worker(reviewer)
+        if unlisted:
+            # A chat not loaded again after the runtime restarted lists no background work.
+            shown = h.world.agent_obj
+
+            def restarted(seat):
+                view = shown(seat)
+                if view["id"] == reviewer:
+                    del view["backgroundWork"]
+                return view
+
+            self.enterContext(patch.object(h.world, "agent_obj", side_effect=restarted))
         h.world.write()
         return dict(goal=goal, reviewer=reviewer, answer=answer, commit=commit, assignment=assignment,
                     frozen=frozen, job=job, place=place, repeat=repeat)
@@ -678,12 +705,12 @@ class Team(unittest.TestCase):
         return (len(h.world.requests()), len(h.world.agents), self.case.charges(),
                 sum(len(agent["messages"]) for agent in h.world.agents.values()))
 
-    def _record_rejection(self, check, *, lead=None, **changes):
+    def _record_rejection(self, check, *, lead=None, outcome="intervention", **changes):
         facts = dict(role="QA", revision=check["commit"], answer=check["answer"],
                      verdict="unconfirmed_reject")
         lead = lead or self.terms["owner"]
         with patch.dict(os.environ, PASEO_AGENT_ID=lead):
-            return self.h.record(check["goal"], outcome="intervention", verifier=lead,
+            return self.h.record(check["goal"], outcome=outcome, verifier=lead,
                                  executor=check["reviewer"], evidence={**facts, **changes})[0]
 
     def test_rejection_is_recorded_after_the_builder_was_settled_as_failed(self):
@@ -711,6 +738,32 @@ class Team(unittest.TestCase):
         self.assertIn("The value file is wrong.", proposal["assignment"]["brief"])
         job, place = self.suite.files(proposal)
         self.assertEqual(h.deliver(job, place, binding=fixture.QA, excluded=("red",))["status"], "accepted")
+
+    def test_closed_rejection_survives_ended_commands_and_a_restart(self):
+        h = self.h
+        check = self._checked(rows=_finished_rows(), unlisted=True)
+        self._fail_builder_and_correct(check)
+        before = self._effects()
+        self.assertEqual(check["repeat"]()["status"], "review_unconfirmed")
+        end = h.state(check["goal"])["review_end"]
+        self.assertTrue(end["adverse"] and end["cleanup"])
+        self.assertEqual(self._effects(), before)
+        for verdict, outcome in (("pass", "verified"), ("reject", "failed")):
+            with self.subTest(verdict=verdict), self.assertRaises(ValueError):
+                self._record_rejection(check, verdict=verdict, outcome=outcome)
+        self.assertTrue(self._record_rejection(check)["recorded"])
+
+    def test_ended_commands_and_a_restart_hold_any_other_end(self):
+        for changes in (dict(verdict="PASS"), dict(verdict="HOLD"), dict(closed=False)):
+            with self.subTest(**changes):
+                self.doCleanups()
+                self.setUp()
+                check = self._checked(rows=_finished_rows(), unlisted=True, **changes)
+                self._fail_builder_and_correct(check)
+                order, before = self.h.state(check["goal"]), self._effects()
+                with self.assertRaisesRegex(ValueError, "may still be running"):
+                    check["repeat"]()
+                self.assertEqual((self.h.state(check["goal"]), self._effects()), (order, before))
 
     def test_settled_builder_keeps_only_an_exact_rejection(self):
         for verdict in ("PASS", "HOLD"):
