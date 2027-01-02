@@ -1775,6 +1775,11 @@ impl PaseoAdapter {
             label::LAUNCH_INTENT,
         ];
         KEYS.iter()
+            .chain(
+                labels
+                    .contains_key(label::DELIVERY_ROUTE)
+                    .then_some(&label::DELIVERY_ROUTE),
+            )
             .map(|key| {
                 let value = labels.get(*key).ok_or(RuntimeError::DeliveryConfirmationUnknown {
                     rule: "a launch attempt's identity labels are incomplete, so it is not proved",
@@ -3209,22 +3214,50 @@ impl PaseoAdapter {
         Ok(())
     }
 
-    // Unlike hosted seats, a delivery label covers the entire create frame.
-    // Match both original digests against the adapter's checkpoint. Neither
-    // depends on the provider currently selected in the chat.
     fn verify_delivery_route(
         &self,
         binding: &RuntimeBindingSnapshot,
+        agent: &PaseoAgent,
         route: &kontor_core::launch_route::ResolvedRoute,
     ) -> RuntimeResult<()> {
         crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
         let expected = crate::launch_route::digest(route)?;
-        if !self
-            .seat_record(binding.binding_id())
-            .is_some_and(|record| {
-                record.launch_route.as_ref() == Some(&expected) && record.launch_intent.is_some()
-            })
+        let intent = agent
+            .label(label::LAUNCH_INTENT)
+            .filter(|value| ContentHash::parse(value).is_ok())
+            .ok_or(RuntimeError::CorrelationFailed)?;
+        let slot = agent
+            .label(label::ROLE_SLOT)
+            .ok_or(RuntimeError::CorrelationFailed)?;
+        if agent.parent_agent_id().is_some() || agent.label(label::ROLE) != Some(slot) {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        let record = self.seat_record(binding.binding_id());
+        if let Some(record) = &record
+            && (record.launch_route.as_ref() != Some(&expected)
+                || record.launch_intent.as_deref() != Some(intent))
         {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        if let Some(proof) = agent.label(label::DELIVERY_ROUTE) {
+            let digest = crate::launch_route::delivery_digest(
+                &binding.binding_id().to_string(),
+                slot,
+                intent,
+                &expected,
+            );
+            if proof != digest.as_str() {
+                return Err(RuntimeError::CorrelationFailed);
+            }
+        } else if record.is_none()
+            && (agent.provider != route.native_alias
+                || agent.model != route.route_model_id
+                || route.canonical_effort.is_some_and(|effort| {
+                    agent.effective_thinking_option_id.as_deref() != Some(effort.as_str())
+                }))
+        {
+            // Older delivery labels only commit to the whole create frame.
+            // Without that record, require exact native readback.
             return Err(RuntimeError::CorrelationFailed);
         }
         Ok(())
@@ -9717,7 +9750,7 @@ impl RuntimeAdapter for PaseoAdapter {
         let native_id = binding.identity().native_id.as_str().to_owned();
         let fresh = self.fetch_agent(&native_id).await?;
         if let Some(route) = &request.resolved_route {
-            self.verify_delivery_route(&binding, route)?;
+            self.verify_delivery_route(&binding, &fresh, route)?;
         }
         self.verify_seat_placement(&binding, &fresh).await?;
         if request
@@ -9747,6 +9780,9 @@ impl RuntimeAdapter for PaseoAdapter {
             // a different session wearing the id.
             let after = self.fetch_agent(&native_id).await?;
             self.verify_delivery_owner(&binding, &after)?;
+            if let Some(route) = &request.resolved_route {
+                self.verify_delivery_route(&binding, &after, route)?;
+            }
             if after.workspace_id != fresh.workspace_id
                 || after.parent_agent_id() != fresh.parent_agent_id()
                 || (fresh.provider_session_id().is_some()
@@ -10547,7 +10583,7 @@ impl RuntimeAdapter for PaseoAdapter {
             .fetch_agent_with_archive(&native_id, &correlation)
             .await?;
         if let Some(route) = &request.resolved_route {
-            self.verify_delivery_route(&binding, route)?;
+            self.verify_delivery_route(&binding, &agent, route)?;
             self.verify_delivery_owner(&binding, &agent)?;
         }
         // An inspect is also the cheapest honest look at the permission

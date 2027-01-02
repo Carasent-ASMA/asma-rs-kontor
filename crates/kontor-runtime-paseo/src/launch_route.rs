@@ -54,6 +54,17 @@ pub(crate) fn digest(route: &ResolvedRoute) -> RuntimeResult<ContentHash> {
         })
 }
 
+/// Keep the complete creation digest intact. A restarted adapter has the
+/// frozen route and binding, but cannot reconstruct the original prompt.
+pub(crate) fn delivery_digest(
+    binding: &str,
+    slot: &str,
+    intent: &str,
+    route: &ContentHash,
+) -> ContentHash {
+    ContentHash::of(format!("delivery-v1\n{binding}\n{slot}\n{intent}\n{route}").as_bytes())
+}
+
 pub(crate) fn bind_labels(
     labels: &mut BTreeMap<String, String>,
     route: Option<&ResolvedRoute>,

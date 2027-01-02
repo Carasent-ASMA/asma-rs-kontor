@@ -9,35 +9,42 @@ import re
 from . import delivery as d, direct, guidance, quality, reconciliation
 
 
-def _legacy(result):
-    """Only recognize explicit terminal requirements. Ambiguous target work remains open.
+def _commitment(result):
+    """Recognize affirmative instructions and promised states, never a topic alone.
 
-    This compatibility check can withhold completion. It never permits a merge or install.
+    The independent reviewer decides whether the planned scope is sufficient.
+    This early check rejects direct contradictions before opening any orders.
     """
-    # Delivery nouns can describe the material being reviewed. This guard
-    # only supplies a floor. Independent QA sees the full unmodified result.
-    text = re.sub(r"\b(?:review|inspect|audit|evaluate|assess)\s+(?:(?:the|a|our|my)\s+)?"
-                  r"(?:release|deployment|installation|merge|rollout|build)\b", "review material", result, flags=re.I)
-    text = re.sub(r"\b(?:release|deployment|installation|merge|publishing)[ -]"
-                  r"(?:notes?|workflows?|scripts?|guides?|instructions?|checklists?|docs?|pipelines?)\b",
-                  "document", text, flags=re.I)
-    negative = (r"(?:merge|merging|deploy(?:ing|ment)?|install(?:ing|ation)?|publish(?:ing)?|"
-                r"ship(?:ping)?|releas(?:e|ing)|roll(?:ing)? out)\b")
-    text = re.sub(r"\b(?:do not|don't|never|without|no) " + negative + r"(?: (?:or|nor) " + negative + r")*",
-                  "", text, flags=re.I)
-    # A final "verify ... before release" names the review boundary.
-    # Keep any affirmative merge, deployment or running-target requirement.
-    if re.search(r"\b(?:verify|review|test|check)\b", text, re.I):
-        text = re.sub(r"\bbefore release[.!]?\s*$", "", text, flags=re.I)
-    if re.search(r"\b(?:runs?|running|works?|working|live|available|operational) (?:on|in|at) "
-                 r"(?:this |my |the |[\w.-]+['’]s )?(?:mac|host|production|desktop|mobile|laptop|computer|device|phone|server|machine)\b", text, re.I):
-        return "install"
-    if re.search(r"\b(?:deploy(?:ed|ment|ing|s)?|install(?:ed|ation|ing|s)?|publish(?:ed|ing|es)?|"
-                 r"ship(?:ped|ping|s)?|releas(?:e[ds]?|ing)|roll(?:ed|ing|s)?[ -]out|running plugin|in production)\b", text, re.I):
-        return "install"
-    if re.search(r"\b(?:merge[ds]?|merging)\b", text, re.I):
-        return "merge"
-    return "review"
+    # Keep coordinated instructions separate. A delivery term in the object
+    # of "review", "check", etc. is not an instruction to perform the action.
+    clauses = re.split(r"[.!?;,\n]+|\b(?:and|then)\b", result.casefold())
+    target = (r"(?:on|in|at) (?:this |my |the |[\w.-]+['’]s )?"
+              r"(?:mac|host|production|desktop|mobile|laptop|computer|device|phone|server|machine)\b")
+    merged = False
+    for raw in clauses:
+        clause = re.sub(r"^(?:please |also |finally )+", "", " ".join(raw.split()))
+        if re.match(r"(?:do not|don't|never|without|no|you may|if|whether)\b", clause):
+            continue
+        if re.match(r"(?:check|test|review|inspect|audit|assess|verify|explain|evaluate)\b", clause):
+            if re.match(r"verify (?:the )?(?:release|installation|deployment) " + target, clause):
+                return "install"
+            continue
+        if re.match(r"(?:deploy|install|publish|ship|release|roll[ -]out)\b", clause):
+            return "install"
+        if re.search(r"\b(?:runs?|running|works?|working|live|available|operational|installs? cleanly) "
+                     + target, clause):
+            return "install"
+        state = r"(?:^|\b(?:is|are|was|must be|will be|has been|have been) )"
+        if re.search(state + r"(?:deployed|installed|published|shipped|released|rolled out)\b", clause):
+            return "install"
+        if re.match(r"merge\b", clause) or re.search(state + r"merged\b|\bmerges (?:to|into) ", clause):
+            merged = True
+    return "merge" if merged else None
+
+
+def _legacy(result):
+    # A review default needs the sealed comparison with the original request.
+    return _commitment(result) or "review"
 
 
 def plan(goal, terms, requested, checks):
@@ -82,8 +89,10 @@ def plan(goal, terms, requested, checks):
             raise g._hold("outcome_narrowed", "Keep the agreed scope or amend the wanted result before replanning.")
         result[task] = spec
     levels = ("review", "merge", "install")
-    if not any(levels.index(x["kind"]) >= levels.index(_legacy(goal["result"])) for x in result.values()):
-        raise g._hold("outcome_narrowed", "Keep the approved result. A preliminary check cannot replace delivery.")
+    required = _commitment(goal["result"])
+    if required:
+        if not any(levels.index(x["kind"]) >= levels.index(required) for x in result.values()):
+            raise g._hold("outcome_narrowed", "Keep the approved result. A preliminary check cannot replace delivery.")
     return result
 
 
@@ -165,17 +174,28 @@ def _configuration(supervisor, project, observed):
                and hashlib.sha256(direct._fleet_bytes(pin)).hexdigest() == revision, "configuration_changed")
 
 
-def _installed(supervisor, project, root, spec, revision, observed, *, baseline=None):
+def _installed(supervisor, project, root, spec, revision, observed, *, baseline=None, audited=False):
     from . import lead_goal as g, publication
 
     d._require(spec["destination"] == g.THIS_MAC == observed["destination"], "target_changed")
     # The review stays pinned to its writer. A new observation must name the
     # actual running build and prove that it still includes this task.
     target = observed["revision"]
-    if target != revision:
+    squash = bool({"merged", "merged_tree", "reviewed_revision", "reviewed_tree"} & observed.keys())
+    if target != revision or squash:
+        git = reconciliation._git
         d._require(baseline and isinstance(target, str) and re.fullmatch(r"[0-9a-f]{40}", target)
-                   and reconciliation._git(root, "cat-file", "-t", target).strip() == b"commit", "target_changed")
-        _retained(root, baseline, revision, revision, target)
+                   and git(root, "cat-file", "-t", target).strip() == b"commit", "target_changed")
+        merged = revision
+        if squash:
+            merged = observed["merged"]
+            d._require(audited and revision != target and revision != merged
+                       and observed["reviewed_revision"] == revision and isinstance(merged, str)
+                       and re.fullmatch(r"[0-9a-f]{40}", merged)
+                       and git(root, "cat-file", "-t", merged).strip() == b"commit"
+                       and observed["reviewed_tree"] == git(root, "rev-parse", revision + "^{tree}").decode().strip()
+                       and observed["merged_tree"] == git(root, "rev-parse", merged + "^{tree}").decode().strip())
+        _retained(root, baseline, revision, merged, target, squash=squash)
     artifact = publication.installed(root, target, observed["running"])
     d._require(artifact == observed["artifact"]
                and observed["tree"] == reconciliation._git(root, "rev-parse", target + "^{tree}").decode().strip(),
@@ -189,19 +209,38 @@ def _installed(supervisor, project, root, spec, revision, observed, *, baseline=
     return artifact
 
 
-def _retained(root, baseline, revision, merged, tip):
+def _retained(root, baseline, revision, merged, tip, *, squash=False):
     """Prove the delivery remains in history and its changed paths survive at the target."""
     git = reconciliation._git
     git(root, "merge-base", "--is-ancestor", merged, tip)
     git(root, "merge-base", "--is-ancestor", baseline, revision)
 
-    def paths(before, after):
-        # Include both sides of renames, mode changes, deletions and gitlinks.
+    def changes(before, after):
+        # With renames disabled each NUL-delimited pair is a raw mode,
+        # old/new object IDs and status, then the unquoted path bytes.
         raw = git(root, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff",
-                  "--no-textconv", "--ignore-submodules=none", "--name-only", "-z", before, after, "--")
-        return set(raw.split(b"\0")) - {b""}
+                  "--no-textconv", "--ignore-submodules=none", "--raw", "--no-abbrev", "-z", before, after, "--")
+        fields = raw.split(b"\0")
+        d._require(not fields.pop() and len(fields) % 2 == 0)
+        return dict(zip(fields[1::2], fields[::2]))
 
-    delivered, later = paths(baseline, revision), paths(merged, tip)
+    delivered = changes(baseline, revision)
+    if merged != revision:
+        parents = git(root, "rev-list", "--parents", "--no-walk", merged).decode().split()[1:]
+        if len(parents) == 1:
+            # The parent may advance on other paths. Every changed path
+            # must still have the reviewed preimage and exact resulting blob.
+            parent, = parents
+            d._require(squash or parent == baseline)
+            git(root, "merge-base", "--is-ancestor", baseline, parent)
+            d._require(delivered and changes(parent, merged) == delivered)
+        else:
+            # Preserve ordinary merges only with actual writer ancestry.
+            d._require(not squash and len(parents) > 1)
+            git(root, "merge-base", "--is-ancestor", revision, merged)
+    if merged == tip:
+        return
+    later = changes(merged, tip)
     d._require(delivered or not later)
     # A path replaced by a directory (or vice versa) also overlaps.
     for names, other in ((delivered, later), (later, delivered)):
@@ -211,7 +250,7 @@ def _retained(root, baseline, revision, merged, tip):
                 name = name.rpartition(b"/")[0]
 
 
-def _merged(root, baseline, revision, tree, merged, branch):
+def _merged(root, baseline, revision, tree, merged, branch, *, squash=False):
     """Keep the witnessed commit, including a squash, when unrelated work follows it."""
     git = reconciliation._git
     ref = "refs/remotes/origin/" + branch
@@ -219,9 +258,8 @@ def _merged(root, baseline, revision, tree, merged, branch):
     d._require(isinstance(merged, str) and re.fullmatch(r"[0-9a-f]{40}", merged)
                and git(root, "cat-file", "-t", merged).strip() == b"commit"
                and git(root, "rev-parse", merged + "^{tree}").decode().strip() == tree)
-    if tip == merged:
-        return
-    _retained(root, baseline, revision, merged, tip)
+    if tip != merged or merged != revision:
+        _retained(root, baseline, revision, merged, tip, squash=squash)
     d._require(git(root, "rev-parse", "--verify", ref).decode().strip() == tip)
 
 
@@ -258,6 +296,17 @@ def compare(supervisor, goal, record, answers, stale=None):
             continue
         facts = dict(scope=spec["scope"], revision=revision, kind=kind, review=qa["assignment"])
         root = Path(record["terms"]["tasks"][task]["cwd"])
+
+        def audited(witness):
+            if witness is reviews.get("AUD"):
+                return True
+            # A tracker-only recheck may reuse the exact accepted squash
+            # observation. _prove authenticates the previous sealed receipt.
+            old = goal.get("delivered", {}).get(task, {})
+            return (witness is reviews.get("previous") and "merged_tree" in old
+                    and old.get("observation") == witness["assignment"] and old.get("evidence") == witness["digest"]
+                    and old.get("scope") == spec["scope"] and old.get("revision") == revision)
+
         if kind == "merge":
             try:
                 witness = reviews.get("AUD", qa)
@@ -268,8 +317,12 @@ def compare(supervisor, goal, record, answers, stale=None):
                 tree = reconciliation._git(root, "rev-parse", revision + "^{tree}").decode().strip()
                 d._require(data.get("revision") == revision and data.get("branch") == spec["branch"]
                            and data.get("scope") == spec["scope"] and data.get("tree") == tree)
-                _merged(root, record["terms"]["tasks"][task]["baseline"], revision, tree,
-                        data.get("merged"), spec["branch"])
+                merged_tree = data.get("merged_tree", tree)
+                if "merged_tree" in data:
+                    d._require(audited(witness) and data.get("merged") != revision)
+                    facts["merged_tree"] = merged_tree
+                _merged(root, record["terms"]["tasks"][task]["baseline"], revision, merged_tree,
+                        data.get("merged"), spec["branch"], squash="merged_tree" in data)
                 facts.update(branch=spec["branch"], merged=data["merged"], tree=tree,
                              observation=witness["assignment"], evidence=witness["digest"])
             except (OSError, ValueError, RuntimeError):
@@ -291,7 +344,11 @@ def compare(supervisor, goal, record, answers, stale=None):
                 if origin == "external":
                     facts["external"] = guidance._sha(data["receipt"])
                 artifact = _installed(supervisor, project, root, spec, revision, data,
-                                      baseline=record["terms"]["tasks"][task].get("baseline"))
+                                      baseline=record["terms"]["tasks"][task].get("baseline"),
+                                      audited=audited(witness))
+                if "merged" in data:
+                    facts.update(reviewed_tree=data["reviewed_tree"], merged=data["merged"],
+                                 merged_tree=data["merged_tree"])
                 facts.update(artifact=artifact, observation=witness["assignment"], evidence=witness["digest"],
                              destination=spec["destination"], source=origin, tree=data["tree"])
                 if data["revision"] != revision:

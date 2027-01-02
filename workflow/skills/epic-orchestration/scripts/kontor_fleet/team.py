@@ -396,7 +396,10 @@ def extend(supervisor, identity, terms, *, authorization, routes=None, excluded_
         d._require(pinned["authorization"] != authorization, record["status"])
     grown = dict(old, tasks=tasks, owner=terms["owner"], grant=terms["grant"])
     pin = supervisor._selected()
-    parent = supervision.parent_identity(grown["owner"], pinned.get("parent_proof"))
+    # An approved successor has its own chat. Only the original owner can
+    # reconcile an older proof through that chat's provider history.
+    expected = pinned.get("parent_proof") if old["owner"] == grown["owner"] else None
+    parent = supervision.parent_identity(grown["owner"], expected)
     retained = (old["tasks"].keys() - terms["tasks"].keys()
                 if record["status"] == "active" and old["owner"] == grown["owner"]
                 and old["grant"] == grown["grant"] and pinned["authorization"] == authorization

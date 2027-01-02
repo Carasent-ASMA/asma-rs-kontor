@@ -28,6 +28,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - QA receives the original request even when a plan omits the outcome.
   A request to review release notes can finish with a review. Shipping
   the change still needs independent delivery evidence.
+- A restarted daemon can verify a delivery chat from its saved binding
+  and launch evidence. New chats retain that evidence through model
+  changes. Older chats without a route proof need their original
+  route on a cold restart.
+- Fleet can verify a squash on a newer base and the later installation
+  when the auditor confirms the original change survived intact.
 
 ### Upgrade
 

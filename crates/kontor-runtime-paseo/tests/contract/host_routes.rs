@@ -287,6 +287,60 @@ async fn frozen_delivery_uses_native_transport_and_restarts_without_remapping() 
         requested_at: request.requested_at(),
         resolved_route: Some(route.clone()),
     };
+    // Production restores durable bindings into a fresh adapter. It does not
+    // carry the launching process's private seat records across a restart.
+    let cold = PaseoAdapter::new(
+        config(),
+        Box::new(Arc::clone(&plane.daemon)),
+        PaseoCheckpoint::fresh(1, name(HOST_KEY)),
+    )
+    .unwrap();
+    let before_restore = plane.daemon.mutations().len();
+    let restored = cold
+        .restore_bindings(std::slice::from_ref(&inspect.binding))
+        .await
+        .unwrap();
+    assert_eq!(restored.as_slice(), std::slice::from_ref(&inspect.binding));
+    assert!(cold.seat_record(inspect.binding.binding_id()).is_none());
+    cold.inspect(&inspect)
+        .await
+        .expect("a frozen delivery must survive a daemon restart");
+    let mut changed_route = route.clone();
+    changed_route.route_model_id = "other-original-model".into();
+    let mut changed = inspect.clone();
+    changed.resolved_route = Some(changed_route.clone());
+    assert!(matches!(
+        cold.inspect(&changed).await,
+        Err(RuntimeError::CorrelationFailed)
+    ));
+    assert!(matches!(
+        cold.resume(&ResumeRequest {
+            binding: inspect.binding.clone(),
+            requested_at: inspect.requested_at,
+            resolved_route: Some(changed_route),
+        })
+        .await,
+        Err(RuntimeError::CorrelationFailed)
+    ));
+    let mut legacy = agent.clone();
+    assert!(
+        legacy["agent"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kontor.delivery_route")
+            .is_some()
+    );
+    plane.daemon.set_answer_rpc("fetch_agent_request", legacy);
+    cold.inspect(&inspect).await.unwrap();
+    assert!(matches!(
+        cold.inspect(&changed).await,
+        Err(RuntimeError::CorrelationFailed)
+    ));
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agent_request", agent.clone());
+    assert_eq!(plane.daemon.mutations().len(), before_restore);
+
     restarted
         .inspect(&inspect)
         .await
@@ -316,6 +370,14 @@ async fn frozen_delivery_uses_native_transport_and_restarts_without_remapping() 
         })
         .await
         .unwrap();
+    cold.inspect(&inspect).await.unwrap();
+    cold.resume(&ResumeRequest {
+        binding: inspect.binding.clone(),
+        requested_at: inspect.requested_at,
+        resolved_route: Some(route.clone()),
+    })
+    .await
+    .unwrap();
     // Check the original launch against its attested create, even after a switch.
     let mut foreign = route.clone();
     foreign.route_model_id = "another-original-model".into();
@@ -326,6 +388,10 @@ async fn frozen_delivery_uses_native_transport_and_restarts_without_remapping() 
         plane.daemon.set_answer_rpc("fetch_agent_request", snapshot);
         let mut other = inspect.clone();
         other.resolved_route = Some(claimed.clone());
+        assert!(matches!(
+            cold.inspect(&other).await,
+            Err(RuntimeError::CorrelationFailed)
+        ));
         let read = restarted.inspect(&other).await;
         let resumed = restarted
             .resume(&ResumeRequest {

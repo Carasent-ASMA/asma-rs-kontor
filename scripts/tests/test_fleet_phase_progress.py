@@ -146,6 +146,23 @@ class Phases(unittest.TestCase):
         self.assertEqual(self.sent(), 1)
         self.resumed(2)
 
+    def test_successor_binds_its_own_chat_after_stop(self):
+        self.prepare(6, start=False, role="TPM")
+        self.g.tap("stop")
+        self.assertEqual(self.g.goal()["status"], "stopped")
+        w = self.h.world
+        other = handoffs.host.LEAD_OTHER
+        w.parents[other] = dict(w.parent(other, "next-session"), labels=dict(role="LSA"))
+        w.write()
+        with patch.dict(os.environ, PASEO_AGENT_ID=other), patch.object(self.g, "lead", other):
+            self.g.begin()
+            proposal = self.g.plan()
+            self.assertEqual(proposal["status"], "active", proposal)
+            self.assertEqual(self.sent(), 0)
+            self.x.start("SYN-3")
+            self.assertEqual(self.sent(), 1)
+            self.assertEqual(self.g.case.charges(), 1)
+
     def test_busy_direct_owner_and_competing_lead(self):
         self.prepare(6, start=False, role="TPM")
         w = self.h.world

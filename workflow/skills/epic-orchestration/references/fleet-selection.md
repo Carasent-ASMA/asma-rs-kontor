@@ -15,6 +15,15 @@ incomplete, keep only the affected operation on hold and reconcile it
 with the original owner. A new chat with the same role name cannot
 inherit the old chat's grants.
 
+After restart the daemon checks the original delivery route against its
+binding, slot and creation evidence. New launches carry that proof on
+the chat so a later model change does not invalidate it. For a legacy
+launch with neither that proof nor a retained launch record, the daemon
+still needs the original route readback. Reconcile missing evidence
+before resuming. When an approved successor takes over a finished or
+stopped Goal, verify the successor's own chat. An open Goal retains its
+owner, including while that owner is busy.
+
 When choosing a route for new work, apply the selected fleet's account,
 model, effort and eligibility rules. Preserve evidence of the route that
 actually performed each step. Changing the current model cannot erase
@@ -905,7 +914,11 @@ even for a plan without an explicit outcome. For an implicit scope, PASS
 confirms that review alone meets the request for this ticket. If the Goal
 asks for delivery or the outcome is unclear, hold the affected ticket and
 name the outcome on the existing plan. Review of release notes can finish
-with source review. A released product needs delivery evidence. When an
+with source review. A released product needs delivery evidence.
+Checking a release candidate or a merged result requests a review.
+A separate instruction to merge or install requires that outcome too.
+The independent comparison of the full request is essential when the
+wording does not identify the intended outcome directly. When an
 earlier reviewer never received the original request, repeat the comparison
 on the same revision. Never replay the delivery to replace missing proof.
 For an earlier target request, recover its wording and plan and supply the
@@ -925,6 +938,17 @@ and tree. A subsequent merge to the branch can keep this evidence when
 the witnessed commit is still an ancestor and later changes are disjoint
 from the delivered paths. A rewrite, rollback or overlapping edit requires
 reconciliation. Keep the witnessed commit as the receipt.
+
+When a squash lands on a newer base, the independent auditor must also
+supply `merged_tree` for the resulting commit. Verify the exact paths,
+file modes and old and new object IDs against the reviewed change.
+For an installation from a squash, the auditor supplies `reviewed_revision`
+and `reviewed_tree` for the original review, plus `merged` and `merged_tree`
+for the squash. Keep `revision` and `tree` for the actual running build.
+The published commit must still be reachable from that build. An
+overlapping edit, including an edit to a shared changelog, goes back
+to the integration owner for a fresh review of the combined result.
+
 For a multi-repository delivery, check each companion against its own
 registered upstream. Keep each QA scope tied to the same task. For a
 squash, the companion auditor records the exact reviewed revision and
@@ -941,7 +965,11 @@ observation. Include `destination`,
 `revision` and `status`), and `journeys` keyed by every planned name, each
 with `passed` true and `observed` describing the result. Fleet independently
 compares the running path, release manifest and committed file bytes and
-modes on this Mac. Other destinations need their own supported reader and
+modes on this Mac. The installer must retain the release manifest with
+`released` true, both `commit` and `installed_content_commit` set to the
+running revision, the `plugin_tree` object ID, the file count in `paths`
+and sorted `installed_content_paths` pairs of relative path and Git blob
+ID. Other destinations need their own supported reader and
 stay open. For external delivery the reviewer must verify the outside receipt
 and record `source` equal to `external` and its SHA-256 in `receipt`. Keep the
 original receipt private. Advice or an installer exit code proves no journey.

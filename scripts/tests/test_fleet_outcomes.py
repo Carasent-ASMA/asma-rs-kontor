@@ -484,6 +484,24 @@ def test_ambiguous_legacy_pass_needs_independent_comparison():
         assert "SYN-2" in waiting, result
 
 
+def test_only_requested_delivery_constrains_the_plan(case):
+    from kontor_fleet import outcome
+
+    case.begin(result="Check the release candidate.")
+    plan = {"SYN-2": dict(kind="review")}
+    for result in ("Check the release candidate.", "Review the merged result.",
+                   "Inspect a deployed version.", "Verify the shipped artifacts.",
+                   "Explain how to install the release.", "Test the merge queue.",
+                   "Review only. You may deploy.", "Check if the patch is merged."):
+        goal = dict(case.goal(), result=result)
+        assert outcome.plan(goal, case.terms, plan, {})["SYN-2"]["kind"] == "review", result
+        assert outcome._legacy(result) == "review", result
+    for result in ("Check the release candidate, then install it.", "Review it and merge it.",
+                   "The fix must be deployed.", "Please ship the build.", "It also works on the phone."):
+        with pytest.raises(ValueError):
+            outcome.plan(dict(case.goal(), result=result), case.terms, plan, {})
+
+
 @pytest.mark.parametrize("result", [
     "Review the release candidate.", "Review the deployment changes.", "Review the merge result.",
     "Review only. Do not merge or deploy.", "Review the fix. No installation.",
