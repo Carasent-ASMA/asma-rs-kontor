@@ -332,6 +332,8 @@ Structural waves only; external fences, gates and capacity still govern admissio
 
 TASK-001 and TASK-002 can run at the same time, because they change different repositories. TASK-003 and TASK-004 follow TASK-002. TASK-005 and TASK-006 also need TASK-001. TASK-007 comes last.
 
+**Decision, 2 January 2027.** TASK-003 and TASK-004 start before TASK-002 is accepted. Its interface for the pages is complete. The first independent check rejected three rules for assigning values, and their correction keeps the interface. TASK-003 and TASK-004 take over the corrected version of TASK-002 before their own independent check, and they merge only after TASK-002.
+
 ## 3. Alternatives
 
 - **Continue in ASMA-9898.** Not possible from the current lead session, because older orders there belong to an earlier session. They stay unchanged.
