@@ -68,7 +68,7 @@ function cachedSnapshot(read: () => SettingsSnapshot): () => SettingsSnapshot {
   };
 }
 /** Settings without a scenario: they live in page memory and reset on reload. */
-function memoryDocument(name: "other" | "other-folders" | "hide-chat-tabs", initial: unknown): SettingsDocument {
+function memoryDocument(name: "other" | "other-folders" | "hide-chat-tabs" | "composer-chip-order" | `show-${"teams" | "goal" | "plan" | "kontor"}-chip`, initial: unknown): SettingsDocument {
   let current: SettingsSnapshot = { values: initial, revision: `${name}-1`, saving: false };
   const listeners = new Set<() => void>();
   return {
@@ -84,6 +84,11 @@ function memoryDocument(name: "other" | "other-folders" | "hide-chat-tabs", init
   };
 }
 const DOCUMENTS: Record<string, SettingsDocument> = {
+  "composer-chip-order": memoryDocument("composer-chip-order", { order: ["Teams", "Goal", "Plan", "Kontor"] }),
+  "show-plan-chip": memoryDocument("show-plan-chip", { show: true }),
+  "show-teams-chip": memoryDocument("show-teams-chip", { show: true }),
+  "show-goal-chip": memoryDocument("show-goal-chip", { show: true }),
+  "show-kontor-chip": memoryDocument("show-kontor-chip", { show: false }),
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   "organization-folders": { snapshot: cachedSnapshot(foldersSnapshot), subscribe: subscribeFolders, save: saveFolders },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },

@@ -13,7 +13,7 @@ const { contributeKontorChip, stopReturnControl } = vi.hoisted(() => {
   const stopReturnControl = vi.fn();
   return {
     stopReturnControl,
-    contributeKontorChip: vi.fn(() => stopReturnControl),
+    contributeKontorChip: vi.fn((_client: PluginClientContext) => stopReturnControl),
   };
 });
 
@@ -202,7 +202,8 @@ describe("Kontor client entry", () => {
     });
 
     expect(contributeKontorChip).toHaveBeenCalledTimes(1);
-    expect(contributeKontorChip).toHaveBeenCalledWith(client, SESSIONS_SCREEN_ID, false);
+    expect(contributeKontorChip).toHaveBeenCalledWith(expect.objectContaining({ addComposerPill: expect.any(Function) }), SESSIONS_SCREEN_ID, false);
+    expect(Object.getPrototypeOf(contributeKontorChip.mock.calls[0]![0])).toBe(client);
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);

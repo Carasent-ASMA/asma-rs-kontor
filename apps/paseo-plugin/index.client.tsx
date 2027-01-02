@@ -1,3 +1,4 @@
+import { contributeChipOrder } from "./client/chip-settings";
 import { nativePills, hasPillItems, webPills } from "./client/hide-subagents";
 import { contributeTeams } from "./client/team-control";
 import { createElement, useEffect } from "react";
@@ -166,13 +167,15 @@ export default function contribute(client: PluginClientContext): () => void {
   };
   offerFooter();
   const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
-  const stopGoalControl = contributeGoalControl(client, agentId => {
+  const chips = contributeChipOrder(client);
+  cleanups.push(chips.stop);
+  const stopGoalControl = contributeGoalControl(chips.forChip("Goal"), agentId => {
     if (!ownServerId) return "Kontor is still connecting to this host.";
     const key = handOffOpen(ownServerId, { kind: "session", agentId });
     return openKontor(input => client.openScreen(input), SESSIONS_SCREEN_ID, key, ownServerId);
   });
-  const stopReturnControl = contributeKontorChip(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
-  const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
+  const stopReturnControl = contributeKontorChip(chips.forChip("Kontor"), SESSIONS_SCREEN_ID, summaryAttachments.available);
+  const stopPlanControl = contributePlanControl(chips.forChip("Plan"), SESSIONS_SCREEN_ID);
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
   // Paseo lists every offered id and lets a plugin see and move only a choice of an id it offers. So the old ids are
   // offered just long enough to look for a saved choice of one and move it.
@@ -217,7 +220,7 @@ export default function contribute(client: PluginClientContext): () => void {
       readPagesUntilJoined(null);
       // The composer pills follow this server's session list. Paseo may never draw this installation's own row or screen.
       startHostDirectory(serverId);
-      cleanups.push(contributeTeams(client, serverId));
+      cleanups.push(contributeTeams(chips.forChip("Teams"), serverId));
     },
     () => { if (!stopped) retry = setTimeout(join, JOIN_RETRY_MS); });
   // Without plugin calls this app cannot say which server this Kontor belongs to; its sidebar then works alone.
