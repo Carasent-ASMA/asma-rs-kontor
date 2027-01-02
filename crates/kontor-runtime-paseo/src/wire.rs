@@ -521,9 +521,13 @@ pub struct PaseoServerInfo {
     /// 0.8.0 baseline pushes it on connect. `None` therefore means a daemon
     /// that made no permission claim;
     /// `Some(empty)` is an explicit denial and must not be collapsed into it.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "declared_permissions",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub permissions: Option<BTreeSet<String>>,
-    /// The advertised feature flags, verbatim.
+    /// The advertised boolean feature flags, verbatim.
     ///
     /// An object of booleans, so "advertised" means *present and
     /// true*: a daemon that reports `projectList: false` has answered the
@@ -532,6 +536,15 @@ pub struct PaseoServerInfo {
     /// frame codecs. Kontor asks for none of those, so they are left out.
     #[serde(default, deserialize_with = "boolean_features")]
     pub features: BTreeMap<String, bool>,
+}
+
+// Only absence selects legacy access. A present value must be a list,
+// including an empty list for denial. Decoding null as None grants access.
+fn declared_permissions<'de, D>(deserializer: D) -> Result<Option<BTreeSet<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BTreeSet::deserialize(deserializer).map(Some)
 }
 
 fn boolean_features<'de, D: serde::Deserializer<'de>>(
