@@ -53,10 +53,10 @@ def _squash_at(h, other, revision):
 class _History:
     """Small disposable histories built in one detached worktree."""
 
-    def __init__(self, h, name, baseline):
+    def __init__(self, h, name, baseline, *, anchor=None):
         self.h = h
         self.root = h.root / name
-        h.git_at(h.cwd, "worktree", "add", "--detach", str(self.root), baseline)
+        h.git_at(anchor or h.cwd, "worktree", "add", "--detach", str(self.root), baseline)
 
     def checkout(self, commit):
         h = self.h
@@ -600,5 +600,182 @@ def test_squash_without_branch_update_keeps_every_delivered_file(case):
     assert not _merge_outcome(case, revision, baseline, dropped, _tree(h, revision),
                               merged_tree=_tree(h, dropped))
     complete = hist.squash(target, revision, "complete squash")
+    assert _merge_outcome(case, revision, baseline, complete, _tree(h, revision),
+                          merged_tree=_tree(h, complete))
+
+
+def test_m1_merge_landing_rolled_back_before_squash_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m1", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    landed = hist.merge(baseline, t1, "target lands T1 by merge")
+    revision = hist.commit(landed, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(landed, "rollback a", **{"a.txt": None})
+    lost = hist.squash(rolled, revision, "M1 squash")
+    assert not _merge_outcome(case, revision, baseline, lost, _tree(h, revision),
+                              merged_tree=_tree(h, lost))
+
+
+def test_k1_merge_landing_intact_in_squash_and_tip_is_confirmed(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "k1", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    landed = hist.merge(baseline, t1, "target lands T1 by merge")
+    revision = hist.commit(landed, "T2 add b", **{"b.txt": "b1"})
+    intact = hist.squash(landed, revision, "K1 squash")
+    assert _tree(h, intact) == _tree(h, revision)
+    tip = hist.commit(intact, "later unrelated", **{"other.txt": "o"})
+    assert _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                          merged_tree=_tree(h, intact), tip=tip)
+
+
+def test_k2_complete_reapplication_after_merge_landing_is_confirmed(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "k2", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    landed = hist.merge(baseline, t1, "target lands T1 by merge")
+    revision = hist.commit(landed, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(landed, "rollback a", **{"a.txt": None})
+    reapplied = hist.squash(rolled, revision, "K2 squash", **{"a.txt": "a1"})
+    assert _tree(h, reapplied) == _tree(h, revision)
+    assert _merge_outcome(case, revision, baseline, reapplied, _tree(h, revision),
+                          merged_tree=_tree(h, reapplied))
+
+
+def test_m2_merge_landing_intact_then_tip_rolls_back_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m2", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    landed = hist.merge(baseline, t1, "target lands T1 by merge")
+    revision = hist.commit(landed, "T2 add b", **{"b.txt": "b1"})
+    intact = hist.squash(landed, revision, "M2 squash")
+    tip = hist.commit(intact, "tip rolls back a", **{"a.txt": None})
+    assert not _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                              merged_tree=_tree(h, intact), tip=tip)
+    assert not _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                              tip=tip)
+
+
+def test_m3_side_branch_part_in_merge_landing_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m3", baseline)
+    side = hist.commit(baseline, "side adds a", **{"a.txt": "a1"})
+    ticket_merge = hist.merge(baseline, side, "ticket merges side branch")
+    landed = hist.merge(baseline, ticket_merge, "target lands ticket merge")
+    revision = hist.commit(landed, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(landed, "rollback a", **{"a.txt": None})
+    lost = hist.squash(rolled, revision, "M3 squash")
+    assert not _merge_outcome(case, revision, baseline, lost, _tree(h, revision),
+                              merged_tree=_tree(h, lost))
+
+
+def test_m4_target_side_update_merge_landing_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m4", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    target_own = hist.commit(baseline, "target own file", **{"x.txt": "x1"})
+    landed = hist.merge(target_own, t1, "target merges ticket")
+    revision = hist.commit(landed, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(landed, "rollback a", **{"a.txt": None})
+    lost = hist.squash(rolled, revision, "M4 squash")
+    assert not _merge_outcome(case, revision, baseline, lost, _tree(h, revision),
+                              merged_tree=_tree(h, lost))
+
+
+def test_m5_undo_of_squash_landed_part_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m5", baseline)
+    t1 = hist.commit(baseline, "T1 adds a", **{"a.txt": "a1"})
+    landed = hist.squash(baseline, t1, "T1 landed as squash")
+    revision = hist.commit(t1, "T2 removes a adds b", **{"a.txt": None, "b.txt": "b1"})
+    squash = hist.squash(landed, revision, "M5 squash")
+    assert not _merge_outcome(case, revision, baseline, squash, _tree(h, revision),
+                              merged_tree=_tree(h, squash))
+
+
+def test_k3_other_ticket_brought_by_target_merge_is_not_protected(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "k3", baseline)
+    other = hist.commit(baseline, "other ticket", **{"other.txt": "o1"})
+    landed_other = hist.merge(baseline, other, "other ticket lands")
+    ticket = hist.commit(baseline, "this ticket", **{"mine.txt": "m1"})
+    revision = hist.merge(ticket, landed_other, "ticket merges target")
+    target = hist.commit(landed_other, "target changes other file", **{"other.txt": "o2"})
+    squash = hist.squash(target, revision, "K3 squash")
+    assert _merge_outcome(case, revision, baseline, squash, _tree(h, revision),
+                          merged_tree=_tree(h, squash))
+
+
+def test_m6_side_branch_landed_on_target_and_rolled_back_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m6", baseline)
+    side = hist.commit(baseline, "side branch A", **{"a.txt": "a1"})
+    ticket_side = hist.merge(baseline, side, "ticket merges side A")
+    landed_side = hist.merge(baseline, side, "target lands side A")
+    update = hist.merge(ticket_side, landed_side, "ticket merges target")
+    revision = hist.commit(update, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(landed_side, "rollback A", **{"a.txt": None})
+    lost = hist.squash(rolled, revision, "M6 squash")
+    assert not _merge_outcome(case, revision, baseline, lost, _tree(h, revision),
+                              merged_tree=_tree(h, lost))
+
+
+def test_m7_side_branch_landed_intact_then_tip_removes_it_without_witness(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m7", baseline)
+    side = hist.commit(baseline, "side branch A", **{"a.txt": "a1"})
+    ticket_side = hist.merge(baseline, side, "ticket merges side A")
+    landed_side = hist.merge(baseline, side, "target lands side A")
+    update = hist.merge(ticket_side, landed_side, "ticket merges target")
+    revision = hist.commit(update, "T2 add b", **{"b.txt": "b1"})
+    intact = hist.squash(landed_side, revision, "M7 squash")
+    tip = hist.commit(intact, "tip removes A", **{"a.txt": None})
+    assert not _merge_outcome(case, revision, baseline, intact, _tree(h, revision),
+                              tip=tip)
+
+
+def test_k4_updated_ticket_landed_and_other_ticket_file_changes_is_confirmed(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "k4", baseline)
+    other = hist.commit(baseline, "other ticket", **{"other.txt": "o1"})
+    ticket = hist.commit(baseline, "ticket mine", **{"mine.txt": "m1"})
+    updated = hist.merge(ticket, other, "ticket merges target")
+    landed = hist.merge(other, updated, "target lands updated ticket")
+    revision = hist.commit(updated, "further ticket part", **{"further.txt": "f1"})
+    target = hist.commit(landed, "target changes other file", **{"other.txt": "o2"})
+    squash = hist.squash(target, revision, "K4 squash")
+    assert _merge_outcome(case, revision, baseline, squash, _tree(h, revision),
+                          merged_tree=_tree(h, squash))
+
+
+def test_m8_content_added_by_a_merge_commit_and_rolled_back_is_held(case):
+    h = case.h
+    baseline = h.original_commit
+    hist = _History(h, "m8", baseline)
+    t1 = hist.commit(baseline, "T1 add a", **{"a.txt": "a1"})
+    other = hist.commit(baseline, "other ticket", **{"other.txt": "o1"})
+    hist.merge(t1, other, "clean merge")
+    (hist.root / "fixup.txt").write_text("only in the merge commit")
+    h.git_at(hist.root, "add", "-A")
+    h.git_at(hist.root, "commit", "-q", "--amend", "--no-edit")
+    updated = h.git_at(hist.root, "rev-parse", "HEAD")
+    landed = hist.merge(other, updated, "target lands the updated ticket")
+    revision = hist.commit(updated, "T2 add b", **{"b.txt": "b1"})
+    rolled = hist.commit(landed, "rollback fixup", **{"fixup.txt": None})
+    lost = hist.squash(rolled, revision, "M8 squash")
+    assert not _merge_outcome(case, revision, baseline, lost, _tree(h, revision),
+                              merged_tree=_tree(h, lost))
+    complete = hist.squash(landed, revision, "M8 complete squash")
     assert _merge_outcome(case, revision, baseline, complete, _tree(h, revision),
                           merged_tree=_tree(h, complete))

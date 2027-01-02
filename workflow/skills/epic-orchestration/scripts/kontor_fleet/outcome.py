@@ -224,10 +224,21 @@ def _retained(root, baseline, revision, merged, tip, *, squash=False):
         d._require(not fields.pop() and len(fields) % 2 == 0)
         return dict(zip(fields[1::2], fields[::2]))
 
-    def touched(*args):
-        raw = git(root, "log", "-z", "--format=", "--name-only", "--no-renames",
+    def touched(parent):
+        """Files of the ticket's own commits. A merge of the target brings in other people's work."""
+        target = set(git(root, "rev-list", "--first-parent", parent).decode().split())
+        rows = git(root, "rev-list", "--parents", "^" + baseline, revision).decode().splitlines()
+        parents = {row[0]: row[1:] for row in map(str.split, rows)}
+        mine, queue = set(), [revision]
+        while queue:
+            commit = queue.pop()
+            if commit in parents and commit not in mine:
+                mine.add(commit)
+                first, others = parents[commit][:1], parents[commit][1:]
+                queue += first + [other for other in others if other not in target]
+        raw = git(root, "log", "--no-walk", "-z", "--format=", "--name-only", "--no-renames",
                   "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
-                  "--no-show-signature", "--diff-merges=combined", *args, "--")
+                  "--no-show-signature", "--diff-merges=combined", *sorted(mine), "--")
         return {name for name in raw.split(b"\0") if name}
 
     start = changes(baseline, revision)
@@ -245,9 +256,8 @@ def _retained(root, baseline, revision, merged, tip, *, squash=False):
             git(root, "merge-base", "--is-ancestor", baseline, base)
             d._require(squash or parent == base)
             delivered = changes(base, revision)
-            if base != baseline:
-                own = touched("--first-parent", "^" + baseline, revision)
-                own |= touched("^" + base, revision)
+            d._require(delivered)
+            own = touched(parent)
             landed = changes(parent, merged)
             d._require(
                 delivered

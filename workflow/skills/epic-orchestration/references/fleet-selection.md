@@ -943,11 +943,23 @@ When a single-parent squash is checked after the ticket branch merged
 its target before review, Fleet counts the delivered change from the
 merge base of the reviewed revision and the squash commit's parent, not
 from the original baseline. That merge base must be unique and descend
-from the baseline. Every file the ticket itself touched must still have
-the reviewed content and mode in the squash and at the current tip. A
-complete re-application after a rollback is accepted. A rebased ticket
-is held when the target later changes a file from the commits below the
-rebased work. This applies to every single-parent squash. Without
+from the baseline. Fleet also counts the files the ticket's commits
+touched, including a change that was undone again, and everything that
+came in on the branch's own first-parent line since the start. For a
+branch cut from the target or fast-forwarded to it, that includes other
+work that landed there. Files that came in when the ticket branch merged
+the target are not counted. Every counted file must have the reviewed
+content and mode in the squash and at the current tip. If the target
+later changes a counted file, the ticket is held and reconciliation is
+needed. Merging the target into the branch just before the final review
+avoids most of this. A complete re-application after a rollback is
+accepted. It needs at least one new commit on the branch. A part that
+landed from another branch of the same ticket, and came into this branch
+only through a merge of the target, cannot be told apart from other
+people's work. The auditor must withhold PASS whenever such a part
+exists, also when it is still intact, with or without `merged_tree`, and
+for companions too. The way out is to rebuild the ticket branch on the
+current target. This applies to every single-parent squash. Without
 `merged_tree`, a single-parent squash is accepted only when its parent
 is that merge base and its tree matches the reviewed tree.
 
