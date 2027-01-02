@@ -55,7 +55,20 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useContext: () => undefined,
   useSyncExternalStore: <T,>(_subscribe: unknown, read: () => T) => read() }));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t, cubic: (t: number) => t, out: (easing: (t: number) => number) => easing }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
-  Pressable: "Pressable", Image: "Image", PanResponder: { create: () => ({ panHandlers: {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
+  Pressable: "Pressable", Image: "Image", PanResponder: { create: (config: Record<string, (event: never, gesture: never) => unknown>) => {
+    const call = (name: string, event: unknown, gesture?: unknown) => {
+      const handler = config[name] as ((event: unknown, gesture?: unknown) => unknown) | undefined;
+      return handler?.(event, gesture);
+    };
+    return { panHandlers: {
+      onMoveShouldSetResponderCapture: (event: unknown, gesture?: unknown) => Boolean(call("onMoveShouldSetPanResponderCapture", event, gesture)),
+      onResponderGrant: (event: unknown, gesture?: unknown) => { call("onPanResponderGrant", event, gesture); },
+      onResponderMove: (event: unknown, gesture?: unknown) => { call("onPanResponderMove", event, gesture); },
+      onResponderRelease: (event: unknown, gesture?: unknown) => { call("onPanResponderRelease", event, gesture); },
+      onResponderEnd: (event: unknown) => { call("onPanResponderEnd", event); },
+      onResponderTerminate: (event: unknown) => { call("onPanResponderTerminate", event); },
+    } };
+  } }, BackHandler: { addEventListener: () => ({ remove() {} }) },
   AccessibilityInfo: { isReduceMotionEnabled: () => Promise.resolve(false), addEventListener: () => ({ remove() {} }) },
   Animated: {
     Value: class { value: number; constructor(value: number) { this.value = value; } setValue(value: number) { this.value = value; } stopAnimation() {} },
@@ -2712,6 +2725,112 @@ describe("Start or switch sheet", () => {
       choose(s, "kontor-switch-more");
       expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
       expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true });
+    });
+
+    it("measures tile heights into uneven row heights, places cells by those rows, and keeps the measured count width for the grip", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      choose(s, "kontor-switch-more");
+      const pane = () => byTestId(s.tree, "kontor-switch-more-panel")!;
+      const grid = () => within(s.tree, "kontor-switch-more-grid").find((node) => node.props.testID === "kontor-switch-more-grid")!;
+      (grid().props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 264 } } });
+      s.render();
+      const heights: Record<string, number> = { recent: 52, activity: 52, running: 40, needs_input: 40, error: 40, all: 40, idle: 40, attention: 40,
+        favorites: 40, archived: 40, current: 40, background: 50, initializing: 40, closed: 40, earlier_error: 74, provider_blocked: 74 };
+      for (const [filter, height] of Object.entries(heights)) {
+        (byTestId(s.tree, `kontor-switch-measure-${filter}`)!.props.onLayout as (event: object) => void)({ nativeEvent: { layout: { height } } });
+      }
+      (byTestId(s.tree, "kontor-switch-measure-count-provider_blocked")!.props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 30 } } });
+      s.render();
+      const cellStyle = (filter: string) => byTestId(s.tree, `kontor-switch-more-cell-${filter}`)!.props.style as { height: number; transform: Array<{ translateY?: { value: number } }> };
+      expect([cellStyle("recent").height, cellStyle("current").height, cellStyle("provider_blocked").height]).toEqual([52, 50, 74]);
+      // Row tops: 0, 56, 100, 144, 188, 232, 286, 330. All eight rows total 404 points.
+      expect([cellStyle("recent").transform[1]!.translateY!.value, cellStyle("current").transform[1]!.translateY!.value,
+        cellStyle("initializing").transform[1]!.translateY!.value, cellStyle("provider_blocked").transform[1]!.translateY!.value]).toEqual([0, 232, 286, 330]);
+      expect((byTestId(s.tree, "kontor-switch-more-grid")!.props.style as { height: { value: number } }).height.value).toBe(404);
+      // Moving the tall label to the first row changes the rows' own heights with the new order.
+      openSort(s);
+      expect(groupLabel(s, "provider_blocked").props.trailingWidth).toBe(30);
+      clickGroup(s, "provider_blocked"); clickGroup(s, "recent");
+      // New rows: 74, 52, 40, 40, 40, 40, 50, 74 -> grid height 438; activity starts at 78, background at 310.
+      expect([cellStyle("provider_blocked").height, cellStyle("activity").height, cellStyle("background").height]).toEqual([74, 52, 50]);
+      expect([cellStyle("activity").transform[1]!.translateY!.value, cellStyle("background").transform[1]!.translateY!.value]).toEqual([78, 310]);
+      expect((byTestId(s.tree, "kontor-switch-more-grid")!.props.style as { height: { value: number } }).height.value).toBe(438);
+      expect(pane()).toBeDefined();
+    });
+
+    it("turns native panel scrolling off while sorting and back on after cancel or save", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const scrollView = (tree: Element[]) => within(tree, "kontor-switch-more-panel").find((node) => node.type === "ScrollView")!;
+      model.platform = "ios";
+      const native = sheet(); measure(native, 600);
+      choose(native, "kontor-switch-more");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(true);
+      choose(native, "kontor-switch-reorder-groups");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(false);
+      choose(native, "kontor-switch-sort-cancel");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(true);
+      choose(native, "kontor-switch-reorder-groups");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(false);
+      choose(native, "kontor-switch-sort-save");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(true);
+    });
+
+    it("keeps web panel scrolling enabled while sorting so the mouse wheel still scrolls it", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const scrollView = (tree: Element[]) => within(tree, "kontor-switch-more-panel").find((node) => node.type === "ScrollView")!;
+      model.platform = "web";
+      const web = sheet(); measure(web, 600);
+      choose(web, "kontor-switch-more");
+      expect(scrollView(web.tree).props.scrollEnabled).toBe(true);
+      choose(web, "kontor-switch-reorder-groups");
+      expect(scrollView(web.tree).props.scrollEnabled).toBe(true);
+    });
+
+    it("follows the first finger during a drag, ignores a second finger, and ends the drag when the first finger lifts", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      choose(s, "kontor-switch-more");
+      const grid = () => within(s.tree, "kontor-switch-more-grid").find((node) => node.props.testID === "kontor-switch-more-grid")!;
+      (grid().props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 288 } } });
+      s.render();
+      openSort(s);
+      const cellWidth = (288 - 4) / 2;
+      const center = (index: number) => ({ x: (index % 2) * (cellWidth + 4) + cellWidth / 2, y: 20 });
+      const start = center(0);
+      const touchEvent = (active: Array<[number, number, number]>, changed: Array<[number, number, number]>) => ({
+        nativeEvent: {
+          touches: active.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+          changedTouches: changed.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+        },
+      });
+      const tile = byTestId(s.tree, "kontor-switch-more-recent")!;
+      (tile.props.onPressIn as (event: object) => void)(touchEvent([[1, start.x, start.y]], [[1, start.x, start.y]]));
+      // The first finger moves enough to lift and claim the drag.
+      const handler = (name: string) => grid().props[name] as (...args: unknown[]) => unknown;
+      expect(handler("onMoveShouldSetResponderCapture")(touchEvent([[1, start.x + 9, start.y]], [[1, start.x + 9, start.y]]), { dx: 9, dy: 0 })).toBe(true);
+      handler("onResponderGrant")(touchEvent([[1, start.x + 9, start.y]], [[1, start.x + 9, start.y]]), { moveX: start.x + 9, moveY: start.y });
+      s.render();
+      const liftedX = () => ((byTestId(s.tree, "kontor-switch-more-lifted")!.props.style as { transform: Array<{ translateX?: { value: number } }> }).transform[0]!.translateX!.value);
+      const liftedY = () => ((byTestId(s.tree, "kontor-switch-more-lifted")!.props.style as { transform: Array<{ translateY?: { value: number } }> }).transform[1]!.translateY!.value);
+      const afterLift = { x: liftedX(), y: liftedY() };
+      expect(afterLift.x).toBeGreaterThan(3);
+      // The second finger moves far toward another cell; the lifted tile and the order do not move.
+      const target = center(4);
+      handler("onResponderMove")(touchEvent([[1, start.x + 9, start.y], [2, target.x, target.y]], [[2, target.x, target.y]]), { moveX: target.x, moveY: target.y });
+      s.render();
+      expect([liftedX(), liftedY()]).toEqual([afterLift.x, afterLift.y]);
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      // When the first finger ends while the second stays down, the drag ends and drops where it was.
+      handler("onResponderEnd")(touchEvent([[2, target.x, target.y]], [[1, start.x + 9, start.y]]));
+      s.render();
+      expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      // A later move by the remaining second finger cannot restart or move a drag.
+      handler("onResponderMove")(touchEvent([[2, target.x + 30, target.y + 30]], [[2, target.x + 30, target.y + 30]]), { moveX: target.x + 30, moveY: target.y + 30 });
+      s.render();
+      expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
     });
   });
 });

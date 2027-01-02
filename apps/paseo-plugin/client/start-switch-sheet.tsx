@@ -39,6 +39,8 @@ import { groupStatusInk, nativeFocus, outlineFrame, selectedBorder, textPrimary 
 import { ageInWords, useClock, type Clock } from "./session-time";
 import { matchesQuery, matchesStatus, type StatusFilter } from "./session-view";
 import { applyVisibleGroupOrder, moveGroup, saveSessionGroupOrder, STANDARD_GROUP_ORDER, useSessionGroupOrder } from "./session-group-order";
+import { GROUP_GRID_GAP, groupCellPosition, groupGridHeight, groupRowHeights, nearestGroupCell } from "./group-grid-layout";
+import { firstPointerId, pointerChanged, pointerIsActive, pointerIsTouching, pointerPosition } from "./group-drag-touch";
 import { useOrganizationSettings } from "./use-organization-settings";
 import { GoalQuestion } from "./goal-control";
 import { useGoalRows } from "./goal-store";
@@ -214,63 +216,9 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
 
 export const GROUP_HOLD_MS = 400;
 export const GROUP_DRAG_START = 4;
-export const GROUP_GRID_GAP = 4;
 export const GROUP_GRID_PADDING = 3;
 export const GROUP_ANIMATION_MS = 170;
-
-export type GroupCellDensity = { readonly paddingHorizontal: number; readonly gap: number; readonly iconSize: number; readonly trailingSize: number };
-
-/** At normal text size the grid keeps today's tile density unless a very narrow phone cell would break a word. */
-export function groupCellDensity(cellWidth: number, fontScale: number): GroupCellDensity {
-  if (cellWidth < 140) return fontScale > 1
-    ? { paddingHorizontal: 0, gap: 1, iconSize: 10, trailingSize: 10 }
-    : { paddingHorizontal: 0, gap: 2, iconSize: 13, trailingSize: 11 };
-  if (fontScale <= 1) return cellWidth < 150
-    ? { paddingHorizontal: 1, gap: 4, iconSize: 16, trailingSize: 16 }
-    : { paddingHorizontal: 8, gap: 6, iconSize: 16, trailingSize: 16 };
-  return { paddingHorizontal: 2, gap: 2, iconSize: 14, trailingSize: 12 };
-}
-
-/** Conservative wrapped line count for one shared cell height; the browser and native fonts vary a little by platform. */
-function estimatedTextLines(label: string, width: number, fontSize: number): number {
-  const charWidth = fontSize * 0.52, space = fontSize * 0.3;
-  let lines = 1, used = 0;
-  for (const word of label.split(" ")) {
-    let remaining = word.length * charWidth;
-    if (used > 0) {
-      if (used + space + remaining <= width) { used += space + remaining; continue; }
-      lines++; used = 0;
-    }
-    while (remaining > width) { lines++; remaining -= width; }
-    used = remaining;
-  }
-  return lines;
-}
-
-/**
- * One shared cell height for every group. It grows with the text scale to fit the wrapped label instead of letting one
- * tile push or overflow its row; at normal text size it stays today's 40pt control height.
- */
-export function groupGridCellHeight(fontScale: number, cellWidth = 144): number {
-  if (fontScale <= 1) return CONTROL_HEIGHT;
-  const density = groupCellDensity(cellWidth, fontScale);
-  const textWidth = Math.max(1, cellWidth - 2 - density.paddingHorizontal * 2 - density.iconSize - density.trailingSize - density.gap * 2);
-  const fontSize = 12 * fontScale;
-  const lines = Math.max(...STANDARD_GROUP_ORDER.map((group) => estimatedTextLines(quickFilterLabel(group), textWidth, fontSize)));
-  return Math.max(CONTROL_HEIGHT, Math.ceil(lines * 16 * fontScale + 4));
-}
-
-/** The cell whose centre is nearest to the lifted tile's centre; outside the grid this is the nearest edge cell. */
-export function nearestGroupCell(centerX: number, centerY: number, count: number, cellWidth: number, cellHeight: number): number {
-  let best = 0, bestDistance = Number.POSITIVE_INFINITY;
-  for (let index = 0; index < count; index++) {
-    const x = (index % 2) * (cellWidth + GROUP_GRID_GAP) + cellWidth / 2;
-    const y = Math.floor(index / 2) * (cellHeight + GROUP_GRID_GAP) + cellHeight / 2;
-    const distance = (centerX - x) ** 2 + (centerY - y) ** 2;
-    if (distance < bestDistance) { bestDistance = distance; best = index; }
-  }
-  return best;
-}
+export { GROUP_GRID_GAP, nearestGroupCell, groupRowHeights };
 
 function useReducedMotion(): boolean {
   const [reduce, setReduce] = useState(false);
@@ -299,18 +247,11 @@ function useReducedMotion(): boolean {
   return reduce;
 }
 
-function pointerPoint(event: GestureResponderEvent | undefined, gesture?: { moveX?: number; moveY?: number }): { x: number; y: number } {
-  const native = event?.nativeEvent as { pageX?: number; pageY?: number; clientX?: number; clientY?: number } | undefined;
-  return {
-    x: typeof native?.pageX === "number" ? native.pageX : typeof gesture?.moveX === "number" ? gesture.moveX : native?.clientX ?? 0,
-    y: typeof native?.pageY === "number" ? native.pageY : typeof gesture?.moveY === "number" ? gesture.moveY : native?.clientY ?? 0,
-  };
-}
-
-type PressState = { group: StatusFilter; startX: number; startY: number; moved: boolean; held: boolean };
+type PressState = { group: StatusFilter; startX: number; startY: number; touchId: number | string | null; moved: boolean; held: boolean };
 type DragState = {
   group: StatusFilter; startX: number; startY: number; startRootX: number; startRootY: number;
   startContentX: number; startContentY: number; startScroll: number; fromIndex: number; targetIndex: number;
+  touchId: number | string | null; height: number;
   dx: number; dy: number; lastPageX: number; lastPageY: number; claiming: boolean; captured: boolean;
 };
 type MorePanelActions = {
@@ -323,6 +264,7 @@ type MorePanelActions = {
   grant(event: GestureResponderEvent, gesture: { moveX?: number; moveY?: number }): void;
   move(event: GestureResponderEvent, gesture: { moveX?: number; moveY?: number }): void;
   release(event: GestureResponderEvent, gesture: { moveX?: number; moveY?: number }): void;
+  touchEnd(event: GestureResponderEvent): void;
   terminate(): void;
   autoScrollTick(): void;
   beginSort(): void;
@@ -351,7 +293,6 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
   sortInterceptor: RefObject<(() => boolean) | null>;
 }) {
   const toast = useToast();
-  const { fontScale } = useWindowDimensions();
   const reduceMotion = useReducedMotion();
   // The host knows only its whole archive, so a chosen project has no count before the read.
   const totalled = online && !remote && !archiveRead && !scoped;
@@ -396,6 +337,8 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
   const suppressClickRef = useRef(false);
   const autoScrollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [gridWidth, setGridWidth] = useState(0);
+  const [tileHeights, setTileHeights] = useState<Partial<Record<StatusFilter, number>>>({});
+  const [countWidths, setCountWidths] = useState<Partial<Record<StatusFilter, number>>>({});
   const scrollRef = useRef<ScrollView | null>(null);
   const scrollOffsetRef = useRef(0);
   const viewportRef = useRef({ top: 0, height: 0 });
@@ -412,19 +355,31 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
   const activeFilterRef = useRef(status);
   activeFilterRef.current = status;
   const actionsRef = useRef<MorePanelActions | null>(null);
-  const gridRef = useRef<View | null>(null);
 
   const displayOrder = sorting ? draft : savedVisible;
   const total = displayOrder.length;
   const gridWidthValue = gridWidth || 288;
   const cellWidth = Math.max(0, (gridWidthValue - GROUP_GRID_GAP) / 2);
-  const cellHeight = groupGridCellHeight(fontScale, cellWidth);
-  const density = groupCellDensity(cellWidth, fontScale);
-  // Lift the preview a little above the finger so the empty target cell stays visible underneath it.
-  const liftRaise = Math.min(18, Math.round(cellHeight * 0.32));
-  const rows = Math.ceil(total / 2);
-  const gridHeight = rows * cellHeight + Math.max(0, rows - 1) * GROUP_GRID_GAP;
-  const cellPosition = (index: number) => ({ x: (index % 2) * (cellWidth + GROUP_GRID_GAP), y: Math.floor(index / 2) * (cellHeight + GROUP_GRID_GAP) });
+  const rowHeights = useMemo(() => groupRowHeights(displayOrder.map((group) => tileHeights[group]), CONTROL_HEIGHT), [displayOrder, tileHeights]);
+  const rowHeightsRef = useRef(rowHeights);
+  rowHeightsRef.current = rowHeights;
+  const gridHeight = groupGridHeight(rowHeights, GROUP_GRID_GAP);
+  const gridHeightRef = useRef(gridHeight);
+  gridHeightRef.current = gridHeight;
+  const gridHeightAnimRef = useRef<Animated.Value | null>(null);
+  if (gridHeightAnimRef.current === null) gridHeightAnimRef.current = new Animated.Value(gridHeight);
+  const gridHeightAnim = gridHeightAnimRef.current;
+  const previousGridHeightRef = useRef(gridHeight);
+  const cellPosition = (index: number) => groupCellPosition(index, cellWidth, rowHeights, GROUP_GRID_GAP);
+  const rowHeightAt = (index: number) => rowHeights[Math.floor(index / 2)] ?? CONTROL_HEIGHT;
+  const measureTile = (filter: StatusFilter, height: number) => {
+    if (!Number.isFinite(height) || height <= 0) return;
+    setTileHeights((previous) => Math.abs((previous[filter] ?? -1) - height) < 0.05 ? previous : { ...previous, [filter]: height });
+  };
+  const measureCount = (filter: StatusFilter, width: number) => {
+    if (!Number.isFinite(width) || width <= 0) return;
+    setCountWidths((previous) => Math.abs((previous[filter] ?? -1) - width) < 0.05 ? previous : { ...previous, [filter]: width });
+  };
   const animatedCell = (group: StatusFilter) => {
     let pair = cellAnimations.current.get(group);
     if (!pair) { pair = { x: new Animated.Value(0), y: new Animated.Value(0) }; cellAnimations.current.set(group, pair); }
@@ -455,11 +410,15 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     const index = visible.indexOf(group);
     if (index < 0 || cellWidth <= 0) return false;
     const position = cellPosition(index), scroll = scrollOffsetRef.current;
+    const rowHeight = rowHeightAt(index);
+    // Lift the preview a little above the finger so the empty target cell stays visible underneath it.
+    const liftRaise = Math.min(18, Math.round(rowHeight * 0.32));
     dragStartOrderRef.current = visible;
     const liftYStart = GROUP_GRID_PADDING + position.y - scroll - liftRaise;
     dragRef.current = {
       group, startX, startY, startRootX: GROUP_GRID_PADDING + position.x, startRootY: liftYStart,
-      startContentX: position.x + cellWidth / 2, startContentY: position.y + cellHeight / 2 - liftRaise, startScroll: scroll,
+      startContentX: position.x + cellWidth / 2, startContentY: position.y + rowHeight / 2 - liftRaise, startScroll: scroll,
+      touchId: pressRef.current?.touchId ?? null, height: rowHeight,
       fromIndex: index, targetIndex: index, dx: 0, dy: 0, lastPageX: startX, lastPageY: startY, claiming: false, captured: false,
     };
     setDragging(group);
@@ -475,7 +434,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     drag.dx = dx; drag.dy = dy; drag.lastPageX = pageX; drag.lastPageY = pageY;
     liftX.setValue(drag.startRootX + dx);
     liftY.setValue(drag.startRootY + dy);
-    const target = nearestGroupCell(drag.startContentX + dx, drag.startContentY + dy + (scrollOffsetRef.current - drag.startScroll), draftRef.current.length, cellWidth, cellHeight);
+    const target = nearestGroupCell(drag.startContentX + dx, drag.startContentY + dy + (scrollOffsetRef.current - drag.startScroll), draftRef.current.length, cellWidth, rowHeightsRef.current, GROUP_GRID_GAP);
     if (target !== drag.targetIndex) {
       const from = draftRef.current.indexOf(drag.group);
       if (from >= 0 && from !== target) setDraftOrder(moveGroup(draftRef.current, from, target));
@@ -531,21 +490,29 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
 
   const actions: MorePanelActions = {
     pressIn(group, event) {
-      const point = pointerPoint(event);
+      if (dragRef.current || pressRef.current) return;
+      const touchId = firstPointerId(event);
+      const point = pointerPosition(event, touchId) ?? { x: 0, y: 0 };
       stopHoldTimer();
       suppressClickRef.current = false;
-      pressRef.current = { group, startX: point.x, startY: point.y, moved: false, held: false };
+      pressRef.current = { group, startX: point.x, startY: point.y, touchId, moved: false, held: false };
       if (!sortingRef.current) holdTimerRef.current = setTimeout(() => { actionsRef.current?.holdFired(group); }, GROUP_HOLD_MS);
     },
-    pressOut(group) {
-      if (pressRef.current?.group === group) { stopHoldTimer(); pressRef.current = null; }
+    pressOut(group, event) {
+      const press = pressRef.current;
+      if (press?.group === group) {
+        if (event && !pointerChanged(event, press.touchId)) return;
+        stopHoldTimer(); pressRef.current = null;
+      }
       const drag = dragRef.current;
       if (drag && drag.group === group && !drag.captured && !drag.claiming) endDrag(false);
     },
     touchMove(group, event) {
       const press = pressRef.current;
       if (!press || press.group !== group || sortingRef.current || press.held) return;
-      const point = pointerPoint(event), distance = Math.hypot(point.x - press.startX, point.y - press.startY);
+      const point = pointerPosition(event, press.touchId);
+      if (!point) return;
+      const distance = Math.hypot(point.x - press.startX, point.y - press.startY);
       if (distance > 10) { stopHoldTimer(); press.moved = true; suppressClickRef.current = true; }
     },
     press(group) {
@@ -569,7 +536,9 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     },
     moveCapture(event, gesture) {
       const press = pressRef.current, drag = dragRef.current;
-      const distance = Math.hypot(gesture.dx, gesture.dy);
+      const anchor = drag ?? press;
+      const point = anchor ? pointerPosition(event, anchor.touchId, gesture) : null;
+      const distance = point && anchor ? Math.hypot(point.x - anchor.startX, point.y - anchor.startY) : Math.hypot(gesture.dx, gesture.dy);
       if (!sortingRef.current) {
         if (press && distance > 10) { stopHoldTimer(); press.moved = true; suppressClickRef.current = true; }
         return false;
@@ -582,8 +551,8 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       if (press && distance > GROUP_DRAG_START && beginLift(press.group, press.startX, press.startY, draftRef.current)) {
         dragRef.current!.claiming = true;
         setSelectedGroup(null);
-        const point = pointerPoint(event, gesture);
-        updateDragPosition(point.x || press.startX, point.y || press.startY, false);
+        const startPoint = pointerPosition(event, dragRef.current!.touchId, gesture);
+        if (startPoint) updateDragPosition(startPoint.x, startPoint.y, false);
         return true;
       }
       return false;
@@ -593,19 +562,35 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       if (!drag) return;
       drag.captured = true; drag.claiming = false;
       measureViewport();
-      const point = pointerPoint(event, gesture);
-      if (point.x || point.y) updateDragPosition(point.x, point.y, true);
+      const point = pointerPosition(event, drag.touchId, gesture);
+      if (point) updateDragPosition(point.x, point.y, true);
     },
     move(event, gesture) {
-      const point = pointerPoint(event, gesture);
-      updateDragPosition(point.x, point.y, true);
+      const drag = dragRef.current;
+      if (!drag) return;
+      const point = pointerPosition(event, drag.touchId, gesture);
+      if (point) updateDragPosition(point.x, point.y, true);
     },
     release(event, gesture) {
       const drag = dragRef.current;
+      if (drag && pointerIsTouching(event, drag.touchId)) return;
       if (drag) {
-        const point = pointerPoint(event, gesture);
-        if (point.x || point.y) updateDragPosition(point.x, point.y, false);
+        const point = pointerPosition(event, drag.touchId, gesture);
+        if (point) updateDragPosition(point.x, point.y, false);
       }
+      endDrag(false);
+    },
+    touchEnd(event) {
+      const drag = dragRef.current;
+      if (!drag || drag.touchId === null) return;
+      const native = event.nativeEvent as { touches?: readonly unknown[]; type?: string } | undefined;
+      // The last finger lifting is handled by release; a cancel is reverted by terminate. Only a first finger lifting
+      // while another finger keeps the gesture alive needs to end the drag here.
+      if (!Array.isArray(native?.touches) || native.touches.length === 0) return;
+      if (native.type === "touchcancel") return;
+      if (pointerIsActive(event, drag.touchId)) return;
+      const point = pointerPosition(event, drag.touchId);
+      if (point) updateDragPosition(point.x, point.y, false);
       endDrag(false);
     },
     terminate() { endDrag(true); },
@@ -616,7 +601,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
       if (height <= 0) return;
       const direction = drag.lastPageY < top + 36 ? -1 : drag.lastPageY > top + height - 36 ? 1 : 0;
       if (!direction) { stopAutoScroll(); return; }
-      const maxScroll = Math.max(0, GROUP_GRID_PADDING * 2 + gridHeight - height);
+      const maxScroll = Math.max(0, GROUP_GRID_PADDING * 2 + gridHeightRef.current - height);
       const next = Math.max(0, Math.min(maxScroll, scrollOffsetRef.current + direction * 8));
       if (next === scrollOffsetRef.current) return;
       scrollOffsetRef.current = next;
@@ -684,6 +669,7 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     onPanResponderGrant: (event, gesture) => { actionsRef.current?.grant(event, gesture); },
     onPanResponderMove: (event, gesture) => { actionsRef.current?.move(event, gesture); },
     onPanResponderRelease: (event, gesture) => { actionsRef.current?.release(event, gesture); },
+    onPanResponderEnd: (event) => { actionsRef.current?.touchEnd(event); },
     onPanResponderTerminate: () => { actionsRef.current?.terminate(); },
     onPanResponderTerminationRequest: () => false,
   }), []);
@@ -704,7 +690,18 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
         ]).start();
       }
     });
-  }, [displayOrder, gridWidthValue, cellHeight, reduceMotion]);
+  }, [displayOrder, gridWidthValue, rowHeights, reduceMotion]);
+
+  useEffect(() => {
+    const previous = previousGridHeightRef.current;
+    previousGridHeightRef.current = gridHeight;
+    gridHeightAnim.stopAnimation?.();
+    if (!sortingRef.current || reduceMotion || Math.abs(previous - gridHeight) <= 0.5) {
+      gridHeightAnim.setValue(gridHeight);
+    } else {
+      Animated.timing(gridHeightAnim, { toValue: gridHeight, duration: GROUP_ANIMATION_MS, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+    }
+  }, [gridHeight, reduceMotion]);
 
   useEffect(() => {
     if (!sorting) { sortInterceptor.current = null; return undefined; }
@@ -736,8 +733,9 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
 
   const renderTile = (filter: StatusFilter, index: number) => <MoreItem key={filter} ref={tileRefFor(filter)} testID={`kontor-switch-more-${filter}`}
     label={quickFilterLabel(filter)} icon={QUICK_FILTER_ICONS[filter]} iconColor={groupStatusInk(filter, colors)}
-    iconNode={filter === "running" ? <ComposerPulse colors={colors} size={density.iconSize} name="Play" /> : undefined}
-    help={stateHelp(filter, shown[filter])} selected={status === filter} count={shown[filter]?.text} colors={colors} density={density}
+    iconNode={filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" /> : undefined}
+    help={stateHelp(filter, shown[filter])} selected={status === filter} count={shown[filter]?.text} colors={colors}
+    trailingWidth={countWidths[filter]}
     sorting={sorting} position={index} total={total} selectedForMove={selectedGroup === filter}
     onPress={() => { actionsRef.current?.press(filter); }}
     onPressIn={(event) => { actionsRef.current?.pressIn(filter, event); }}
@@ -745,53 +743,74 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
     onTouchMove={(event) => { actionsRef.current?.touchMove(filter, event); }} />;
 
   const sortButton = (label: string, testID: string, onPress: () => void, primary = false) => <Pressable key={testID} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flex: 1, minWidth: 0, minHeight: CONTROL_HEIGHT, paddingHorizontal: 4, borderRadius: 8,
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexGrow: 1, flexShrink: 0, minHeight: CONTROL_HEIGHT, paddingHorizontal: 8, borderRadius: 8,
       alignItems: "center", justifyContent: "center", borderWidth: primary ? 2 : 1, opacity: pressed ? 0.85 : 1,
       borderColor: focused ? colors.foreground : primary ? colors.accent : colors.border,
       backgroundColor: primary ? colors.accent : undefined })}>
-    <Text numberOfLines={1} style={{ color: primary ? colors.accentForeground : colors.foreground, fontSize: 13, fontWeight: "600", textAlign: "center" }}>{label}</Text>
+    <Text style={{ color: primary ? colors.accentForeground : colors.foreground, fontSize: 13, fontWeight: "600", textAlign: "center" }}>{label}</Text>
   </Pressable>;
 
   const noSelect = Platform.OS === "web" ? { userSelect: "none" as const } : {};
+  const trailingFor = (group: StatusFilter) => countWidths[group] && countWidths[group]! > 0 ? countWidths[group]! : 16;
   const liftedContents = (group: StatusFilter) => {
     const ink = textPrimary(colors);
     return <>
-      <Icon name={QUICK_FILTER_ICONS[group]} size={density.iconSize} color={ink} />
-      <Text style={{ flex: 1, minWidth: 0, color: ink, fontSize: 12, lineHeight: 16 }}>{quickFilterLabel(group)}</Text>
-      <Icon name="GripVertical" size={density.trailingSize} color={ink} />
+      <Icon name={QUICK_FILTER_ICONS[group]} size={16} color={ink} />
+      <Text style={{ flex: 1, color: ink, fontSize: 12, lineHeight: 16 }}>{quickFilterLabel(group)}</Text>
+      <View style={{ width: trailingFor(group), flexShrink: 0, alignItems: "center", justifyContent: "center", overflow: "visible" }}>
+        <Icon name="GripVertical" size={16} color={ink} />
+      </View>
     </>;
   };
 
   return <View testID="kontor-switch-more-panel" style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
+      scrollEnabled={Platform.OS === "web" ? true : !sorting}
       onScroll={(event) => { scrollOffsetRef.current = event.nativeEvent.contentOffset.y; }}
       onLayout={(event) => { viewportRef.current = { ...viewportRef.current, height: event.nativeEvent.layout.height }; }}
       style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ padding: GROUP_GRID_PADDING }}>
-      <View
-        ref={gridRef}
+      <Animated.View
         testID="kontor-switch-more-grid"
         role="group"
         accessibilityLabel="Session groups"
         {...(Platform.OS === "web" ? { onContextMenu: (event: { preventDefault(): void }) => event.preventDefault() } as object : {})}
         {...responder.panHandlers}
         onLayout={(event) => { const next = event.nativeEvent.layout.width; if (Math.abs(next - gridWidth) > 0.5) setGridWidth(next); }}
-        style={{ height: gridHeight, position: "relative", ...noSelect, ...(Platform.OS === "web" ? { touchAction: sorting ? "none" : "auto" } : {}) }}>
+        style={{ height: gridHeightAnim, position: "relative", ...noSelect, ...(Platform.OS === "web" ? { touchAction: sorting ? "none" : "auto" } : {}) }}>
         {displayOrder.flatMap((filter, index) => {
-          const position = cellPosition(index), cell = animatedCell(filter), lifted = draggingGroup === filter;
+          const position = cellPosition(index), height = rowHeightAt(index), cell = animatedCell(filter), lifted = draggingGroup === filter;
           return [
             ...(lifted ? [<View key={`${filter}:placeholder`} testID={`kontor-switch-more-placeholder-${filter}`} accessible accessibilityLabel={`Empty cell, position ${index + 1} of ${total}`}
-              pointerEvents="none" style={{ position: "absolute", left: position.x, top: position.y, width: cellWidth, height: cellHeight, borderRadius: 7,
-                borderWidth: selectedBorder(colors), borderStyle: "dashed", borderColor: textPrimary(colors) }} />] : []),
-            <Animated.View key={filter} testID={`kontor-switch-more-cell-${filter}`} style={{ position: "absolute", left: 0, top: 0, width: cellWidth, height: cellHeight,
+              pointerEvents="none" style={{ position: "absolute", left: position.x, top: position.y, width: cellWidth, height, borderRadius: 7, overflow: "hidden",
+                borderWidth: selectedBorder(colors), borderStyle: "dashed", borderColor: textPrimary(colors) }}>
+              <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: colors.accent, opacity: 0.18 }} />
+            </View>] : []),
+            <Animated.View key={filter} testID={`kontor-switch-more-cell-${filter}`} style={{ position: "absolute", left: 0, top: 0, width: cellWidth, height,
               opacity: lifted ? 0 : 1, transform: [{ translateX: cell.x }, { translateY: cell.y }], ...noSelect }}>
               {renderTile(filter, index)}
             </Animated.View>,
           ];
         })}
-      </View>
+        {savedVisible.map((filter) => {
+          const active = status === filter, ink = active ? textPrimary(colors) : undefined;
+          return <View key={`measure:${filter}`} testID={`kontor-switch-measure-${filter}`}
+            pointerEvents="none" accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+            {...(Platform.OS === "web" ? { "aria-hidden": true } as object : {})}
+            onLayout={(event) => { measureTile(filter, event.nativeEvent.layout.height); }}
+            style={{ position: "absolute", left: 0, top: 0, width: cellWidth, minHeight: CONTROL_HEIGHT, opacity: 0, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 7,
+              ...outlineFrame(colors, active, 8), backgroundColor: active ? colors.surface2 : colors.surface1 }}>
+            {ink ? <Icon name={QUICK_FILTER_ICONS[filter]} size={16} color={ink} />
+              : filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" />
+              : <Icon name={QUICK_FILTER_ICONS[filter]} size={16} color={groupStatusInk(filter, colors)} />}
+            <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{quickFilterLabel(filter)}</Text>
+            {shown[filter]?.text ? <Text testID={`kontor-switch-measure-count-${filter}`} onLayout={(event) => { measureCount(filter, event.nativeEvent.layout.width); }}
+              style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{shown[filter].text}</Text> : null}
+          </View>;
+        })}
+      </Animated.View>
     </ScrollView>
     {sorting
-      ? <View testID="kontor-switch-more-sort-actions" style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: CONTROL_HEIGHT, marginTop: 4, paddingHorizontal: GROUP_GRID_PADDING }}>
+      ? <View testID="kontor-switch-more-sort-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, minHeight: CONTROL_HEIGHT, marginTop: 4, paddingHorizontal: GROUP_GRID_PADDING }}>
           {sortButton("Reset", "kontor-switch-sort-reset", () => actionsRef.current?.resetSort())}
           {sortButton("Cancel", "kontor-switch-sort-cancel", () => actionsRef.current?.cancelSort())}
           {sortButton("Save", "kontor-switch-sort-save", () => actionsRef.current?.saveSort(), true)}
@@ -805,32 +824,34 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
         </View>}
     <Text testID="kontor-switch-sort-announcement" role="status" aria-live="polite" accessibilityLiveRegion="polite"
       style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", opacity: 0 }}>{announcement}</Text>
-    {draggingGroup ? <Animated.View pointerEvents="none" testID="kontor-switch-more-lifted" style={{ position: "absolute", left: 0, top: 0, width: cellWidth, height: cellHeight,
+    {draggingGroup ? <Animated.View pointerEvents="none" testID="kontor-switch-more-lifted" style={{ position: "absolute", left: 0, top: 0, width: cellWidth, height: dragRef.current?.height ?? CONTROL_HEIGHT,
       zIndex: 20, elevation: 16, transform: [{ translateX: liftX }, { translateY: liftY }, { scale: 1.06 }],
       shadowColor: "#000", shadowOpacity: 0.3, shadowRadius: 10, shadowOffset: { width: 0, height: 6 }, ...noSelect }}>
-      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: density.gap, borderRadius: 7, ...outlineFrame(colors, true, density.paddingHorizontal), backgroundColor: colors.surface2 }}>
+      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 7, ...outlineFrame(colors, true, 8), backgroundColor: colors.surface2 }}>
         {liftedContents(draggingGroup)}
       </View>
     </Animated.View> : null}
   </View>;
 }
 
-const DEFAULT_ITEM_DENSITY: GroupCellDensity = { paddingHorizontal: 8, gap: 6, iconSize: 16, trailingSize: 16 };
-
-function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref, sorting = false, position = 0, total = 0, selectedForMove = false, density = DEFAULT_ITEM_DENSITY, onPressIn, onPressOut, onTouchMove }: {
+function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref, sorting = false, position = 0, total = 0, selectedForMove = false, trailingWidth, onPressIn, onPressOut, onTouchMove }: {
   label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View>;
-  sorting?: boolean; position?: number; total?: number; selectedForMove?: boolean; density?: GroupCellDensity;
+  sorting?: boolean; position?: number; total?: number; selectedForMove?: boolean; trailingWidth?: number;
   onPressIn?(event: GestureResponderEvent): void; onPressOut?(event: GestureResponderEvent): void; onTouchMove?(event: GestureResponderEvent): void;
 }) {
   const hint = useControlHelp(sorting ? "" : help, ref), active = sorting ? selectedForMove : selected, ink = active ? textPrimary(colors) : undefined;
   const labelText = sorting ? `${label}, position ${position + 1} of ${total}` : count ? `${label}, ${count}` : label;
+  // Sort mode keeps the exact trailing room the count has in normal mode, so the label wraps and the row keeps its height.
+  const trailing = sorting ? (trailingWidth && trailingWidth > 0 ? trailingWidth : 16) : 0;
   return <Pressable {...hint.bindings} {...NO_PRESS_DELAY} testID={testID} accessibilityRole="button" accessibilityLabel={labelText} aria-pressed={active} accessibilityState={{ selected: active }}
     onPressIn={onPressIn} onPressOut={onPressOut} onPress={() => { hint.dismiss(); onPress(); }} onTouchMove={onTouchMove} onTouchCancel={onPressOut} onPointerCancel={(event) => { onPressOut?.(event as unknown as GestureResponderEvent); }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: "100%", height: "100%", minHeight: 0, flexDirection: "row", alignItems: "center", gap: density.gap,
-      borderRadius: 7, ...outlineFrame(colors, active || nativeFocus(focused), density.paddingHorizontal), backgroundColor: pressed || active ? colors.surface2 : colors.surface1 })}>
-    {ink ? <Icon name={icon} size={density.iconSize} color={ink} /> : iconNode ?? <Icon name={icon} size={density.iconSize} color={iconColor ?? colors.foreground} />}
-    <Text style={{ flex: 1, minWidth: 0, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{label}</Text>
-    {sorting ? <Icon name="GripVertical" size={density.trailingSize} color={ink ?? colors.foregroundMuted} />
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: "100%", height: "100%", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
+      borderRadius: 7, ...outlineFrame(colors, active || nativeFocus(focused), 8), backgroundColor: pressed || active ? colors.surface2 : colors.surface1 })}>
+    {ink ? <Icon name={icon} size={16} color={ink} /> : iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
+    <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{label}</Text>
+    {sorting ? <View style={{ width: trailing, flexShrink: 0, alignItems: "center", justifyContent: "center", overflow: "visible" }}>
+        <Icon name="GripVertical" size={16} color={ink ?? colors.foregroundMuted} />
+      </View>
       : count ? <Text style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
   </Pressable>;
 }
