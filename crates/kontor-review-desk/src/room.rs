@@ -227,8 +227,51 @@ pub fn key(repository: &str, number: u64) -> String {
 /// # Errors
 /// Names the step that failed. An empty change is refused.
 pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<ChangedFile>, String> {
+    prepare_files(bare, pr, room, false)
+}
+
+/// Recheck the frozen input without overwriting the room or making a workspace.
+pub(crate) fn reopen(
+    work: &Path,
+    pr: &PullRequest,
+    name: &str,
+) -> Result<(PathBuf, Vec<ChangedFile>), String> {
+    let prefix = format!("{}-", key(&pr.repository, pr.number));
+    let suffix = name
+        .strip_prefix(&prefix)
+        .ok_or("the saved room belongs to another PR")?;
+    if suffix.len() != 32 || !suffix.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the saved room name is invalid".into());
+    }
+    let rooms = work
+        .join("rooms")
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let room = rooms.join(name);
+    if room.is_symlink()
+        || !room.is_dir()
+        || !room.join("code").is_dir()
+        || room.join("code").is_symlink()
+        || !room.join("about.md").is_file()
+    {
+        return Err("the original review room is unavailable".into());
+    }
+    let url = format!("https://github.com/{}.git", pr.repository);
+    let bare = fetch(&work.join("repos"), &url, pr)?;
+    let files = prepare_files(&bare, pr, &room, true)?;
+    Ok((room, files))
+}
+
+fn prepare_files(
+    bare: &Path,
+    pr: &PullRequest,
+    room: &Path,
+    existing: bool,
+) -> Result<Vec<ChangedFile>, String> {
     let code = room.join("code");
-    fs::create_dir_all(&code).map_err(|e| e.to_string())?;
+    if !existing {
+        fs::create_dir_all(&code).map_err(|e| e.to_string())?;
+    }
     refuse_repository(room)?;
     refuse_huge(bare, &pr.head)?;
     let span = format!("{}...{}", pr.base, pr.head);
@@ -244,15 +287,19 @@ pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<Changed
     if change.len() > LARGEST_DIFF {
         return Err("the change is too large for one review".to_owned());
     }
-    fs::write(
-        room.join("change.diff"),
-        // Reading tools refuse a file with a zero byte.
-        change
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>()
-            .join(&b"\\0"[..]),
-    )
-    .map_err(|e| e.to_string())?;
+    // Reading tools refuse a file with a zero byte.
+    let visible = change
+        .split(|byte| *byte == 0)
+        .collect::<Vec<_>>()
+        .join(&b"\\0"[..]);
+    let path = room.join("change.diff");
+    if existing {
+        if path.is_symlink() || fs::read(&path).map_err(|e| e.to_string())? != visible {
+            return Err("the saved room no longer contains the reviewed diff".into());
+        }
+    } else {
+        fs::write(path, visible).map_err(|e| e.to_string())?;
+    }
     let names = diff(&["--no-renames", "--numstat", "-z"])?;
     let patch = diff(&["--no-renames", "--unified=0"])?;
 
@@ -286,6 +333,10 @@ pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<Changed
     }
     if files.is_empty() {
         return Err("the pull request changes nothing".to_owned());
+    }
+
+    if existing {
+        return Ok(files);
     }
 
     let mut archive = git(bare)
@@ -607,6 +658,15 @@ mod tests {
             assert!(unreadable.iter().any(|f| f.path == path), "{path}");
         }
         assert!(!fs::read(room.join("change.diff")).unwrap().contains(&0));
+        prepare_files(&bare, &pr, &room, true).unwrap();
+        let original = fs::read(room.join("change.diff")).unwrap();
+        fs::write(room.join("change.diff"), "another review").unwrap();
+        assert!(prepare_files(&bare, &pr, &room, true).is_err());
+        assert_eq!(
+            fs::read_to_string(room.join("change.diff")).unwrap(),
+            "another review"
+        );
+        fs::write(room.join("change.diff"), original).unwrap();
         assert!(
             fs::read_to_string(room.join("change.diff"))
                 .unwrap()

@@ -255,7 +255,7 @@ impl Shift {
             None => {
                 let command = live.paseo.to_str().ok_or("the paseo path is not text")?;
                 let paseo: Arc<dyn PaseoTransport> =
-                    Arc::new(session::paseo(command, "kontor-review-desk")?);
+                    Arc::new(session::paseo(command, "kontor-review-desk")?.with_review_history());
                 Arc::clone(self.paseo.insert(paseo))
             }
         };
@@ -1053,11 +1053,10 @@ fn decision(
         && let Some(seat) = record.checker.as_ref().and_then(|c| c.seat.as_ref())
     {
         let ready = record.waiting_for.iter().any(|role| {
-            models.advisors.get(role).is_some_and(|routes| {
-                routes
-                    .iter()
-                    .any(|route| route.company != seat.model.company)
-            })
+            models
+                .advisors
+                .get(role)
+                .is_some_and(|routes| routes.iter().any(|route| route.independent_of(&seat.model)))
         });
         return if ready {
             Decision::Work
@@ -1449,27 +1448,51 @@ impl Job {
 
         let (folder, asked, earlier) = (self.live.folder.clone(), pr.clone(), open.earlier());
         let turn = self.rooms.lock().await;
-        let (room, files) =
-            tokio::task::spawn_blocking(move || room::open(&folder, &asked, earlier.as_deref()))
-                .await
-                .map_err(|e| e.to_string())??;
-        let title = room::title(&pr.title, &reference);
+        let waiting = journal.snapshot().limited.into_values().next();
+        let previous = waiting.as_ref().map(|t| t.room.clone());
+        let (room, files) = tokio::task::spawn_blocking(move || match previous {
+            Some(name) => room::reopen(&folder, &asked, &name),
+            None => room::open(&folder, &asked, earlier.as_deref()),
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let timeout = Duration::from_secs(self.config.settings.timeout_minutes * 60);
-        let desk = Desk::open(
-            &*self.paseo,
-            &self.live.project,
-            &room,
-            &title,
-            timeout,
-            &self.config.settings.companies,
-        )
-        .await?
+        let companies = &self.config.settings.companies;
+        let desk = if let Some(saved) = waiting {
+            if fs::read_to_string(workspace_of(&room)).ok().as_deref()
+                != Some(saved.workspace.as_str())
+            {
+                return Err("the limited chat's workspace no longer matches".into());
+            }
+            Desk::reopen(
+                &*self.paseo,
+                &self.live.project,
+                &room,
+                &saved.workspace,
+                timeout,
+                companies,
+            )
+            .await?
+        } else {
+            let title = room::title(&pr.title, &reference);
+            let desk = Desk::open(
+                &*self.paseo,
+                &self.live.project,
+                &room,
+                &title,
+                timeout,
+                companies,
+            )
+            .await?;
+            fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
+            desk
+        }
         .with_stop(self.live.folder.join("STOP"));
-        fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
         drop(turn);
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
+            ("reviewAttempt".into(), journal.snapshot().attempt),
         ]);
         let review = check::check_with(
             &desk,
@@ -1530,9 +1553,7 @@ impl Job {
                     .advisors
                     .get(&missing.specialist)
                     .is_some_and(|routes| {
-                        routes
-                            .iter()
-                            .any(|route| route.company != seat.model.company)
+                        routes.iter().any(|route| route.independent_of(&seat.model))
                     })
                 {
                     waiting_for.clear();
@@ -2370,6 +2391,11 @@ mod rounds {
     #[derive(Debug, Clone)]
     struct Agent {
         id: String,
+        workspace: String,
+        previous: Vec<String>,
+        labels: Value,
+        mode: Value,
+        effort: Value,
         provider: String,
         model: String,
         seat: String,
@@ -2384,6 +2410,14 @@ mod rounds {
 
     #[derive(Debug, Default)]
     struct World {
+        zero_resumed: bool,
+        zero_case: &'static str,
+        zero_interim: bool,
+        zero_relapse: bool,
+        old_paseo: bool,
+        switched_running: usize,
+        bad_move: bool,
+        sends: usize,
         says: BTreeMap<(String, String), Says>,
         probe_fail: Vec<String>,
         stop_fails: bool,
@@ -2418,14 +2452,14 @@ mod rounds {
     }
 
     fn agent_json(agent: &Agent, status: &str) -> Value {
-        json!({"id": agent.id, "provider": agent.provider, "model": agent.model, "cwd": agent.cwd,
+        json!({"id": agent.id,"workspaceId": agent.workspace, "labels":agent.labels,"currentModeId":agent.mode,"effectiveThinkingOptionId":agent.effort, "provider": agent.provider, "model": agent.model, "cwd": agent.cwd,
             "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options})
     }
 
     #[async_trait::async_trait]
     impl PaseoTransport for Paseo {
         async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
-            Ok(serde_json::from_value(json!({"serverId": "srv", "version": "1"})).unwrap())
+            Ok(serde_json::from_value(json!({"serverId": "srv", "version": if self.0.lock().unwrap().old_paseo {"0.21.0"} else {"0.22.4"},"features":{"agentRequestReceipts":true}})).unwrap())
         }
 
         async fn run(&self, command: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
@@ -2439,6 +2473,16 @@ mod rounds {
             ))
         }
 
+        async fn request_unless_stopped(
+            &self,
+            request: &PaseoRpc,
+            stop: &std::path::Path,
+        ) -> RuntimeResult<Option<PaseoFrame>> {
+            if stop.exists() {
+                return Ok(None);
+            }
+            self.request(request).await.map(Some)
+        }
         async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<Value>> {
             unreachable!()
         }
@@ -2548,6 +2592,11 @@ mod rounds {
                         }
                     };
                     let agent = Agent {
+                        workspace: text(&message["workspaceId"]),
+                        previous: vec![],
+                        labels: message["labels"].clone(),
+                        mode: config["modeId"].clone(),
+                        effort: config["thinkingOptionId"].clone(),
                         id: format!("agent-{}", world.agents.len() + 1),
                         provider,
                         running: if probe {
@@ -2575,15 +2624,53 @@ mod rounds {
                     world.agents.push(agent);
                     json!({"status": "agent_created", "agent": created})
                 }
+                "agent.provider.switch.request" => {
+                    let id = text(&message["agentId"]);
+                    let index = world.agents.iter().position(|a| a.id == id).unwrap();
+                    let model = text(&message["model"]);
+                    let seat = world.agents[index].seat.clone();
+                    let says = world.says.get(&(model.clone(), seat.clone())).cloned();
+                    let bad = world.bad_move;
+                    let running = world.switched_running;
+                    let a = &mut world.agents[index];
+                    assert!(!a.active);
+                    assert!(message["providerOptions"].is_object());
+                    a.running = running;
+                    a.options = message["providerOptions"].clone();
+                    a.mode = message["modeId"].clone();
+                    a.effort = message["thinkingOptionId"].clone();
+                    if bad {
+                        a.options = json!({});
+                    }
+                    a.previous.push(a.model.clone());
+                    a.provider = text(&message["provider"]);
+                    a.model = model;
+                    a.turn += 1;
+                    a.lost = matches!(says, Some(Says::Lost));
+                    a.answer = match says {
+                        Some(Says::Report(body)) => body,
+                        Some(Says::Refuse) => "You've hit your limit".into(),
+                        _ if seat == "REV A" => checker("", ""),
+                        _ => specialist(0, "cannot_tell"),
+                    };
+                    json!({"agentId":id,"accepted":true,"agent":agent_json(a,"idle")})
+                }
                 "fetch_agent_request" => {
                     let id = text(&message["agentId"]);
+                    let interim = world.zero_interim && world.sends == 2;
+                    if interim {
+                        // Finish streaming independently of subsequent timeline reads.
+                        world.zero_interim = false;
+                    }
                     let (status, finished) = {
                         let agent = world
                             .agents
                             .iter_mut()
                             .find(|agent| agent.id == id)
                             .unwrap();
-                        let status = if agent.lost {
+                        let status = if interim {
+                            "running"
+                        } else if agent.lost {
                             "lost"
                         } else if agent.running > 0 {
                             agent.running -= 1;
@@ -2609,14 +2696,158 @@ mod rounds {
                 "fetch_agent_timeline_request" => {
                     let id = text(&message["agentId"]);
                     let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
-                    let seq = agent.turn + 1;
-                    json!({"direction": "tail", "projection": "projected", "entries": [
-                        {"item": {"type": "assistant_message", "text": agent.answer},
-                            "seqStart": seq, "seqEnd": seq}]})
+                    let crossing = world.zero_case.starts_with("cross-");
+                    let seq = if crossing { 5 } else { agent.turn * 3 + 1 };
+                    let mut entries = vec![
+                        json!({"item":{"type":"assistant_message","text":agent.answer},"seqStart":seq,"seqEnd":seq}),
+                    ];
+                    if agent.answer == "You've hit your limit"
+                        && agent.provider.starts_with("claude")
+                    {
+                        let resumed = world.zero_resumed;
+                        entries.push(json!({"seqStart":seq+1,"seqEnd":seq+1,"item":{"type":"plugin","pluginId":"zerosub","kind":"zerosub-switch","version":1,"data":{
+                            "family":"claude","from":"one","to":if resumed{"two"}else{"one"},"reason":if resumed{"limit"}else{"exhausted"},"outcome":if resumed{"switched"}else{"stayed"},
+                            "continued":resumed,"continuedIn":null,"toProvider":null,"toFamily":null}}}));
+                        if resumed && world.sends > 0 {
+                            let message = if world.zero_case == "quota" {
+                                json!({"blocking":[],"questions":[],"unread":[],"suggestions":[{"file":"plain.rs","line":1,"harm":"none","text":"Explain rate_limit","claimed_solved":false}]}).to_string()
+                            } else if world.zero_relapse {
+                                "You've hit your session limit".to_owned()
+                            } else if world.zero_interim && world.sends == 1 {
+                                "Working".to_owned()
+                            } else {
+                                checker("", "")
+                            };
+                            let mut next = seq + 2;
+                            if matches!(world.zero_case, "native" | "foreign") {
+                                let text = if world.zero_case == "native" {
+                                    "You were interrupted by a usage limit; that has been sorted out. Continue exactly where you left off."
+                                } else {
+                                    "Do something else."
+                                };
+                                entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"user_message","text":text}}));
+                                next += 1;
+                            }
+                            if matches!(world.zero_case, "overlap" | "hole") {
+                                // A projected call has an opening and closing event.
+                                // Interleaved tool calls own the positions between them.
+                                entries.push(json!({"seqStart":next,"seqEnd":next+3,
+                                    "sourceSeqRanges":[{"startSeq":next,"endSeq":next},{"startSeq":next+3,"endSeq":next+3}],
+                                    "item":{"type":"tool_call","callId":"outer"}}));
+                                entries.push(json!({"seqStart":next+1,"seqEnd":next+1,"item":{"type":"reasoning"}}));
+                                if world.zero_case == "overlap" {
+                                    entries.push(json!({"seqStart":next+2,"seqEnd":next+2,"item":{"type":"tool_call","callId":"inner"}}));
+                                }
+                                next += 4;
+                            }
+                            if matches!(world.zero_case, "long" | "disjoint") {
+                                for _ in 0..48 {
+                                    entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"tool_call"}}));
+                                    next += 1;
+                                }
+                            }
+                            entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"assistant_message","text":message}}));
+                            if world.zero_relapse {
+                                entries.push(json!({"seqStart":seq+3,"seqEnd":seq+3,"item":{"type":"plugin","pluginId":"zerosub","kind":"zerosub-switch","version":1,"data":{
+                                    "family":"claude","from":"two","to":"two","reason":"exhausted","outcome":"stayed",
+                                    "continued":false,"continuedIn":null,"toProvider":null,"toFamily":null}}}));
+                            }
+                        }
+                        world.sends += 1;
+                    }
+                    if crossing && entries.len() == 3 {
+                        // The refusal at 5 is already visible on the middle page,
+                        // but only the oldest call can account for position 7.
+                        let (start, mut end, rows) = match message["cursor"]["seq"].as_u64() {
+                            None => {
+                                entries[2]["seqStart"] = json!(9);
+                                entries[2]["seqEnd"] = json!(9);
+                                (
+                                    8,
+                                    9,
+                                    vec![
+                                        json!({"seqStart":8,"seqEnd":8,"item":{"type":"reasoning"}}),
+                                        entries[2].clone(),
+                                    ],
+                                )
+                            }
+                            Some(8) => (
+                                3,
+                                7,
+                                vec![
+                                    json!({"seqStart":3,"seqEnd":3,"item":{"type":"tool_call"}}),
+                                    json!({"seqStart":4,"seqEnd":4,"item":{"type":"reasoning"}}),
+                                    entries[0].clone(),
+                                    entries[1].clone(),
+                                ],
+                            ),
+                            Some(3) => {
+                                let finish = if world.zero_case == "cross-hole" {
+                                    2
+                                } else {
+                                    7
+                                };
+                                (
+                                    1,
+                                    2,
+                                    vec![
+                                        json!({"seqStart":1,"seqEnd":1,"item":{"type":"reasoning"}}),
+                                        json!({"seqStart":2,"seqEnd":finish,"item":{"type":"tool_call"}}),
+                                    ],
+                                )
+                            }
+                            other => panic!("unexpected cursor {other:?}"),
+                        };
+                        if start == 3 && world.zero_case == "cross-cursor" {
+                            end -= 1;
+                        }
+                        json!({"agentId":id,"direction":message["direction"],"projection":"projected","epoch":"first","entries":rows,
+                            "startCursor":{"epoch":"first","seq":start},"endCursor":{"epoch":"first","seq":end},"hasOlder":start>1})
+                    } else {
+                        let earlier = message["direction"] == "before";
+                        let more = entries.len() > 40 && !earlier;
+                        if more {
+                            entries = entries.split_off(entries.len() - 40);
+                        }
+                        if earlier {
+                            let from = message["cursor"]["seq"].as_u64().unwrap();
+                            entries.retain(|e| {
+                                e["seqEnd"].as_u64().unwrap()
+                                    + u64::from(world.zero_case == "disjoint")
+                                    < from
+                            });
+                        }
+                        json!({"agentId":id,"direction":message["direction"],"projection":"projected","epoch":"first","entries":entries,
+                        "startCursor":{"epoch":"first","seq":entries[0]["seqStart"]},"hasOlder":more})
+                    }
+                }
+                "set_agent_model_request" => {
+                    let id = text(&message["agentId"]);
+                    let agent = world.agents.iter_mut().find(|a| a.id == id).unwrap();
+                    assert_eq!(message["expectedProvider"], agent.provider);
+                    agent.previous.push(agent.model.clone());
+                    agent.model = text(&message["modelId"]);
+                    json!({"agentId":id,"accepted":true})
                 }
                 "send_agent_message_request" => {
                     let id = text(&message["agentId"]);
+                    let prior = world
+                        .agents
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| (a.model.clone(), a.seat.clone()));
+                    let response = prior.as_ref().and_then(|p| world.says.get(p)).cloned();
                     if let Some(agent) = world.agents.iter_mut().find(|agent| agent.id == id) {
+                        if agent.answer == "You've hit your limit" {
+                            if agent.previous.len() <= agent.turn as usize {
+                                agent.previous.push(agent.model.clone());
+                            }
+                            agent.answer = match response {
+                                Some(Says::Report(body)) => body,
+                                Some(Says::Refuse) => "You've hit your limit".into(),
+                                _ => checker("", ""),
+                            };
+                        }
                         agent.turn += 1;
                     }
                     json!({"agentId": id, "accepted": true})
@@ -2977,7 +3208,13 @@ mod rounds {
                 .agents
                 .iter()
                 .filter(|agent| !agent.cwd.contains("/probe/"))
-                .map(|agent| (agent.seat.clone(), agent.model.clone()))
+                .flat_map(|agent| {
+                    agent
+                        .previous
+                        .iter()
+                        .chain([&agent.model])
+                        .map(|m| (agent.seat.clone(), m.clone()))
+                })
                 .collect()
         }
 
@@ -3862,6 +4099,15 @@ bindings:
             &[("REV SEC".to_owned(), "spec-b".to_owned())],
             "the checker or prior refusal was duplicated"
         );
+        assert_eq!(
+            h.world()
+                .agents
+                .iter()
+                .filter(|a| a.seat == "REV SEC" && !a.cwd.contains("/probe/"))
+                .count(),
+            1,
+            "a retry must keep the same advisor chat"
+        );
     }
 
     #[tokio::test]
@@ -4157,6 +4403,15 @@ bindings:
         });
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), before, "a third failure is final");
+        assert_eq!(
+            h.world()
+                .agents
+                .iter()
+                .filter(|a| a.seat == "REV A" && !a.cwd.contains("/probe/"))
+                .count(),
+            1,
+            "the review must stay in the same chat after the chain is exhausted"
+        );
         assert!(
             h.log()
                 .iter()
@@ -4819,6 +5074,7 @@ bindings:
             seconds: 1,
         };
         let record = crate::attempt::Record {
+            limited: BTreeMap::new(),
             schema_version: 1,
             attempt: "attempt-1".to_owned(),
             repository: h.repo.clone(),
@@ -4912,6 +5168,7 @@ bindings:
         let bad_bytes = b"{not json".to_vec();
         std::fs::write(&bad, &bad_bytes).unwrap();
         let stale = crate::attempt::Record {
+            limited: BTreeMap::new(),
             schema_version: 1,
             attempt: "old-attempt".to_owned(),
             repository: h.repo.clone(),
@@ -6471,5 +6728,479 @@ bindings:
             return Ok(json!({}));
         }
         Err("unexpected path (HTTP 404)".to_owned())
+    }
+
+    /// A review limit fallback must continue
+    /// in the existing native chat without copying context into a second
+    /// chat, and an ambiguous fallback result must not trigger another
+    /// fallback.
+    mod same_chat_fallback {
+        use super::*;
+
+        /// Synthetic review chats created in the fake Paseo, keyed by native
+        /// id and the model currently reported for that chat. Probe sessions
+        /// are not review chats.
+        fn review_chats(h: &Harness, seat: &str) -> Vec<(String, String)> {
+            h.world()
+                .agents
+                .iter()
+                .filter(|agent| agent.seat == seat && !agent.cwd.contains("/probe/"))
+                .map(|agent| (agent.id.clone(), agent.model.clone()))
+                .collect()
+        }
+
+        fn show(chats: &[(String, String)]) -> Vec<String> {
+            chats
+                .iter()
+                .map(|(id, model)| format!("{id}={model}"))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn unsupported_switch_is_not_an_unaccounted_session() {
+            let h = Harness::new(&PLAN);
+            h.world().old_paseo = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "ERROR");
+            assert!(h.mark(1).1.contains("same-chat"), "{:?}", h.mark(1));
+            let before = review_chats(&h, "REV A");
+            assert_eq!(before.len(), 1);
+            h.world().old_paseo = false;
+            h.edit(|state| state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old()));
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(
+                review_chats(&h, "REV A"),
+                vec![(before[0].0.clone(), "chk-b".into())]
+            );
+        }
+
+        async fn resumed_case(case: &'static str, expect_success: bool) {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.world().zero_case = case;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            assert_eq!(
+                h.mark(1).0 == "SUCCESS",
+                expect_success,
+                "{case} {:?}",
+                h.mark(1)
+            );
+            assert_eq!(h.reviews().len(), 1);
+        }
+        #[tokio::test]
+        async fn zero_sub_accepts_only_its_exact_resume_instruction() {
+            resumed_case("foreign", false).await;
+            resumed_case("native", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_parses_reports_before_limit_phrases() {
+            resumed_case("quota", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_reads_the_complete_original_turn() {
+            resumed_case("disjoint", false).await;
+            resumed_case("long", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_recovers_overlapping_tools_but_not_an_uncovered_sequence() {
+            resumed_case("hole", false).await;
+            resumed_case("overlap", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_fills_a_later_page_only_with_verified_older_calls() {
+            resumed_case("cross-hole", false).await;
+            resumed_case("cross-cursor", false).await;
+            resumed_case("cross-complete", true).await;
+        }
+        #[tokio::test]
+        async fn advisor_switch_wait_explains_the_missing_role() {
+            let h = Harness::new(&Plan {
+                reviewer: &["chk-a"],
+                security: &["spec-b", "spec-c"],
+                ..PLAN
+            });
+            h.world().old_paseo = true;
+            h.says("spec-b", "REV SEC", Says::Refuse);
+            h.pr(1, &[("auth.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            let (state, text) = h.mark(1);
+            assert_eq!(state, "ERROR");
+            assert!(
+                text.contains("REV SEC") && text.contains("same-chat unavailable"),
+                "{text}"
+            );
+        }
+        #[tokio::test]
+        async fn zero_sub_progress_is_not_a_finished_review() {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.world().zero_interim = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(h.reviews().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn zero_sub_second_limit_requires_exhaustion_before_switch() {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.world().zero_relapse = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(
+                h.reviews(),
+                vec![
+                    ("REV A".into(), "chk-a".into()),
+                    ("REV A".into(), "chk-b".into())
+                ]
+            );
+            assert_eq!(review_chats(&h, "REV A").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn zero_sub_continues_without_a_second_vendor_or_prompt() {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.reviews(), vec![("REV A".into(), "chk-a".into())]);
+            assert_eq!(h.mark(1).0, "SUCCESS");
+        }
+        #[tokio::test]
+        async fn a_continued_turn_timeout_requests_cleanup_without_another_launch() {
+            let h = Harness::new(&PLAN);
+            let desk = crate::session::Desk::open(
+                &h.paseo,
+                "project",
+                &h.dir,
+                "room",
+                std::time::Duration::from_millis(180),
+                &["a".into(), "b".into()],
+            )
+            .await
+            .unwrap();
+            let first = Model {
+                company: "a".into(),
+                provider: "claude".into(),
+                model: "first".into(),
+                effort: Some("xhigh".into()),
+            };
+            let second = Model {
+                company: "b".into(),
+                provider: "opencode".into(),
+                model: "b/second".into(),
+                effort: Some("max".into()),
+            };
+            h.says("first", "REV A", Says::Refuse);
+            let labels = BTreeMap::from([("reviewAttempt".to_owned(), "one".to_owned())]);
+            let failure = desk
+                .review(&first, "REV A", &labels, "review", |_| {
+                    Err::<(), _>("limited".to_owned())
+                })
+                .await
+                .unwrap_err();
+            let turn = *failure.continuation.unwrap();
+            let chat = h.world().agents[0].id.clone();
+            assert!(!turn.compatible(&Model {
+                effort: None,
+                ..first.clone()
+            }));
+            let before = desk
+                .resume(turn.clone(), &second, "review", |_| Ok(()), || true)
+                .await
+                .unwrap_err();
+            assert_eq!(before.disposition, crate::session::Disposition::Stopped);
+            assert!(h.world().agents[0].previous.is_empty());
+            h.world().switched_running = 10000;
+            let err = desk
+                .resume(turn, &second, "review", |_| Ok(()), || false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.disposition, crate::session::Disposition::Uncertain);
+            let w = h.world();
+            assert_eq!(w.agents.len(), 1);
+            assert!(
+                w.ran
+                    .iter()
+                    .any(|a| a.contains(&chat) && a.contains("stop")),
+                "{:?}",
+                w.ran
+            );
+        }
+
+        #[tokio::test]
+        async fn exhausted_claude_can_move_to_an_independent_opencode_model_in_place() {
+            let h = Harness::new(&PLAN);
+            let desk = crate::session::Desk::open(
+                &h.paseo,
+                "project",
+                &h.dir,
+                "room",
+                std::time::Duration::from_secs(2),
+                &["a".into(), "b".into()],
+            )
+            .await
+            .unwrap();
+            let first = Model {
+                company: "a".into(),
+                provider: "claude".into(),
+                model: "first".into(),
+                effort: Some("xhigh".into()),
+            };
+            let second = Model {
+                company: "b".into(),
+                provider: "opencode".into(),
+                model: "b/second".into(),
+                effort: Some("max".into()),
+            };
+            h.says("first", "REV A", Says::Refuse);
+            let labels = BTreeMap::from([("reviewAttempt".to_owned(), "one".to_owned())]);
+            let failure = desk
+                .review(&first, "REV A", &labels, "review", |_| {
+                    Err::<(), _>("limited".to_owned())
+                })
+                .await
+                .unwrap_err();
+            let turn = *failure.continuation.unwrap();
+            let chat = h.world().agents[0].id.clone();
+            let (_, seat) = desk
+                .resume(
+                    turn,
+                    &second,
+                    "review",
+                    |t| {
+                        if t.starts_with('{') {
+                            Ok(())
+                        } else {
+                            Err("bad".into())
+                        }
+                    },
+                    || false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(seat.agent, chat);
+            assert_eq!(seat.model, second);
+            let world = h.world();
+            assert_eq!(world.agents.len(), 1);
+            assert_eq!(world.agents[0].mode, "build");
+            assert_eq!(world.agents[0].options["permission"]["*"], "deny");
+        }
+
+        #[tokio::test]
+        async fn a_changed_attempt_holds_before_any_switch_or_resend() {
+            let h = Harness::new(&PLAN);
+            let desk = crate::session::Desk::open(
+                &h.paseo,
+                "project",
+                &h.dir,
+                "room",
+                std::time::Duration::from_secs(2),
+                &["a".into()],
+            )
+            .await
+            .unwrap();
+            let first = Model {
+                company: "a".into(),
+                provider: "opencode".into(),
+                model: "first".into(),
+                effort: None,
+            };
+            h.says("first", "REV A", Says::Refuse);
+            let labels = BTreeMap::from([("reviewAttempt".to_owned(), "one".to_owned())]);
+            let failure = desk
+                .review(&first, "REV A", &labels, "review", |_| {
+                    Err::<(), _>("limited".to_owned())
+                })
+                .await
+                .unwrap_err();
+            h.world().agents[0].labels["reviewAttempt"] = json!("two");
+            let second = Model {
+                model: "second".into(),
+                ..first
+            };
+            assert!(
+                desk.resume(
+                    *failure.continuation.unwrap(),
+                    &second,
+                    "review",
+                    |_| Ok(()),
+                    || false
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(h.reviews(), vec![("REV A".into(), "first".into())]);
+            assert_eq!(h.world().agents[0].turn, 0);
+        }
+
+        #[tokio::test]
+        async fn same_account_continues_on_its_next_model_in_place() {
+            let h = Harness::new(&PLAN);
+            let desk = crate::session::Desk::open(
+                &h.paseo,
+                "project",
+                &h.dir,
+                "room",
+                std::time::Duration::from_secs(2),
+                &["a".into()],
+            )
+            .await
+            .unwrap();
+            let model = Model {
+                company: "a".into(),
+                provider: "opencode".into(),
+                model: "first".into(),
+                effort: None,
+            };
+            h.says("first", "REV A", Says::Refuse);
+            let failure = desk
+                .review(&model, "REV A", &Default::default(), "review", |_| {
+                    Err::<(), _>("unavailable".to_owned())
+                })
+                .await
+                .unwrap_err();
+            let id = h.world().agents[0].id.clone();
+            let second = Model {
+                model: "second".into(),
+                ..model
+            };
+            let (_, seat) = desk
+                .resume(
+                    *failure.continuation.unwrap(),
+                    &second,
+                    "review",
+                    |t| {
+                        if t.starts_with('{') {
+                            Ok(())
+                        } else {
+                            Err("bad".into())
+                        }
+                    },
+                    || false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(seat.agent, id);
+            assert_eq!(seat.model, second);
+            assert_eq!(h.world().agents.len(), 1);
+        }
+        #[tokio::test]
+        async fn wrong_restrictions_hold_after_switch_across_restart() {
+            let h = Harness::new(&PLAN);
+            h.world().bad_move = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            for _ in 0..2 {
+                let mut shift = h.shift();
+                h.round(&mut shift).await.unwrap();
+                assert_ne!(h.mark(1).0, "SUCCESS");
+                assert_eq!(review_chats(&h, "REV A").len(), 1);
+            }
+        }
+        #[tokio::test]
+        async fn reviewer_refusal_continues_in_same_chat_without_copy() {
+            let h = Harness::new(&PLAN);
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+
+            let created = review_chats(&h, "REV A");
+            let ids = show(&created);
+            assert_eq!(
+                created.len(),
+                1,
+                "no-copy: refusal fallback created a replacement chat; created review chats: {ids:?}"
+            );
+            assert_eq!(
+                created[0].1, "chk-b",
+                "the original chat did not switch to the next rung; created review chats: {ids:?}"
+            );
+            assert_eq!(
+                h.mark(1).0,
+                "SUCCESS",
+                "same-chat fallback did not finish the review: {:?}",
+                h.mark(1)
+            );
+        }
+
+        #[tokio::test]
+        async fn advisor_refusal_continues_in_same_chat_without_copy() {
+            let h = Harness::new(&Plan {
+                reviewer: &["chk-a"],
+                security: &["spec-b", "spec-c"],
+                ..PLAN
+            });
+            h.says("spec-b", "REV SEC", Says::Refuse);
+            h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+
+            let created = review_chats(&h, "REV SEC");
+            let ids = show(&created);
+            assert_eq!(
+                created.len(),
+                1,
+                "no-copy: advisor refusal fallback created a replacement chat; created review chats: {ids:?}"
+            );
+            assert_eq!(
+                created[0].1, "spec-c",
+                "the advisor chat did not switch to the next rung; created review chats: {ids:?}"
+            );
+            assert_eq!(
+                h.mark(1).0,
+                "SUCCESS",
+                "same-chat advisor fallback did not finish the review: {:?}",
+                h.mark(1)
+            );
+        }
+
+        #[tokio::test]
+        async fn ambiguous_fallback_result_does_not_repeat_fallback() {
+            let h = Harness::new(&Plan {
+                reviewer: &["chk-a", "chk-b", "chk-c"],
+                ..PLAN
+            });
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.says("chk-b", "REV A", Says::Lost);
+            h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+
+            let created = review_chats(&h, "REV A");
+            let ids = show(&created);
+            assert_eq!(
+                created.len(),
+                1,
+                "ambiguous fallback result must not create another chat or repeat the fallback; created review chats: {ids:?}"
+            );
+            assert_eq!(
+                created[0].1, "chk-b",
+                "the original chat did not perform the single fallback; created review chats: {ids:?}"
+            );
+            assert!(
+                created.iter().all(|(_, model)| model != "chk-c"),
+                "ambiguous fallback result started a duplicate fallback chat; created review chats: {ids:?}"
+            );
+            assert_ne!(
+                h.mark(1).0,
+                "SUCCESS",
+                "an ambiguous fallback result was published as a completed review: {:?}",
+                h.mark(1)
+            );
+        }
     }
 }

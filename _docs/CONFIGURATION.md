@@ -1491,9 +1491,33 @@ The working method, answer format and limits on reading are fixed in the
 prompts. A role's personality, subject and skill text are inserted before a
 fixed sentence that says they change none of those, and the reader's material
 is never an instruction. Each advisor is called on its own chain and only from
-another company than the reviewer that ran. When a model cannot work, the next
-model in its chain is used in the same review; the failed model is named in the
-review record and rests for an hour. A review that fails for that reason is
+a different maker and serving company from the reviewer that ran.
+
+When a reviewer or advisor hits a usage limit during a review, the desk keeps
+the chat. On Claude it waits for ZeroSub to continue the turn or confirm
+exhaustion. The desk can then try the next eligible model in that role's
+chain. On the same account it changes the model in place before sending the
+prompt. Across providers it uses one native Paseo switch with the target's
+read-only settings and the prompt. Both paths require Paseo 0.22.4 or later
+with request receipts. Paseo 0.22.4 inherits the original chat's tool policy
+on a native switch. The desk checks the target restrictions again, including
+the tool policy if the server reports it. Interim ZeroSub text is ignored until
+the chat rests. The desk reads back to the original refusal, checking page
+continuity and the same chat. Only the exact ZeroSub continuation instruction
+with a matching event is accepted. A valid report takes precedence over quota
+words in its text. A new refusal waits for a new account decision. An incompatible
+same-provider effort is skipped before spending a slot. A failed continuation
+never grants permission to launch a replacement. A timeout can request a stop
+only after confirming the running chat still belongs to this review.
+An uncertain change or mismatched readback holds the
+attempt. If the chain is exhausted, the attempt retains the limited chat,
+role, model, last turn and workspace. A later retry verifies the original
+workspace, pull request, diff, review attempt and native chat before sending.
+A missing or conflicting identity prevents a replacement chat. Model
+availability checks never switch to a different model.
+
+The failed model is named in the review record and rests for an hour.
+A review that fails for that reason is
 tried again in the next round without waiting an hour while a working reviewer
 and a working advisor of another company for every listed advisor remain; the
 third try is not retried by itself. The daily session allowance is shared by

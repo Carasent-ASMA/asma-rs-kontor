@@ -41,6 +41,9 @@ pub const LIMIT: &str = "usage limit reached";
 /// The row Paseo adds when a session's connection is cut.
 const CUT_MARKER: &str = "[System Error]";
 
+mod resume;
+pub(crate) use resume::Continuation;
+
 enum Lookup {
     Room(String),
     Waiting,
@@ -65,6 +68,7 @@ pub struct AskFailure {
     pub reason: String,
     /// What is known about any session that may remain.
     pub disposition: Disposition,
+    pub(crate) continuation: Option<Box<Continuation>>,
 }
 
 impl AskFailure {
@@ -72,6 +76,7 @@ impl AskFailure {
         Self {
             reason: reason.into(),
             disposition,
+            continuation: None,
         }
     }
 
@@ -197,6 +202,28 @@ impl<'a> Desk<'a> {
                 return Err("the room did not appear for this folder in time".to_owned());
             }
             tokio::time::sleep(ROOM_POLL.min(deadline.saturating_duration_since(now))).await;
+        }
+    }
+
+    pub(crate) async fn reopen(
+        paseo: &'a dyn PaseoTransport,
+        project: &str,
+        room: &Path,
+        workspace: &str,
+        timeout: Duration,
+        companies: &[String],
+    ) -> Result<Self, String> {
+        let desk = Self {
+            paseo,
+            workspace: workspace.to_owned(),
+            room: room.to_owned(),
+            timeout,
+            companies: companies.to_vec(),
+            stop: None,
+        };
+        match desk.lookup_room(project, desk.folder()?).await {
+            Lookup::Room(id) if id == workspace => Ok(desk),
+            _ => Err("the limited session's original workspace is unavailable".into()),
         }
     }
 
@@ -332,6 +359,19 @@ impl<'a> Desk<'a> {
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
     ) -> Result<(T, Seat), AskFailure> {
+        self.ask_inner(model, title, labels, prompt, read, false)
+            .await
+    }
+
+    async fn ask_inner<T>(
+        &self,
+        model: &Model,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        read: impl Fn(&str) -> Result<T, String>,
+        review: bool,
+    ) -> Result<(T, Seat), AskFailure> {
         check_companies(&self.companies, &model.company, &model.model)
             .map_err(|e| AskFailure::new(e, Disposition::Clean))?;
         if self.stopped() {
@@ -385,11 +425,33 @@ impl<'a> Desk<'a> {
                 ));
             }
         };
+        let mut seen = 0;
         let checked = check_session(&created["agent"], model, &self.room, &limits, false);
         let result = match checked {
-            Ok(_) => self.converse(&agent, model, &limits, prompt, read).await,
+            Ok(_) => {
+                self.converse(&agent, model, &limits, prompt, &read, &mut seen)
+                    .await
+            }
             Err(reason) => Err(reason),
         };
+        if review
+            && resume::zerosub(model)
+            && result.as_ref().is_err_and(|r| r == LIMIT)
+            && let Some(report) = self
+                .zero_sub(&agent, model, &limits, &mut seen, labels, read)
+                .await
+                .map_err(|e| AskFailure::new(e, Disposition::Uncertain))?
+        {
+            return Ok((
+                report,
+                Seat {
+                    agent,
+                    model: model.clone(),
+                    corrected: false,
+                    seconds: started.elapsed().as_secs(),
+                },
+            ));
+        }
         match result {
             Ok((report, corrected)) => {
                 let seat = Seat {
@@ -399,6 +461,17 @@ impl<'a> Desk<'a> {
                     seconds: started.elapsed().as_secs(),
                 };
                 Ok((report, seat))
+            }
+            Err(reason) if review && reason == LIMIT => {
+                let mut failure = AskFailure::new(reason, Disposition::Clean);
+                failure.continuation = Some(Box::new(Continuation {
+                    agent,
+                    labels: labels.clone(),
+                    model: model.clone(),
+                    seen,
+                    started,
+                }));
+                Err(failure)
             }
             Err(reason) => match self.paseo.run(&PaseoCommand::agent_stop(&agent)).await {
                 Ok(stopped) if stopped.status == 0 => {
@@ -419,17 +492,15 @@ impl<'a> Desk<'a> {
         limits: &Value,
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
+        seen: &mut u64,
     ) -> Result<(T, bool), String> {
         const MOST_CUTS: usize = 5;
         let started = Instant::now();
         let deadline = started + self.timeout;
-        let mut seen = 0;
         let mut corrected = false;
         let mut cuts = 0;
         loop {
-            let text = self
-                .answer(agent, model, limits, &mut seen, started)
-                .await?;
+            let text = self.answer(agent, model, limits, seen, started).await?;
             let problem = match text.as_deref().map_or_else(
                 || Err("the session stopped before it answered".to_owned()),
                 &read,
@@ -507,6 +578,9 @@ impl<'a> Desk<'a> {
             let now: Value = self
                 .read(|| PaseoRpc::agent_fetch(id(), agent), "PaseoAgentAnswer")
                 .await?;
+            if now["agent"]["id"] != agent {
+                return Err("the native review chat changed".into());
+            }
             let status = check_session(&now["agent"], model, &self.room, limits, true)?;
             if matches!(
                 status,
@@ -530,6 +604,9 @@ impl<'a> Desk<'a> {
                     "PaseoTimelinePage",
                 )
                 .await?;
+            if (!page.agent_id.is_empty() && page.agent_id != agent) || page.reset {
+                return Err("the review timeline changed".into());
+            }
             if let Some((text, last)) = last_words(&page, *seen) {
                 *seen = last;
                 return Ok(Some(text));
@@ -586,10 +663,42 @@ fn check_session(
 fn refuses(text: &str) -> bool {
     let from = match text.rfind(CUT_MARKER) {
         Some(at) => &text[at..],
-        None if text.len() < 300 => text,
+        None if text.len() <= 1000 => text,
         None => return false,
     };
-    from.to_lowercase().contains("limit")
+    let message = from.to_ascii_lowercase();
+    if ["hit your ", "reached your "].iter().any(|phrase| {
+        message.split_once(phrase).is_some_and(|(_, tail)| {
+            tail.split_whitespace()
+                .take(6)
+                .any(|word| word.trim_matches(|c: char| !c.is_alphabetic()) == "limit")
+        })
+    }) {
+        return true;
+    }
+    [
+        "hit your limit",
+        "weekly limit reached",
+        "5-hour limit reached",
+        "session limit reached",
+        "monthly limit reached",
+        "out of usage",
+        "out of credits",
+        "out of extra usage",
+        "spending cap",
+        "spending limit",
+        "usage limit",
+        "rate limit reached",
+        "rate limit exceeded",
+        "rate_limit",
+        "rate-limit exceeded",
+        "spend limit",
+        "quota exceeded",
+        "quota exhausted",
+        "too many requests",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
 }
 
 /// The assistant text at the end of the page, if it is newer than `seen`.
@@ -631,6 +740,24 @@ mod tests {
             serde_json::json!({"direction": "tail", "projection": "projected", "entries": entries}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ordinary_mentions_of_limits_are_not_quota_refusals() {
+        assert!(!refuses("I need to inspect the pagination limit."));
+        for line in [
+            "You've hit your session limit",
+            "Weekly limit reached",
+            "5-hour limit reached",
+            "You have reached your current weekly limit",
+            "You're out of usage credits",
+        ] {
+            assert!(refuses(line), "{line}");
+        }
+        assert!(!refuses("The weekly limit setting is documented."));
+        assert!(!refuses("There is a rate limit in the client."));
+        assert!(refuses("You've hit your org's monthly spend limit"));
+        assert!(refuses("[System Error] rate_limit"));
     }
 
     #[test]
