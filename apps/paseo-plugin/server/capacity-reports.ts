@@ -1,22 +1,28 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { confirmedMove } from "./automatic-moves";
 import { z } from "zod";
 import type { AccountHistory, AccountRouting, AccountSwitch, CapacityReports, CapacityRow } from "../shared/ai-capacity";
 import type { OpaqueIdentity } from "./opaque-identity";
+import { CAPACITY_SOURCES, safeDisplayProviderName, safeStoredProviderName } from "../shared/capacity-vocabulary";
+import type { HistoryRouteObservation, StoredMoveReceipt, StoredRouteEvent } from "./capacity-route-evidence";
+import { routeChatRef, routeRowRef, routingMatchesTimeline } from "./capacity-route-evidence";
 
 // Labels, display names, problems, details and account fields can contain
 // credentials or identities. Only known source names and local references leave.
-const sources = new Map(Object.entries({
-  codex: "Codex", claude: "Claude", cursor: "Cursor", copilot: "Copilot", kimi: "Kimi", grok: "Grok",
-  zai: "Z.ai", "zai-coding-plan": "Z.ai Coding Plan", minimax: "MiniMax", "opencode-go": "OpenCode Go", "openrouter-host": "OpenRouter",
-  pi: "Pi", antigravity: "Antigravity",
-}));
+const sources = CAPACITY_SOURCES;
 
-function sourceName(source: string) {
+export function capacitySourceName(source: string) {
   return sources.get(source) ?? "Other";
 }
+const sourceName = capacitySourceName;
 export const CAPACITY_PROVIDER_NAMES: ReadonlySet<string> = new Set([...sources.values(), "Other"]);
 const WINDOW_LABEL = /^(?:5 hours|Weekly|Monthly spend|Window \d{1,3}|Weekly · (?:Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?: [0-9.]{1,5})?|Code review(?: · (?:\d{1,3} h|Weekly))?|\d{1,4} h(?: · Window \d{1,3})?)$/;
+/** Display allowlist for live rows; never used to validate stored history. */
 export function safeProviderName(value: string) {
-  return CAPACITY_PROVIDER_NAMES.has(value);
+  return safeDisplayProviderName(value);
+}
+export function safeHistoryProviderName(value: string) {
+  return safeStoredProviderName(value);
 }
 /** Window labels stored on disk must be our normalized public form, never a raw vendor label. */
 export function safeWindowLabel(value: string) {
@@ -32,6 +38,10 @@ function reference(kind: "Account" | "Report", source: string, key: string | nul
 
 const timestamp = z.iso.datetime({ offset: true });
 const time = (value: unknown) => timestamp.safeParse(value).data ?? null;
+/** One UTC representation for every timeline timestamp precision or offset. */
+export function canonicalEventTime(ms: number) {
+  return new Date(ms).toISOString().replace(/\.000Z$/, "Z");
+}
 const pct = z.number().min(0).max(100);
 const key = z.string().min(1).max(512);
 const nativeWindow = z.object({
@@ -214,36 +224,213 @@ export function accountRouting(value: unknown, agentId: string | null, hostId = 
   return { ...links, destination, rows };
 }
 
-export type HistoryRouting = { rows: CapacityRow[] };
+export type HistoryRouting = {
+  rows: CapacityRow[];
+  /** Unambiguous settled agent routes and their readiness for the local
+   * route-evidence store. They are never added to history.json. */
+  routes?: HistoryRouteObservation[];
+};
 
 /** Full host-wide ZeroSub rows used only by the local observation store.
- * Routes are not retained: a changed route is not a switch cause. */
+ * A changed route is recorded as an observed route change with an unknown
+ * cause, never as a switch cause. */
 export function historyRouting(value: unknown, hostId: string, identity: OpaqueIdentity): HistoryRouting | null {
   const data = state.safeParse(value).data;
   if (!data || new Set(data.accounts.map(a => a.id)).size !== data.accounts.length) return null;
-  return { rows: projectAccounts(data, hostId, identity) };
+  const rows = projectAccounts(data, hostId, identity);
+  const indexById = new Map(data.accounts.map((account, index) => [account.id, index]));
+  const seen = new Set<string>(), ambiguous = new Set<string>();
+  for (const route of data.agents) {
+    if (seen.has(route.agentId)) ambiguous.add(route.agentId);
+    seen.add(route.agentId);
+  }
+  const routes: HistoryRouteObservation[] = data.agents.flatMap(route => {
+    if (route.pendingAccountId !== null) return [];
+    if (ambiguous.has(route.agentId) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(route.agentId)) return [];
+    const index = indexById.get(route.accountId);
+    if (index === undefined) return [];
+    const account = data.accounts[index]!;
+    if (account.family !== route.family) return [];
+    const accountKey = rows[index]?.key;
+    if (!accountKey) return [];
+    const status = account.status;
+    const readiness = status === "ready" || status === "limited" || status === "checking" || status === "disabled" || status === "signed_out"
+      ? status : "unknown";
+    return [{ agentId: route.agentId, accountKey, provider: sourceName(account.family), state: readiness }];
+  });
+  return { rows, routes };
 }
 
 const switchItem = z.object({
   type: z.literal("plugin"), pluginId: z.literal("zerosub"), kind: z.literal("zerosub-switch"), version: z.literal(1),
   data: z.object({
-    at: timestamp, family: key, from: z.string().nullable(), to: z.string(), continued: z.boolean(),
+    at: timestamp, family: key, toFamily: key.nullish(), from: key.nullable(), to: key, continued: z.boolean(),
     reason: z.enum(["limit", "signed_out", "manual", "default", "removed", "disabled", "enabled", "exhausted", "room", "pacing", "near_limit"]),
     outcome: z.enum(["switched", "pending", "continued", "stayed", "reset"]),
     continuedIn: z.object({ agentId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/), title: z.string() }).nullish(),
   }),
 });
-export function recentSwitches(entries: readonly { item: unknown }[], agentId: string): AccountHistory {
+// The SDK also accepts an arbitrary routed model string, sometimes including
+// the account. Only pass recognized public model IDs, never the original route.
+export function publicModel(value: unknown) {
+  if (typeof value !== "string" || value.length > 128) return null;
+  const leaf = value.split("/").at(-1)!;
+  return /^(?:claude-(?:opus|sonnet|haiku)|gpt|grok|deepseek|glm|gemini|muse-ember)(?:[-.]\d{1,2}){0,3}(?:-(?:xhigh|pro|flash|high|codex|astra|terra|sol))?$/i.test(leaf) ? leaf : null;
+}
+
+export type DurableSwitchEvidence = {
+  events: readonly StoredRouteEvent[];
+  receipts: readonly StoredMoveReceipt[];
+  truncated?: boolean;
+};
+
+/** Match a persisted Kontor move receipt using the same exact host, chat, row,
+ * provider pair and time rules as the in-worker receipt. */
+export function confirmedStoredMove(receipts: readonly StoredMoveReceipt[], identity: OpaqueIdentity,
+  hostId: string, agentId: string, rowId: string, from: unknown, to: unknown, at: number) {
+  if (!hostId || !identity) return undefined;
+  const chat = routeChatRef(identity, hostId, agentId), row = routeRowRef(identity, hostId, rowId);
+  const matches = receipts.filter(item => item.host === hostId && item.chat === chat && item.row === row);
+  const match = matches.length === 1 ? matches[0] : undefined;
+  return match && match.from === from && match.to === to && match.start <= at && at <= match.end ? match : undefined;
+}
+
+function canonicalRoute(route: AccountSwitch["route"]) {
+  if (!route) return null;
+  if (route.kind === "account") return { kind: "account", from: route.from ?? null, to: route.to };
+  return {
+    kind: "provider", from: route.from, to: route.to,
+    fromModel: route.fromModel ?? null, toModel: route.toModel ?? null,
+    ...(route.automatic ? { automatic: true as const, sourceAccount: route.sourceAccount ?? null } : {}),
+  };
+}
+function canonicalEventKey(identity: OpaqueIdentity | null, hostId: string, event: AccountSwitch,
+  continuationIsOpaque: boolean) {
+  const continuation = event.continuation
+    ? continuationIsOpaque || !identity || !hostId ? event.continuation : routeChatRef(identity, hostId, event.continuation)
+    : null;
+  return JSON.stringify([Date.parse(event.at), event.reason, event.outcome, continuation, canonicalRoute(event.route)]);
+}
+
+export function recentSwitches(entries: readonly { item: unknown; timestamp?: string }[], agentId: string,
+  hostId = "", identity: OpaqueIdentity | null = null, server?: PluginServerContext,
+  durable?: DurableSwitchEvidence, confirmedReceipts?: StoredMoveReceipt[]): AccountHistory {
   const events: AccountSwitch[] = [];
   let partial = false;
-  for (const { item } of entries.slice(-100)) {
+  const tail = entries.slice(-100);
+  let stopped: { id: string; family: string; account: string | null } | undefined;
+  for (const { item, timestamp: stamp } of tail) {
+    const prior = stopped;
+    if (!item || typeof item !== "object" || !("type" in item) || item.type !== "plugin") stopped = undefined;
+    if (item && typeof item === "object" && "type" in item && item.type === "provider_switch") {
+      const data = item as Record<string,unknown>;
+      const rawAt = time(stamp);
+      const instant = rawAt ? Date.parse(rawAt) : NaN;
+      const at = Number.isFinite(instant) ? canonicalEventTime(instant) : null;
+      const from = typeof data.fromProvider === "string" ? sources.get(data.fromProvider) : undefined;
+      const to = typeof data.toProvider === "string" ? sources.get(data.toProvider) : undefined;
+      if (!at || !from || !to || from === to) { partial = true; continue; }
+      // Require the exact ZeroSub row and a successful automatic switch receipt.
+      const storedReceipt = prior && prior.family === data.fromProvider && identity && durable
+        ? confirmedStoredMove(durable.receipts, identity, hostId, agentId, prior.id,
+          data.fromProvider, data.toProvider, instant)
+        : undefined;
+      const receipt = prior && prior.family === data.fromProvider
+        ? confirmedMove(server, hostId, agentId, prior.id, data.fromProvider, data.toProvider, instant) ?? storedReceipt
+        : undefined;
+      const proof = receipt && prior ? { automatic: true as const, sourceAccount: prior.account } : undefined;
+      if (proof && storedReceipt) confirmedReceipts?.push(storedReceipt);
+      events.push({ at, reason: proof ? "exhausted" : "unknown", outcome: "switched", continuation: null,
+        route: { kind: "provider", from, to, fromModel: publicModel(data.fromModel ?? receipt?.fromModel),
+          toModel: publicModel(data.toModel ?? receipt?.toModel), ...proof } });
+      continue;
+    }
     if (!item || typeof item !== "object" || !("pluginId" in item) || item.pluginId !== "zerosub" || !("kind" in item) || item.kind !== "zerosub-switch") continue;
+    stopped = undefined;
     const row = switchItem.safeParse(item).data?.data;
     if (!row) { partial = true; continue; }
     // continued is only a follow-up message. Even a "stayed" row can
     // reference a real continuation, and only continuedIn establishes it.
     const target = row.continuedIn?.agentId;
-    events.push({ at: row.at, reason: row.reason, outcome: row.outcome, continuation: target && target !== agentId ? target : null });
+    const route = hostId && identity ? {
+      kind: "account" as const,
+      from: row.from ? identity.key("account", hostId, row.family, row.from) : null,
+      to: identity.key("account", hostId, row.toFamily ?? row.family, row.to),
+    } : undefined;
+    if (row.reason === "exhausted" && row.outcome === "stayed" && row.from === row.to && !target &&
+      "id" in item && typeof item.id === "string" && tail.filter(entry => entry.item && typeof entry.item === "object" &&
+        "id" in entry.item && entry.item.id === item.id).length === 1) {
+      stopped = { id: item.id, family: row.family, account: route?.from ?? null };
+    }
+    const parsedAt = Date.parse(row.at);
+    if (!Number.isFinite(parsedAt)) { partial = true; continue; }
+    events.push({ at: canonicalEventTime(parsedAt), reason: row.reason, outcome: row.outcome,
+      continuation: target && target !== agentId ? target : null, ...(route ? { route } : {}) });
   }
-  return { events: events.reverse(), partial };
+  // Duplicate canonical entries must not count as distinct transitions. The
+  // key uses the numeric instant so timestamp precision and UTC offsets match.
+  const distinct = new Map<string, { event: AccountSwitch; order: number; chat: string | null }>();
+  const chatRef = hostId && identity ? routeChatRef(identity, hostId, agentId) : null;
+  events.forEach((event, index) => {
+    const keyValue = canonicalEventKey(identity, hostId, event, false);
+    if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: index, chat: chatRef });
+  });
+  const routingEvents: StoredRouteEvent[] = [];
+  if (durable && identity) {
+    let order = events.length;
+    for (const stored of durable.events) {
+      if (stored.source === "routing") {
+        routingEvents.push(stored);
+        continue;
+      }
+      const at = canonicalEventTime(stored.at);
+      const event: AccountSwitch = {
+        at, reason: stored.reason, outcome: stored.outcome,
+        continuation: stored.continuation ?? null, ...(stored.route ? { route: stored.route } : {}), recorded: true,
+      };
+      // Stored continuations are already host-scoped opaque chat references.
+      const keyValue = canonicalEventKey(identity, hostId, event, true);
+      if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: order++, chat: stored.chat });
+    }
+    if (durable.truncated) partial = true;
+  }
+  // Reconcile sampled routing changes with timeline evidence in either order
+  // and after restart. One timeline event matches at most one routing sample,
+  // so genuine repeated A-B-A-B changes are never collapsed.
+  const usedTimeline = new Set<string>();
+  const droppedRouting = new Set<number>();
+  const orderedRouting = routingEvents.map((stored, index) => ({ stored, index }))
+    .sort((left, right) => left.stored.at - right.stored.at || left.index - right.index);
+  for (const { stored, index } of orderedRouting) {
+    let best: { key: string; distance: number; order: number } | null = null;
+    for (const [key, entry] of distinct) {
+      if (usedTimeline.has(key) || entry.event.outcome !== "switched" || entry.event.route?.kind !== "account") continue;
+      if (!routingMatchesTimeline({
+        at: stored.at, since: stored.since, chat: stored.chat, outcome: stored.outcome, route: stored.route,
+      }, {
+        at: Date.parse(entry.event.at), chat: entry.chat, outcome: entry.event.outcome, route: entry.event.route,
+      })) continue;
+      const distance = Math.abs(Date.parse(entry.event.at) - stored.at);
+      if (!best || distance < best.distance || (distance === best.distance && entry.order < best.order)) {
+        best = { key, distance, order: entry.order };
+      }
+    }
+    if (best) {
+      usedTimeline.add(best.key);
+      droppedRouting.add(index);
+    }
+  }
+  let order = distinct.size;
+  for (const [index, stored] of routingEvents.entries()) {
+    if (droppedRouting.has(index)) continue;
+    const event: AccountSwitch = {
+      at: new Date(stored.at).toISOString(), reason: stored.reason, outcome: stored.outcome,
+      continuation: stored.continuation ?? null, ...(stored.route ? { route: stored.route } : {}), recorded: true,
+    };
+    const keyValue = canonicalEventKey(identity, hostId, event, true);
+    if (!distinct.has(keyValue)) distinct.set(keyValue, { event, order: order++, chat: stored.chat });
+  }
+  const ordered = [...distinct.values()].sort((left, right) =>
+    Date.parse(right.event.at) - Date.parse(left.event.at) || right.order - left.order).map(entry => entry.event);
+  return { events: ordered.slice(0, 100), partial };
 }
