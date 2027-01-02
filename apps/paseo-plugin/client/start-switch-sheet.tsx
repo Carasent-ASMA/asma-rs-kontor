@@ -908,6 +908,8 @@ function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, col
   const labelText = sorting ? `${label}, position ${position + 1} of ${total}` : count ? `${label}, ${count}` : label;
   // Sort mode keeps the exact trailing room the count has in normal mode, so the label wraps and the row keeps its height.
   const trailing = sorting ? (trailingWidth && trailingWidth > 0 ? trailingWidth : 16) : 0;
+  // Only a group tile fills its cell, which has a fixed height. "Open in Sessions" sits in a row without one: there the
+  // phone's layout engine takes 100% of the whole panel, and the groups get no room. Browsers ignore the percentage.
   return <Pressable {...hint.bindings} {...NO_PRESS_DELAY} testID={testID} accessibilityRole="button" accessibilityLabel={labelText} aria-pressed={active} accessibilityState={{ selected: active }}
     onPressIn={onPressIn} onPressOut={onPressOut} onPress={() => { hint.dismiss(); onPress(); }} onTouchMove={onTouchMove}
     onTouchEnd={onTouchEnd ?? onPressOut} onTouchCancel={onTouchCancel ?? onPressOut}
@@ -917,7 +919,7 @@ function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, col
       if (primary === false) return;
       (onTouchCancel ?? onPressOut)?.(event as unknown as GestureResponderEvent);
     }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: "100%", height: "100%", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: "100%", ...(total ? { height: "100%" as const } : {}), minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
       borderRadius: 7, ...outlineFrame(colors, active || nativeFocus(focused), 8), backgroundColor: pressed || active ? colors.surface2 : colors.surface1 })}>
     {ink ? <Icon name={icon} size={16} color={ink} /> : iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
     <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{label}</Text>
