@@ -78,7 +78,8 @@ async function verify(width, theme, scale) {
     await press(page.getByRole("button", { name: "Reset order" }));
     assert.deepEqual(await names(), original);
     assert.equal(await plan.getAttribute("aria-checked"), "false");
-    await press(plan);
+    if (touch) await press(plan);
+    else { await plan.focus(); await page.keyboard.press("Space"); }
     assert.equal(await plan.getAttribute("aria-checked"), "true");
     console.log("PASS", tag);
   } catch (error) {

@@ -22,7 +22,7 @@ vi.mock("react", async original => ({ ...await original<typeof import("react")>(
   useEffect: (fn: () => void, deps: unknown[]) => mock.harness.react.useEffect(fn, deps) }));
 vi.mock("../client/return-control", () => ({ contributeReturnControl: vi.fn() }));
 vi.mock("react-native", () => ({ Easing: { linear: (v: number) => v }, View: "View", Pressable: "Pressable" }));
-vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 40, Action: "Action", Card: "Card", Copy: "Copy" }));
+vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 40, spaceActivates: () => ({}), Action: "Action", Card: "Card", Copy: "Copy" }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useSettings: (setting: unknown) => { mock.readSetting(setting); return mock.settings; },
   useAgents: ({ where }: { where: (a: unknown) => boolean }) => [
@@ -384,7 +384,8 @@ it("validates device permutations and applies the saved order to mounted compose
     },
   } as unknown as PluginClientContext);
   for (const name of ["Teams", "Plan", "Goal"] as const)
-    ordered.forChip(name).addComposerPill({ id: name, workspaceId: "w", agentId: "a" } as never);
+    ordered.forChip(name).addComposerPill({ id: name, workspaceId: "w", agentId: "a",
+      button: { title: name, icon: "Home", behavior: { kind: "action", onPress: vi.fn() } } });
   mock.settings = { status: "ready", values: { order: ["Goal", "Plan", "Teams", "Kontor"], show: false } };
   mock.harness.render(display);
   expect(mock.readSetting).toHaveBeenCalledWith(chipOrder);

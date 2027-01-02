@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useSettings, type SettingsState } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { Action, Card, Copy, type Colors } from "./page-controls";
+import { Action, Card, Copy, spaceActivates, type Colors } from "./page-controls";
 import { textPrimary } from "./session-status-ink";
 import { defaultOrder, type Chip } from "./chip-order";
 import { chipOrder, planDisplay } from "./chip-settings";
@@ -27,9 +27,10 @@ function Notice({ state, label, colors }: { state: Display | Order; label: strin
 export function ChipSwitch({ name, state, colors }: { name: Chip; state: Display; colors: Colors }) {
   const checked = state.status === "ready" && state.values.show;
   const disabled = state.status !== "ready" || state.saving;
+  const toggle = () => { if (!disabled) void state.save({ show: !checked }, state.revision); };
   return <Pressable testID={`chip-toggle-${name}`} role="switch" aria-checked={checked} accessibilityRole="switch" accessibilityLabel={`Show ${name} chip`}
     accessibilityState={{ checked, disabled }} disabled={disabled}
-    onPress={() => { if (!disabled) void state.save({ show: !checked }, state.revision); }}
+    onPress={toggle} {...spaceActivates(toggle, disabled)}
     style={{ ...target, opacity: disabled ? 0.5 : 1 }}>
     <View style={{ width: 38, height: 24, padding: 3, borderRadius: 12, alignItems: checked ? "flex-end" : "flex-start",
       backgroundColor: checked ? textPrimary(colors) : colors.surface2 }}>

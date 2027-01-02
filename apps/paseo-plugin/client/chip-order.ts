@@ -1,10 +1,11 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { createElement, useLayoutEffect } from "react";
+import type { PluginButtonContentProps, PluginClientContext } from "@getpaseo/plugin/client";
 
 export const defaultOrder = ["Teams", "Goal", "Plan", "Kontor"] as const;
 export type Chip = typeof defaultOrder[number];
 type Add = PluginClientContext["addComposerPill"];
 type Entry = { input: Parameters<Add>[0]; mounted?: ReturnType<Add> };
-type Group = { chips: Map<Chip, Entry>; shown: Entry[] };
+type Group = { chips: Map<Chip, Entry>; shown: Entry[]; open: number };
 
 // Paseo appends registrations. Keep the longest prefix already in relative
 // order, then append the remaining chips using their latest buttons.
@@ -14,10 +15,15 @@ export function composerOrder(client: PluginClientContext) {
   let plan = true;
 
   function reconcile(group: Group) {
-    const wanted = order.flatMap(name => {
+    const sorted = order.flatMap(name => {
       const entry = group.chips.get(name);
       return entry && (name !== "Plan" || plan) ? [entry] : [];
     });
+    // Re-registering a pill closes its popover, discarding any unsaved form.
+    // While open, append late arrivals and still honor explicit removals.
+    const wanted = group.open
+      ? [...group.shown.filter(entry => sorted.includes(entry)), ...sorted.filter(entry => !entry.mounted)]
+      : sorted;
     let keep = 0;
     for (const entry of [...group.shown]) {
       if (entry === wanted[keep]) { keep++; continue; }
@@ -31,12 +37,32 @@ export function composerOrder(client: PluginClientContext) {
     }
   }
 
+  function refresh(group: Group) {
+    try { reconcile(group); }
+    catch (error) { console.error("Kontor could not reorder composer chips", error); }
+  }
+
   function add(name: Chip, input: Entry["input"]): ReturnType<Add> {
     const key = JSON.stringify([input.workspaceId, input.agentId]);
-    const group: Group = groups.get(key) ?? { chips: new Map(), shown: [] };
+    const group: Group = groups.get(key) ?? { chips: new Map(), shown: [], open: 0 };
     if (group.chips.has(name)) throw new Error("Duplicate Kontor chip " + name);
     groups.set(key, group);
     const entry: Entry = { input };
+    if (input.button.behavior.kind === "popover") {
+      const { Content } = input.button.behavior;
+      function TrackedContent(props: PluginButtonContentProps) {
+        useLayoutEffect(() => {
+          group.open++;
+          return () => {
+            group.open--;
+            // Let the current close or teardown finish before changing the host store.
+            if (!group.open) void Promise.resolve().then(() => refresh(group));
+          };
+        }, []);
+        return createElement(Content, props);
+      }
+      entry.input = { ...input, button: { ...input.button, behavior: { kind: "popover", Content: TrackedContent } } };
+    }
     group.chips.set(name, entry);
     function remove() {
       if (group.chips.get(name) !== entry) return;
@@ -72,10 +98,7 @@ export function composerOrder(client: PluginClientContext) {
       if (plan === showPlan && next.every((name, i) => order[i] === name)) return;
       order = next;
       plan = showPlan;
-      for (const group of groups.values()) {
-        try { reconcile(group); }
-        catch (error) { console.error("Kontor could not reorder composer chips", error); }
-      }
+      for (const group of groups.values()) refresh(group);
     },
   };
 }

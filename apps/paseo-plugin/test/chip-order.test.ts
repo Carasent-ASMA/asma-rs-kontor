@@ -93,3 +93,41 @@ it("recovers the original controls after a failed addition and permits a retry",
   h.add("Teams");
   expect(h.names()).toEqual(["Teams", "Plan"]);
 });
+
+const effects = vi.hoisted(() => ({ close: [] as Array<() => void> }));
+vi.mock("react", async original => ({
+  ...await original<typeof import("react")>(),
+  useLayoutEffect: (run: () => () => void) => effects.close.push(run()),
+}));
+
+it.each([["Goal", "Teams"], ["Kontor", "Plan"]] as const)(
+  "keeps %s mounted until its form closes when %s arrives late", async (name, late) => {
+    const pills: Pill[] = [];
+    const chips = composerOrder({
+      addComposerPill(input: Pill) {
+        pills.push(input);
+        return { update: vi.fn(), remove: () => pills.splice(pills.indexOf(input), 1) };
+      },
+    } as unknown as PluginClientContext);
+    const add = (id: Chip, behavior: Pill["button"]["behavior"]) => chips.forChip(id).addComposerPill({
+      id, workspaceId: "desk", agentId: "lead", button: { title: id, icon: "Home", behavior },
+    });
+    const Content = () => null;
+    const mounted = add(name, { kind: "popover", Content });
+    const original = pills[0]!;
+    const popover = original.button.behavior;
+    if (popover.kind !== "popover" || typeof popover.Content !== "function") throw new Error("Expected a popover");
+    const render = popover.Content as (props: unknown) => { type: unknown };
+    expect(render({}).type).toBe(Content);
+    const arrival = add(late, { kind: "action", onPress: vi.fn() });
+    mounted.update({ label: "Working" });
+    expect(pills[0]).toBe(original);
+    expect(pills.map(p => p.id)).toEqual([name, late]);
+    effects.close.pop()!();
+    await Promise.resolve();
+    expect(pills.map(p => p.id)).toEqual([late, name]);
+    expect(pills[1]!.button.label).toBe("Working");
+    arrival.remove();
+    mounted.remove();
+    expect(pills).toEqual([]);
+  });
