@@ -1,4 +1,4 @@
-"""An excluded attempt keeps its watch, evidence and debit. Only its exact successor can run."""
+"""An excluded attempt keeps its watch, evidence and debit. Only its proven successor line can run."""
 
 import json
 from pathlib import Path
@@ -79,6 +79,12 @@ def _authority(config, request, state, project):
              and supervision.parent_identity(request["parent"]) == request["parent_proof"])
 
 
+def _initial_writer(token, attempt, task):
+    return (token.get("task") == task and attempt.get("work_key") == ["SWE", task]
+            and not {"follows", "component", "review", "correction"}.intersection(token)
+            and not attempt.get("correction"))
+
+
 def _original(db, assignment):
     from . import dispatch, reply
 
@@ -88,13 +94,14 @@ def _original(db, assignment):
     order, raw = row
     _require(not _existing(db, successor=order))
     state = json.loads(raw)
+    _require(len(state["attempts"]) == 1)
     attempt = state["attempts"][-1]
     token = state["delivery"]
     _require(token["goal"] == order and state["phase"] in {"accepted", "sending"}
-             and attempt["assignment_id"] == assignment and attempt["work_key"] == ["SWE", token["task"]]
+             and attempt["assignment_id"] == assignment and _initial_writer(token, attempt, token["task"])
              and token.get("lifecycle") and state.get("swe_identity") and state.get("parent_delivery")
              and not {"reply_proof", "correction_proof", "checkpoint_proof", "review_end"}.intersection(state)
-             and not token.get("review") and not state["recovery"]["attempts"]
+             and not state["recovery"]["attempts"]
              and token["effect"] == guidance._hash([order, ["place", attempt["nonce"]]])
              and db.execute("SELECT 1 FROM delivery_spend WHERE mandate=? AND goal=? AND effect=?",
                             (token["id"], order, token["effect"])).fetchone())
@@ -102,9 +109,32 @@ def _original(db, assignment):
     return state, reply._registered(db, order, state["watch_intent"])
 
 
+def _independent(db, checker):
+    # Exclude every registered builder and advisor, including earlier attempts.
+    _require(not db.execute("""SELECT 1 FROM dispatch, json_each(body,'$.attempts') a
+        WHERE json_extract(a.value,'$.agent_id')=? OR json_extract(body,'$.plan_challenge.owner')=?""",
+                            (checker, checker)).fetchone())
+
+
+def _witness(config, assignment, state, watch, expected, marker):
+    from . import delegation, dispatch, lead_goal, plan_history, reply
+
+    checker = lead_goal._lead()
+    extension = d.lifecycle.extension(state["delivery"]["id"], expected=state["delivery"]["lifecycle"])
+    policy = extension.get("quality", {}).get(state["delivery"]["task"], {})
+    worker = state["attempts"][-1]["agent_id"]
+    _require(checker == expected and checker not in (watch["parent"], worker, policy.get("advisor"))
+             and checker not in plan_history.excluded(policy))
+    session, delegated = delegation.verifier_session(config, checker, assignment)
+    _require(delegated is None)
+    messages = [m for m in dispatch._worker_timeline(checker)["items"] if m["type"] == "assistant_message"]
+    _require(messages and messages[-1]["text"] == marker)
+    return guidance._hash([session, reply._id(messages[-1]["messageId"]), marker])
+
+
 def record(config, request):
     """A direct independent checker can bind independently protected facts, never a result."""
-    from . import delegation, dispatch, lead_goal, reply, supervision
+    from . import dispatch, late_evidence, supervision
 
     _require(request.keys() == {"kind", "assignment_id"})
     assignment = guidance._sha(request["assignment_id"])
@@ -132,38 +162,31 @@ def record(config, request):
     # A native worker that remains visible must use its ordinary reconciliation
     # path. A missing listing alone never authorizes replacement.
     _require(not dispatch._native(order))
-    checker = lead_goal._lead()
-    from . import plan_history
-    extension = d.lifecycle.extension(state["delivery"]["id"], expected=state["delivery"]["lifecycle"])
-    policy = extension.get("quality", {}).get(state["delivery"]["task"], {})
+    checker = grant["checker"]
     worker = state["attempts"][-1]["agent_id"]
-    _require(checker == grant["checker"] and checker not in (watch["parent"], worker, policy.get("advisor"))
-             and checker not in plan_history.excluded(policy))
-    session, delegated = delegation.verifier_session(config, checker, assignment)
-    _require(delegated is None)
-    marker = "CONTAIN-ATTEMPT-V1 " + guidance._hash(docs)
-    messages = [m for m in dispatch._worker_timeline(checker)["items"] if m["type"] == "assistant_message"]
-    _require(messages and messages[-1]["text"] == marker)
-    witness = guidance._hash([session, reply._id(messages[-1]["messageId"]), marker])
+    witness = _witness(config, assignment, state, watch, checker, "CONTAIN-ATTEMPT-V1 " + guidance._hash(docs))
     original = guidance._fields(Path(watch["assignment"]), guidance._ASSIGNMENT)
     _require(original["goal_id"] == order
              and guidance._hash(original["brief"]) == state["attempts"][-1]["brief_hash"])
     approval = dict(project=project, assignment=assignment, original=order, checker=checker, worker=worker,
                     brief=guidance._hash(original["brief"].rsplit("\n", 1)[0]),
                     binding=watch["binding"], grant=watch["grant"], ceiling=state["delivery"]["ceiling"],
-                    terms=state["delivery"]["terms_hash"],
+                    terms=state["delivery"]["terms_hash"], task=state["delivery"]["task"],
+                    anchor=late_evidence.binding(grant), generation=grant["generation"],
                     witness=witness, successor=grant["replacement"], slot=state["slot"],
                     state=guidance._hash(state), evidence=guidance._hash(docs))
     with supervision.owner(project, order) as acquired:
         d._require(acquired, "ledger_busy")
+        # Another checker may have committed between the first snapshot and this lease.
+        with d._snapshot(project) as db:
+            prior = _existing(db, assignment=assignment)
+        if prior:
+            return observe(project, prior)
         _authority(config, watch, state, project)
         _require(not dispatch._native(order))
         with guidance._history(project) as db:
             _require(_original(db, assignment) == (state, watch) and _read(project, assignment) == docs)
-            # Exclude every registered builder and advisor, including earlier attempts.
-            _require(not db.execute("""SELECT 1 FROM dispatch, json_each(body,'$.attempts') a
-                WHERE json_extract(a.value,'$.agent_id')=? OR json_extract(body,'$.plan_challenge.owner')=?""",
-                                    (checker, checker)).fetchone())
+            _independent(db, checker)
             _require(not db.execute("SELECT 1 FROM pins WHERE goal_id=?", (approval["successor"],)).fetchone())
             db.execute("""CREATE TABLE IF NOT EXISTS contained (
                 original TEXT PRIMARY KEY, assignment TEXT UNIQUE, successor TEXT UNIQUE, body TEXT NOT NULL)""")
@@ -173,42 +196,29 @@ def record(config, request):
 
 
 def observe(project, prior):
-    """A changed observation is retained against the old order. It can never credit the worker."""
-    docs = _read(project, prior["assignment"])
-    digest = guidance._hash(docs)
-    with d._snapshot(project) as db:
-        disputed = _disputed(db, prior)
-    if digest != prior["evidence"]:
-        with guidance._history(project) as db:
-            _require(_existing(db, assignment=prior["assignment"]) == prior)
-            db.execute("""CREATE TABLE IF NOT EXISTS late_evidence (
-                original TEXT, evidence TEXT, PRIMARY KEY(original,evidence))""")
-            db.execute("INSERT OR IGNORE INTO late_evidence VALUES (?,?)", (prior["original"], digest))
-    if disputed or digest != prior["evidence"]:
-        return dict(status="held", reason="late_evidence", owner=prior["checker"],
-                    action="Reconcile the changed evidence against the original operation and reassess affected claims.",
-                    condition="original_effects_reconciled", assignment_id=prior["assignment"])
-    with d._snapshot(project) as db:
-        _current(db, prior)
-    return dict(status="contained", outcome="unknown", assignment_id=prior["assignment"],
-                replacement=prior["successor"], owner=prior["checker"])
+    from . import late_evidence
+
+    return late_evidence.observe(project, prior)
 
 
-def _disputed(db, prior):
-    return (db.execute("SELECT 1 FROM sqlite_master WHERE name='late_evidence'").fetchone()
-            and db.execute("SELECT 1 FROM late_evidence WHERE original=?", (prior["original"],)).fetchone())
-
-
-def _current(db, prior):
-    _require(not guidance._settlement(db, prior["assignment"]) and not _disputed(db, prior))
+def _retained(db, prior):
+    _require(not guidance._settlement(db, prior["assignment"]))
     row = db.execute("SELECT body FROM dispatch WHERE goal=?", (prior["original"],)).fetchone()
     _require(row)
     state = json.loads(row[0])
     token = state["delivery"]
     _require(db.execute("SELECT 1 FROM delivery_spend WHERE mandate=? AND goal=? AND effect=?",
                         (token["id"], prior["original"], token["effect"])).fetchone())
+    _require(guidance._hash(state) == prior["state"])
+    return state
+
+
+def _current(db, prior):
+    from . import late_evidence
+
+    state = _retained(db, prior)
     docs = _read(prior["project"], prior["assignment"])
-    _require(guidance._hash(docs) == prior["evidence"] and guidance._hash(state) == prior["state"])
+    _require(guidance._hash(docs) == late_evidence.effective(db, prior))
     return _evidence(prior["project"], prior["assignment"], state, docs)
 
 
@@ -225,21 +235,77 @@ def allows(db, order, successor, *, preview=None):
     if preview:
         fields, place = preview
         _require(_same_brief(prior, fields) and d._scope(fields, place) == grant["next_scope"]
+                 and fields["role"] == "SWE" and place["task"] == prior["task"]
+                 and not {"follows", "component", "correction"}.intersection(place)
                  and place["expires_at"] <= prior["ceiling"])
     return True
+
+
+def _parent(state):
+    # A correction of an integration carries the older integration link too.
+    proof = state.get("correction_proof")
+    if proof:
+        return proof["failed_assignment_id"]
+    return state.get("delivery", {}).get("follows", {}).get("assignment")
+
+
+def ancestor(db, assignment):
+    """Follow only accepted, settled writer pins. Never treat exclusion as settlement."""
+    if not assignment or not db.execute("SELECT 1 FROM sqlite_master WHERE name='contained'").fetchone():
+        return None
+    chain = {}
+    while assignment:
+        _require(assignment not in chain)
+        row = db.execute("""SELECT goal,body,prompt_hash FROM dispatch JOIN pins ON goal_id=goal
+            JOIN results USING(assignment_id) WHERE assignment_id=?""", (assignment,)).fetchone()
+        if not row:
+            return None
+        order, raw, prompt = row
+        state = json.loads(raw)
+        token = state.get("delivery", {})
+        attempt = state["attempts"][-1]
+        if (state["phase"] != "accepted" or not attempt.get("accepted_id")
+                or token.get("goal") != order or attempt.get("work_key") != ["SWE", token.get("task")]
+                or attempt.get("assignment_id") != assignment or attempt.get("prompt_hash") != prompt):
+            return None
+        if prior := _existing(db, successor=order):
+            fence(db, order, state)
+            for goal, child in chain.values():
+                _descendant(prior, state, goal, child)
+            return prior
+        chain[assignment] = order, state
+        assignment = _parent(state)
+
+
+def _descendant(prior, root, order, state):
+    token = state["delivery"]
+    attempt = state["attempts"][-1]
+    original = root["delivery"]
+    _require(token["goal"] == order and token["terms_hash"] == prior["terms"]
+             and token["ceiling"] <= original["ceiling"] and state["slot"] == prior["slot"]
+             and all(token.get(key) == original.get(key) for key in ("id", "task", "component", "checkout"))
+             and state.get("swe_identity") == root["swe_identity"]
+             and attempt["work_key"] == ["SWE", original["task"]]
+             and attempt.get("agent_id") not in (prior["checker"], prior["worker"]))
 
 
 def fence(db, order, state, *, enrollment=None):
     d._require(not _existing(db, order=order), "contained_attempt")
     prior = _existing(db, successor=order)
     if not prior:
-        return
+        if prior := ancestor(db, _parent(state)):
+            raw, = db.execute("SELECT body FROM dispatch WHERE goal=?", (prior["successor"],)).fetchone()
+            _descendant(prior, json.loads(raw), order, state)
+            if enrollment is not None:
+                _require(enrollment["binding"] == prior["binding"] and enrollment["grant"] == prior["grant"])
+        return prior
     grant = _current(db, prior)
     token = state["delivery"]
     attempt = state["attempts"][-1]
     _require(token["terms_hash"] == prior["terms"] and token["ceiling"] <= prior["ceiling"]
              and state["slot"] == prior["slot"] and token["scope"] == grant["next_scope"]
-             and state["swe_identity"] == grant["destination"] and not attempt.get("correction")
+             and state["swe_identity"] == grant["destination"]
+             and _initial_writer(token, attempt, prior["task"])
              and attempt.get("agent_id") not in (prior["checker"], prior["worker"]))
     if enrollment is not None and state["revision"] == 1:
         fields = guidance._fields(Path(enrollment["assignment"]), guidance._ASSIGNMENT)
@@ -247,6 +313,7 @@ def fence(db, order, state, *, enrollment=None):
                  and _same_brief(prior, fields) and guidance._hash(fields["brief"]) == attempt["brief_hash"])
         _require(db.execute("UPDATE slots SET goal=? WHERE slot=? AND goal=?",
                             (order, prior["slot"], prior["original"])).rowcount == 1)
+    return prior
 
 
 def settlement(db, assignment):
@@ -254,5 +321,5 @@ def settlement(db, assignment):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
         row = db.execute("SELECT goal,body FROM pins JOIN dispatch ON goal_id=goal WHERE assignment_id=?",
                          (assignment,)).fetchone()
-        if row and _existing(db, successor=row[0]):
+        if row:
             fence(db, row[0], json.loads(row[1]))

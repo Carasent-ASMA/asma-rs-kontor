@@ -440,3 +440,112 @@ with patch.object(reconciliation, "_recovery_root", return_value=(Path(sys.argv[
             self.h.deliver(self.next_job, self.placement)
         self.assertEqual(self.c.charges(), 1)
         self.assertFalse(self.h.world.agents)
+
+    def test_overlap_same_record_reuses_committed_observation(self):
+        """Both callers saw no record. The delayed caller reaches the owner after commit."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, current_thread, main_thread
+        from kontor_fleet import supervision
+
+        self.protect()
+        reached, resume = Event(), Event()
+        acquire = supervision.owner
+
+        def delayed(project, order, *args, **kwargs):
+            if current_thread() is not main_thread() and order == self.c.root:
+                reached.set()
+                self.assertTrue(resume.wait(30))
+            return acquire(project, order, *args, **kwargs)
+
+        with patch.dict(os.environ, PASEO_AGENT_ID=self.checker), patch.object(supervision, "owner", delayed):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                second = pool.submit(guidance.record, self.h.root, self.request)
+                try:
+                    self.assertTrue(reached.wait(30))
+                    first = guidance.record(self.h.root, self.request)
+                finally:
+                    resume.set()
+                self.assertEqual(second.result(timeout=30), first)
+        self.assertEqual(first["status"], "contained")
+        self.assertEqual(self.cold(), first)
+        with delivery._snapshot(self.h.project) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM contained").fetchone(), (1,))
+            self.assertIsNone(guidance._settlement(db, self.assignment))
+        self.assertEqual(self.c.charges(), 1)
+        self.assertFalse(self.h.world.agents)
+
+    def test_expired_original_ceiling_does_not_grant_replacement(self):
+        self.protect()
+        ceiling = delivery._utc(self.original["delivery"]["ceiling"])
+        with patch.object(delivery, "now", return_value=ceiling):
+            with self.assertRaises(delivery.Hold) as held:
+                self.record()
+            self.assertEqual(held.exception.fact["reason"], "hard_deadline")
+        self.assertEqual(self.preview()["reason"], "checkout_occupied")
+        self.assertEqual(self.c.charges(), 1)
+        self.assertFalse(self.h.world.agents)
+
+    def test_contained_attempt_cannot_start_replacement_after_expiry(self):
+        self.protect()
+        self.assertEqual(self.record()["status"], "contained")
+        ceiling = delivery._utc(self.original["delivery"]["ceiling"])
+        with patch.object(delivery, "now", return_value=ceiling):
+            with self.assertRaises(ValueError):
+                self.h.deliver(self.next_job, self.placement)
+        self.assertEqual(self.c.charges(), 1)
+        self.assertFalse(self.h.world.agents)
+
+    def test_recovery_only_covers_first_writer_attempt(self):
+        from contextlib import closing
+        import sqlite3
+        from kontor_fleet import containment
+
+        # Exercise the read predicate against synthetic orders in a private copy.
+        with closing(sqlite3.connect(":memory:")) as copy:
+            with delivery._snapshot(self.h.project) as db:
+                db.backup(copy)
+            self.assertEqual(containment._original(copy, self.assignment)[0], self.original)
+            for change in ("follows", "component", "earlier_attempt", "correction"):
+                state = json.loads(json.dumps(self.original))
+                if change == "earlier_attempt":
+                    state["attempts"].insert(0, dict(state["attempts"][0], nonce="earlier"))
+                elif change == "correction":
+                    state["attempts"][0]["correction"] = True
+                else:
+                    state["delivery"][change] = {"assignment": "a" * 64} if change == "follows" else "module"
+                copy.execute("UPDATE dispatch SET body=? WHERE goal=?",
+                             (json.dumps(state, sort_keys=True), self.c.root))
+                with self.subTest(change=change), self.assertRaises(delivery.Hold):
+                    containment._original(copy, self.assignment)
+
+    def test_replacement_grant_cannot_switch_writer_task(self):
+        from kontor_fleet import containment
+
+        self.protect()
+        fields = json.loads(self.next_job.read_text())
+        place = dispatch._resolved_place(self.placement, dispatch._policy(self.h.root, host.BINDING_SWE, "SWE"),
+                                         project=self.h.project, role="SWE", order=self.replacement)
+        place["task"] = "SYN-999"
+        self.grant["next_scope"] = delivery._scope(fields, place)
+        self.publish()
+        self.record()
+        with delivery._snapshot(self.h.project) as db, self.assertRaises(delivery.Hold):
+            containment.allows(db, self.c.root, self.replacement, preview=(fields, place))
+
+    def test_replacement_fence_requires_original_work_key(self):
+        from kontor_fleet import containment
+
+        self.protect()
+        self.record()
+        self.h.deliver(self.next_job, self.placement)
+        state = self.h.state(self.replacement)
+        with delivery._snapshot(self.h.project) as db:
+            containment.fence(db, self.replacement, state)
+            for change in ("task", "work_key", "follows", "component"):
+                other = json.loads(json.dumps(state))
+                if change == "work_key":
+                    other["attempts"][-1]["work_key"] = ["SWE", "SYN-999"]
+                else:
+                    other["delivery"][change] = "SYN-999"
+                with self.subTest(change=change), self.assertRaises(delivery.Hold):
+                    containment.fence(db, self.replacement, other)

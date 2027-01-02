@@ -773,11 +773,10 @@ def target(db, goal, state):
         if (delivery._checkout_key(current["root"]) == delivery._checkout_key(other["root"])
                 or current["ref"] == other["ref"] and delivery._checkout_key(Path(current["git_dir"]).parents[1])
                 == delivery._checkout_key(Path(other["git_dir"]).parents[1])):
-            # Only the named replacement may coexist with the unresolved
-            # original. Check every other checkout and branch as usual.
+            # Exempt only the excluded original of this exact writer line.
             from . import containment
-            if containment.allows(db, order, goal):
-                containment.fence(db, goal, state)
+            prior = containment.fence(db, goal, state)
+            if prior and prior["original"] == order:
                 continue
             raise delivery.Hold("checkout_occupied", "Reconcile the active owner of this checkout or branch.")
 

@@ -2639,8 +2639,7 @@ def _writer_admission(db, goal, state):
         successor.ancestors(db, token)
         pending.difference_update(findings)
     from . import containment
-    if prior := containment._existing(db, successor=goal):
-        containment.fence(db, goal, state)
+    if prior := containment.fence(db, goal, state):
         pending.discard(prior["assignment"])
     require(not pending, "Existing writer requires an explicit correction or reconciliation. "
             "Preserve the original worker and limits. The original owner must reconcile delivery "
@@ -2657,7 +2656,7 @@ def _verified_elsewhere(db, attempt, goal):
     return row is not None and _effective_result(*row)[0] == "verified"
 
 
-def _slot_orders(db, slot, current, role, task):
+def _slot_orders(db, slot, current, role, task, *, failed=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         return {}
     orders = {}
@@ -2669,6 +2668,12 @@ def _slot_orders(db, slot, current, role, task):
         (current, slot, task),
     ):
         row = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        if failed and row["phase"] == "sending" and row.get("slot") == slot:
+            # Unlike an accepted order, this attempt has no message to index.
+            from . import containment
+            prior = containment.ancestor(db, failed)
+            if prior and prior["original"] == goal:
+                continue
         if _settled_unsent(db, goal, row):
             continue
         if row.get("slot") != slot:
@@ -2787,10 +2792,17 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
+    failure = validated["failed_assignment_id"]
+
     def snapshot(db):
-        db.execute("BEGIN")
-        return _slot_orders(db, slot, current, role, task), _closed_orders(db)
-    orders, completed = _ledger_read(project, snapshot)
+        from . import containment
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        prior = containment.ancestor(db, failure)
+        excluded = prior["assignment"] if prior and prior["slot"] == slot else None
+        return _slot_orders(db, slot, current, role, task, failed=failure), _closed_orders(db), excluded
+
+    orders, completed, excluded = _ledger_read(project, snapshot)
     for prior_goal, digest in expected_chain:
         require(guidance._hash(orders.get(prior_goal, {}).get("recovery")) == digest,
                 "Provider switch changed during correction.")
@@ -2810,7 +2822,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         if attempt.get("supervisor_input"):
             supervised[message] = (attempt["agent_id"], attempt["parent_input"]["owner"])
             supervised[attempt["ready_id"]] = supervised[message]
-        if attempt.get("work_key", [role, task]) == [role, task] and attempt["assignment_id"] not in completed:
+        if (attempt.get("work_key", [role, task]) == [role, task]
+                and attempt["assignment_id"] not in completed and attempt["assignment_id"] != excluded):
             require(attempt["agent_id"] in agents, "Missing dispatched worker history proof.")
     timelines = {}
     operator = []
@@ -2829,10 +2842,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                if (inputs := [typed for row in rows if (typed := _operator_text(row)) is not None])}
 
     def read(db):
-        if not db.in_transaction:
-            db.execute("BEGIN")
-        require(orders == _slot_orders(db, slot, current, role, task), "Dispatch history changed during readback.")
-        closed = _closed_orders(db)
+        checked, closed, current_exclusion = snapshot(db)
+        require(orders == checked and excluded == current_exclusion, "Dispatch history changed during readback.")
         relevant_ids = set(deliveries.values()) | {item["assignment_id"] for item in validated["history"]}
         require(not ((closed ^ completed) & relevant_ids), "Changed closure history proof.")
         unresolved = _unresolved_work(db, role, task, current, closed, slot=slot, intent_id=validated["id"],
@@ -2842,6 +2853,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         # Seal only the relevant failures. A proven foreign order can be
         # settled or reindexed without invalidating an active correction.
         pending = unresolved.copy()
+        # Retain the unknown assignment in the sealed digest. Its worker cannot
+        # supply history, but the replacement and all other orders still must.
+        if excluded:
+            unresolved.discard(excluded)
         separate_pins = {}
         # Walk accepted transfers backwards. Only a sealed transfer can
         # attribute part of a rejection chain to a different session.
@@ -3297,7 +3312,8 @@ def _explicit_predecessor(
             watch=watch,
         )
     orders = _ledger_read(project, lambda db: _slot_orders(
-        db, validated["slot"], fields["goal_id"], validated["role"], place["task"]))
+        db, validated["slot"], fields["goal_id"], validated["role"], place["task"],
+        failed=validated["failed_assignment_id"]))
     chain, retired = _switch_chain(orders, proof, validated["intent"], settings, binding)
     if pin["retired"]:
         require(chain and chain[-1] == [validated["failed_goal_id"], guidance._hash(row["recovery"])],
@@ -7095,7 +7111,8 @@ def _dispatch(
         rejected = set(unavailable + failed)
         prior = state.get("correction_proof") or {}
         if prior.get("retired") or prior.get("switch_chain"):
-            orders = _ledger_read(project, lambda db: _slot_orders(db, slot, goal, role, place["task"]))
+            orders = _ledger_read(project, lambda db: _slot_orders(
+                db, slot, goal, role, place["task"], failed=prior["failed_assignment_id"]))
             chain, retired_accounts = _switch_chain(orders, prior, state["attempts"][-1], settings, binding)
             require(chain and chain == prior.get("switch_chain") and retired_accounts == prior.get("retired"),
                     "Provider history must be reconciled before renewal.")

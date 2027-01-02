@@ -1049,10 +1049,12 @@ def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
     from . import legacy
 
     request, _ = _json(result, _MAX_EVIDENCE_BYTES, recovery=True)
-    if request.get("kind") == "contain-attempt-v1":
-        from . import containment
+    if request.get("kind") in ("contain-attempt-v1", "reconcile-attempt-v1"):
+        from . import containment, late_evidence
 
         try:
+            if request["kind"] == "reconcile-attempt-v1":
+                return late_evidence.reconcile(config_dir, request)
             return containment.record(config_dir, request)
         except (KeyError, TypeError, OSError, IndexError, AttributeError):
             raise GuidanceError("Missing or malformed recovery evidence.") from None

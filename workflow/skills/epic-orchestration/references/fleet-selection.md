@@ -3316,6 +3316,14 @@ independent platform evidence. Fleet has no permission to create that
 evidence or revoke access. Shared filesystem access alone cannot establish
 exclusion.
 
+Only a single original writer attempt qualifies. A linked order or component
+cannot serve as the original or its first replacement. The replacement
+keeps the original task, hard deadline and remaining budget. Repeating the
+same confirmed request reads the recorded decision. If another caller owns
+the order, wait for it to finish and read back the decision before retrying.
+Without the protected readback, retain the existing hold. Never infer a
+grant from an empty worker list or an older installation.
+
 A platform that already enforces isolation can publish the original recovery
 grant, source readbacks and target receipts under the system recovery root.
 See `reconciliation.recovery_readback` for ownership and paths, and
@@ -3347,6 +3355,43 @@ same order after interruption. The original operation remains unknown.
 Its reservation history and charge remain visible. A protected order supplies
 no completion credit. A changed source or target readback holds the affected
 claims for independent reconciliation, including after a restart.
+
+After the replacement settles, use its own evidence for any correction or
+linked integration. A rejection still needs an explicit correction, a new
+revision and independent recheck. Integration still needs the writer and
+review receipts. Fleet follows the settled writer assignments back to the
+named replacement and rechecks the original isolation. Keep the same Goal,
+task, component, approved grant, checkout and time limit. Only the excluded
+original may lack worker history. Every other open writer still blocks
+conflicting work.
+
+#### Reconcile a changed recovery readback
+
+The original watch records a local recovery event for the named checker.
+Use the same `contain-attempt-v1` result request to read it after a restart.
+A `late_evidence` hold reports the original and changed evidence digests,
+event, checker, disposition and challenge. Each affected claim lists its
+assignment, reservation digest, result, evidence digest and any adverse
+reassessment digest. Empty result fields indicate pending work. Compare
+those receipts with the protected readbacks and the original operation.
+
+Only the original independent checker may record that comparison. For a
+matching disposition, publish `RECONCILE-ATTEMPT-V1 ` followed by the
+returned challenge as the last standalone assistant message in the checker's
+direct session. Submit `kontor-fleet result --result FILE` from that session
+with only `kind` set to `reconcile-attempt-v1` and `assignment_id` set to
+the original assignment. If the evidence or claims changed, obtain a new
+challenge and inspect the changed records before acting.
+
+- `hold` confirms that exclusion remains unproved. Request protected
+  readbacks for a newer generation, with `reconciles` in `grant.json` set
+  to the latest held event. The platform must resolve the objection and
+  attest to every affected target. Restoring old files cannot clear it.
+- `revalidate` requires the same grant, scope, checker and destination,
+  current exclusion at all five targets and the retained original debit.
+  The checker can restore eligibility for the existing replacement under
+  its original limits. Every finding, result and independent check retains
+  its own force. The original outcome remains unknown.
 
 ## One policy source
 
