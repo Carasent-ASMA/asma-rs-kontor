@@ -76,7 +76,7 @@ export function HideSubagentsCard({ colors, supported, mobile }: { colors: Color
     : state.saveError ? `Not saved: ${state.saveError}` : null;
   return <Card title="Hide Subagents chip" colors={colors}>
     <Copy colors={colors}>{mobile ? supported
-      ? "Hide Subagents when Teams covers this chat. This device may skip automatic tabs and workspace activity for those chats. Switch off for archive and detach."
+      ? "Hide Subagents when Teams covers this chat. This device may skip automatic tabs and workspace activity for those chats. Teams can archive specialists. Switch off for Paseo’s archive and detach actions."
       : "This device needs a compatible Paseo connection to hide Subagents."
       : supported
       ? "Hide Paseo’s Subagents chip when Teams covers the whole chat. Switch off to use Paseo’s archive and detach actions."

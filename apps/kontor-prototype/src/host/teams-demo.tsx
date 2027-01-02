@@ -78,6 +78,22 @@ export function TeamsDemo() {
       <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.50)", justifyContent: compact ? "flex-end" : "center", alignItems: "center" }}>
         <View testID="teams-sheet" role="dialog" aria-label="Teams" style={{ width: compact ? width : Math.min(width - 32, 1060), height: height * 0.9, overflow: "hidden", backgroundColor: colors.surface0, borderTopLeftRadius: 20, borderTopRightRadius: 20, borderBottomLeftRadius: compact ? 0 : 20, borderBottomRightRadius: compact ? 0 : 20 }}>
           <TeamsView colors={colors} snapshot={snapshot} error={state === "error" ? "Teams unavailable" : undefined}
+            actions={{
+              inspect: async seat => {
+                const slot = data.runs.find(r => r.id === seat.run)!.slots.find(s => s.id === seat.slot)!;
+                const provider = slot.model?.includes("GPT") ? "codex" : slot.model?.includes("DeepSeek") ? "opencode" : "claude";
+                return { provider, modelLabel: slot.model?.replace("Claude ", ""),
+                  effortLabel: provider === "claude" && slot.effort === "xhigh" ? "Extra High" : slot.effort,
+                  report: seat.role === "SWE" && seat.state === "closed" ? "Added the local session tree. All 12 navigation tests passed." : null };
+              },
+              archive: async seat => {
+                if (seat.state === "blocked") return { outcome: "skipped", message: "Seat changed or protected. Review it again." };
+                setData(prev => ({ ...prev, runs: prev.runs.map(r => ({ ...r,
+                  slots: r.slots.filter(s => s.agentId !== seat.agentId) })).filter(r => r.slots.length) }));
+                return { outcome: "archived", message: "Archived" };
+              },
+              refresh: async () => {},
+            }}
             memory={memory} onOpen={onOpen} onReply={onReply} close={() => setOpen(false)} />
         </View>
       </View>

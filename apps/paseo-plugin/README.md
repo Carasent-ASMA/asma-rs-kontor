@@ -985,11 +985,21 @@ an upgrade. It works on mobile, desktop and web with Paseo’s declarative
 composer API. Off stops Teams polling and restores Paseo’s Subagents button
 without changing the separate Hide Subagents preference or the sessions.
 
-In Teams, select a role to see its status, vendor, model and effort.
-The vendor comes from the model ID, as in the sidebar. If the session
-reports no effort, Teams shows **Effort unknown**. Select a different
-role to switch details, or select the same role again to collapse them.
-Use **Open … chat** to enter the selected specialist’s session.
+In Teams, tap a role to see its status, model, route and effort. The vendor
+icon, alias and available labels match the model picker. A missing catalog
+entry falls back to the reported model ID. Missing effort appears as
+**Effort unknown**. Only the focused seat requests a short **Last report**
+excerpt from the latest settled turn. If no matching assistant message is
+available, that section stays hidden. Tap again to collapse it, or use
+**Open … chat** to read the full conversation.
+
+For one session, tap the role and choose **Archive…**. For several, use the
+archive icon next to Info. Hold a role to start with that session selected,
+or hold a team title to select its closed sessions. **Select closed** applies
+to one ticket or all teams in this lead, including teams outside the current
+filter. Add idle, done or blocked sessions individually. Check the ticket,
+numbered role and state before confirming. **Cancel** leaves sessions alone.
+History and files stay on the host. There is no undo here.
 
 **Hide Subagents chip.** In **More → Settings**, turn this on to hide the
 Subagents button beside Teams on this device. It starts off. Turn it off
@@ -4027,8 +4037,18 @@ from a set of roles. Closing a chat does not prove completion.
 The four filters use the current roster. Only an ordinary, current Goal question
 with a specific decision, recommendation and consequences can enter Needs you.
 Choosing an option sends an ordinary reply to the lead. Native permissions and
-Goal controls retain their own authority. No notification or native row is hidden,
-created or redirected by this view.
+Goal controls retain their own authority.
+
+Only an operator can confirm an archive from Teams. The server checks each
+selected session separately against the current lead, project, ticket, role,
+assignment and activity. Working, unconfirmed, permission and decision seats
+stay protected. Other subagents, background sessions and the lead stay outside
+selection. A new assignment, child, queue entry or outstanding scheduled wake
+blocks dispatch. The checks share the Sessions archive fence and native
+readback. They cannot prevent a new child or work arriving after the last
+host check. Review any skipped or unconfirmed items in Sessions before retrying.
+Choose **Stop after this session** to skip the rest of a batch. Leaving the
+screen also stops subsequent requests. A request already sent can still finish.
 
 ### Optional placement details
 
