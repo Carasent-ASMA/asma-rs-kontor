@@ -63,6 +63,7 @@ import { StartSwitchSheet, SWITCH_SHEET, useStartSwitch } from "./start-switch-s
 import type { LeadSource } from "./new-lead-source";
 import { switchViewPatch, type SwitchView } from "./session-state-shortcuts";
 import { configureRecentStorage } from "./recent-sessions";
+import { configureSessionGroupOrderStorage } from "./session-group-order";
 import { deviceProfileStorage } from "./viewer-profile";
 import { resolvePlanLink, safeHttpsUrl } from "./plan-links";
 import { declaredPlanWorkstream, planWorkstreamMappings } from "./plan-workstreams";
@@ -73,8 +74,9 @@ import { appearanceColors } from "./kontor-appearance";
 import { DEFAULT_PORTFOLIO_VIEW, type PortfolioPageView } from "./overview-page";
 import { useLiveDashboardEvidence } from "./use-live-dashboard";
 
-// One device store; Recent uses a separate key for each host.
+// One device store; Recent uses a separate key for each host and the group order is shared by every server on the device.
 configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
+configureSessionGroupOrderStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
 
 /** The desktop views shown before the header is measured. */
 const USUAL_DESKTOP = 6;

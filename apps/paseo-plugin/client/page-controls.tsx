@@ -105,10 +105,10 @@ export function Card({ title, children, colors }: { title: string; children: Rea
   </View>;
 }
 /** Square icon button. A disabled button keeps its place. `expanded` makes it a menu trigger. */
-export function IconButton({ label, icon, colors, onPress, disabled = false, expanded, ref }: { label: string; icon: string; colors: Colors; onPress: () => void; disabled?: boolean; expanded?: boolean; ref?: Ref<View> }) {
+export function IconButton({ label, icon, colors, onPress, disabled = false, expanded, ref, testID }: { label: string; icon: string; colors: Colors; onPress: () => void; disabled?: boolean; expanded?: boolean; ref?: Ref<View>; testID?: string }) {
   // A long hold shows the label instead of activating on release.
   const hint = useActionHelp(label, ref);
-  return <Pressable {...hint.bindings} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled, ...(expanded === undefined ? {} : { expanded }) }} aria-expanded={expanded} aria-disabled={disabled} disabled={disabled} {...NO_PRESS_DELAY} onPress={() => { hint.dismiss(); onPress(); }} style={({ pressed }: { pressed: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, borderRadius: 7, ...outlineFrame(colors, false), alignItems: "center", justifyContent: "center", ...pressFeedback(colors, pressed), opacity: disabled ? 0.45 : pressed ? 0.7 : 1 })}>
+  return <Pressable {...hint.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled, ...(expanded === undefined ? {} : { expanded }) }} aria-expanded={expanded} aria-disabled={disabled} disabled={disabled} {...NO_PRESS_DELAY} onPress={() => { hint.dismiss(); onPress(); }} style={({ pressed }: { pressed: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, borderRadius: 7, ...outlineFrame(colors, false), alignItems: "center", justifyContent: "center", ...pressFeedback(colors, pressed), opacity: disabled ? 0.45 : pressed ? 0.7 : 1 })}>
     <Icon name={icon} size={16} color={disabled ? colors.foregroundMuted : colors.foreground} />
   </Pressable>;
 }
