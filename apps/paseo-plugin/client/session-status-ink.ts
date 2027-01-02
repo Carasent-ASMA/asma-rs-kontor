@@ -12,7 +12,7 @@ export function composerRunningInk(colors: Colors): string {
 
 /** The shared light/dark surface rule for paint that carries its own themed stops. */
 export function surfaceIsDark(colors: Pick<Colors, "surface0">): boolean {
-  return luminance(colors.surface0) < 0.5;
+  return typeof colors.surface0 === "string" && colors.surface0.length > 0 ? luminance(colors.surface0) < 0.5 : false;
 }
 
 function statusColor(status: StatusFilter | null, colors: Colors): string {

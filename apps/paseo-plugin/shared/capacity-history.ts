@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { capacityRecordsSchema } from "./capacity-records";
+import { routeEvidenceSummarySchema } from "./capacity-route";
 
 /** The only ranges the History control offers; the server also caps custom spans. */
 export const HISTORY_PRESETS = ["7d", "14d", "28d", "3m", "12m"] as const;
@@ -39,6 +41,10 @@ export const historyPointSchema = z.object({
    * store can prove one through compacted buckets. Never inferred from a
    * sampler heartbeat or from an hourly/daily point alone. */
   observedFrom: timestamp.nullable().optional(),
+  /** An observation at (or a continuous bracket of) the exclusive period end.
+   * It proves continuity to the boundary only and is never counted as usage,
+   * an episode or an event. */
+  endpoint: z.literal(true).optional(),
 }).strict().refine(point => (point.quality === "observed") === (point.used !== null), {
   message: "Only observed points carry a used percentage.",
 }).refine(point => point.observedFrom == null || (point.quality === "observed" && Date.parse(point.observedFrom) < Date.parse(point.at)), {
@@ -68,6 +74,9 @@ const limitSchema = z.object({
 export type HistoryLimit = z.infer<typeof limitSchema>;
 
 export const capacityHistorySchema = z.object({
+  recordState: z.enum(["absent", "unavailable", "recorded"]).optional(),
+  facts: capacityRecordsSchema.optional(),
+  routeEvidence: routeEvidenceSummarySchema.optional(),
   from: timestamp,
   to: timestamp,
   series: z.array(historySeriesSchema).max(128),
@@ -215,7 +224,7 @@ export const sameReset = (left: string | null, right: string | null) =>
 /** One episode per reset cycle, never one per repeated at-limit sample. A
  * reset timestamp that drifts by a few minutes stays the same cycle. */
 export function limitEpisodes(series: HistorySeries): HistoryEpisode[] {
-  const points = sortPoints(series.points).filter(point => point.quality === "observed" && point.used !== null);
+  const points = sortPoints(series.points).filter(point => !point.endpoint && point.quality === "observed" && point.used !== null);
   const cycles: HistoryPoint[][] = [];
   let current: HistoryPoint[] = [], currentReset: string | null = null;
   for (const point of points) {
@@ -367,7 +376,7 @@ function clippedMs(intervals: readonly HistoryCoverageInterval[], start: number,
  * support a downgrade hint.
  */
 export function recurringUse(series: HistorySeries, now = Date.now(), range?: HistorySpan, sampleIntervalMs = 10 * 60_000): HistoryRecurring {
-  const points = sortPoints(series.points).filter(point => point.quality === "observed" && point.used !== null && point.reset);
+  const points = sortPoints(series.points).filter(point => !point.endpoint && point.quality === "observed" && point.used !== null && point.reset);
   const cycles: { reset: string; points: HistoryPoint[] }[] = [];
   for (const point of points) {
     const last = cycles.at(-1);
@@ -463,6 +472,7 @@ export function chartRuns(series: HistorySeries, _coverage: HistoryCoverage[], s
   let run: HistoryPoint[] = [];
   let previous: HistoryPoint | null = null;
   for (const point of sortPoints(series.points)) {
+    if (point.endpoint) continue;
     if (point.quality !== "observed" || point.used === null) {
       if (run.length) runs.push(run);
       run = [];
@@ -552,6 +562,55 @@ export function observationSpans(series: readonly HistorySeries[], sampleInterva
 
 export function observationCoveredMs(spans: readonly ObservationSpan[]): number {
   return spans.reduce((sum, span) => sum + Math.max(0, Date.parse(span.to) - Date.parse(span.from)), 0);
+}
+
+export type ResetCrossing = {
+  from: string;
+  to: string;
+  /** The observed reset timestamp of the cycle that ended at this crossing. */
+  reset: string | null;
+  seriesKey: string;
+};
+
+/** Consecutive observed readings whose reset cycle changed. The interval
+ * between them crosses a reset. A reset observed inside a block withholds its
+ * duration even when another quota window happened to observe over it. */
+export function resetCrossings(series: readonly HistorySeries[]): ResetCrossing[] {
+  const spans: { from: number; to: number; reset: string | null; seriesKey: string }[] = [];
+  for (const item of series) {
+    const points = sortPoints(item.points).filter(point => !point.endpoint && point.quality === "observed" && point.used !== null);
+    let previous: HistoryPoint | null = null;
+    for (const point of points) {
+      if (previous && !sameReset(previous.reset, point.reset)) {
+        const from = Date.parse(previous.at), to = Date.parse(point.at);
+        if (to > from) spans.push({ from, to, reset: previous.reset, seriesKey: item.key });
+      }
+      previous = point;
+    }
+  }
+  return spans.map(span => ({
+    from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString(),
+    reset: span.reset, seriesKey: span.seriesKey,
+  }));
+}
+
+export function resetCrossingSpans(series: readonly HistorySeries[]): { from: string; to: string }[] {
+  return resetCrossings(series).map(span => ({ from: span.from, to: span.to }));
+}
+
+/** Keep the last transition carried into a window plus every transition inside
+ * the half-open window. A carried state is evidence, not a new entry. */
+export function clipLimitTransitions(limits: readonly HistoryLimit[], start: number, end: number): HistoryLimit[] {
+  const carried = new Map<string, HistoryLimit>();
+  const inside: HistoryLimit[] = [];
+  for (const item of limits) {
+    const at = Date.parse(item.at);
+    if (at < start) {
+      const prior = carried.get(item.accountKey);
+      if (!prior || Date.parse(prior.at) <= at) carried.set(item.accountKey, item);
+    } else if (at < end) inside.push(item);
+  }
+  return [...carried.values(), ...inside].sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
 }
 
 export function humanDuration(ms: number): string {

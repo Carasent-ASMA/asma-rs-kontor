@@ -1,4 +1,5 @@
 import type { CapacityHistoryService } from "./capacity-history";
+import type { RouteEvidenceService } from "./capacity-route-evidence";
 import { historyRouting } from "./capacity-reports";
 import { bounded, openLocal, type Connector, type Open } from "./capacity-host";
 
@@ -18,11 +19,12 @@ export const SAMPLE_FIRST_DELAY_MS = 5_000;
  */
 export async function sampleCapacityOnce(input: {
   history: CapacityHistoryService;
+  routes?: RouteEvidenceService | null;
   open?: Open;
   now?: () => number;
   isActive?: () => boolean;
 }): Promise<boolean> {
-  const { history, open = openLocal, now = Date.now, isActive = () => true } = input;
+  const { history, routes = null, open = openLocal, now = Date.now, isActive = () => true } = input;
   let client: Connector | null = null;
   let expired = false;
   try {
@@ -42,7 +44,10 @@ export async function sampleCapacityOnce(input: {
       if (client!.getLastServerInfoMessage()?.serverId !== serverId) return false;
       const routing = historyRouting(value, serverId, identity);
       if (!routing || expired) return false;
-      return history.recordRouting({ hostId: serverId, routing, at: now() });
+      const at = now();
+      const stored = await history.recordRouting({ hostId: serverId, routing, at });
+      if (stored && routes) await routes.recordRouting({ hostId: serverId, at, rows: routing.rows, routes: routing.routes });
+      return stored;
     });
   } catch {
     return false;
@@ -60,6 +65,7 @@ export async function sampleCapacityOnce(input: {
  */
 export function startCapacitySampling(input: {
   history: CapacityHistoryService;
+  routes?: RouteEvidenceService | null;
   open?: Open;
   intervalMs?: number;
   firstDelayMs?: number;
@@ -74,7 +80,7 @@ export function startCapacitySampling(input: {
     running = true;
     try {
       await sampleCapacityOnce({
-        history: input.history, open: input.open, now: input.now,
+        history: input.history, routes: input.routes, open: input.open, now: input.now,
         isActive: () => !stopped,
       });
     } finally {

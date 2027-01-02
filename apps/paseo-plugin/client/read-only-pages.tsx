@@ -1,3 +1,4 @@
+import type { MissionEvidence, MissionView } from "./mission-control";
 import { useMemo, useRef, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
@@ -16,6 +17,8 @@ import { PlanReader, type PlanView } from "./plan-reader";
 import { attentionLabel, earlierErrorLabel } from "./session-view";
 import { NO_LINKED_EPIC } from "./session-organization";
 import { kontordSentence } from "./kontord-copy";
+import type { LiveDashboardRead } from "../shared/live-dashboard";
+import type { PortfolioPageView } from "./overview-page";
 
 type PageProps = {
   capacity?: ReactNode;
@@ -31,6 +34,11 @@ type PageProps = {
   /** What kontor.status observed on this host; unknown when absent. */
   kontord?: string;
   onSource: (id: string) => void; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: Destination) => void;
+  missionEvidence?: MissionEvidence; initialMissionView?: MissionView; onMissionView?: (next: MissionView) => void;
+  liveEvidence?: LiveDashboardRead | null | undefined; previousLiveEvidence?: LiveDashboardRead | null | undefined;
+  liveLoading?: boolean; liveError?: string | null; liveOffline?: boolean;
+  portfolioNow?: number; portfolioTimeZone?: string;
+  portfolioView?: PortfolioPageView; initialPortfolioView?: Partial<PortfolioPageView>; onPortfolioView?: (view: PortfolioPageView) => void;
   initialProjectLimit?: number; onProjectLimit?: (limit: number) => void;
   onProjectSessions?: (projectId: string) => void;
   onEpicTab: (tab: "Plan" | "Board" | "Graph" | "Sessions", epicKey: string | null, sourceId: string | null) => void;
@@ -187,10 +195,10 @@ export function ReadOnlyPage(props: PageProps) {
       props.onScroll(y);
     }} scrollEventThrottle={100} keyboardShouldPersistTaps="handled"
     contentContainerStyle={{ padding: 12, paddingBottom: 28, gap: 12 }}>
-    {props.tab !== "Overview" ? <Text accessibilityRole="header" testID="page-title" style={{ color: colors.foreground, fontSize: 20, fontWeight: "600", width: "100%", maxWidth: 1100, alignSelf: "center" }}>{props.tab}</Text> : null}
+    {props.tab !== "Overview" && props.tab !== "Portfolio" ? <Text accessibilityRole="header" testID="page-title" style={{ color: colors.foreground, fontSize: 20, fontWeight: "600", width: "100%", maxWidth: 1100, alignSelf: "center" }}>{props.tab}</Text> : null}
     {props.sourceError ? <Copy colors={colors}>{props.sourceError}</Copy> : null}
     {props.directory.error || props.directory.staleReason ? <Copy colors={colors} muted small>Native inventory: {props.directory.error ?? props.directory.staleReason}</Copy> : null}
-    {props.tab === "Overview" ? <OverviewPage {...props} /> : null}
+    {props.tab === "Overview" || props.tab === "Portfolio" ? <OverviewPage {...props} portfolio={props.tab === "Portfolio"} /> : null}
     <View style={{ width: "100%", maxWidth: 1100, alignSelf: "center", gap: 12 }}>
       {props.tab === "Inbox" ? <>
         <AboutPage colors={colors}>{inboxScope}</AboutPage>

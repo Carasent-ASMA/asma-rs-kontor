@@ -22,7 +22,7 @@ const OTHER: Record<string, readonly [number, string]> = {
   "mobile-quick-chooser.tsx": [1, "quick filter rows with their meaning"],
   "model-picker.tsx": [3, "model rows"],
   "organization-row.tsx": [1, "group row"],
-  "overview-page.tsx": [5, "session, waiting goal, section and epic rows"],
+  "overview-page.tsx": [3, "waiting goal links and epic row"],
   "plan-graph/graph.tsx": [1, "plan card"],
   "pr-desk-panel.tsx": [1, "pull request row"],
   "project-panel.tsx": [1, "project and folder rows"],

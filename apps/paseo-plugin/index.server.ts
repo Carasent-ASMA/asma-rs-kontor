@@ -5,6 +5,7 @@ import { contributeProceduralTakeover } from "./server/procedural-takeover";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeVendorUsage } from "./server/vendor-usage";
 import { contributeCapacity } from "./server/ai-capacity";
+import { createRouteEvidence } from "./server/capacity-route-evidence";
 import { contributeHostMonitor } from "./server/host-monitor/contribute";
 import { contribute, contributePlacement } from "./server/hooks";
 import { readFloor, reportFloor } from "./server/floor";
@@ -37,6 +38,7 @@ import { contributeResponsibility } from "./server/responsibility";
 import { contributeKontorStatus } from "./server/kontor-status";
 import { contributeTokenomics } from "./server/tokenomics";
 import { contributeDesk } from "./server/pr-desk";
+import { contributeLiveDashboard } from "./server/live-dashboard";
 import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
 import { contributeSessionSummaries } from "./server/session-summaries";
 import { contributeWorkCatalog } from "./server/work-catalog";
@@ -63,6 +65,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const permissionHome = resolvePaseoHomeAuthority();
   contributeTokenomics(server);
   contributeDesk(server);
+  const stopLiveDashboard = contributeLiveDashboard(server);
   contributeSessionLifecycle(server);
   contributeSessionQuestions(server, permissionHome);
   const stopPinnedPermissions = contributePinnedPermissionDisposition(server, { authority: permissionHome });
@@ -100,9 +103,10 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   });
   contributeSessionRename(server, sessionConfig);
   const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
-  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);
+  const capacityRoutes = createRouteEvidence();
+  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession, { routeEvidence: capacityRoutes });
   contributeVendorUsage(server);
-  const stopCapacity = contributeCapacity(server);
+  const stopCapacity = contributeCapacity(server, undefined, undefined, undefined, { routes: capacityRoutes });
   const stopFleet = contributeFleet(server);
   const goals = contributeGoals(server);
   contributeTeamRuns(server);
@@ -127,5 +131,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopDeskSetup(); stopPlacementReconciliation(); stopWorkstreamAssignment(); stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); goals.stop(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopDeskSetup(); stopPlacementReconciliation(); stopWorkstreamAssignment(); stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopLiveDashboard(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); goals.stop(); stopHostMonitor(); stopGoalOperations(); };
 }

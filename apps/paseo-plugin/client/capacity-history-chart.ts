@@ -95,7 +95,7 @@ export function historyChartScene(input: HistoryChartInput): ChartScene {
     const color = palette.series[index % palette.series.length]!;
     const dash = dashes[index % dashes.length]!;
     const dashMark = dashMarks[index % dashMarks.length]!;
-    const observed = [...item.points].filter(point => point.quality === "observed" && point.used !== null)
+    const observed = [...item.points].filter(point => !point.endpoint && point.quality === "observed" && point.used !== null)
       .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
     if (observed.length > 1) {
       for (let pointIndex = 1; pointIndex < observed.length; pointIndex++) {

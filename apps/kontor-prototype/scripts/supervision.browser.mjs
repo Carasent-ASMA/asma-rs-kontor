@@ -68,6 +68,7 @@ try {
     const scale = width === 320 || width === 820 ? "&textScale=1.3" : "";
     events.length = 0;
     const page = await open(width, theme, "desk-review", scale);
+    await page.getByRole("tab", { name: "Portfolio", exact: true }).click();
     const panel = page.getByTestId("pr-desk");
     await capture(page, panel, "desk-" + width);
     await tap(button(panel, "PR decisions 13"));
@@ -146,6 +147,7 @@ try {
   }
   for (const mode of ["stale", "missing", "empty"]) {
     const page = await open(390, "dark", "desk-review", "&desk=" + mode);
+    await page.getByRole("tab", { name: "Portfolio", exact: true }).click();
     if (mode === "stale") {
       await expect(button(page, "Marked ready unknown")).toBeDisabled();
       await expect(page.getByTestId("pr-desk")).toContainText("Readiness unknown");

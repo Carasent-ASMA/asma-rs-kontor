@@ -3,7 +3,7 @@ import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { readConfig } from "./config";
 
-export type OpaqueKind = "report" | "account" | "window";
+export type OpaqueKind = "report" | "account" | "window" | "chat" | "event";
 
 /**
  * A host-local random mapping salt. Labels and history keys are HMACs of the

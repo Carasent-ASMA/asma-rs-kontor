@@ -39,7 +39,7 @@ async function open(width, theme, extra = "") {
   page.setDefaultTimeout(15000);
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", message => {
-    // Overview requests two unrelated projections absent from this fixture host.
+    // Portfolio requests two unrelated projections absent from this fixture host.
     if (/^\[kontor-prototype\] paseo\.unsupported RPC (pr-desk|work-catalog)\.read$/.test(message.text())) unimplemented.add(message.text());
     else if (message.type() === "error" || message.text().includes("paseo.unsupported")) errors.push(message.text());
   });
@@ -93,7 +93,7 @@ async function details(page, id, inSwitcher) {
 try {
   for (const width of [320, 390, 820, 1440]) for (const theme of ["light", "dark"]) {
     const page = await open(width, theme, width === 320 || width === 820 ? "&textScale=1.3" : "");
-    await tab(page, "Overview");
+    await tab(page, "Portfolio");
     const panelButton = name => card(page).getByRole("button", { name, exact: typeof name === "string" });
     async function activate(name) {
       const button = panelButton(name);
@@ -214,8 +214,12 @@ try {
     await activate("OpenCode usage");
     await expect(card(page)).toContainText("API-equivalent cost");
     await expect(page.getByTestId("settings-saved-summary")).toHaveCount(1);
-    await tab(page, "Sessions");
+    await view(page, "Sessions");
     if (width >= 820) await page.getByTestId("sessions-search").fill("Model report");
+    else {
+      await page.getByTestId("sessions-mobile-search-trigger").click();
+      await page.getByTestId("sessions-search").fill("Model report");
+    }
     const panel = await details(page, "agt_model_report_0", false);
     await expect(panel).toContainText("Move pending");
     await expect(panel).toContainText("limit · stayed");
@@ -244,7 +248,7 @@ try {
   }
   for (const [mode, note] of [["unsupported", "Unsupported format"], ["timeout", "Read timed out"], ["empty", "No AI reports"], ["unavailable", "Unavailable"], ["pending", "Reading…"], ["partial", "Connections · Partial"]]) {
     const page = await open(320, "dark", `&textScale=1.3&capacity=${mode}`);
-    await tab(page, "Overview");
+    await tab(page, "Portfolio");
     await expect(card(page)).toContainText(note);
     if (mode === "unsupported" || mode === "timeout") await expect(card(page)).toContainText("43%");
     await fits(card(page));
@@ -255,7 +259,7 @@ try {
   }
   for (const width of [320, 1280]) {
     const page = await open(width, width === 320 ? "dark" : "light", "&capacity=large&textScale=1.3");
-    await tab(page, "Overview");
+    await tab(page, "Portfolio");
     await card(page).getByRole("button", { name: "OpenCode usage" }).click();
     const usage = card(page).getByTestId("opencode-usage");
     for (const value of ["1.44B", "1.4B", "125K", "1M", "12.3K", "1.5K sessions", "$78.25", "Input · 1.44B"]) {
@@ -286,7 +290,7 @@ try {
     console.log("PASS", width, "compact and exact totals, provider and model counts");
   }
   const many = await open(390, "dark", "&capacity=many");
-  await tab(many, "Overview");
+  await tab(many, "Portfolio");
   const links = card(many).getByRole("button", { name: /^Details · Model report/ });
   await card(many).getByRole("button", { name: "7 sessions on restricted accounts" }).tap();
   await expect(links).toHaveCount(5);
