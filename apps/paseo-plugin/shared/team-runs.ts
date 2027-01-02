@@ -10,7 +10,7 @@ export const decisionSchema = z.object({
 }).strict();
 const slotSchema = z.object({
   id: z.string(), role: z.string(), caption: z.string().optional(), agentId: z.string().nullable(), model: z.string().nullable(),
-  effort: z.string().optional(),
+  effort: z.string().optional(), stamp: z.string().optional(), protected: z.boolean().optional(),
   state: z.enum(["unknown", "idle", "closed", "working", "blocked", "done", "permission"]), detail: z.string(),
 });
 const runSchema = z.object({
@@ -67,3 +67,29 @@ export function mobileMembers(snapshot: TeamSnapshot) {
   }
   return ids.length <= 80 && new Set(ids).size === ids.length ? ids : [];
 }
+
+// A review follows one assignment and observation, never the next occupant of a role.
+const seatRef = z.object({
+  run: z.string(), ticket: z.string(), slot: z.string(), role: z.string(),
+  agentId: z.uuid(), stamp: z.string().length(64), state: slotSchema.shape.state,
+}).strict();
+export type SeatRef = z.infer<typeof seatRef>;
+export function reference(run: TeamRun, s: Specialist): SeatRef | null {
+  return s.agentId && s.stamp ? { run: run.id, ticket: run.ticket, slot: s.id, role: s.role,
+    agentId: s.agentId, stamp: s.stamp, state: s.state } : null;
+}
+export function selectable(run: TeamRun, s: Specialist) {
+  return !s.protected && run.decision?.slot !== s.id && ["idle", "closed", "done", "blocked"].includes(s.state)
+    ? reference(run, s) : null;
+}
+const info = z.object({
+  provider: z.string(), providerLabel: z.string().optional(), modelLabel: z.string().optional(),
+  effortLabel: z.string().optional(), report: z.string().max(200).nullable(),
+});
+export type SeatInfo = z.infer<typeof info>;
+export const readSeat = defineRpc({ name: "teams.seat", input: teamScope.extend({ seat: seatRef }), output: info });
+export const archiveSeat = defineRpc({
+  name: "teams.archive", input: teamScope.extend({ seat: seatRef, confirmed: z.literal(true) }),
+  output: z.object({ outcome: z.enum(["archived", "skipped", "uncertain"]), message: z.string() }),
+});
+export type ArchiveResult = z.infer<typeof archiveSeat.output>;

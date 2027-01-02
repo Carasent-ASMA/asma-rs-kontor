@@ -5,7 +5,7 @@ import { TASK_JIRA_LABELS } from "../shared/ticket-roles";
 import { useEffect, useSyncExternalStore } from "react";
 import { Text } from "react-native";
 import type { PluginClientContext, PluginButtonRegistration, PluginScreenProps } from "@getpaseo/plugin/client";
-import { teamIndex, readTeamRuns, type TeamSnapshot } from "../shared/team-runs";
+import { readSeat, archiveSeat, teamIndex, readTeamRuns, type TeamSnapshot } from "../shared/team-runs";
 import { goalReply } from "../shared/goal";
 import { TeamsView, teamChip, createTeamMemory } from "./teams-view";
 import { bindHostDirectory } from "./use-session-directory";
@@ -56,7 +56,7 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       const snapshot = await client.rpc(readTeamRuns, { serverId, workspaceId, lead, candidates, discover: true, titles: !!item.opened });
       if (!live(item) || generation !== item.generation) return null;
       if (snapshot.lead !== lead || snapshot.serverId !== serverId || snapshot.workspaceId !== workspaceId ||
-          (item.project === snapshot.project && snapshot.revision < item.revision) || !snapshot.runs.length) throw new Error("Unconfirmed team");
+          (item.project === snapshot.project && snapshot.revision < item.revision) || (!snapshot.runs.length && !item.opened)) throw new Error("Unconfirmed team");
       if (item.project !== snapshot.project) {
         item.project = snapshot.project;
         item.memory = createTeamMemory();
@@ -68,6 +68,12 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
       item.revision = snapshot.revision;
       item.snapshot = snapshot;
       item.error = undefined;
+      if (!snapshot.runs.length) {
+        item.pill?.remove();
+        item.pill = item.label = undefined;
+        publish();
+        return snapshot;
+      }
       const label = teamChip(snapshot);
       if (item.label !== label) {
         const button = { title: label, icon: "Users", label, behavior: { kind: "action" as const,
@@ -122,8 +128,19 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
     if (!enabled) return <Text style={{ color: theme.colors.foreground }}>Turn on Show Teams chip in Kontor settings to open Teams.</Text>;
     if (!valid) return <Text style={{ color: theme.colors.foreground }}>Open Teams from the original lead chat.</Text>;
     const { lead, workspaceId, snapshot } = item;
-    return <TeamsView colors={theme.colors} snapshot={snapshot} memory={item.memory} error={item.error}
+    const scope = { serverId, workspaceId, lead };
+    const project = item.project;
+    return <TeamsView key={JSON.stringify([lead, workspaceId, project])} colors={theme.colors} snapshot={snapshot} memory={item.memory} error={item.error}
       close={() => navigation?.openAgent({ agentId: lead, serverId })}
+      actions={{
+        inspect: seat => client.rpc(readSeat, { ...scope, seat }),
+        archive: async seat => {
+          if (!live(item) || !item.opened || !item.snapshot || item.project !== project)
+            return { outcome: "skipped", message: "Teams disconnected. Refresh before retrying." };
+          return client.rpc(archiveSeat, { ...scope, seat, confirmed: true });
+        },
+        refresh: () => refresh(item),
+      }}
       onOpen={async id => {
         const before = snapshot && destination(snapshot, id);
         const current = await refresh(item);
@@ -151,7 +168,7 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
   function Display(tab: Tab) {
     const enabled = useTeamsEnabled(tab.host.id, tab.agentId, tab.workspaceId);
     const snapshot = useSyncExternalStore(subscribe, () => items.get(tab.agentId)?.snapshot ?? null);
-    if (!enabled || !snapshot || tab.workspaceId !== snapshot.workspaceId) return null;
+    if (!enabled || !snapshot?.runs.length || tab.workspaceId !== snapshot.workspaceId) return null;
     if (snapshot.mobileCoverage && nativePills(client))
       return <MobileSubagentDisplay key={tab.agentId} snapshot={snapshot} client={client} />;
     return webPills(client)
@@ -187,6 +204,8 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
         if (stopped || epoch !== sequence) return;
         for (const id of found) selected.add(id);
       }
+      // Keep the result screen mounted after archiving the last direct seat.
+      for (const row of leads) if (items.get(row.lead)?.opened) selected.add(row.lead);
       const eligible = new Set(leads.map(row => row.lead));
       for (const [id, item] of items) if (!eligible.has(id) || !selected.has(id)) {
         remove(item); items.delete(id); publish();

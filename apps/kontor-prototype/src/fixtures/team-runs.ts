@@ -22,7 +22,7 @@ export function teamSnapshot(state = ""): TeamSnapshot {
       id, ticket: "DEMO-" + ticket, title, template, templateId: "template-" + id, templateRevision: "v1",
       started: observed - ticket * 1000, revision: 1, decision: current === 0 ? decision : null,
       slots: roles.map((role, index) => ({
-        id: seats[role]!, role, agentId: "specialist-" + id + "-" + index, model: models[index]!,
+        id: seats[role]!, role, stamp: "fixture-" + id + index, agentId: "specialist-" + id + "-" + index, model: models[index]!,
         state: index < current ? "done" : index !== current ? "idle" : current === 0 ? "blocked" : "working",
         detail: current === 0 ? labels[index]! : index < current ? "Verified" : index === current ? "Working on this ticket" : "Waiting for the previous step",
       })),
@@ -41,6 +41,15 @@ export function teamSnapshot(state = ""): TeamSnapshot {
     schema: 1, lead: "10000000-0000-4000-8000-000000000001", serverId: "demo-host", project: "DEMO",
     workspaceId: "demo-lead", observed, revision: 1, runs, ungrouped: [],
   };
+  if (state === "archive") {
+    const closed = teamSnapshot("seats").runs[0]!;
+    closed.title = "Preview local session trees";
+    closed.slots[0]!.caption = "SWE • DEMO-10002 • Preview local session trees";
+    const mixed = teamSnapshot("active-room");
+    mixed.runs[0]!.slots[0]!.state = "idle";
+    mixed.runs.unshift(closed);
+    return mixed;
+  }
   if (state === "seats") {
     const team = run("seats", 10002, "", "Direct", ["SWE", "QA", "QA", ...Array(6).fill("AUD")], 1);
     team.title = null;

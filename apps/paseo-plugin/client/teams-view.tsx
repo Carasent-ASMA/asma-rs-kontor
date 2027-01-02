@@ -3,6 +3,7 @@ import { Pressable, Text, View, useWindowDimensions, type ScrollView as NativeSc
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
 import type { TeamRun, TeamSnapshot } from "../shared/team-runs";
 import { readableInk, textPrimary } from "./session-status-ink";
+import { TeamArchive, closedSeats, type Selection, type TeamActions } from "./team-archive";
 import { TeamSeats, StateBadge, states, tint } from "./team-seats";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 
@@ -36,6 +37,7 @@ export type TeamMemory = {
 export function createTeamMemory(): TeamMemory { return { filter: "all", screen: "list", y: 0, detailY: 0 }; }
 type Props = {
   colors: Colors; snapshot: TeamSnapshot | null; error?: string; close(): void; memory: TeamMemory;
+  actions?: TeamActions;
   onOpen(agentId: string): Promise<string | null>;
   onReply(run: TeamRun, text: string): Promise<{ sent: boolean; message: string | null }>;
 };
@@ -43,10 +45,19 @@ const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
 const grow = { flex: 1, minWidth: 0 } as const;
 const touchHeight = Math.max(CONTROL_HEIGHT, 44);
 const hit = { minWidth: 44, minHeight: touchHeight, alignItems: "center", justifyContent: "center" } as const;
-export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen, onReply }: Props) {
+export function TeamsView({ colors: c, snapshot, error, memory: m, actions, close, onOpen, onReply }: Props) {
   const { width, fontScale } = useWindowDimensions();
   const [size, resize] = useState(width), [more, showMore] = useState(false);
   const [, redraw] = useState(0), [busy, setBusy] = useState(false);
+  const [selection, select] = useState<Selection>();
+  // Keep the original press target mounted through release. Otherwise touch
+  // browsers send the follow-up click to the checkbox now under the finger.
+  const held = useRef<Selection | null>(null);
+  const releaseHold = () => {
+    const pending = held.current;
+    held.current = null;
+    if (pending) setTimeout(() => select(pending), 50);
+  };
   const list = useRef<NativeScroll>(null), detail = useRef<NativeScroll>(null);
   const update = (patch: Partial<TeamMemory>) => {
     if (patch.screen) m.focusedSeat = undefined;
@@ -85,6 +96,11 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
   };
   const seats = (run: TeamRun, pane: "list" | "roster") =>
     <TeamSeats run={run} colors={c} pane={pane} focused={m.focusedSeat} busy={busy}
+      actions={actions} releaseHold={releaseHold} select={(slot, single) => {
+        const pending = { runs, ids: [slot.agentId!], single };
+        if (single) select(pending);
+        else held.current = pending;
+      }}
       onFocusSeat={focusedSeat => update({ focusedSeat })} onOpen={open} />;
   const repeated = (r: TeamRun) => runs.some(other => r.id !== other.id && r.ticket === other.ticket);
   const keyLine = (r: TeamRun) => [r.title && r.title !== r.ticket && r.ticket, r.template, repeated(r) && new Date(r.started).toLocaleTimeString(),
@@ -95,6 +111,8 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     return <View key={r.id} style={{ ...border, paddingHorizontal: 16, paddingVertical: 7, gap: 2,
       backgroundColor: wide && selected === r ? c.surface2 : c.surface1 }}>
       <Pressable testID={"team-" + r.id} accessibilityRole="button" accessibilityLabel={[(r.title || r.ticket), keyLine(r), states[state], r.id].join(", ")}
+        onLongPress={actions && !busy && closedSeats([r]).length ? () => { held.current = { runs, ids: closedSeats([r]) }; } : undefined}
+        onPressOut={releaseHold}
         onPress={() => pick(r)} style={{ ...row, minHeight: Math.max(touchHeight, 46), gap: 10 }}>
         <View style={{ ...hit, minHeight: 34, minWidth: 34, borderRadius: 10, backgroundColor: tint(textPrimary(c), c) }}>
           {icon(state === "needs" ? "ShieldCheck" : "Layers", textPrimary(c), 18)}</View>
@@ -162,6 +180,8 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
     {seats(r, "roster")}
   </>;
   const changed = m.draft && !runs.some(r => r.decision && m.draft!.key === JSON.stringify([r.id,r.revision,r.decision.goalId,r.decision.version,r.decision.question]));
+  const archive = actions && selection && <TeamArchive colors={c} selection={selection} actions={actions} close={() => select(undefined)} />;
+  if (archive && !selection?.single) return archive;
   return <View testID="teams" onLayout={e => resize(e.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, backgroundColor: c.surface1 }}>
     <View style={{ ...row, ...border, padding: 10, gap: 2 }}>
       {(!showList || showDecision) && control("back", "Back", "ChevronLeft", () => update({ screen: showDecision ? "roster" : "list", detailY: 0 }))}
@@ -169,10 +189,12 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
         {txt(showDecision ? "Decision" : showList ? "Teams" : selected!.template, c.foreground, 21, true)}
         {showList && snapshot && txt(runs.length + (runs.length === 1 ? " team" : " teams") + " · " + specialistCount + (specialistCount === 1 ? " specialist" : " specialists"), c.foregroundMuted, 13)}
       </View>
+      {actions && showList && !showDecision && !busy && runs.some(r => r.slots.some(s => s.stamp)) &&
+        control("archive-many", "Archive sessions", "Archive", () => select({ runs, ids: [] }))}
       {control("info", "About Teams", "Info", () => showMore(!more))}
       {control("close", "Close Teams", "X", () => { m.focusedSeat = undefined; close(); })}
     </View>
-    {more && <View style={{ padding: 12 }}>{txt("Teams group specialists by ticket under this lead. Idle and missing specialists do not count as done. Permission requests stay in Paseo.", c.foregroundMuted, 14)}</View>}
+    {more && <View style={{ padding: 12 }}>{txt("Teams group specialists by ticket under this lead. Idle and missing specialists do not count as done. Permission requests stay in Paseo. Use Archive to select sessions. Hold a seat to select it or hold a team to select its closed sessions.", c.foregroundMuted, 14)}</View>}
     {m.feedback && snapshot && <View accessibilityLiveRegion="polite" style={{ padding: 10 }}>{txt(m.feedback)}</View>}
     {changed && snapshot && <View style={{ ...row, padding: 10 }}>{txt("Question changed. Draft: " + m.draft?.text)}
       {button("discard", "Discard draft", () => update({ draft: undefined }))}</View>}
@@ -209,5 +231,6 @@ export function TeamsView({ colors: c, snapshot, error, memory: m, close, onOpen
         {showDecision ? decision(selected) : roster(selected)}
       </ScrollView>}
     </View>}
+    {archive}
   </View>;
 }

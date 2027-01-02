@@ -122,7 +122,7 @@ it("discovers a lead through label-only children without registration and clears
 });
 
 function controller(navigation?: { openAgent: (input: object) => void }) {
-  let screen!: (props: object) => { props: { children?: string; snapshot?: TeamSnapshot; onOpen(id: string): Promise<unknown> } };
+  let screen!: (props: object) => { props: { children?: string; snapshot?: TeamSnapshot; actions: import("../client/team-archive").TeamActions; onOpen(id: string): Promise<unknown> } };
   const addScreen = (entry: { Component: typeof screen }) => { screen = entry.Component; return () => {}; };
   const lead = sessionEntry("lead", { workspaceId: "desk", labels: { role: "LSA" } });
   const update = vi.fn(), remove = vi.fn(), openScreen = vi.fn();
@@ -342,4 +342,30 @@ it("discovers a viewed closed lead and its nine closed specialists without polli
     await vi.advanceTimersByTimeAsync(6000);
     expect(addComposerPill).toHaveBeenCalledTimes(2);
   } finally { stop(); }
+});
+
+it("keeps results open after the last member is archived and drops the empty composer pill", async () => {
+  vi.useFakeTimers();
+  const c = controller();
+  try {
+    draw("host");
+    await vi.advanceTimersByTimeAsync(1);
+    c.showScreen();
+    await vi.advanceTimersByTimeAsync(1);
+    const { actions } = c.showScreen();
+    const seat = { run: "run", ticket: "DEMO-1", slot: "qa", role: "QA", state: "closed" as const, agentId: "child", stamp: "before" };
+    c.rpc.mockResolvedValueOnce({ outcome: "archived", message: "Archived" });
+    expect(await actions.archive(seat)).toMatchObject({ outcome: "archived" });
+    expect(c.rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "teams.archive" }),
+      { serverId: "host", workspaceId: "desk", lead: "lead", seat, confirmed: true });
+    c.answer.runs = [];
+    await actions.refresh();
+    c.rpc.mockResolvedValueOnce([]);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(c.showScreen().snapshot?.runs).toEqual([]);
+    expect(c.remove).toHaveBeenCalledOnce();
+    ui.state = preference(false);
+    c.showScreen();
+    expect(await actions.archive(seat)).toMatchObject({ outcome: "skipped" });
+  } finally { c.stop(); }
 });
