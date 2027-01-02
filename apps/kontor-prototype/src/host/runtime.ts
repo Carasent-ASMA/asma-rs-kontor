@@ -27,7 +27,7 @@ import { integrationSessions, SYNTHETIC_RECORDED_TOTALS, SYNTHETIC_TOTALS } from
 import { capturedFixture } from "../fixtures/captured";
 import { recentStorageKey } from "../../../paseo-plugin/client/recent-sessions";
 import { deskFixture, sourceFixtures } from "../fixtures/supervision";
-import { SOURCE_READS } from "../fixtures/sources";
+import { DECISIONS_CAPTURE, SOURCE_READS } from "../fixtures/sources";
 import { responsibilityFixture } from "../fixtures/responsibility";
 import { SCENARIOS, type Scenario } from "../scenarios";
 import { logHostEvent } from "./event-log";
@@ -179,7 +179,7 @@ export const fakePaseo = refusingProxy("paseo", {
 // Configured sources (plugin RPC) --------------------------------------------
 
 const largeCatalog = scenario.id === "source-health" || scenario.id === "source-stale";
-const reads = largeCatalog ? sourceFixtures() : scenario.sources ? SOURCE_READS : [];
+const reads = largeCatalog ? sourceFixtures() : scenario.sources ? [...SOURCE_READS, ...(scenario.decisions ? [DECISIONS_CAPTURE] : [])] : [];
 const lifecycleRpc = fixtureLifecycle(fixtureSessions, simulateUpdate);
 const cleanupRpc = fixtureCleanup(fixtureSessions, HOST_ID);
 const navigator = fixtureNavigator(fixtureSessions, scenario.syntheticTotals === "recorded-child" ? SYNTHETIC_RECORDED_TOTALS : scenario.syntheticTotals ? SYNTHETIC_TOTALS : null);
@@ -252,7 +252,12 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
       return catalog;
     case "sources.summaries":
       logHostEvent("sources.summaries", `${reads.length} metadata-only fixture reads`);
-      return { ...catalog, reads: Object.fromEntries(reads.filter(read => !largeCatalog || (read.source.id !== "sample-12" && read.source.id !== "operator")).map(read => [read.source.id, { ...read, content: null, graph: null, records: null }])) };
+      return { ...catalog, reads: Object.fromEntries(reads.filter(read => !largeCatalog || (read.source.id !== "sample-12" && read.source.id !== "operator")).map(read => {
+        const summary = { ...read, content: null, graph: null, records: null };
+        // A metadata-only summary carries Jira history only for Jira captures; otherwise pending reads would look complete.
+        if (read.source.kind !== "jira") { delete summary.jiraHistory; delete summary.epicIdentity; }
+        return [read.source.id, summary];
+      })) };
     case "responsibility.read":
       return responsibilityFixture();
     case "kontor.status":

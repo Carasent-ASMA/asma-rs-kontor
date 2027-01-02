@@ -4,7 +4,7 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jiraHistorySchema, type CanonicalGraph, type SourceRead } from "../shared/read-sources";
 const model = vi.hoisted(() => ({ open: false }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useState: (initial: unknown) => [typeof initial === "number" ? initial : model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useState: (initial: unknown) => [typeof initial === "number" || typeof initial === "object" ? initial : model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
 vi.mock("../client/effectiveness", () => ({ Effectiveness: ({ epics }: { epics: string[] }) => "Pilot scope " + epics.join(",") }));
 vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
@@ -34,7 +34,7 @@ function overview(reads: Record<string, SourceRead>, extra: Partial<Props> = {})
   const props: Props = { tab: "Overview", contextLabel: "Selected plan", colors: {} as Props["colors"], entries: [sessionEntry("idle", { status: "idle", labels: { epic: "ASMA-8539" } })], directory: { entries: [], status: "ready", live: false, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: false, labelsComplete: true }, sources: Object.values(reads).map((value) => value.source), reads, sourceId: "plan", sourceError: null, query: "", setQuery: vi.fn(), onSource: vi.fn(), onOpen: vi.fn(), onTab: vi.fn(), onEpicTab: vi.fn(), initialOffset: 0, onScroll: vi.fn() };
   Object.assign(props, extra);
   const outer = ReadOnlyPage(props);
-  const child = elements(outer).find((element) => element.props.tab === "Overview")!;
+  const child = elements(outer).find((element) => element.props.tab === props.tab)!;
   return (child.type as (props: Props) => ReactNode)(child.props as Props);
 }
 const catalogRead = (nativeTruncated: boolean, entriesTruncated = false, options: { sourceAsOf?: string | null; nativeMode?: "catalog" | "snapshot" | "unavailable"; viewSource?: "database" | "snapshot" } = {}) => ({
@@ -73,7 +73,7 @@ describe("native projects on Overview", () => {
     labelsComplete: false, inventoryComplete: false };
   it.each([true, false])("keeps the exact session scope and opens each same-name project independently (compact=%s)", compact => {
     const onProjectSessions = vi.fn();
-    const tree = overview({}, { compact, scoped: true, onProjectSessions, directory: snapshot, entries: [
+    const tree = overview({}, { tab: "Portfolio", compact, scoped: true, onProjectSessions, directory: snapshot, entries: [
       sessionEntry("first", { projectKey: "native-a", projectName: "One", workspaceId: null, status: "closed" }),
       sessionEntry("second", { projectKey: "native-b", projectName: "One", status: "initializing" }),
       { ...sessionEntry("no-id"), projectKey: null },
@@ -90,20 +90,20 @@ describe("native projects on Overview", () => {
   });
   it("keeps missing and unavailable reads distinct from an empty project list", () => {
     for (const directory of [snapshot, { ...snapshot, status: "error" as const, source: "unavailable" as const, lastUpdatedAt: null }]) {
-      const tree = overview({}, { directory, entries: [], scoped: true, epicScoped: true });
+      const tree = overview({}, { tab: "Portfolio", directory, entries: [], scoped: true, epicScoped: true });
       const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
       expect(text(section)).toContain("Project count unknown");
       expect(text(section)).not.toMatch(/No projects|0 projects|Outside/);
     }
     const directory = { ...snapshot, source: "direct" as const, status: "ready" as const, live: true, staleReason: null, inventoryComplete: true };
-    expect(text(overview({}, { directory, entries: [] }))).toContain("No project sessions in this read");
-    expect(text(overview({}, { directory, entries: [{ ...sessionEntry("hidden"), projectKey: null }] }))).toContain("Project count unknown");
-    expect(text(overview({}, { directory, entries: [], epicScoped: true }))).toContain("partial scope · labels unavailable");
+    expect(text(overview({}, { tab: "Portfolio", directory, entries: [] }))).toContain("No project sessions in this read");
+    expect(text(overview({}, { tab: "Portfolio", directory, entries: [{ ...sessionEntry("hidden"), projectKey: null }] }))).toContain("Project count unknown");
+    expect(text(overview({}, { tab: "Portfolio", directory, entries: [], epicScoped: true }))).toContain("partial scope · labels unavailable");
   });
   it("keeps a compact preview with access to remaining projects regardless of the portfolio filter", () => {
     const entries = [1, 2, 3, 4].map(id => sessionEntry(String(id), { projectName: `Project ${id}`, projectKey: String(id) }));
     const onProjectLimit = vi.fn();
-    const tree = overview({}, { entries, query: "completed", compact: true, onProjectLimit });
+    const tree = overview({}, { tab: "Portfolio", entries, query: "completed", compact: true, onProjectLimit });
     const shown = text(elements(tree).find(node => node.props.testID === "overview-projects")!);
     expect(shown).toContain("4 projects observed");
     expect(shown).toContain("Project 3");
@@ -112,26 +112,26 @@ describe("native projects on Overview", () => {
     const more = elements(tree).find(node => String(node.props.accessibilityLabel).startsWith("Show more projects") && node.props.accessibilityRole === "button")!;
     (more.props.onPress as () => void)();
     expect(onProjectLimit).toHaveBeenCalledWith(15);
-    const restored = overview({}, { entries, initialProjectLimit: onProjectLimit.mock.calls[0]![0] });
+    const restored = overview({}, { tab: "Portfolio", entries, initialProjectLimit: onProjectLimit.mock.calls[0]![0] });
     expect(text(restored)).toContain("Project 4");
     expect(text(restored)).not.toContain("Show more projects");
   });
   it("shows tracker-free sessions without creating epic records or requiring a click handler", () => {
-    const tree = overview({}, { entries: [sessionEntry("first", { projectName: "Atlas", requiresAttention: true, attentionReason: "finished", labels: { epic: "EXT-2" } })] });
+    const tree = overview({}, { tab: "Portfolio", entries: [sessionEntry("first", { projectName: "Atlas", requiresAttention: true, attentionReason: "finished", labels: { epic: "EXT-2" } })] });
     const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
     expect(text(section)).toContain("Atlas");
     expect(text(section)).toContain("1 idle");
     expect(text(section)).toContain("1 turn finished");
     expect(text(section)).not.toMatch(/attention|Jira|epic/i);
     expect(elements(section).some(node => node.props.accessibilityRole === "button")).toBe(false);
-    expect(text(tree)).toContain("0 epics");
+    expect(text(overview({}, { tab: "Portfolio", entries: [], directory: { entries: [], status: "ready", live: true, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: false, labelsComplete: true } }))).toContain("0 epics");
   });
 });
 describe("compact Overview source evidence", () => {
   it("reads pilot results only for open, filtered epics within the selected portfolio", () => {
     const qualityHost = { id: "host-1", online: true };
     const entries = [sessionEntry("running", { status: "running", labels: { epic: "ASMA-8538" } })];
-    const show = (query: string, scoped: boolean) => text(overview({ plan, jira: read }, { query, scoped, qualityHost, entries }));
+    const show = (query: string, scoped: boolean) => text(overview({ plan, jira: read }, { tab: scoped ? "Portfolio" : "Overview", query, scoped, qualityHost, entries }));
     expect(show("", false)).not.toContain("Pilot scope");
     expect(show("completed", true)).not.toContain("Pilot scope");
     expect(show("", true)).toContain("Pilot scope ASMA-8538,ASMA-8539");
@@ -139,7 +139,7 @@ describe("compact Overview source evidence", () => {
     expect(show("active", true)).not.toContain("Pilot scope ASMA-8538,");
   });
   it("presents the six prototype filters, keeps unsupported ones Unknown and stores the choice in the route query", () => {
-    const setQuery = vi.fn(); const tree = overview({ plan, jira: read }, { setQuery, scoped: true });
+    const setQuery = vi.fn(); const tree = overview({ plan, jira: read }, { tab: "Portfolio", setQuery, scoped: true });
     expect(["Epics", "In progress", "Needs attention", "Needs your decision", "Completed epics", "Delivered"].map((label) => String(tile(tree, label).props.accessibilityLabel)))
       .toEqual(["Epics: 1. All work", "In progress: 0. Epics with running sessions", "Needs attention: 0. Native attention, input or error", "Needs your decision: Not captured. Decision records unavailable", "Completed epics: 0. Recorded epic lifecycle", "Delivered: Unknown. Delivery confirmation not captured"]);
     (tile(tree, "Needs your decision").props.onPress as () => void)(); expect(setQuery).toHaveBeenCalledWith("decisions");
@@ -147,16 +147,16 @@ describe("compact Overview source evidence", () => {
     // Tile meanings stay in their labels; an unfiltered list does not repeat the Epics count.
     for (const help of ["All work", "Epics with running sessions", "Recorded epic lifecycle", "Delivery confirmation not captured"]) expect(text(tree)).not.toContain(help);
     expect(text(tree)).not.toMatch(/\d+ of \d+ shown/);
-    const review = overview({ plan, jira: read }, { query: "review", scoped: true });
+    const review = overview({ plan, jira: read }, { tab: "Portfolio", query: "review", scoped: true });
     expect(text(review)).toContain("0 of 1 shown"); expect(text(review)).toContain("No epics in this group.");
     expect(tile(review, "Needs attention").props.accessibilityState).toEqual({ selected: true });
     expect([tile(review, "Needs attention").props["aria-pressed"], tile(tree, "Needs attention").props["aria-pressed"]]).toEqual([true, false]);
-    const delivered = text(overview({ plan, jira: read }, { query: "delivered", scoped: true }));
+    const delivered = text(overview({ plan, jira: read }, { tab: "Portfolio", query: "delivered", scoped: true }));
     expect(delivered).not.toMatch(/\d+ of \d+ shown/); expect(delivered).toContain("Recorded pull requests and checks do not establish delivery");
   });
   it("opens the epic's exact plan and views from a compact row with prototype identity, signals and coverage", () => {
     const onEpicTab = vi.fn(); const onSource = vi.fn();
-    const tree = overview({ plan, jira: read }, { onEpicTab, onSource, scoped: true });
+    const tree = overview({ plan, jira: read }, { tab: "Portfolio", onEpicTab, onSource, scoped: true });
     const visible = text(tree);
     expect(visible).toContain("ASMA-8539 · Selected plan"); expect(visible).toContain("Epic · Groomed"); expect(visible).toContain("0 / 3 captured tasks done");
     // Visible lines keep non-zero, captured facts and a short capture day; the full statements move into labels.
@@ -198,7 +198,7 @@ describe("compact Overview source evidence", () => {
     expect(visible).not.toContain(read.readAt); expect(visible).not.toContain("/unavailable/source.json");
   });
   it("puts sources, coverage and the kontord state in one disclosure with expanded semantics", () => {
-    const closed = overview({ plan, jira: read }, { scoped: true });
+    const closed = overview({ plan, jira: read }, { tab: "Portfolio", scoped: true });
     const toggle = elements(closed).find((node) => node.props.accessibilityRole === "button" && String(node.props.accessibilityLabel).startsWith("Sources and coverage"))!;
     expect(toggle.props.accessibilityLabel).toBe("Sources and coverage · Jira captured 18 Oct, not live");
     expect(text(closed)).toContain("Sources and coverage · Jira captured 18 Oct");
@@ -206,17 +206,17 @@ describe("compact Overview source evidence", () => {
     expect(text(closed)).not.toContain("kontord");
     expect(text(closed)).not.toContain(read.source.path);
     model.open = true;
-    const opened = text(overview({ plan, jira: read }, { scoped: true }));
+    const opened = text(overview({ plan, jira: read }, { tab: "Portfolio", scoped: true }));
     expect(opened).toContain("Project overview, available without kontord.");
     expect(opened).toContain("Sessions in this scope: 1 session · 0 running");
     expect(opened).toContain("Epic lifecycle, native activity, task status and delivery are separate observations.");
     expect(opened).toContain("Governed scheduler and gates: not shown here. kontord on this host: unknown.");
-    expect(text(overview({ plan, jira: read }, { scoped: true, kontord: "kontord on this host: answering." }))).toContain("Governed scheduler and gates: not shown here. kontord on this host: answering.");
+    expect(text(overview({ plan, jira: read }, { tab: "Portfolio", scoped: true, kontord: "kontord on this host: answering." }))).toContain("Governed scheduler and gates: not shown here. kontord on this host: answering.");
     expect(opened).toContain("full backlog coverage is not established");
     expect(opened).toContain("Historical Jira · ready · Historical Jira snapshot");
   });
   it("calls a bounded catalog partial instead of live", () => {
-    const cue = (catalog: WorkCatalogRead) => elements(overview({ plan, jira: read }, { scoped: true, catalog }))
+    const cue = (catalog: WorkCatalogRead) => elements(overview({ plan, jira: read }, { tab: "Portfolio", scoped: true, catalog }))
       .find((node) => node.props.accessibilityRole === "button" && String(node.props.accessibilityLabel).startsWith("Sources and coverage"))!;
     expect(String(cue(catalogRead(true)).props.accessibilityLabel)).toContain("catalog partial");
     expect(String(cue(catalogRead(false, true)).props.accessibilityLabel)).toContain("catalog partial");
@@ -230,7 +230,7 @@ describe("compact Overview source evidence", () => {
       staleReason: null, pages: 1, includeArchived: false, source: "catalog" as const,
       labelsComplete, inventoryComplete: true,
     };
-    const global = overview({ plan, jira: read }, { entries: [catalogRow], directory, scoped: false, query: "all" });
+    const global = overview({ plan, jira: read }, { tab: "Portfolio", entries: [catalogRow], directory, scoped: false, query: "all" });
     expect(String(tile(global, "In progress").props.accessibilityLabel)).toContain("In progress: Unknown");
     expect(String(tile(global, "Needs attention").props.accessibilityLabel)).toContain("Needs attention: Unknown");
     expect(String(tile(global, "Epics").props.accessibilityLabel)).toContain("Epics: Unknown");
@@ -239,11 +239,11 @@ describe("compact Overview source evidence", () => {
     // The epic row still has recorded Jira facts, but its session link count is unknown.
     expect(elements(global).some((node) => String(node.props.accessibilityLabel).includes("Sessions unknown · shared catalog rows carry no labels"))).toBe(true);
 
-    const scoped = overview({ plan, jira: read }, { entries: [], directory, scoped: true, epicScoped: true });
+    const scoped = overview({ plan, jira: read }, { tab: "Portfolio", entries: [], directory, scoped: true, epicScoped: true });
     expect(meta(scoped)).toContain("Sessions in this scope: unknown");
     expect(meta(scoped)).not.toContain("0 sessions");
     expect(String(tile(scoped, "In progress").props.accessibilityLabel)).toContain("In progress: Unknown");
-    const active = overview({ plan, jira: read }, { entries: [], directory, scoped: true, epicScoped: true, query: "active" });
+    const active = overview({ plan, jira: read }, { tab: "Portfolio", entries: [], directory, scoped: true, epicScoped: true, query: "active" });
     expect(text(active)).toContain("Session attribution is unknown");
     expect(text(active)).toContain("Session attribution unknown for this filter");
     expect(text(active)).not.toContain("No epics in this group.");
@@ -256,7 +256,7 @@ describe("compact Overview source evidence", () => {
       staleReason: null, pages: 1, includeArchived: false, source: "catalog" as const,
       labelsComplete: false, inventoryComplete: true,
     };
-    const tree = overview({ plan, jira: read }, { entries: [catalogRow], directory, scoped: true, epicScoped: true, query });
+    const tree = overview({ plan, jira: read }, { tab: "Portfolio", entries: [catalogRow], directory, scoped: true, epicScoped: true, query });
     expect(text(tree)).toContain("Filtered count unavailable");
     expect(text(tree)).not.toMatch(/\d+ of \d+ shown/);
     expect(text(tree)).toContain("Session attribution unknown for this filter");
@@ -265,7 +265,7 @@ describe("compact Overview source evidence", () => {
   it("distinguishes live, partial, snapshot and unavailable catalog cues", () => {
     const cue = (catalog: WorkCatalogRead, directory = { entries: [], status: "ready" as const, live: false, lastUpdatedAt: 1, error: null,
       staleReason: null, pages: 1, includeArchived: false, source: "catalog" as const, inventoryComplete: true, labelsComplete: false }) =>
-      elements(overview({ plan, jira: read }, { scoped: true, catalog, directory }))
+      elements(overview({ plan, jira: read }, { tab: "Portfolio", scoped: true, catalog, directory }))
         .find((node) => node.props.accessibilityRole === "button" && String(node.props.accessibilityLabel).startsWith("Sources and coverage"))!;
     expect(String(cue(catalogRead(false)).props.accessibilityLabel)).toContain("catalog live");
     expect(String(cue(catalogRead(false, false, { sourceAsOf: null })).props.accessibilityLabel)).toContain("catalog partial");
@@ -277,11 +277,11 @@ describe("compact Overview source evidence", () => {
   });
 
   it("retains native content when Jira is unavailable and never treats idle as task completion", () => {
-    const tree = overview({ plan }, { scoped: true }); const visible = text(tree);
+    const tree = overview({ plan }, { tab: "Portfolio", scoped: true }); const visible = text(tree);
     expect(visible).toContain("1 session"); expect(meta(tree)).toContain("Sessions in this scope: 1 session · 0 running");
     expect(visible).toContain("Epic status unknown"); expect(visible).toContain("Progress unavailable");
     expect(visible).toContain("Jira records not captured");
-    expect(elements(overview({ plan }, { scoped: true })).some((node) => node.props.accessibilityLabel === "Sources and coverage · Jira not connected")).toBe(true);
+    expect(elements(overview({ plan }, { tab: "Portfolio", scoped: true })).some((node) => node.props.accessibilityLabel === "Sources and coverage · Jira not connected")).toBe(true);
   });
   it("opens a pending permission ahead of routine activity without answering it", () => {
     const onOpen = vi.fn();
@@ -293,25 +293,28 @@ describe("compact Overview source evidence", () => {
     (target.props.onPress as () => void)();
     expect(onOpen).toHaveBeenCalledWith(permission);
   });
-  it("starts global supervision with inbox and decisions while keeping the epic portfolio one action away", () => {
+  it("starts Mission Control with supervision and keeps report links in Portfolio", () => {
     const onTab = vi.fn(), setQuery = vi.fn();
     const tree = overview({ plan, jira: read }, { onTab, setQuery, scoped: false });
     expect(tile(tree, "Epics")).toBeUndefined();
     expect(text(tree)).not.toContain("ASMA-8190");
-    const press = (name: string) => (elements(tree).find(e => String(e.props.accessibilityLabel).startsWith(name))!.props.onPress as () => void)();
-    press("Open inbox"); expect(onTab).toHaveBeenCalledWith("Inbox");
-    press("Open decisions"); expect(onTab).toHaveBeenCalledWith("Decisions");
-    press("Epic portfolio"); expect(setQuery).toHaveBeenCalledWith("all");
+    expect(text(tree)).toContain("Keeper · Unknown");
+    const press = (node: ReactNode, name: string) => (elements(node).find(e => String(e.props.accessibilityLabel).startsWith(name))!.props.onPress as () => void)();
+    const portfolio = overview({ plan, jira: read }, { tab: "Portfolio", onTab, setQuery, scoped: false });
+    press(portfolio, "Open inbox"); expect(onTab).toHaveBeenLastCalledWith("Inbox");
+    press(portfolio, "Open decisions"); expect(onTab).toHaveBeenLastCalledWith("Decisions");
+    press(portfolio, "Open Tokenomics role usage"); expect(onTab).toHaveBeenLastCalledWith("Tokenomics");
+    expect(text(portfolio)).toContain("Portfolio");
   });
   it("lists the historical selection's epics only in an unscoped portfolio and keeps ad-hoc sessions as inventory", () => {
     const entries = [sessionEntry("idle", { status: "idle", labels: { epic: "ASMA-8539" } }), sessionEntry("loose", { status: "running" })];
-    const tree = overview({ plan, jira: read }, { entries, query: "all", contextLabel: undefined });
+    const tree = overview({ plan, jira: read }, { tab: "Portfolio", entries, query: "all", contextLabel: undefined });
     const visible = text(tree);
     expect(visible).toContain("All projects"); expect(visible).not.toMatch(/\d+ of \d+ shown/);
     expect(visible).toContain("2 sessions · 1 running · 1 epic unknown");
     expect(meta(tree)).toContain("Host sessions: 2 sessions · 1 running"); expect(meta(tree)).toContain("1 with an unknown epic stay in Sessions.");
     expect(visible).not.toContain("Unassigned / ad-hoc");
-    const phoneTree = overview({ plan, jira: read }, { entries, query: "all", contextLabel: undefined, compact: true }); const phone = text(phoneTree);
+    const phoneTree = overview({ plan, jira: read }, { tab: "Portfolio", entries, query: "all", contextLabel: undefined, compact: true }); const phone = text(phoneTree);
     // Scope and the exact read stay in the meta label and Sources and coverage; host status lives only in the top-bar Native pill.
     expect(phone).not.toContain("kontord"); expect(phone).not.toContain("Last inventory read ");
     expect(meta(phoneTree)).toContain("Global overview, available without kontord."); expect(meta(phoneTree)).toContain("Last inventory read ");
@@ -321,8 +324,51 @@ describe("compact Overview source evidence", () => {
     expect(visible).toContain("ASMA-8190"); expect(visible).toContain("Plan not captured"); expect(visible).not.toContain("captured tasks remain available");
     expect(visible).toContain("13 / 17 captured tasks done");
     const inspect = elements(tree).find((node) => String(node.props.accessibilityLabel).startsWith("ASMA-8190. Plan not captured"))!;
-    const onEpicTab = vi.fn(); const again = overview({ plan, jira: read }, { entries, onEpicTab, query: "all" });
+    const onEpicTab = vi.fn(); const again = overview({ plan, jira: read }, { tab: "Portfolio", entries, onEpicTab, query: "all" });
     (elements(again).find((node) => node.props.accessibilityLabel === inspect.props.accessibilityLabel)!.props.onPress as () => void)();
     expect(onEpicTab).toHaveBeenCalledWith("Board", "ASMA-8190", null);
   });
+});
+
+describe("Mission Control evidence", () => {
+  const records: SourceRead = { ...read, source: { ...read.source, kind: "decisions", id: "choices" },
+    jiraHistory: null, records: { teams: [], delivery: [], decisions: [
+      { id: "d1", title: "Choose a release", state: "open", owner: "Operator", detail: "Review both routes", url: "https://example.org/request" },
+    ] } };
+  it("distinguishes the role and task from the model, even on a plain title", () => {
+    const tree = overview({}, { entries: [sessionEntry("plain", { title: "Plain", labels: { "kontor.role": "QA", "asma.task": "ASMA-9001" } })] });
+    expect(text(tree)).toContain("ASMA-9001 · QA");
+    expect(text(overview({}))).toContain("Role unknown");
+    expect(text(tree)).not.toMatch(/\b0 recorded/);
+  });
+  it("keeps missing deadlines and Keeper evidence explicit, links to the exact decision", () => {
+    const onExternalLink = vi.fn();
+    const tree = overview({ choices: records }, { onExternalLink });
+    const body = text(tree);
+    for (const s of ["Operator", "Review both routes", "Deadline unknown", "Keeper · Unknown"]) expect(body).toContain(s);
+    const action = elements(tree).find(x => x.props.accessibilityLabel === "Open decision source: Choose a release")!;
+    (action.props.onPress as () => void)();
+    expect(onExternalLink).toHaveBeenCalledWith("https://example.org/request");
+  });
+  it("keeps the epic filter on Portfolio without unqualified sub-tab routes", () => {
+    const setQuery = vi.fn();
+    const tree = overview({}, { tab: "Portfolio", query: "review", setQuery });
+    expect(tile(tree, "Needs attention").props.accessibilityState).toEqual({ selected: true });
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Delivery")).toBeUndefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Capacity & cost")).toBeUndefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Effort & effectiveness")).toBeUndefined();
+  });
+});
+it("shows only source-matched deadlines and actual Keeper measurements", () => {
+  const choices: SourceRead = { ...read, source: { ...read.source, id: "choices", kind: "decisions" },
+    jiraHistory: null, records: { teams: [], delivery: [], decisions: [
+      { id: "a", title: "Undated", state: "open" }, { id: "b", title: "Time sensitive", state: "open" },
+    ] } };
+  const page = overview({ choices }, { missionEvidence: {
+    deadlines: new Map([["choices", new Map([["b", "2026-12-30T10:00:00+01:00"]])]]),
+    keeper: { pending: 4, refused: 1, asOf: "2026-12-30T08:31:00Z" },
+  } });
+  expect(text(page)).toContain("Time sensitive");
+  expect(text(page)).toContain("Due " + new Date("2026-12-30T09:00Z").toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) + " local");
+  expect(text(page)).toContain("Keeper · 4 pending · 1 refused");
 });

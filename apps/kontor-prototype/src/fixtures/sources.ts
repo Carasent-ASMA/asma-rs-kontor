@@ -70,4 +70,14 @@ export const JIRA_CAPTURE: SourceRead = {
   },
 };
 
+/** Fictional open decisions, captured at a known read time; one has a safe link and one has none. */
+export const DECISIONS_CAPTURE: SourceRead = {
+  source: { id: "decisions-capture", title: "Recorded decisions (fixture)", kind: "decisions", path: "fixtures/decisions.json", projectId: null, epic: null, workstream: null, revisionKind: "working copy" },
+  status: "ready", revision: hex("f5"), readAt: READ_AT, modifiedAt: READ_AT, content: null, graph: null, diagnostics: [],
+  records: { teams: [], delivery: [], decisions: [
+    { id: "decision-1", title: "Confirm the rollout date", state: "open", owner: "Operator", detail: "Recorded fixture decision for review", url: "https://example.org/decision" },
+    { id: "decision-2", title: "Second captured question", state: "open", owner: "Operator" },
+  ] },
+};
+
 export const SOURCE_READS: readonly SourceRead[] = [PLAN_99101, PLAN_99102, JIRA_CAPTURE];

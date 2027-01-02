@@ -900,7 +900,7 @@ describe("Start or switch sheet", () => {
     // ASMA-8851-D3: the tiles fill the row but ask a shrink-to-fit host for no more than the 296pt row's four.
     expect(states!.props.style).toEqual({ flex: 1, width: 0, minWidth: 4 * 44 - 4, flexDirection: "row", gap: 4 });
     expect(within(s.tree, "kontor-switch-states").some((node) => node.type === "ScrollView")).toBe(false);
-    expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ icon: "Building2", caption: "Kontor", label: "Open Kontor Overview" });
+    expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ icon: "Building2", caption: "Kontor", label: "Open Mission Control" });
     expect(tiles(s).map((node) => [node.props.label, node.props.count])).toEqual(STATES.slice(0, shown).map((state) => [expect.stringMatching(/^[A-Z].*, .+/), expect.objectContaining({ label: expect.any(String) })]));
   });
 

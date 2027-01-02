@@ -2,9 +2,17 @@ import { readSessionView, writeSessionView, type SessionViewState } from "./sess
 import type { ReadSourceSummary, SourceRead } from "../shared/read-sources";
 import { sourceEpic, sourceInProject } from "./source-scope";
 
-export const DESTINATIONS = ["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"] as const;
+export const DESTINATIONS = ["Overview", "Portfolio", "Sessions", "Plan", "Board", "Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"] as const;
 export type Destination = (typeof DESTINATIONS)[number];
 /** A saved folder belongs to Sessions alone. It is never a native project or a plan binding. */
+/** Preserve Paseo's existing Overview deep link. Its visible destination is Mission Control. */
+export const destinationLabel = (tab: Destination) => tab === "Overview" ? "Mission Control" : tab;
+export function primaryDestinations(compact: boolean, width: number): readonly Destination[] {
+  // The host can leave a narrow pane on a wide device. Keep More reachable without scrolling.
+  if (width > 0 && width < 340) return DESTINATIONS.slice(0, 2);
+  if (compact || width > 0 && width < 560) return DESTINATIONS.slice(0, 3);
+  return DESTINATIONS.slice(0, 6);
+}
 export type KontorRoute = { tab: Destination; folderId?: string; projectId: string | null; epicKey: string | null; sourceId: string | null; originAgentId: string | null; sourceRevision: string | null };
 export const INITIAL_ROUTE: KontorRoute = { tab: "Overview", projectId: null, epicKey: null, sourceId: null, originAgentId: null, sourceRevision: null };
 /** Native project and epic/plan selection, independent of the destination view. */
@@ -23,7 +31,7 @@ export function scopeOf(route: KontorRoute): ContextScope {
 }
 function remember(state: HostNavigation): void {
   const scope = scopeOf(state.route);
-  if (state.route.tab === "Overview") {
+  if (state.route.tab === "Overview" || state.route.tab === "Portfolio") {
     state.overview = scope;
     // As in the prototype, a scoped portfolio choice also becomes the work context.
     if (scope.projectId !== null || scope.epicKey !== null || scope.sourceId !== null) state.work = scope;
