@@ -96,6 +96,15 @@ export function TeamsDemo() {
                   slots: r.slots.filter(s => s.agentId !== seat.agentId) })).filter(r => r.slots.length) }));
                 return { outcome: "archived", message: "Session archived." };
               },
+              archiveBatch: async seats => {
+                await new Promise(resolve => setTimeout(resolve, 350));
+                const removed = new Set(seats.filter(s => s.state !== "blocked").map(s => s.agentId));
+                setData(prev => ({ ...prev, runs: prev.runs.map(r => ({ ...r,
+                  slots: r.slots.filter(s => !s.agentId || !removed.has(s.agentId)) })).filter(r => r.slots.length) }));
+                return seats.map(({ agentId }) => removed.has(agentId)
+                  ? { agentId, outcome: "archived", message: "Session archived." }
+                  : { agentId, outcome: "skipped", message: "Seat changed or protected. Review it again." });
+              },
               refresh: async () => {},
             }}
             memory={memory} onOpen={onOpen} onReply={onReply} close={() => setOpen(false)} />

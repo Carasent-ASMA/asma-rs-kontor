@@ -358,6 +358,11 @@ it("keeps results open after the last member is archived and drops the empty com
     expect(await actions.archive(seat)).toMatchObject({ outcome: "archived" });
     expect(c.rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "teams.archive" }),
       { serverId: "host", workspaceId: "desk", lead: "lead", seat, confirmed: true });
+    const second = { ...seat, agentId: "second" };
+    c.rpc.mockResolvedValueOnce([seat, second].map(({ agentId }) => ({ agentId, outcome: "archived", message: "Archived" })));
+    expect(await actions.archiveBatch([seat, second])).toHaveLength(2);
+    expect(c.rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "teams.archive-batch" }),
+      { serverId: "host", workspaceId: "desk", lead: "lead", seats: [seat, second], confirmed: true });
     c.answer.runs = [];
     await actions.refresh();
     c.rpc.mockResolvedValueOnce([]);
@@ -367,5 +372,6 @@ it("keeps results open after the last member is archived and drops the empty com
     ui.state = preference(false);
     c.showScreen();
     expect(await actions.archive(seat)).toMatchObject({ outcome: "skipped" });
+    expect((await actions.archiveBatch([seat, second])).map(r => r.outcome)).toEqual(["skipped", "skipped"]);
   } finally { c.stop(); }
 });

@@ -1,3 +1,4 @@
+import * as config from "../server/config";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import * as trusted from "../server/scoped-permission-goals";
 import * as project from "../server/project-identity";
 import * as prompts from "../server/session-prompts";
 import { contributeTeamRuns } from "../server/team-runs";
-import { archiveSeat, readSeat, reference, selectable, snapshotSchema } from "../shared/team-runs";
+import { archiveSeat, archiveSeats, readSeat, reference, selectable, snapshotSchema } from "../shared/team-runs";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -26,7 +27,7 @@ async function setup() {
   vi.spyOn(project, "projectIdentity").mockReturnValue({ key: "DEMO", organization: "demo", site: "https://example.test" });
   vi.spyOn(prompts, "readBinding").mockResolvedValue({ schema_version: 1, paseo_project: "desk", project_key: "DEMO", bound_at: new Date(0).toISOString() });
   vi.spyOn(lifecycle, "lifecycleRoot").mockReturnValue(root);
-  const schedules = vi.fn(async () => ({ complete: true as const, hostId: "local", schedules: [] }));
+  const schedules = vi.fn(async () => ({ complete: true as const, hostId: "local", schedules: [] as host.HostSchedule[] }));
   vi.spyOn(host, "createCompleteScheduleReader").mockReturnValue(schedules);
   const lead = randomUUID(), id = randomUUID(), scope = { serverId: "local", workspaceId: "desk", lead };
   const member = { id, workspaceId: "desk", provider: "claude", model: "claude-opus-5-6", thinkingOptionId: "xhigh",
@@ -139,4 +140,112 @@ it("distinguishes observed archive membership from unreported runtime closure", 
     return { agentId, archivedAt: s.member.archivedAt };
   });
   expect(await s.send()).toMatchObject({ outcome: "archived", message: expect.stringMatching(/did not report runtime closure/) });
+});
+
+async function batch(size: number) {
+  const s = await setup();
+  const { agents } = s.context.paseo;
+  const inventory = vi.spyOn(agents, "list");
+  const scoped = config.readConfig();
+  vi.spyOn(config, "readConfig").mockReturnValue({ ...scoped, paseoHost: "fixture" });
+  for (let i = 1; i < size; i++) {
+    const id = randomUUID();
+    s.agents.set(id, { ...s.member, id, labels: { ...s.member.labels, task: "DEMO-" + (i + 2) } });
+  }
+  const snapshot = snapshotSchema.parse(await s.call("teams.runs", { ...s.scope, candidates: [], discover: true }));
+  const seats = snapshot.runs.flatMap(run => run.slots.map(slot => reference(run, slot)!));
+  expect(seats).toHaveLength(size);
+  inventory.mockClear();
+  const closeItems = vi.fn(async ({ agentIds }: { agentIds: string[]; terminalIds: string[] }) => ({
+    agents: agentIds.map(agentId => {
+      const member = s.agents.get(agentId) as typeof s.member;
+      member.archivedAt = "2026-10-22";
+      return { agentId, archivedAt: member.archivedAt };
+    }).reverse(),
+  }));
+  const server = { serverId: "local" };
+  const client = { connect: vi.fn(async () => {}), close: vi.fn(async () => {}), getLastServerInfoMessage: () => server, closeItems };
+  vi.spyOn(host, "loadPublicHostConnector").mockResolvedValue({ createHostClient: () => client });
+  const run = async (selected = seats) => archiveSeats.output.parse(await s.call(archiveSeats.name, {
+    ...s.scope, seats: selected, confirmed: true,
+  }));
+  return { ...s, seats, closeItems, run, server, inventory };
+}
+
+it("archives twenty seats in two native requests with one preview and one final scan per chunk", async () => {
+  const s = await batch(20);
+  const result = [...await s.run(s.seats.slice(0, 15)), ...await s.run(s.seats.slice(15))];
+  expect(result.map(r => r.agentId)).toEqual(s.seats.map(seat => seat.agentId));
+  expect(result.every(r => r.outcome === "archived")).toBe(true);
+  expect(s.closeItems.mock.calls.map(([input]) => input.agentIds.length)).toEqual([15, 5]);
+  expect(s.closeItems.mock.calls.every(([input]) => input.terminalIds.length === 0)).toBe(true);
+  expect(s.inventory.mock.calls.filter(([input]) => !input.filter.labels)).toHaveLength(4);
+  expect(s.schedules).toHaveBeenCalledTimes(2);
+  expect(s.queue).toHaveBeenCalledTimes(20);
+  expect(s.archive).not.toHaveBeenCalled();
+});
+
+it("rejects unconfirmed, duplicate, oversized and service requests before any native work", async () => {
+  const s = await batch(16);
+  const input = { ...s.scope, seats: [s.seat] };
+  await expect(s.call(archiveSeats.name, input)).rejects.toThrow();
+  await expect(s.call(archiveSeats.name, { ...input, confirmed: true }, { ...s.context, account: { service: true } })).rejects.toThrow();
+  await expect(s.run([s.seat, s.seat])).rejects.toThrow();
+  await expect(s.run()).rejects.toThrow();
+  expect(s.inventory).not.toHaveBeenCalled();
+  expect(s.closeItems).not.toHaveBeenCalled();
+});
+
+it("drops protected, changed, held, scheduled and parent sessions without stranding their peers", async () => {
+  const s = await batch(8);
+  const id = (n: number) => s.seats[n]!.agentId;
+  s.seats[0]!.stamp = "0".repeat(64);
+  Object.assign(s.agents.get(id(1))!, { status: "running" });
+  Object.assign(s.agents.get(id(2))!, { pendingPermissions: [{}] });
+  const child = randomUUID();
+  s.agents.set(child, { ...s.member, id: child, labels: { "paseo.parent-agent-id": id(3) } });
+  s.schedules.mockResolvedValue({ complete: true, hostId: "local",
+    schedules: [{ status: "active", target: { type: "agent", agentId: id(4) } }] });
+  const ref = s.context.paseo.agents.ref;
+  s.context.paseo.agents.ref = key => key === id(5)
+    ? { ...ref(key), queue: { list: vi.fn(async () => ({ held: true, items: [] })) } } : ref(key);
+  const result = await s.run();
+  expect(result.slice(0, 6).every(r => r.outcome === "skipped")).toBe(true);
+  expect(result.slice(6).every(r => r.outcome === "archived")).toBe(true);
+  expect(s.closeItems.mock.calls[0]![0].agentIds.sort()).toEqual([id(6), id(7)].sort());
+});
+
+it("requires the correct host and a fresh inactive state immediately before dispatch", async () => {
+  const s = await batch(2);
+  s.server.serverId = "other";
+  expect((await s.run()).every(r => r.outcome === "skipped")).toBe(true);
+  s.server.serverId = "local";
+  s.queue.mockImplementationOnce(async () => { s.member.status = "running"; return { held: false, items: [] }; });
+  const rows = await s.run();
+  expect(rows.find(r => r.agentId === s.member.id)?.outcome).toBe("skipped");
+  expect(s.closeItems).toHaveBeenCalledTimes(1);
+  expect(s.closeItems.mock.calls[0]![0].agentIds).not.toContain(s.member.id);
+});
+
+it("requires both native acknowledgement and exact readback, with no replay after partial or lost replies", async () => {
+  const s = await batch(3);
+  const [first, second] = s.seats;
+  const archivedAt = "2026-10-22";
+  s.closeItems.mockImplementationOnce(async () => {
+    Object.assign(s.agents.get(first!.agentId)!, { archivedAt });
+    return { agents: [first!, second!].map(({ agentId }) => ({ agentId, archivedAt })) };
+  });
+  expect((await s.run()).map(r => r.outcome)).toEqual(["archived", "uncertain", "uncertain"]);
+  await s.run();
+  expect(s.closeItems).toHaveBeenCalledOnce();
+  expect(s.archive).not.toHaveBeenCalled();
+});
+
+it("keeps uncertain receipts when a batch response is lost and never falls back to individual writes", async () => {
+  const s = await batch(2);
+  s.closeItems.mockRejectedValueOnce(new Error("connection lost"));
+  expect((await s.run()).map(r => r.outcome)).toEqual(["uncertain", "uncertain"]);
+  await s.run();
+  expect(s.closeItems).toHaveBeenCalledOnce();
+  expect(s.archive).not.toHaveBeenCalled();
 });

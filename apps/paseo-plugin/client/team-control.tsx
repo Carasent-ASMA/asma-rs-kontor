@@ -5,7 +5,7 @@ import { TASK_JIRA_LABELS } from "../shared/ticket-roles";
 import { useEffect, useSyncExternalStore } from "react";
 import { Text } from "react-native";
 import type { PluginClientContext, PluginButtonRegistration, PluginScreenProps } from "@getpaseo/plugin/client";
-import { readSeat, archiveSeat, teamIndex, readTeamRuns, type TeamSnapshot } from "../shared/team-runs";
+import { readSeat, archiveSeat, archiveSeats, teamIndex, readTeamRuns, type TeamSnapshot } from "../shared/team-runs";
 import { goalReply } from "../shared/goal";
 import { TeamsView, teamChip, createTeamMemory } from "./teams-view";
 import { bindHostDirectory } from "./use-session-directory";
@@ -138,6 +138,11 @@ export function contributeTeams(client: PluginClientContext, serverId: string) {
           if (!live(item) || !item.opened || !item.snapshot || item.project !== project)
             return { outcome: "skipped", message: "Teams disconnected. Refresh before retrying." };
           return client.rpc(archiveSeat, { ...scope, seat, confirmed: true });
+        },
+        archiveBatch: async seats => {
+          if (!live(item) || !item.opened || !item.snapshot || item.project !== project)
+            return seats.map(({ agentId }) => ({ agentId, outcome: "skipped" as const, message: "Teams disconnected. Refresh before retrying." }));
+          return client.rpc(archiveSeats, { ...scope, seats, confirmed: true });
         },
         refresh: () => refresh(item),
       }}

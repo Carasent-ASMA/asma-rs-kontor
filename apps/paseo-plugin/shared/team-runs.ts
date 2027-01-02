@@ -90,6 +90,18 @@ export type SeatInfo = z.infer<typeof info>;
 export const readSeat = defineRpc({ name: "teams.seat", input: teamScope.extend({ seat: seatRef }), output: info });
 export const archiveSeat = defineRpc({
   name: "teams.archive", input: teamScope.extend({ seat: seatRef, confirmed: z.literal(true) }),
-  output: z.object({ outcome: z.enum(["archived", "skipped", "uncertain"]), message: z.string() }),
+  output: z.object({ outcome: z.enum(["archived", "skipped", "uncertain"]), message: z.string(), runtimeWarning: z.boolean().optional() }),
 });
 export type ArchiveResult = z.infer<typeof archiveSeat.output>;
+
+// Match Paseo's closeItems chunk size. A new chunk requires a fresh operator scope.
+export const TEAM_ARCHIVE_LIMIT = 15;
+export const archiveSeats = defineRpc({
+  name: "teams.archive-batch",
+  input: teamScope.extend({
+    seats: z.array(seatRef).min(1).max(TEAM_ARCHIVE_LIMIT)
+      .refine(rows => new Set(rows.map(row => row.agentId)).size === rows.length),
+    confirmed: z.literal(true),
+  }),
+  output: z.array(archiveSeat.output.extend({ agentId: z.uuid() })).max(TEAM_ARCHIVE_LIMIT),
+});

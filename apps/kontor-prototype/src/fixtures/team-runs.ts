@@ -41,6 +41,12 @@ export function teamSnapshot(state = ""): TeamSnapshot {
     schema: 1, lead: "10000000-0000-4000-8000-000000000001", serverId: "demo-host", project: "DEMO",
     workspaceId: "demo-lead", observed, revision: 1, runs, ungrouped: [],
   };
+  if (state === "batch") {
+    const sample = teamSnapshot("seats").runs[0]!;
+    snapshot.runs = [0, 1, 2].map(i => ({ ...sample, id: "batch-" + i, ticket: "DEMO-" + (10001 + i),
+      slots: sample.slots.slice(0, i === 2 ? 2 : 9).map(slot => ({ ...slot, agentId: i + "-" + slot.agentId })) }));
+    return snapshot;
+  }
   if (state === "archive") {
     const closed = teamSnapshot("seats").runs[0]!;
     closed.title = "Preview local session trees";

@@ -240,6 +240,12 @@ type RoleArchive = {
   signal: AbortSignal;
   check(agent: Agent): Promise<void>;
   confirm(agent: Agent, inventory: Agent[]): void;
+  // A Teams batch shares only the final inventory and native dispatch.
+  // Ownership, intent and exact-ID readback remain per session.
+  batch?: {
+    inventory(id: string, read: () => Promise<Agent[]>): Promise<Agent[]>;
+    dispatch(id: string, deadline: number, owns: () => Promise<boolean>): Promise<{ agentId: string; archivedAt: string }>;
+  };
 };
 export function createLifecycleService(client: LifecycleClient, root: string, options: { roleArchive?: RoleArchive; budgetMs?: number; executeBudgetMs?: number; readConcurrency?: number } = {}) {
   const budgetMs = options.budgetMs ?? LIFECYCLE_BUDGET_MS;
@@ -629,7 +635,8 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       if (archiveRevision(found.agent) !== row.fingerprint) throw new Error("Session changed or disappeared while review was open. Nothing dispatched; create a fresh review.");
       if (role) await withinBudget(role.check(found.agent), deadline, executeBudgetMs);
       // A leaf can gain a child between items. A label filter misses children linked only by parentAgentId.
-      const all = await withinBudget(inventory(client, deadline), deadline, executeBudgetMs);
+      const scan = () => inventory(client, deadline);
+      const all = await withinBudget(role?.batch ? role.batch.inventory(agentId, scan) : scan(), deadline, executeBudgetMs);
       const current = lifecycleRow(found.agent, all);
       if (!current.eligible || current.children.length) throw new Error(current.reason);
       // Final read; nothing slow runs between the child walk and this read.
@@ -658,7 +665,10 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       {
         // A rejected reply can follow a persisted archive, so read before classifying. A rejection is untyped here:
         // a lost acknowledgement looks the same as a close error, so neither is reported as a proven close failure.
-        const reply = await withinBudget(agent.archive().then((receipt) => ({ receipt }), (error: unknown) => ({ error })), deadline, executeBudgetMs);
+        const send = role?.batch
+          ? role.batch.dispatch(agentId, deadline, () => whileOwned(lockPath, intent, async () => {}))
+          : agent.archive();
+        const reply = await withinBudget(send.then((receipt) => ({ receipt }), (error: unknown) => ({ error })), deadline, executeBudgetMs);
         if ("receipt" in reply && "agentId" in reply.receipt && reply.receipt.agentId !== agentId) throw new Error("Archive acknowledgement identified another session. Check native outcome; no retry was made.");
         const observedAfter = await withinBudget(observe(agentId), deadline, executeBudgetMs); row.availability = observedAfter.availability;
         const after = observedAfter.agent;

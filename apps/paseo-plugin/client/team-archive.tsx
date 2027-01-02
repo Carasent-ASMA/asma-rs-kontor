@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Pressable, Text, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
-import { selectable, type ArchiveResult, type SeatInfo, type SeatRef, type TeamRun } from "../shared/team-runs";
+import { TEAM_ARCHIVE_LIMIT, selectable, type ArchiveResult, type SeatInfo, type SeatRef, type TeamRun } from "../shared/team-runs";
 import { seatNames, seatState, states, tint } from "./team-seats";
 import { readableInk, textPrimary } from "./session-status-ink";
 import type { Colors } from "./page-controls";
@@ -9,6 +9,7 @@ import type { Colors } from "./page-controls";
 export type TeamActions = {
   inspect(seat: SeatRef): Promise<SeatInfo>;
   archive(seat: SeatRef): Promise<ArchiveResult>;
+  archiveBatch(seats: SeatRef[]): Promise<(ArchiveResult & { agentId: string })[]>;
   refresh(): Promise<unknown>;
 };
 export type Selection = { runs: TeamRun[]; ids: string[]; single?: boolean };
@@ -34,27 +35,41 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const { runs } = selection;
   const closed = closedSeats(runs);
-  const selected = runs.flatMap(run => run.slots.flatMap(slot => {
+  const references = runs.flatMap(run => run.slots.flatMap(slot => {
     const ref = selectable(run, slot);
     return ref && ids.includes(ref.agentId) ? [ref] : [];
   }));
+  const selected = [...new Map(references.map(seat => [seat.agentId, seat])).values()];
   const count = selected.length;
   const archived = [...results?.values() ?? []].filter(r => r.outcome === "archived").length;
   const stop = useRef(false);
+  const [stopping, setStopping] = useState(false);
   const send = async () => {
     if (sending.current || !count) return;
     sending.current = true;
     const outcomes = new Map<string, ArchiveResult>();
     setResults(new Map());
-    for (const seat of selected) {
+    for (let start = 0; start < count; start += TEAM_ARCHIVE_LIMIT) {
       if (!mounted.current) return;
-      if (outcomes.has(seat.agentId)) continue;
-      try {
-        outcomes.set(seat.agentId, stop.current
-          ? { outcome: "skipped", message: "Stopped before this session." }
-          : await actions.archive(seat));
+      const batch = selected.slice(start, start + TEAM_ARCHIVE_LIMIT);
+      const uncertain = { outcome: "uncertain" as const, message: "Check Sessions before retrying." };
+      if (stop.current) {
+        for (const { agentId } of batch) outcomes.set(agentId, { outcome: "skipped", message: "Stopped before this batch." });
+      } else {
+        try {
+          if (count === 1) outcomes.set(batch[0]!.agentId, await actions.archive(batch[0]!));
+          else {
+            const reply = await actions.archiveBatch(batch);
+            for (const { agentId } of batch) {
+              const matches = reply.filter(row => row.agentId === agentId);
+              outcomes.set(agentId, matches.length === 1 ? matches[0]! : uncertain);
+            }
+          }
+        } catch {
+          for (const { agentId } of batch) outcomes.set(agentId, uncertain);
+          stop.current = true;
+        }
       }
-      catch { outcomes.set(seat.agentId, { outcome: "uncertain", message: "Check Sessions before retrying." }); }
       if (mounted.current) setResults(new Map(outcomes));
     }
     if (mounted.current) {
@@ -109,7 +124,7 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
       <Icon name="Archive" size={20} color={accent} />
       <View style={{ flex: 1, gap: 3 }} accessibilityLiveRegion="polite">
         {text(title, true, c.foreground, 20)}
-        {text(done ? archived + " archived · " + (count - archived) + " to check" : "Teams in this lead chat", false, c.foregroundMuted, 13)}
+        {text(done ? archived + " archived · " + (count - archived) + " to check" : results ? sessions(count) : "Teams in this lead chat", false, c.foregroundMuted, 13)}
       </View>
       {!results && button("archive-cancel", "Cancel", close)}
     </View>
@@ -120,9 +135,19 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
         {button("archive-closed", "Select closed (" + closed.length + ")", () => choose(prev => [...new Set([...prev, ...closed])]), !closed.length)}
         {button("archive-clear", "Clear", () => choose([]), !ids.length)}
       </View>}
+      {results && !done && <View testID="archive-progress" style={row}>
+        <ActivityIndicator size="small" color={accent} />
+        {text(stopping ? "Finishing the current batch…" : "Checking and archiving sessions…")}
+      </View>}
+      {done && archived === count && text("All selected sessions were archived.", true, accent)}
       {runs.map(run => {
         const group = closedSeats([run]);
-        const slots = run.slots.filter(s => !review || s.agentId && ids.includes(s.agentId));
+        const slots = run.slots.filter(s => {
+          if (!review) return true;
+          if (!s.agentId || !ids.includes(s.agentId)) return false;
+          const result = results?.get(s.agentId);
+          return !results || !!result && (result.outcome !== "archived" || result.runtimeWarning);
+        });
         if (!slots.length) return null;
         const capacity = Math.max(1, Math.floor((available + 6) / (74 * fontScale + 6)));
         const columns = Math.ceil(slots.length / Math.ceil(slots.length / capacity));
@@ -166,7 +191,8 @@ export function TeamArchive({ selection, actions, colors: c, close }: {
     </ScrollView>
     <View style={{ ...row, padding: 14, borderTopWidth: 1, borderColor: c.border }}>
       {review && !results && button("archive-back", "Back", () => setReview(false))}
-      {results && !done && count > 1 && button("archive-stop", "Stop after this session", () => { stop.current = true; })}
+      {results && !done && !stopping && count - results.size > TEAM_ARCHIVE_LIMIT &&
+        button("archive-stop", "Stop after this batch", () => { stop.current = true; setStopping(true); })}
       {action}
     </View>
   </View>;
