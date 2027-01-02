@@ -667,7 +667,7 @@ def _verify_supervised_result(db, fields, payload, *, replay=False, observed_rej
     if challenge and fields["outcome"] == "verified":
         raise GuidanceError("For an architect report acknowledge receipt only. No verified verdict is available.")
     if (challenge and "epic" not in challenge and not replay and "original_evidence_hash" not in fields
-            and (fields["outcome"] != "intervention" or payload.get("kind") != "retire-plan-v1")):
+            and (fields["outcome"] != "intervention" or payload.get("kind") not in ("retire-plan-v1", "retire-plan-v2"))):
         raise GuidanceError("Preserve the consultation until independently retired or acknowledged.")
     if review:
         # The original lead may verify receipt of the independent review.
@@ -1104,7 +1104,7 @@ def record(config_dir: Path, result: Path, *, observed_rejection=None) -> dict:
     # Only a new positive confirmation requires live identity. A later caller
     # can still obtain a readback of an identical settled result.
     initial = None
-    retirement = payload.get("kind") == "retire-plan-v1"
+    retirement = payload.get("kind") in ("retire-plan-v1", "retire-plan-v2")
     if retirement:
         from . import plan_retirement
 

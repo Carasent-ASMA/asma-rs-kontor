@@ -458,7 +458,7 @@ def confirmation_proof_derivable(
     return True
 
 
-def _ended_commands(calls: list[dict], provider="claude") -> tuple[list[dict], bool]:
+def _ended_commands(calls: list[dict], provider="claude", *, require_launch=False) -> tuple[list[dict], bool]:
     """Return the original calls and whether a matched task only permits retirement."""
     commands, waiting, stops, stopped = {}, set(), set(), set()
     foreground, notified, ended = set(), set(), set()
@@ -486,7 +486,7 @@ def _ended_commands(calls: list[dict], provider="claude") -> tuple[list[dict], b
             if commands[tool] is None:
                 # A completed foreground call can explain a late notice.
                 # It cannot establish a task identity or discharge another call.
-                if tool not in foreground or task in commands.values():
+                if require_launch or tool not in foreground or task in commands.values():
                     raise ValueError("Unknown review activity.")
                 retire_only = True
             elif commands[tool] == task and task in waiting:
@@ -516,11 +516,14 @@ def _ended_commands(calls: list[dict], provider="claude") -> tuple[list[dict], b
             task = re.search(_BACKGROUND.pattern + r".*?\bID: (\w+)", output)
             if name != "Bash" or len(moved) != 1 or not task or task[3] in commands.values() or task[3] in ended:
                 raise ValueError("Background review activity.")
+            if require_launch and not re.match(r"(?:\.(?=\s|$)|\s|$)", output[task.end():]):
+                raise ValueError("Incomplete background task identity.")
             commands[row["callId"]] = task[3]
             waiting.add(task[3])
         if name == "TaskStop":
             target = direct._mapping(detail.get("input")).get("task_id")
-            if target not in set(commands.values()) - {None}:
+            if (target not in set(commands.values()) - {None}
+                    or require_launch and (target not in waiting or target in stops)):
                 raise ValueError("Background review activity.")
             stops.add(target)
     if waiting or not stops.issubset(stopped):
@@ -1361,6 +1364,10 @@ def proof(
             if saved or "epic" in state["plan_challenge"]:
                 raise ValueError("Only an unsealed standalone consultation may retire.")
             operation["retirePlan"] = activity
+            if retire_plan == 2:
+                operation["retirePlanVersion"] = 2
+                operation["retireActivity"] = continuation.pool_hash(
+                    [r for r in rows[3:] if r["type"] in ("tool_call", "compaction")])
         else:
             operation["planEnd"] = activity
     elif not terminal and (not saved or "terminal_commit_sha256" in saved):

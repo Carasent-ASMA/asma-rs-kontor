@@ -2005,11 +2005,18 @@ try {
     // A complete context compaction preserves the turn. Bind both markers to
     // CLI activity above. Sorting spans alone cannot prove marker order.
     reviewStage='sequence';
+    const terminalReads=operation.retirePlanVersion===2;
+    if (operation.retirePlanVersion!==undefined || operation.retireActivity!==undefined) {
+      const activity=segment.filter(e=>["tool_call","compaction"].includes(e.item.type));
+      if (!terminalReads || !operation.retirePlan || operation.standalonePlan!==undefined ||
+          operation.planEnd!==undefined || pluginHash(activity.map(e=>e.item))!==operation.retireActivity)
+        throw Error();
+    }
     const spans=[];
     let compacting=false, markerEnd=accepted.seqEnd;
     for (const e of segment) {
       if (e.item.type==="compaction") {
-        if (!(reviewEnd || evidence.compacted) || e.item.status!==(compacting?"completed":"loading") ||
+        if (!(reviewEnd || evidence.compacted || terminalReads) || e.item.status!==(compacting?"completed":"loading") ||
             e.sourceSeqRanges?.length!==1 || e.seqStart!==e.seqEnd ||
             e.seqStart<=markerEnd || (compacting && e.seqStart!==markerEnd+1)) throw Error();
         markerEnd=e.seqEnd;
@@ -2068,7 +2075,7 @@ try {
       evidence.standalonePlan=operation.standalonePlan;
     }
     if (operation.planEnd!==undefined || operation.retirePlan!==undefined) {
-      // Retirement can explain a failed foreground lookup. Never emit planEnd for it.
+      // A settled consultation can explain a failed read. It never earns planEnd.
       const retiring=operation.retirePlan!==undefined;
       const activity=retiring ? operation.retirePlan : operation.planEnd;
       if (retiring && (operation.planEnd!==undefined || [agent,page.agent,head.agent].some(a=>
@@ -2078,9 +2085,10 @@ try {
       if (!parent || reuse || (closed && !closedPlan) || boundary || intermediate || rechecked || commit ||
           operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
           input.clientMessageId!=null || page.planSource?.length!==rows.length ||
-          agent.provider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
+          turnProvider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
           agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
-          (retiring ? !calls.some(c=>c.status==="failed") : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
+          (retiring ? !calls.some(c=>c.status==="failed" || terminalReads && c.name==="task_notification")
+                    : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Resolve only the SDK installed with the qualified local server, never the checkout.
       const {createRequire}=await import("node:module");
@@ -2095,7 +2103,7 @@ try {
             !named(x.uuid) || (x.type==="system" ? x.message!=null :
               !["user","assistant"].includes(x.type) || x.message?.role!==x.type ||
               !Array.isArray(x.message.content) || !x.message.content.length ||
-              x.type==="assistant" && x.message.model!==agent.model))) throw Error();
+              x.type==="assistant" && x.message.model!==(original?.model??agent.model)))) throw Error();
       // Older, already enrolled plans may contain completed task notices
       // and SDK fields outside today's allowlist. Require the exact old seal.
       const standalone=retiring || (operation.standalonePlan!==undefined && !received);
@@ -2121,6 +2129,14 @@ try {
         if (block.name!==c.name || !input || typeof input!=="object" || Array.isArray(input) ||
             Object.keys(block).some(k=>!["type","id","name","input","status","caller"].includes(k)) ||
             block.caller!=null && block.caller.type!=="direct") throw Error();
+        if (terminalReads && ["ToolSearch","TaskStop"].includes(c.name)) {
+          const field=c.name==="ToolSearch"?"query":"task_id";
+          if (!named(input[field]) || pluginHash(input)!==pluginHash(c.detail.input) ||
+              Object.keys(input).some(k=>k!==field && !(field==="query" && k==="max_results")) ||
+              ("max_results" in input && (!Number.isSafeInteger(input.max_results) || input.max_results<1)))
+            throw Error();
+          return;
+        }
         const [key,field,options]={
           Bash:["command","command",["description","timeout","run_in_background"]],
           Read:["file_path","filePath",["offset","limit","pages"]],
@@ -2156,9 +2172,14 @@ try {
         if (Array.isArray(parts) && (!parts.length || parts.some(b=>b.type!=="text" ||
             typeof b.text!=="string" || Object.keys(b).some(k=>!["type","text"].includes(k))))) throw Error();
         const text=Array.isArray(parts) ? parts.map(b=>b.text).join("\n") : parts;
+        let output=c.detail.output;
+        if (terminalReads && c.name==="TaskStop" && typeof output!=="string") {
+          if (pluginHash(output)!==pluginHash({output:{message:"stopped"}})) throw Error();
+          output="stopped";
+        }
         if (typeof text!=="string" || /…\[truncated \d+(?:\.\d+)? (?:bytes|B|KB|MB)\]$/.test(text) ||
             (c.name==="Bash" && /^Exit code [1-9]\d*(?:\r?\n|$)/.test(text)) ||
-            (c.detail.output!==undefined && text!==c.detail.output)) throw Error();
+            ((terminalReads || output!==undefined) && text!==output)) throw Error();
       }
       // Claude can stream a single terminal message as a thinking-only
       // block followed by its text. Match only this adjacent same-ID pair at
@@ -2192,7 +2213,10 @@ try {
           !exact(main[1],ready,"assistant",ready.item.text) ||
           !exact(main[2],accepted,"user",envelope(accepted)) ||
           !exact(main.at(-1),tail,"assistant",last.text)) throw Error();
-      const toolIds=calls.filter(x=>x.name!=="task_notification").map(x=>x.callId);
+      // Synthetic notices have no SDK tool_use. Python matches each notice to
+      // its original task and call. Keep them in the sealed native activity.
+      const tools=calls.filter(x=>x.name!=="task_notification");
+      const toolIds=tools.map(x=>x.callId);
       const pending=new Set(), issued=new Set();
       const tool=id=>calls.find(c=>c.callId===id);
       for (const {type,message:m} of main.slice(3,-1)) {
@@ -2210,11 +2234,12 @@ try {
           } else if (block.type==="tool_use") {
             if (!named(block.id) || issued.has(block.id)) throw Error();
             if (standalone) {
-              const c=calls[issued.size];
+              const c=(terminalReads?tools:calls)[issued.size];
               if (!c || c.callId!==block.id) throw Error();
               checkTool(block,c);
             }
-            if (retiring && Object.keys(block.input).some(k=>!["command","description"].includes(k))) throw Error();
+            if (retiring && !terminalReads &&
+                Object.keys(block.input).some(k=>!["command","description"].includes(k))) throw Error();
             pending.add(block.id);
             issued.add(block.id);
           } else if (!["thinking","text"].includes(block.type)) throw Error();
@@ -2222,10 +2247,13 @@ try {
       }
       if (pending.size || issued.size!==toolIds.length || new Set(toolIds).size!==issued.size ||
           toolIds.some(key=>!issued.has(key))) throw Error();
-      const tag=retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
+      const tag=terminalReads ? "kontor.retire-plan.v2" :
+        retiring ? "kontor.retire-plan.v1" : "kontor.plan-end-turn.v1";
       evidence[retiring ? "retirePlan" : "planEnd"]=pluginHash([tag,evidence.session,parent.owner,
-        accepted.turnId,accepted.seqStart,tail.seqEnd,activity,history]);
+        accepted.turnId,accepted.seqStart,tail.seqEnd,activity,...(terminalReads?[operation.retireActivity]:[]),history]);
       if (received && evidence.planEnd!==operation.receivedPlanEnd) throw Error();
+      // Report provenance of the checked turn even if a different model is selected now.
+      if (original) Object.assign(evidence,{provider:turnProvider,model:original.model,completedSession:true});
     }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)
@@ -2659,7 +2687,9 @@ def _native(attempt, operation=None, *, reserve=None):
         operation = dict(operation, moves=guidance._sha(moves))
     if (reserve is None and operation and attempt.get("accepted_id") and (
             operation.get("step") == "session" and operation.get("requireIdle")
-            or operation.get("step") == "reply" and (operation.get("commit") or operation.get("reviewTrace")))):
+            or operation.get("step") == "reply" and (
+                operation.get("commit") or operation.get("reviewTrace")
+                or operation.get("planEnd") or operation.get("retirePlan")))):
         operation = {"labels": {}, **operation,
                      "completedRoute": {k: attempt[k] for k in ("provider", "model")},
                      }

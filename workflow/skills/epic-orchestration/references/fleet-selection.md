@@ -404,8 +404,9 @@ result. The supported projections are Bash, Read, Grep, Glob, WebFetch
 and WebSearch. Preserve every consultation's complete provider history,
 including turns with no visible native tools. A provider-only call or
 unsupported result metadata keeps the order on hold. An unknown, stopped,
-delegated, detached or failed call cannot earn a receipt. Reconcile missing
-evidence on the original order.
+delegated, detached or failed call cannot earn a receipt. If the advisor
+finished with a failed lookup, keep the findings and use the independent
+intervention below. Reconcile missing evidence on the original order.
 
 New standalone reply proofs bind the checked activity in
 `standalone_provider_sha256`. The acknowledgment request is unchanged.
@@ -515,12 +516,26 @@ Before ordering that challenge, account for every earlier consultation.
 
 For an intervention the checker must independently inspect the original
 registered assignment, native and provider histories, all commands and
-effects. This procedure supports only complete foreground `ls` listings
-with literal paths, including a failed missing-path lookup. It requires
-both original inputs, the provider's final stop, matching tool calls and
-results, no background work, unchanged checkout and the original report.
-Other commands and incomplete or disputed histories stay held. Preserve
-every reservation, watch and charge until the normal readers reconcile it.
+effects. Use `retire-plan-v2` to account for a completed read-only
+consultation with a failed lookup or a background task that has ended.
+For example, a successful read and a search with no matches can occur
+in the same report. Check the actual command and outcome. An exit code
+alone cannot establish what ran or what it changed.
+
+Require both original inputs, the final provider response, matching tool
+calls and results, an unchanged checkout and the complete report. Match
+each background task to its original call, task ID and terminal notice.
+A stop request alone is insufficient. Require an empty background
+inventory. Compaction markers must pair without a gap in the history.
+If evidence conflicts or a read might resume work, keep the affected
+order reserved. Identify the missing observation and ask the original
+owner to reconcile it. Do not resend the consultation.
+
+Keep existing `retire-plan-v1` evidence, the `foreground-listings-only`
+scope and its original `RETIRE-PLAN-V1` marker for exact replays of the
+literal directory listing procedure. Never reinterpret an older result
+as a new decision. Preserve every reservation, watch and charge until
+the normal readers reconcile it.
 
 Use the standard result request and evidence file above with the original
 assignment, advisor as executor, independent checker as verifier and
@@ -528,8 +543,8 @@ assignment, advisor as executor, independent checker as verifier and
 
 ```json
 {
-  "kind": "retire-plan-v1",
-  "effects": "foreground-listings-only",
+  "kind": "retire-plan-v2",
+  "effects": "terminal-read-only",
   "result_sha256": "SHA-256 of the complete final UTF-8 report",
   "calls_sha256": "canonical digest of all tool call items after the work input"
 }
@@ -538,7 +553,7 @@ assignment, advisor as executor, independent checker as verifier and
 Canonical digests use SHA-256 of UTF-8 JSON with sorted keys, ASCII
 escaping, no whitespace separators and no non-finite numbers. Before
 recording, the checker must issue a standalone assistant message containing
-only `RETIRE-PLAN-V1 ` followed by the canonical digest of
+only `RETIRE-PLAN-V2 ` followed by the canonical digest of
 `[assignment_id, executor, verifier, evidence]`. Record with the standard
 `result` command from that same direct native session while this is its
 latest assistant message. Keep that session separate from the lead,

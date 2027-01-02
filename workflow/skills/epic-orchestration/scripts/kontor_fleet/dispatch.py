@@ -4394,7 +4394,8 @@ def _inspect(
     )
     if "lsa_bundle" in place:
         architect.check_mode(info)
-        require(ready and info.get("ParentAgentId") == owner, "Original architect or parent changed.")
+        require(info.get("ParentAgentId") == owner and architect.original_reviewer(info, attempt),
+                "Original architect or parent changed.")
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
@@ -4493,6 +4494,9 @@ def _inspect(
         if end >= 4 and rows[end - 1].get("type") == "assistant_message":
             rows = rows[:end]
             info["completed_read"] = True
+    if "lsa_bundle" in place and not ready:
+        # Only the already accepted terminal transcript can proceed to independent proof.
+        require(attempt.get("accepted_id") and info.get("completed_read"), "Original architect or parent changed.")
     if "unissued" in attempt:
         # Only the original ready exchange can authorize another preflight.
         # A replacement readiness refusal cannot justify launching another seat.
@@ -5299,6 +5303,13 @@ def _supervise(
                     receipt["note"] = str(error)
                 elif (state.get("delivery") or {}).get("review"):
                     receipt["note"] = "Review answer, checkout or native session changed."
+                elif (state.get("plan_challenge") and "epic" not in state["plan_challenge"]
+                      and not state.get("reply_proof")):
+                    receipt["note"] = (
+                        "Keep the original consultation and all findings. Reconcile its history first. "
+                        "For terminal read-only lookups ask an independent checker to assess retire-plan-v2. "
+                        "This grants no approval. Uncertain work stays reserved."
+                    )
                 # Never convert a missing event into a verdict. A registered
                 # observer can retain a separate end marker for the owner.
                 if (parent_watched and not observe and not terminal and not checkpoint and not requested

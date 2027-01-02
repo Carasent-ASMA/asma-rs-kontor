@@ -325,6 +325,13 @@ def receipt_activity(items):
     return calls
 
 
+def original_reviewer(info, attempt):
+    """The completed reply binds its issued model. Later settings cannot change that provenance."""
+    return (all(info.get(k.title()) == attempt[k] for k in ("provider", "mode"))
+            and info.get("Thinking") == attempt["effort"]
+            and isinstance(info.get("Model"), str) and bool(info["Model"].strip()))
+
+
 def _report(state, *, enrolled=False):
     from . import dispatch, lead_goal, reply
 
@@ -351,8 +358,7 @@ def _report(state, *, enrolled=False):
     _check(info.get("Id") == advisor and info.get("ParentAgentId") == owner
            and (info.get("Status") == "idle" or closed)
            and info.get("Cwd") == scope["cwd"] and not info.get("Archived")
-           and all(info.get(k.title()) == attempt[k] for k in ("provider", "model", "mode"))
-           and info.get("Thinking") == attempt["effort"]
+           and original_reviewer(info, attempt)
            and items and items[-1].get("type") == "assistant_message"
            and hashlib.sha256(items[-1]["text"].encode()).hexdigest() == proof["result_sha256"]
            and items[-1].get("messageId") == proof["message_id"],
