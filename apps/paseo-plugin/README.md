@@ -4287,8 +4287,11 @@ selection. A new assignment, child, queue entry or outstanding scheduled wake
 blocks dispatch. The checks share the Sessions archive fence and native
 readback. They cannot prevent a new child or work arriving after the last
 host check. Review any skipped or unconfirmed items in Sessions before retrying.
-Choose **Stop after this session** to skip the rest of a batch. Leaving the
-screen also stops subsequent requests. A request already sent can still finish.
+Teams sends up to 15 sessions at a time through Paseo’s native batch archive.
+Selected rows clear while the batch runs. The results list shows skipped or
+unconfirmed sessions and any runtime warnings. Choose **Stop after this batch**
+to skip later batches. Leaving the screen also stops subsequent requests.
+A request already sent can still finish.
 
 ### Optional placement details
 

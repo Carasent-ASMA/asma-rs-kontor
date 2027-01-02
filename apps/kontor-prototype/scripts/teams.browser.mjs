@@ -110,6 +110,23 @@ async function verify(width, theme, scale, state = "") {
       if (scale === 1) await capture("chip");
     }
     await press("teams-chip");
+    if (state === "batch") {
+      await press("archive-many");
+      await press("archive-closed");
+      await press("archive-primary");
+      assert.equal(await id("archive-primary").innerText(), "Archive 20 sessions");
+      await press("archive-primary");
+      await id("archive-progress").waitFor();
+      if (touch) await press("archive-stop");
+      await id("archive-progress").waitFor({ state: "detached" });
+      const results = await id("team-archive").innerText();
+      assert.match(results, touch ? /15 archived · 5 to check.*Stopped before this batch/s : /20 archived · 0 to check/);
+      await capture("batch-result");
+      await press("archive-primary");
+      if (touch) await id("role-batch-2-native-0").waitFor();
+      assert.equal(await id("role-batch-0-native-0").count(), 0);
+      return;
+    }
     if (state === "archive") {
       const swe = "role-seats-native-0";
       await press(swe);
@@ -173,6 +190,9 @@ async function verify(width, theme, scale, state = "") {
       assert.equal(await id("archive-primary").innerText(), "Archive 2 sessions");
       await capture("review");
       await press("archive-primary");
+      await id("archive-progress").waitFor();
+      assert.equal(await id("archive-primary").isDisabled(), true);
+      await id("archive-progress").waitFor({ state: "detached" });
       assert.match(await id("team-archive").innerText(), /1 archived · 1 to check.*Skipped/s);
       await capture("results");
       await press("archive-primary");
@@ -428,7 +448,7 @@ async function verify(width, theme, scale, state = "") {
 }
 
 try {
-  for (const [width, theme, scale, state] of [[390, "dark", 1, "archive"], [320, "light", 1.5, "archive"],
+  for (const [width, theme, scale, state] of [[390, "dark", 1, "batch"], [1240, "light", 1, "batch"], [390, "dark", 1, "archive"], [320, "light", 1.5, "archive"],
     [1240, "dark", 1, "archive"], [390, "dark", 1, "seats"], [320, "light", 1.5, "seats"],
     [1240, "dark", 1, "seats"], [390, "light", 1, "room"], [390, "dark", 1, "active-room"]]) {
     await verify(width, theme, scale, state);

@@ -1,14 +1,9 @@
 import type { PaseoApi, PaseoAgentListResult } from "@getpaseo/client";
 import { createProviders } from "../shared/session-create";
-import { DEFAULT_RECOVERY_TARGET } from "../shared/session-lifecycle";
-import type { ArchiveResult, SeatInfo, SeatRef, Specialist } from "../shared/team-runs";
-import { readConfig } from "./config";
-import { createCompleteScheduleReader } from "./paseo-host";
+import type { SeatInfo, Specialist } from "../shared/team-runs";
 import { readProviderCatalog } from "./provider-catalog";
-import { createLifecycleService, lifecycleRoot, readDirectWakeState } from "./session-lifecycle";
-import { directChildren } from "./ticket-teams";
 import { parentBinding } from "./labels";
-import { digest, requirePlacement as check } from "./team-placement";
+import { digest } from "./team-placement";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 function settled(a: Agent) {
@@ -53,52 +48,4 @@ async function picker(api: PaseoApi, agent: Agent, slot: Specialist) {
 export async function seatInfo(api: PaseoApi, agent: Agent, slot: Specialist): Promise<SeatInfo> {
   const [labels, excerpt] = await Promise.all([picker(api, agent, slot).catch(() => ({})), report(api, agent).catch(() => null)]);
   return { provider: agent.provider, ...labels, report: excerpt };
-}
-
-// Only an explicit operator confirmation enters this path. Reuse the session
-// archive fence and native readback, but never stop work or include descendants.
-export async function archiveMember(api: PaseoApi, lead: string, host: string, seat: SeatRef,
-  revalidate: () => Promise<unknown>): Promise<ArchiveResult> {
-  const skipped = (message: string): ArchiveResult => ({ outcome: "skipped", message });
-  const controller = new AbortController(), signal = controller.signal;
-  let reason = "Session changed or unavailable. Review it again.";
-  function confirm(a: Agent, all: Agent[] = []) {
-    check(a.id === seat.agentId && a.id !== lead && inactive(a) && seatStamp(a) === seat.stamp);
-    check(!all.some(child => !child.archivedAt && child.labels?.["paseo.parent-agent-id"]?.trim() === a.id));
-  }
-  const service = createLifecycleService(api, lifecycleRoot(), { roleArchive: {
-    lead, signal, confirm,
-    async check(a) {
-      confirm(a);
-      const wake = await readDirectWakeState({}, createCompleteScheduleReader(readConfig()), a.id);
-      if (wake.wakes !== "clear" || wake.hostId !== host) {
-        reason = "Scheduled work is present or could not be checked.";
-        throw new Error(reason);
-      }
-      if ((await directChildren(api, a.id)).size) {
-        reason = "Has child sessions. Review them in Sessions.";
-        throw new Error(reason);
-      }
-      await revalidate();
-      const queue = await api.agents.ref(a.id).queue.list();
-      if (queue.held !== false || !Array.isArray(queue.items) || queue.items.length) {
-        reason = "Has queued or held work.";
-        throw new Error(reason);
-      }
-    },
-  } });
-  const timer = setTimeout(() => controller.abort(), 25_000);
-  try {
-    const review = await service.preview({ action: "archive", scope: "filtered", agentIds: [seat.agentId], target: DEFAULT_RECOVERY_TARGET });
-    const row = review.rows.find(r => r.id === seat.agentId);
-    if (row?.children.length) return skipped("Has child sessions. Review them in Sessions.");
-    if (!row?.eligible || signal.aborted) return skipped(reason);
-    const result = await service.execute(review.id, seat.agentId);
-    if (result.outcome === "archived" && result.runtime !== "unconfirmed") return {
-      outcome: "archived", message: result.runtime === "closed" ? "Session archived." : "Session archived. Paseo did not report runtime closure.",
-    };
-    if (result.outcome === "already_archived") return skipped("Already archived.");
-    if (result.outcome === "blocked" && !result.reconcileReviewId) return skipped(reason);
-    return { outcome: "uncertain", message: "Check the archive receipt in Sessions before retrying." };
-  } finally { clearTimeout(timer); }
 }

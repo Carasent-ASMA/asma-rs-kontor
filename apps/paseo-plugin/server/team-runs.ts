@@ -1,4 +1,5 @@
-import { archiveMember, inactive, seatInfo, seatStamp } from "./team-seat";
+import { archiveMember, archiveMembers } from "./team-archive";
+import { inactive, seatInfo, seatStamp } from "./team-seat";
 import { routeModel } from "../shared/model-vendor";
 import { byTicket, directChildren, ticketRole, type Observation } from "./ticket-teams";
 import { homedir } from "node:os";
@@ -10,7 +11,7 @@ import type { PaseoApi, PaseoAgentListResult } from "@getpaseo/client";
 import { parse } from "yaml";
 import { z } from "zod";
 import { canReplyToGoal, goalSchema } from "../shared/goal";
-import { archiveSeat, readSeat, selectable, teamDisplay, mobileMembers, teamIndex, readTeamRuns, teamScope,
+import { archiveSeat, archiveSeats, readSeat, selectable, teamDisplay, mobileMembers, teamIndex, readTeamRuns, teamScope,
   type SeatRef, type TeamSnapshot, type Specialist, type TeamDecision } from "../shared/team-runs";
 import { belongsToProject } from "../shared/tracker-key";
 import { placedLeads, command, placements, digest, requirePlacement as check, scopeKey, type Scope, type Template, type Placement, type Evidence, type PlacementSlot } from "./team-placement";
@@ -325,6 +326,23 @@ export function contributeTeamRuns(server: PluginServerContext) {
     const { seat, ...scope } = readSeat.input.parse(input);
     const { a, slot } = await resolveSeat(context.paseo, scope, seat, false);
     return seatInfo(context.paseo, a, slot);
+  });
+  server.handle(archiveSeats, async (input, context) => {
+    check(personalSession.safeParse(context).success);
+    const { seats, confirmed, ...scope } = archiveSeats.input.parse(input);
+    const api = context.paseo;
+    // One fresh roster for the whole selection per pass. Never substitute a
+    // new assignment or a different occupant of the same numbered seat.
+    const verify = async () => {
+      const snapshot = await projectRuns(api, scope, seats.map(seat => seat.agentId), true);
+      return new Set(seats.filter(seat => {
+        const run = snapshot.runs.find(r => r.id === seat.run && r.ticket === seat.ticket);
+        const slot = run?.slots.find(s => s.id === seat.slot && s.agentId === seat.agentId);
+        return seat.agentId !== scope.lead && run && slot && slot.role === seat.role && slot.stamp === seat.stamp &&
+          slot.state === seat.state && selectable(run, slot);
+      }).map(seat => seat.agentId));
+    };
+    return archiveMembers(api, scope.lead, scope.serverId, seats, verify);
   });
   server.handle(archiveSeat, async (input, context) => {
     check(personalSession.safeParse(context).success);
