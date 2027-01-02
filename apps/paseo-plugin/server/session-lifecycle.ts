@@ -244,7 +244,7 @@ type RoleArchive = {
   // Ownership, intent and exact-ID readback remain per session.
   batch?: {
     inventory(id: string, read: () => Promise<Agent[]>): Promise<Agent[]>;
-    dispatch(id: string, deadline: number, owns: () => Promise<boolean>): Promise<{ agentId: string; archivedAt: string }>;
+    dispatch(id: string, deadline: number, owns: () => Promise<boolean>, started: () => void): Promise<{ agentId: string; archivedAt: string }>;
   };
 };
 export function createLifecycleService(client: LifecycleClient, root: string, options: { roleArchive?: RoleArchive; budgetMs?: number; executeBudgetMs?: number; readConcurrency?: number } = {}) {
@@ -661,14 +661,18 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       // The fence is written; only now is the native effect sent. A timed-out dispatch keeps this fence for reconcile.
       guard();
       if (role?.signal.aborted) throw new Error("Cleanup cancelled.");
-      dispatchStarted = true;
+      // Waiting for peers is still preflight. Only an actual send can leave
+      // an uncertain receipt that prevents another operator-confirmed attempt.
+      const started = () => { dispatchStarted = true; };
+      if (!role?.batch) started();
       {
         // A rejected reply can follow a persisted archive, so read before classifying. A rejection is untyped here:
         // a lost acknowledgement looks the same as a close error, so neither is reported as a proven close failure.
         const send = role?.batch
-          ? role.batch.dispatch(agentId, deadline, () => whileOwned(lockPath, intent, async () => {}))
+          ? role.batch.dispatch(agentId, deadline, () => whileOwned(lockPath, intent, async () => {}), started)
           : agent.archive();
         const reply = await withinBudget(send.then((receipt) => ({ receipt }), (error: unknown) => ({ error })), deadline, executeBudgetMs);
+        if (!dispatchStarted) throw new Error("Batch preflight ended before dispatch.");
         if ("receipt" in reply && "agentId" in reply.receipt && reply.receipt.agentId !== agentId) throw new Error("Archive acknowledgement identified another session. Check native outcome; no retry was made.");
         const observedAfter = await withinBudget(observe(agentId), deadline, executeBudgetMs); row.availability = observedAfter.availability;
         const after = observedAfter.agent;
@@ -688,8 +692,9 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
         // A timeout before dispatch records its truthful block and releases its own preflight fence; a dispatched
         // timeout keeps the intent fence for reconcile and saves nothing after it answers.
         if (!dispatchStarted) {
-          await saveRow(reviewId, row).catch(() => {});
-          await release(lockPath, ours).catch(() => {});
+          await whileOwned(lockPath, ours, async () => {
+            try { await saveRow(reviewId, row); } finally { await unlink(lockPath); }
+          }).catch(() => {});
         }
         return row;
       }

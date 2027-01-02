@@ -249,3 +249,16 @@ it("keeps uncertain receipts when a batch response is lost and never falls back 
   expect(s.closeItems).toHaveBeenCalledOnce();
   expect(s.archive).not.toHaveBeenCalled();
 });
+
+it("releases unsent intents when the host changes after preflight and permits fresh confirmation", async () => {
+  const s = await batch(3);
+  s.queue.mockImplementationOnce(async () => {
+    s.server.serverId = "other";
+    return { held: false, items: [] };
+  });
+  expect((await s.run()).every(r => r.outcome === "skipped")).toBe(true);
+  expect(s.closeItems).not.toHaveBeenCalled();
+  s.server.serverId = "local";
+  expect((await s.run()).every(r => r.outcome === "archived")).toBe(true);
+  expect(s.closeItems).toHaveBeenCalledOnce();
+});

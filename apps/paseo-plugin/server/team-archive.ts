@@ -15,7 +15,7 @@ type BatchClient = PublicHostClient & {
     agents: Receipt[]; failedAgents?: { agentId: string; error: string }[];
   }>;
 };
-type Intent = { deadline: number; owns(): Promise<boolean> };
+type Intent = { deadline: number; owns(): Promise<boolean>; started(): void };
 
 const changed = "Seat changed or protected. Review it again.";
 const uncertain: ArchiveResult = { outcome: "uncertain", message: "Check the archive receipt in Sessions before retrying." };
@@ -43,7 +43,7 @@ function together<T, R>(ids: string[], run: (entries: Map<string, T>) => Promise
 }
 
 async function execute(api: PaseoApi, lead: string, host: string, seats: SeatRef[],
-  verify: () => Promise<Set<string>>, client: BatchClient | undefined, signal: AbortSignal) {
+  verify: () => Promise<Set<string>>, client: BatchClient | undefined, signal: AbortSignal, onSend?: () => void) {
   const selected = new Map(seats.map(s => [s.agentId, s]));
   const results = new Map<string, ArchiveResult>(), reasons = new Map<string, string>();
   const schedules = createCompleteScheduleReader(readConfig());
@@ -60,6 +60,8 @@ async function execute(api: PaseoApi, lead: string, host: string, seats: SeatRef
     const owners = await Promise.all([...intents.values()].map(intent => intent.owns()));
     if (!client || owners.includes(false) || signal.aborted || [...intents.values()].some(intent => Date.now() >= intent.deadline) ||
         client.getLastServerInfoMessage?.()?.serverId !== host) throw new Error("Archive preflight expired");
+    for (const intent of intents.values()) intent.started();
+    onSend?.();
     const reply = await client.closeItems({ agentIds: [...intents.keys()], terminalIds: [] });
     if (client.getLastServerInfoMessage?.()?.serverId !== host) throw new Error("Host changed");
     const receipts = new Map<string, Receipt>();
@@ -88,8 +90,8 @@ async function execute(api: PaseoApi, lead: string, host: string, seats: SeatRef
     },
     batch: client ? {
       inventory: scan.join,
-      async dispatch(id, deadline, owns) {
-        const receipt = (await send.join(id, { deadline, owns })).get(id);
+      async dispatch(id, deadline, owns, started) {
+        const receipt = (await send.join(id, { deadline, owns, started })).get(id);
         if (!receipt) throw new Error("Missing archive acknowledgement");
         return receipt;
       },
@@ -132,18 +134,19 @@ export async function archiveMembers(api: PaseoApi, lead: string, host: string, 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 25_000);
   try {
-    const eligible = await verify();
+    const eligible = await verify().catch(() => new Set<string>());
+    let sent = false;
     const active = seats.filter(s => eligible.has(s.agentId));
     const result = active.length && !controller.signal.aborted ? await withPublicHostClient(
       readConfig().paseoHost ?? "", "kontor-teams-archive", host, async raw => {
         const client = raw as BatchClient;
         if (typeof client.closeItems !== "function") return new Map<string, ArchiveResult>();
-        return execute(api, lead, host, active, verify, client, controller.signal);
+        return execute(api, lead, host, active, verify, client, controller.signal, () => { sent = true; });
       }) : null;
     return seats.map(({ agentId }) => {
       const outcome = !eligible.has(agentId) ? skipped(changed)
         : result?.ok && result.value.has(agentId) ? result.value.get(agentId)!
-        : result && !result.ok && result.ran ? uncertain : skipped("Batch archive unavailable. Check the Paseo connection.");
+        : sent ? uncertain : skipped("Batch archive unavailable. Check the Paseo connection.");
       return { agentId, ...outcome };
     });
   } finally { clearTimeout(timer); }
