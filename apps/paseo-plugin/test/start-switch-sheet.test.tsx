@@ -2556,6 +2556,18 @@ describe("Start or switch sheet", () => {
       expect(byTestId(s.tree, "kontor-switch-sort-announcement")?.props).toMatchObject({ role: "status", "aria-live": "polite", accessibilityLiveRegion: "polite" });
     });
 
+    it("gives only the group tiles a percentage height, because on a phone it would let Open in Sessions take the whole panel", () => {
+      const s = sheet();
+      choose(s, "kontor-switch-more");
+      const style = (testID: string) => {
+        const item = byTestId(s.tree, testID)!, button = (item.type as (props: object) => { props: { style(state: { pressed: boolean }): object } })(item.props);
+        return button.props.style({ pressed: false });
+      };
+      expect(style("kontor-switch-more-favorites")).toMatchObject({ height: "100%", minHeight: 40 });
+      expect(style("kontor-switch-more-sessions")).toMatchObject({ width: "100%", minHeight: 40 });
+      expect(style("kontor-switch-more-sessions")).not.toHaveProperty("height");
+    });
+
     it("selects and moves by tap in insertion order, announces the move, and saves to the device so the icon row changes at once", async () => {
       const { values, storage } = memory(); configureSessionGroupOrderStorage(storage);
       const s = sheet(); measure(s, 600);
