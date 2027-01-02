@@ -1888,14 +1888,19 @@ class LeadGoal(unittest.TestCase):
         self.plan()
         self.assertEqual(self.audit("SYN-2")["reason"], "overlapping_goals")
 
-    def test_a_second_goal_keeps_the_checks_of_finished_work(self):
+    def test_a_second_goal_needs_a_fresh_check_of_its_own_wording(self):
         self.built()
         qa = self.checked("QA")
         self.assertEqual(self.finish(qa)["status"], "done")
         self.begin(name="Second goal", result="The audit is done as well.")
         self.plan()
         self.assertIn("No check is newer", self.finish(qa)["action"])
-        self.assertEqual(self.finish(qa, self.checked("AUD"))["status"], "done")
+        aud = self.checked("AUD")
+        waiting = self.finish(qa, aud)
+        self.assertEqual(waiting["status"], "checking")
+        self.assertIn("Repeat the independent comparison against the original Goal", waiting["action"])
+        new_qa = self.checked("QA")
+        self.assertEqual(self.finish(qa, new_qa, aud)["status"], "done")
 
     def test_half_an_emoji_never_blocks_a_tap(self):
         self.begin()
