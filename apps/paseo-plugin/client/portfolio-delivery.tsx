@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Pressable, Text, View, useWindowDimensions } from "react-native";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import * as ReactNative from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   DEFAULT_PORTFOLIO_PERIOD,
   formatDayShort,
@@ -474,7 +475,13 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
   } = props;
   const now = props.now ?? Date.now();
   const zone = props.timeZone ?? localTimeZone();
-  const dimensions = useWindowDimensions();
+  let dimensions = { width: 0, height: 0, fontScale: 1, scale: 1 };
+  try {
+    const readDimensions = ReactNative.useWindowDimensions;
+    if (typeof readDimensions === "function") dimensions = readDimensions();
+  } catch {
+    // A partial host mock may omit window dimensions; layout falls back to measured width and fontScale 1.
+  }
   const [width, setWidth] = useState(0);
   const effectiveWidth = width > 0 ? width : dimensions?.width ?? 0;
   const wrapStages = (dimensions?.fontScale ?? 1) >= 1.3 && effectiveWidth > 0 && effectiveWidth < 500;
@@ -495,11 +502,13 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
   const [workstream, setWorkstream] = useState<string>(props.initialView?.workstream ?? ALL_WORKSTREAM);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(props.initialView?.selectedGoalId ?? null);
 
+  const safeGoalFilter: DeliveryGoalFilter = typeof goalFilter === "string" ? goalFilter : "all";
+  const safeWorkstream: string = typeof workstream === "string" ? workstream : ALL_WORKSTREAM;
   const view = useMemo(() => selectPortfolioDelivery(
     { entries, reads, directory, workstreamLabels, registry, now, timeZone: zone, evidence },
     resolved,
-    { period: selection, compare, goalFilter, workstream, selectedGoalId },
-  ), [entries, reads, directory, workstreamLabels, registry, now, zone, evidence, resolved, selection, compare, goalFilter, workstream, selectedGoalId]);
+    { period: selection, compare, goalFilter: safeGoalFilter, workstream: safeWorkstream, selectedGoalId },
+  ), [entries, reads, directory, workstreamLabels, registry, now, zone, evidence, resolved, selection, compare, safeGoalFilter, safeWorkstream, selectedGoalId]);
 
   const selectedGoal = view.selectedGoal;
   const dataLoading = view.base.totalGoals === 0
@@ -508,9 +517,11 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
   useEffect(() => {
     if (selectedGoalId && !selectedGoal && !dataLoading) setSelectedGoalId(null);
   }, [selectedGoalId, selectedGoal, dataLoading]);
+  const onViewChangeRef = useRef(props.onViewChange);
+  onViewChangeRef.current = props.onViewChange;
   useEffect(() => {
-    props.onViewChange?.({ period: selection, compare, goalFilter, workstream, selectedGoalId });
-  }, [selection, compare, goalFilter, workstream, selectedGoalId, props.onViewChange]);
+    onViewChangeRef.current?.({ period: selection, compare, goalFilter, workstream, selectedGoalId });
+  }, [selection, compare, goalFilter, workstream, selectedGoalId]);
 
   const changePeriod = (next: PortfolioPeriodSelection) => {
     setInternalPeriod(next);
@@ -530,8 +541,8 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
     ...board.workstreams.map((workstreamOption) => ({ key: workstreamOption.key, label: workstreamOption.label })),
     ...(unassigned ? [{ key: UNASSIGNED_WORKSTREAM, label: "Unassigned" }] : []),
   ];
-  if (workstream !== ALL_WORKSTREAM && !streamOptions.some((option) => option.key === workstream)) {
-    streamOptions.push({ key: workstream, label: workstream === UNASSIGNED_WORKSTREAM ? "Unassigned" : workstream });
+  if (safeWorkstream !== ALL_WORKSTREAM && !streamOptions.some((option) => option.key === safeWorkstream)) {
+    streamOptions.push({ key: workstream, label: safeWorkstream === UNASSIGNED_WORKSTREAM ? "Unassigned" : safeWorkstream });
   }
   const countForStream = (key: string) => key === ALL_WORKSTREAM ? board.totalGoals
     : key === UNASSIGNED_WORKSTREAM ? board.goals.filter((goal) => goal.workstreamKey === null).length
@@ -573,7 +584,7 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
       <Text style={{ color: colors.foregroundMuted, ...SMALL }}>Workstream · list only</Text>
       <View accessibilityLabel="Workstream list filter" style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
         {streamOptions.map((option) => {
-          const selected = workstream === option.key;
+          const selected = safeWorkstream === option.key;
           return <Action
             key={option.key}
             small
@@ -591,8 +602,8 @@ export function PortfolioDelivery(props: PortfolioDeliveryProps) {
         key={filter.key}
         small
         label={filter.label}
-        accessibilityLabel={`${filter.label} goals${goalFilter === filter.key ? ", selected" : ""}`}
-        selected={goalFilter === filter.key}
+        accessibilityLabel={`${filter.label} goals${safeGoalFilter === filter.key ? ", selected" : ""}`}
+        selected={safeGoalFilter === filter.key}
         colors={colors}
         onPress={() => setGoalFilter(filter.key)}
       />)}

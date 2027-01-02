@@ -72,6 +72,8 @@ import { taskTeamReader } from "./task-team-source";
 import { TokenomicsPage } from "./tokenomics-page";
 import { tokenomicsQuerySchema } from "../shared/tokenomics";
 import { appearanceColors } from "./kontor-appearance";
+import { DEFAULT_PORTFOLIO_VIEW, type PortfolioPageView } from "./overview-page";
+import { useLiveDashboardEvidence } from "./use-live-dashboard";
 
 // One device store; Recent uses a separate key for each host.
 configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
@@ -80,7 +82,7 @@ configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, sett
 const USUAL_DESKTOP = 6;
 /** Below this row width Return shows one word, or the project control could not keep all controls on one line. */
 const FULL_RETURN_ROW = 560;
-const initialOverview = { desk: initialDeskView, projectLimit: 3, mission: initialMission };
+const initialOverview = { desk: initialDeskView, projectLimit: 3, mission: initialMission, portfolio: DEFAULT_PORTFOLIO_VIEW };
 const ICONS: Partial<Record<Destination, string>> = { Sessions: "List", Overview: "Compass", Portfolio: "LayoutDashboard", Plan: "BookOpen", Board: "Columns3", Graph: "GitBranch", Delivery: "GitPullRequest" };
 /** Exact sources a page demands; Sessions reads none and never triggers Markdown, a graph or records. */
 export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId">, sources: readonly ReadSourceSummary[], associationIds: readonly string[] | null): string[] {
@@ -375,6 +377,20 @@ function HostScreen(props: ScreenProps) {
   const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
   const overview = () => readPageView(host.id, route, initialOverview);
   const updateOverview = (patch: Partial<typeof initialOverview>) => writePageView(host.id, route, { ...overview(), ...patch });
+  const [, setPortfolioRevision] = useState(0);
+  const portfolioView: PortfolioPageView = { ...DEFAULT_PORTFOLIO_VIEW, ...(overview().portfolio ?? {}) };
+  const live = useLiveDashboardEvidence({
+    hostId: host.id, online: hostStatus === "online", selection: portfolioView.selection,
+    enabled: route.tab === "Portfolio" || route.tab === "Overview", includePrevious: route.tab === "Portfolio",
+  });
+  const liveKeeper = live.current?.keeper;
+  const liveMissionEvidence = live.current && liveKeeper?.available ? {
+    keeper: {
+      pending: liveKeeper.prs.filter((pr) => pr.pending !== null || pr.ownerAsk !== null).length,
+      refused: liveKeeper.prs.filter((pr) => pr.pending?.refused === true).length,
+      asOf: liveKeeper.stateTime ?? live.current.sources.find((source) => source.id === "keeper")?.asOf ?? live.current.readAt,
+    },
+  } : undefined;
   const unscoped = !folder && route.projectId === null && route.epicKey === null && route.sourceId === null;
   let sourceChoiceNote = "No plan sources configured. Native project selection remains available.";
   if (sourceState.loading) sourceChoiceNote = "Reading plan sources…";
@@ -470,7 +486,10 @@ function HostScreen(props: ScreenProps) {
         const scope = sessionScopeKey(host.id, next);
         patchSessionView(scope, sessionViewTransition(readSessionView(scope), { task, query: "", status: "all", scrollOffset: 0 }));
       }) }} taskTeams={taskTeams} />;
-  else page = <ReadOnlyPage qualityHost={{ id: host.id, online: hostStatus === "online" }} capacity={capacity} desk={unscoped && route.tab === "Portfolio" ?
+  else page = <ReadOnlyPage missionEvidence={liveMissionEvidence} liveEvidence={live.current} previousLiveEvidence={live.previous}
+    liveLoading={live.loading} liveError={live.error} liveOffline={live.offline} portfolioNow={live.now} portfolioTimeZone={live.timeZone}
+    initialPortfolioView={portfolioView} onPortfolioView={(view) => { updateOverview({ portfolio: view }); setPortfolioRevision((revision) => revision + 1); }}
+    qualityHost={{ id: host.id, online: hostStatus === "online" }} capacity={capacity} desk={unscoped && route.tab === "Portfolio" ?
     <DeskPanel key={host.id} initial={overview().desk} onView={desk => updateOverview({ desk })} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact} onLink={openExternalLink} /> : null}
     key={routeViewKey(route)} compact={layout.compact} onChooseSource={() => toggle("context")} onDocumentLink={openDocumentLink} onCopy={copy} onExternalLink={openExternalLink} contextLabel={route.sourceId ? selectedPlan?.title ?? "Source unavailable" : projectLabel} tab={route.tab} colors={colors} entries={entries} directory={directory.state} sources={sources} reads={reads} sourceId={route.sourceId}
     teamsSources={sourceState.sources.filter((source) => source.kind === "teams")} teamsJsonReads={Object.fromEntries(Object.entries(sourceState.reads).filter(([, read]) => read.source.kind === "teams"))}

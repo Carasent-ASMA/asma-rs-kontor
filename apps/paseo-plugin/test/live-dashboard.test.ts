@@ -17,6 +17,7 @@ import {
   liveDashboardReadSchema,
   liveDashboardSourceState,
   liveDashboardWindow,
+  recordedDecisionId,
   type LiveDashboardEvent,
 } from "../shared/live-dashboard";
 import {
@@ -400,6 +401,7 @@ describe("live dashboard read model", () => {
     const decisions = first.decisions;
     const recorded = decisions.find((item) => item.kind === "recorded" && item.state === "open")!;
     expect(recorded).toMatchObject({ source: "issues", title: "Proceed with dashboard", owner: "Platform Owner", confidence: "confirmed", sourceTime: "2026-12-29T07:00:00Z", sourceRevision: sha("c") });
+    expect(recorded.id).toBe(recordedDecisionId("decisions-dash", "D-1"));
     expect(recorded.goalIds).toEqual(expect.arrayContaining(["issue:ASMA-100", "plan:plan-dash"]));
     expect(recorded.chatIds).toContain("c-1");
     expect(decisions.some((item) => item.kind === "recorded" && item.title === "Closed choice" && item.state === "closed")).toBe(true);
@@ -717,4 +719,385 @@ describe("live dashboard read model", () => {
     const badConfig = await read();
     expect(badConfig.sources.find((item) => item.id === "keeper")).toMatchObject({ status: "invalid" });
   });
+
+  it("links review-only pull requests through chat, desk, keeper rows and their decisions without direct labels", async () => {
+    const seeded = await freshSeeded();
+    const live = liveFixture();
+    live.delivery = { ...live.delivery!, prs: [] };
+    await writeLive(seeded, live);
+    const head = "a".repeat(40), other = "b".repeat(40);
+    await writeFile(join(seeded.dataHome, "kontor", "review-desk", "state.json"), JSON.stringify({
+      schema_version: 1, updated_at: "2026-12-29T11:55:00Z", seen: {}, queue: [], failed: {}, fixes: {}, attention: {},
+      active: {
+        "app#7": {
+          repo: "Carasent-ASMA/app", key: "", head_sha: head, github_head: head, base_sha: other, draft: false, stage: "fixing",
+          last_event_at: "2026-12-29T09:30:00Z", awaits_takeover: { head },
+          review_budget: { exhausted: { head, at: "2026-12-29T09:00:00Z", spent: 4, allowed: 5 }, rounds: [] },
+        },
+      },
+      events: [],
+    }));
+    await writeFile(join(seeded.keeperDir, "keeper.json"), JSON.stringify({
+      lost: false, started_at: "2026-12-20T00:00:00Z", prs: {
+        "Carasent-ASMA/app#7": {
+          chat: null, admitted: true, active: [], undelivered: [], desk_handed: 0, decisions: {},
+          owner_ask: { reason: "missing_answers", at: "2026-12-29T09:20:00Z", sentence: "SECRET", follow_active: false, covered: [], message: "msg-1" },
+          pending: null, trouble: null, refusals: 0, start_failures: 0, started: true, start_unconfirmed: false,
+          creation: null, lookup_unknown_since: null, needs_baseline: false, retired: [], selected: null,
+        },
+      },
+    }));
+    const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["Carasent-ASMA/app#7"] };
+    const identity = identitySource(), plan = planSource();
+    const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, deps(seeded, {
+      sourceCatalog: () => ({ sources: [identity.source, plan.source], diagnostics: [] }),
+      readConfiguredSource: async (source) => source.id === identity.source.id ? identity.read : plan.read,
+      readChats: async () => chatReading([chat]),
+    }));
+    expect(liveDashboardReadSchema.parse(result)).toEqual(result);
+    const expectation = expect.arrayContaining(["issue:ASMA-101", "plan:plan-dash:TASK-001"]);
+    const review = result.review.items.find((item) => item.ref === "app#7")!;
+    expect(review.goalIds).toEqual(expectation);
+    const linkedChat = result.chats.find((item) => item.id === "c-1")!;
+    expect(linkedChat.goalIds).toEqual(expectation);
+    const deskRow = result.desk.rows.find((row) => row.ref === "app#7")!;
+    expect(deskRow.prVerified).toBe(true);
+    expect(deskRow.goalIds).toEqual(expectation);
+    expect(deskRow.chatIds).toContain("c-1");
+    const deskDecision = result.decisions.find((item) => item.kind === "desk_takeover")!;
+    expect(deskDecision.goalIds).toEqual(expectation);
+    expect(deskDecision.chatIds).toContain("c-1");
+    const keeperPr = result.keeper.prs.find((pr) => pr.ref === "Carasent-ASMA/app#7")!;
+    expect(keeperPr.goalIds).toEqual(expectation);
+    expect(keeperPr.chatIds).toContain("c-1");
+    const keeperDecision = result.decisions.find((item) => item.kind === "keeper_owner_ask")!;
+    expect(keeperDecision.goalIds).toEqual(expectation);
+    expect(keeperDecision.chatIds).toContain("c-1");
+  });
+
+  it("fails closed when delivery and review links disagree while keeping the delivery goal", async () => {
+    const seeded = await freshSeeded();
+    const live = liveFixture();
+    live.review!.prs["app#7"] = { ...live.review!.prs["app#7"]!, key: "ASMA-100" };
+    await writeLive(seeded, live);
+    const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["Carasent-ASMA/app#7"] };
+    const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDeps(seeded, chat));
+    const delivery = result.delivery.items.find((item) => item.ref === "app#7")!;
+    expect(delivery.goalIds).toContain("issue:ASMA-101");
+    expect(delivery.goalIds).not.toContain("issue:ASMA-100");
+    const linkedChat = result.chats.find((item) => item.id === "c-1")!;
+    expect(linkedChat.goalIds).toContain("issue:ASMA-101");
+    expect(linkedChat.goalIds).not.toContain("issue:ASMA-100");
+    const review = result.review.items.find((item) => item.ref === "app#7")!;
+    expect(review.goalIds).not.toContain("issue:ASMA-100");
+    expect(result.gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: "review", kind: "conflict", subject: "app#7" }),
+    ]));
+  });
+
+  it("fails closed on disagreeing duplicate delivery and review entries including bare and qualified references", async () => {
+    {
+      const seeded = await freshSeeded();
+      const live = liveFixture();
+      live.delivery!.prs.push(basePr({ ref: "Carasent-ASMA/app#7", st: "open", hm: null, hc: "2026-12-29T06:00:00Z" }));
+      await writeLive(seeded, live);
+      const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["app#7"] };
+      const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDeps(seeded, chat));
+      expect(result.delivery.items.find((item) => item.ref === "app#7")!.goalIds).toEqual([]);
+      expect(result.review.items.find((item) => item.ref === "app#7")!.goalIds).toEqual([]);
+      expect(result.chats.find((item) => item.id === "c-1")!.goalIds).toEqual([]);
+      expect(result.gaps).toEqual(expect.arrayContaining([expect.objectContaining({ source: "git", kind: "conflict", subject: "app#7" })]));
+    }
+    {
+      const seeded = await freshSeeded();
+      const live = liveFixture();
+      live.delivery = { ...live.delivery!, prs: [] };
+      live.review!.prs = {
+        "app#7": { ...live.review!.prs["app#7"]!, key: "ASMA-101" },
+        "Carasent-ASMA/app#7": { ...live.review!.prs["app#7"]!, key: "ASMA-100" },
+      };
+      await writeLive(seeded, live);
+      const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["app#7"] };
+      const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDeps(seeded, chat));
+      expect(result.review.items.length).toBe(2);
+      expect(result.review.items.every((item) => item.goalIds.length === 0)).toBe(true);
+      expect(result.chats.find((item) => item.id === "c-1")!.goalIds).toEqual([]);
+      expect(result.gaps).toEqual(expect.arrayContaining([expect.objectContaining({ source: "review", kind: "conflict" })]));
+    }
+  });
+
+  it("rejects review entries whose repository, owner or number contradict the reference", async () => {
+    for (const override of [{ repo: "OtherOrg/app", n: 7 }, { repo: "Carasent-ASMA/app", n: 8 }]) {
+      const seeded = await freshSeeded();
+      const live = liveFixture();
+      live.delivery = { ...live.delivery!, prs: [] };
+      live.review!.prs = { "app#7": { ...live.review!.prs["app#7"]!, ...override } };
+      await writeLive(seeded, live);
+      const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["app#7"] };
+      const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDeps(seeded, chat));
+      expect(result.review.items.find((item) => item.ref === "app#7")!.goalIds).toEqual([]);
+      expect(result.chats.find((item) => item.id === "c-1")!.goalIds).toEqual([]);
+      expect(result.gaps).toEqual(expect.arrayContaining([expect.objectContaining({ source: "review", kind: "conflict", subject: "app#7" })]));
+    }
+  });
+
+  it("never matches a different repository or owner by number and leaves a missing review key unlinked", async () => {
+    {
+      const seeded = await freshSeeded();
+      const live = liveFixture();
+      live.review!.prs["app#7"] = { ...live.review!.prs["app#7"]!, key: "ASMA-101" };
+      await writeLive(seeded, live);
+      const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["Carasent-ASMA/other#7"] };
+      const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDeps(seeded, chat));
+      expect(result.chats.find((item) => item.id === "c-1")!.goalIds).toEqual([]);
+    }
+    {
+      const seeded = await freshSeeded();
+      const live = liveFixture();
+      live.delivery = { ...live.delivery!, prs: [] };
+      live.review!.prs["app#7"] = { ...live.review!.prs["app#7"]!, key: "" };
+      await writeLive(seeded, live);
+      const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["app#7"] };
+      const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDeps(seeded, chat));
+      expect(result.review.items.find((item) => item.ref === "app#7")!.goalIds).toEqual([]);
+      expect(result.chats.find((item) => item.id === "c-1")!.goalIds).toEqual([]);
+    }
+  });
+
+  it("gives an unverified desk row and its decision no goal or chat links", async () => {
+    const seeded = await freshSeeded();
+    const live = liveFixture();
+    live.delivery = { ...live.delivery!, prs: [] };
+    await writeLive(seeded, live);
+    const head = "a".repeat(40), other = "b".repeat(40);
+    await writeFile(join(seeded.dataHome, "kontor", "review-desk", "state.json"), JSON.stringify({
+      schema_version: 1, updated_at: "2026-12-29T11:55:00Z", seen: {}, queue: [], failed: {}, fixes: {}, attention: {},
+      active: {
+        "app#7": {
+          repo: "OtherOrg/app", key: "ASMA-101", head_sha: head, github_head: head, base_sha: other, draft: false, stage: "fixing",
+          last_event_at: "2026-12-29T09:30:00Z", awaits_takeover: { head },
+        },
+      },
+      events: [],
+    }));
+    const result = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, deps(seeded, {
+      sourceCatalog: () => ({ sources: [identitySource().source], diagnostics: [] }),
+      readConfiguredSource: async () => identitySource().read,
+      readChats: async () => chatReading([]),
+    }));
+    const row = result.desk.rows.find((item) => item.ref === "app#7")!;
+    expect(row.prVerified).toBe(false);
+    expect(row.goalIds).toEqual([]);
+    expect(row.chatIds).toEqual([]);
+    const decision = result.decisions.find((item) => item.kind === "desk_takeover")!;
+    expect(decision.goalIds).toEqual([]);
+    expect(decision.chatIds).toEqual([]);
+  });
+
+  it("keeps goal links independent of the reporting window", async () => {
+    const seeded = await freshSeeded();
+    const live = liveFixture();
+    live.review!.prs["app#7"] = { ...live.review!.prs["app#7"]!, key: "" };
+    await writeLive(seeded, live);
+    const chat = { ...rawChat, issueKeys: [], epicKeys: [], prRefs: ["Carasent-ASMA/app#7"] };
+    const linkDepsFor = async () => await linkDeps(seeded, chat);
+    const wide = await readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, await linkDepsFor());
+    const narrow = await readLiveDashboardData({ hostId: "host-a", hours: 1, to: TO }, await linkDepsFor());
+    expect(wide.chats.find((item) => item.id === "c-1")!.goalIds).toContain("issue:ASMA-101");
+    expect(narrow.delivery.items.some((item) => item.ref === "app#7")).toBe(false);
+    expect(narrow.chats.find((item) => item.id === "c-1")!.goalIds).toContain("issue:ASMA-101");
+    expect(narrow.review.items.find((item) => item.ref === "app#7")!.goalIds).toContain("issue:ASMA-101");
+  });
+
+  it("keeps a desk decision id stable across snapshots when its source has no since time", async () => {
+    const seeded = await freshSeeded();
+    const live = liveFixture();
+    live.delivery = { ...live.delivery!, prs: [] };
+    await writeLive(seeded, live);
+    const head = "a".repeat(40), other = "b".repeat(40);
+    const writeDesk = (updatedAt: string) => writeFile(join(seeded.dataHome, "kontor", "review-desk", "state.json"), JSON.stringify({
+      schema_version: 1, updated_at: updatedAt, seen: {}, queue: [], failed: {}, fixes: {}, attention: {},
+      active: {
+        "app#7": {
+          repo: "Carasent-ASMA/app", key: "", head_sha: head, github_head: head, base_sha: other, draft: false, stage: "fixing",
+          last_event_at: "", awaits_takeover: { head },
+        },
+      },
+      events: [],
+    }));
+    const read = () => readLiveDashboardData({ hostId: "host-a", hours: 24, to: TO }, deps(seeded, {
+      sourceCatalog: () => ({ sources: [], diagnostics: ["No read sources configured on this host."] }),
+      readChats: async () => chatReading([]),
+    }));
+    await writeDesk("2026-12-29T11:55:00Z");
+    const first = (await read()).decisions.find((item) => item.kind === "desk_takeover")!;
+    await writeDesk("2026-12-29T11:57:00Z");
+    const second = (await read()).decisions.find((item) => item.kind === "desk_takeover")!;
+    expect(first.id).toBe(second.id);
+    expect(first.sourceTime).toBe("2026-12-29T11:55:00Z");
+    expect(second.sourceTime).toBe("2026-12-29T11:57:00Z");
+  });
+
+  it("stops reads before opening a chat client, during the directory read, after completion and twice", async () => {
+    let handler: ((input: unknown, context: unknown) => Promise<unknown>) | undefined;
+    let stop: (() => void) | undefined;
+    const register = (depsOverride: LiveDashboardDeps) => {
+      const dispose = contributeLiveDashboard({
+        handle: (_contract: { name: string }, callback: (input: unknown, context: unknown) => Promise<unknown>) => { handler = callback; },
+      } as unknown as PluginServerContext, { now: () => NOW, selfHostId: async () => "host-a", ...depsOverride });
+      stop = dispose;
+      return handler!;
+    };
+    const baseDeps = (over: Partial<LiveDashboardDeps>): LiveDashboardDeps => ({
+      now: () => NOW,
+      sourceCatalog: () => ({ sources: [], diagnostics: ["No read sources configured on this host."] }),
+      readChats: undefined,
+      ...over,
+    });
+
+    // Stop before any connection opens.
+    const openBefore = vi.fn();
+    let releaseRoot: (() => void) | undefined;
+    const before = register(baseDeps({
+      configuredRoot: () => new Promise((resolve) => { releaseRoot = () => resolve({ root: null, sourceKind: "unconfigured" }); }),
+      openChats: openBefore as never,
+    }));
+    const pendingBefore = before({ hostId: "host-a", hours: 24, to: TO }, {});
+    await Promise.resolve();
+    stop!();
+    await expect(pendingBefore).rejects.toThrow(/cancelled/i);
+    expect(openBefore).not.toHaveBeenCalled();
+    releaseRoot?.();
+    await expect(before({ hostId: "host-a", hours: 24, to: TO }, {})).rejects.toThrow(/cancelled/i);
+    expect(openBefore).not.toHaveBeenCalled();
+
+    // Stop during the directory read closes the open client exactly once.
+    let releaseFetch: ((value: unknown) => void) | undefined;
+    let fetchStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    const closeDuring = vi.fn(async () => {});
+    const openDuring = vi.fn(() => ({
+      connect: async () => {},
+      getLastServerInfoMessage: () => ({ serverId: "host-a" }),
+      fetchAgents: () => { fetchStarted!(); return new Promise((resolve) => { releaseFetch = resolve; }); },
+      close: closeDuring,
+    }));
+    const during = register(baseDeps({ openChats: openDuring as never }));
+    const pendingDuring = during({ hostId: "host-a", hours: 24, to: TO }, {});
+    await started;
+    stop!();
+    stop!();
+    await expect(pendingDuring).rejects.toThrow(/cancelled/i);
+    expect(openDuring).toHaveBeenCalledTimes(1);
+    expect(closeDuring).toHaveBeenCalledTimes(1);
+    releaseFetch?.({ entries: [], pageInfo: { hasMore: false, nextCursor: null } });
+
+    // Stop after completion leaves exactly one close and opens nothing more.
+    const closeAfter = vi.fn(async () => {});
+    const openAfter = vi.fn(() => ({
+      connect: async () => {},
+      getLastServerInfoMessage: () => ({ serverId: "host-a" }),
+      fetchAgents: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+      close: closeAfter,
+    }));
+    const after = register(baseDeps({ openChats: openAfter as never }));
+    const result = await after({ hostId: "host-a", hours: 24, to: TO }, {});
+    expect(result).toMatchObject({ schema: "kontor/live-dashboard@1" });
+    expect(openAfter).toHaveBeenCalledTimes(1);
+    expect(closeAfter).toHaveBeenCalledTimes(1);
+    stop!();
+    stop!();
+    expect(closeAfter).toHaveBeenCalledTimes(1);
+    await expect(after({ hostId: "host-a", hours: 24, to: TO }, {})).rejects.toThrow(/cancelled/i);
+    expect(openAfter).toHaveBeenCalledTimes(1);
+  });
 });
+
+describe("effort attribution and explicit calendar windows", () => {
+  it("keeps 1,000 tokens in one denominator across roles, attribution, scopes and concurrent active seconds", async () => {
+    const seeded = await freshSeeded();
+    const at = hour("2026-12-29T09:00:00Z");
+    const ledger = usageLedgerSchema.parse({
+      schema: "tokenomics/usage@1", generated: "2026-12-29T12:00:00Z", newest: "2026-12-29T12:00:00Z", since: "2026-12-01T00:00:00Z",
+      gaps: [], jiraBase: "https://example.test/browse/",
+      workstreams: [["kontor", "Kontor", "epics"]], issues: { "ASMA-101": ["Live reader", "In Progress"] },
+      roles: [["SWE", "builder"]], models: [["m1", "OpenAI"]],
+      sessions: [
+        ["u-k", "Keeper", "Workspace", "Codex", "review", "kontor", "ASMA-100", "ASMA-101", "Keeper"],
+        ["u-d", "PR Desk", "Workspace", "Codex", "review", "kontor", "ASMA-100", "ASMA-101", "PR Desk"],
+        ["u-o", "Builder", "Workspace", "Codex", "work", "kontor", "ASMA-100", "ASMA-101", "SWE"],
+        ["u-u", "Direct", "Workspace", "Codex", "direct", "", null, null, ""],
+      ],
+      facts: [
+        [at, 0, 0, 300, 0, 0, 0, 1, 1, 0],
+        [at, 1, 0, 100, 0, 0, 0, 1, 1, 0],
+        [at, 2, 0, 400, 0, 0, 0, 1, 1, 0],
+        [at, 3, 0, 200, 0, 0, 0, 1, 1, 0],
+      ],
+      active: [900, 900, 900, 900],
+    });
+    const result = await readLiveDashboardData(
+      { hostId: "host-a", hours: 24, from: "2026-12-28T12:00:00Z", to: TO },
+      deps(seeded, {
+        readUsageLedger: async () => ({ data: ledger, revision: "rev-1" }),
+        readChats: async () => chatReading([]),
+        deskDirectory: () => join(seeded.root, "missing-desk"),
+      }),
+    );
+    expect(result.window).toEqual({ from: "2026-12-28T12:00:00Z", to: TO, hours: 24 });
+    expect(result.sources.find((source) => source.id === "usage")).toMatchObject({ status: "ready", stale: false, partial: false });
+    expect(result.effort.available).toBe(true);
+    expect(result.effort.timed).toBe(true);
+    expect(result.effort.totals).toEqual({ activeSeconds: 3600, tokens: 1000, requests: 4, cost: 4, unpricedTokens: 0 });
+    // Four concurrent half-hours sum to one agent hour (3,600 seconds); clock time is never substituted for agent time.
+    expect(result.effort.roles.reduce((sum, role) => sum + (role.activeSeconds ?? 0), 0)).toBe(3600);
+    expect(result.effort.roles.map((role) => [role.role, role.tokens])).toEqual([
+      ["Implementation", 400], ["Keeper", 300], ["No role", 200], ["PR Desk", 100],
+    ]);
+    const attribution = Object.fromEntries((result.effort.attribution ?? []).map((entry) => [entry.key, entry.tokens]));
+    expect(attribution).toEqual({ keeper: 300, pr_desk: 100, unattributed: 200, other: 400 });
+    expect(result.effort.attribution?.reduce((sum, entry) => sum + entry.tokens, 0)).toBe(1000);
+    expect(result.effort.scopes?.reduce((sum, scope) => sum + scope.tokens, 0)).toBe(1000);
+    expect(result.effort.series?.reduce((sum, point) => sum + point.tokens, 0)).toBe(1000);
+    expect(result.effort.scopesTruncated).toBe(false);
+    // Unknown attribution is queryable from the scopes without dropping tokens from any grouping.
+    expect(result.effort.scopes?.filter((scope) => scope.role === "No role").map((scope) => scope.tokens)).toEqual([200]);
+  });
+
+  it("accepts explicit adjacent DST boundaries and rejects malformed windows", () => {
+    const springNow = Date.parse("2026-03-30T10:00:00Z");
+    const spring = liveDashboardWindow({ hours: 24, from: "2026-03-27T23:00:00Z", to: "2026-03-29T22:00:00Z" }, springNow);
+    expect(spring).toEqual({ from: "2026-03-27T23:00:00Z", to: "2026-03-29T22:00:00Z", hours: 47 });
+    expect(() => liveDashboardWindow({ hours: 24, from: "2026-03-29T22:00:00Z", to: "2026-03-27T23:00:00Z" }, springNow)).toThrow(/Invalid dashboard window/);
+    expect(liveDashboardQuerySchema.safeParse({ hostId: "h", from: "2026-03-27T23:00:00Z" }).success).toBe(false);
+    expect(liveDashboardQuerySchema.safeParse({ hostId: "h", from: "2026-03-27T23:00:00Z", to: "2026-03-29T22:00:00Z" }).success).toBe(true);
+    const seededNow = Date.parse("2026-12-29T12:00:00Z");
+    const explicit = liveDashboardWindow({ hours: 1, from: "2026-12-28T12:00:00Z", to: TO }, seededNow);
+    expect(explicit).toEqual({ from: "2026-12-28T12:00:00Z", to: TO, hours: 24 });
+    expect(() => liveDashboardWindow({ hours: 24, from: "2025-01-01T00:00:00Z", to: TO }, seededNow)).toThrow(/maximum span/);
+  });
+});
+
+async function freshSeeded(): Promise<Seeded> {
+  const seeded = await seed();
+  cleanups.push(seeded.root);
+  return seeded;
+}
+
+async function writeLive(seeded: Seeded, live: TokenomicsLive) {
+  await writeFile(join(seeded.tokenomicsRoot, "_stats", "live.js"), `window.ASMA_LIVE = ${JSON.stringify(live)};`);
+}
+
+async function linkDeps(seeded: Seeded, chat: LiveChatReading["chats"][number]): Promise<LiveDashboardDeps> {
+  await rm(join(seeded.configDir, "orchestration", "pr-keeper.yml"), { force: true });
+  await writeFile(join(seeded.dataHome, "kontor", "review-desk", "state.json"), JSON.stringify({
+    schema_version: 1, updated_at: "2026-12-29T11:55:00Z", seen: {}, queue: [], failed: {}, fixes: {}, attention: {}, active: {}, events: [],
+  }));
+  const identity = identitySource(), plan = planSource();
+  return deps(seeded, {
+    sourceCatalog: () => ({ sources: [identity.source, plan.source], diagnostics: [] }),
+    readConfiguredSource: async (source) => source.id === identity.source.id ? identity.read : plan.read,
+    readChats: async () => chatReading([chat]),
+    deskDirectory: () => join(seeded.root, "missing-desk"),
+  });
+}

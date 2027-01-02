@@ -15,6 +15,7 @@ import {
   boundLiveDashboardEvents,
   liveDashboardDecisionId,
   liveDashboardEventId,
+  recordedDecisionId,
   liveDashboardGapId,
   liveDashboardQuerySchema,
   liveDashboardReadSchema,
@@ -118,6 +119,8 @@ export type LiveDashboardDeps = {
   readChats?: (hostId: string) => Promise<LiveChatReading>;
   openChats?: ChatOpen;
   selfHostId?: (context: unknown) => Promise<string>;
+  /** Aborted when the plugin stops; in-flight reads stop opening or holding connections. */
+  signal?: AbortSignal;
 };
 
 type SourceDraft = {
@@ -150,7 +153,10 @@ type RawDeliveryItem = Omit<LiveDashboardDeliveryItem, "scope" | "goalId" | "goa
   fromConflict: boolean;
 };
 type RawReviewItem = Omit<LiveDashboardReviewRecord, "scope" | "goalId" | "goalIds" | "chatId" | "chatIds"> & {
-  joinKey: string;
+  joinKey: string | null;
+  observedIssueKeys: string[];
+  suppressOwnKeys: boolean;
+  suppressPrLink: boolean;
 };
 type RawDeskRow = Omit<LiveDashboardDeskRow, "scope" | "goalId" | "goalIds" | "chatId" | "chatIds"> & {
   joinKey: string;
@@ -288,28 +294,67 @@ function openSessions(): LocalChatClient | null {
   }
 }
 
+function abortError(): Error {
+  const error = new Error("The live dashboard read was cancelled.");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw abortError();
+}
+
+/** Races a task with an abort signal without cancelling the underlying promise. */
+async function abortable<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return task;
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    task.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 /** Bounded native session directory read. Offline or wrong-server connections stay unavailable, never partial data. */
 export async function readLiveDashboardChats(
   hostId: string,
   open: ChatOpen = openSessions,
   budgetMs = READ_MS,
+  signal?: AbortSignal,
 ): Promise<LiveChatReading> {
+  throwIfAborted(signal);
   let client: LocalChatClient | null;
   try { client = open(); } catch { client = null; }
   if (!client) return { status: "unavailable", chats: [], truncated: false, detail: "No local Paseo connection is available." };
+  const activeClient = client;
+  let closed = false;
+  const closeOnce = () => {
+    if (closed) return;
+    closed = true;
+    try { void Promise.resolve(activeClient.close()).catch(() => {}); } catch { /* ignore */ }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   const collected = new Map<string, LiveChatInput>();
   let pages = 0;
   let truncated = false;
   let malformed = 0;
   try {
-    await connected(hostId, () => client as never, budgetMs, async () => {
+    if (signal?.aborted) throw abortError();
+    const run = async () => {
+      await activeClient.connect();
+      throwIfAborted(signal);
+      const matches = () => activeClient.getLastServerInfoMessage()?.serverId === hostId;
+      if (!matches()) throw new Error("wrong host");
       let cursor: string | undefined;
       for (; pages < MAX_CHAT_PAGES; pages += 1) {
-        const page = await client.fetchAgents({
+        throwIfAborted(signal);
+        const page = await activeClient.fetchAgents({
           filter: { includeArchived: true },
           sort: [{ key: "updated_at", direction: "desc" }],
           page: { limit: CHAT_PAGE_LIMIT, ...(cursor === undefined ? {} : { cursor }) },
         });
+        throwIfAborted(signal);
         for (const entry of page.entries) {
           const mapped = projectChatEntry(entry);
           if (!mapped) { malformed += 1; continue; }
@@ -317,17 +362,36 @@ export async function readLiveDashboardChats(
           else if (!collected.has(mapped.id)) truncated = true;
         }
         const next = typeof page.pageInfo.nextCursor === "string" && page.pageInfo.nextCursor ? page.pageInfo.nextCursor : undefined;
-        if (!page.pageInfo.hasMore) return;
+        if (!page.pageInfo.hasMore) {
+          if (!matches()) throw new Error("wrong host");
+          return;
+        }
         if (!next) { truncated = true; return; }
         cursor = next;
       }
       truncated = true;
-    });
-  } catch {
+    };
+    const races: Promise<unknown>[] = [run(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("timeout")), budgetMs);
+    })];
+    if (signal) {
+      races.push(new Promise<never>((_, reject) => {
+        onAbort = () => { closeOnce(); reject(abortError()); };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }));
+    }
+    await Promise.race(races);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw abortError();
     if (collected.size > 0) {
       return { status: "partial", chats: [...collected.values()], truncated, malformed, detail: "The chat directory stopped before its end." };
     }
     return { status: "unavailable", chats: [], truncated: false, detail: "The local Paseo chat directory is unavailable." };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    closeOnce();
   }
   if (truncated) return { status: "partial", chats: [...collected.values()], truncated: true, malformed, detail: "The chat directory exceeded the bounded page or row limit." };
   if (malformed > 0) return { status: "partial", chats: [...collected.values()], truncated: false, malformed, detail: "Some native chats had no usable identity." };
@@ -383,13 +447,15 @@ function sourceState(id: LiveDashboardSourceState["id"], draft: SourceDraft, che
 }
 
 export async function readLiveDashboardData(
-  input: { hostId: string; hours: number; to?: string },
+  input: { hostId: string; hours: number; to?: string; from?: string },
   deps: LiveDashboardDeps = {},
 ): Promise<LiveDashboardRead> {
+  const signal = deps.signal;
+  throwIfAborted(signal);
   const nowFn = deps.now ?? (() => Date.now());
   const nowMs = nowFn();
   const checkedAt = isoInstant(nowMs);
-  const window = liveDashboardWindow({ hours: input.hours, to: input.to }, nowMs);
+  const window = liveDashboardWindow({ hours: input.hours, to: input.to, from: input.from }, nowMs);
   const project = (deps.project ?? projectIdentity)();
   const windowFromMs = Date.parse(window.from), windowToMs = Date.parse(window.to);
 
@@ -410,13 +476,16 @@ export async function readLiveDashboardData(
   const catalogInvalid = catalog.diagnostics.length > 0 && !catalogNoSources;
   const reader = deps.readConfiguredSource ?? readConfiguredSource;
   const readDeadline = Date.now() + CONFIGURED_READ_WALL_MS;
-  const configuredReads = await mapLimit(chosenSources, 4, async (source): Promise<{ source: ReadSourceSummary; read: SourceRead; timedOut: boolean }> => {
+  const configuredReads = await abortable(mapLimit(chosenSources, 4, async (source): Promise<{ source: ReadSourceSummary; read: SourceRead; timedOut: boolean }> => {
     try {
+      throwIfAborted(signal);
       const remaining = readDeadline - Date.now();
       if (remaining <= 0) throw new Error("Configured source read budget exhausted");
       const read = await withTimeout(reader(source), Math.min(CONFIGURED_READ_BUDGET_MS, remaining));
+      throwIfAborted(signal);
       return { source, read, timedOut: false };
     } catch {
+      if (signal?.aborted) throw abortError();
       return {
         source,
         timedOut: true,
@@ -426,23 +495,29 @@ export async function readLiveDashboardData(
         },
       };
     }
-  });
+  }), signal);
+  throwIfAborted(signal);
 
   let rootInfo: { root: string | null; sourceKind: "environment" | "config" | "unconfigured" | "invalid" };
-  try { rootInfo = await (deps.configuredRoot ?? configuredRoot)(); }
-  catch { rootInfo = { root: null, sourceKind: "invalid" }; }
+  try { rootInfo = await abortable((deps.configuredRoot ?? configuredRoot)(), signal); }
+  catch {
+    if (signal?.aborted) throw abortError();
+    rootInfo = { root: null, sourceKind: "invalid" };
+  }
+  throwIfAborted(signal);
 
   let liveReading: { status: "ready" | "absent" | "invalid" | "unavailable"; live: TokenomicsLive | null; detail: string | null } = { status: "absent", live: null, detail: "Tokenomics source is not configured on this host." };
   if (rootInfo.sourceKind === "invalid") liveReading = { status: "invalid", live: null, detail: "Tokenomics host configuration is invalid or unreadable." };
   else if (rootInfo.root !== null) {
     try {
-      const raw = await (deps.readLiveReport ?? readLiveReport)(rootInfo.root);
+      const raw = await abortable((deps.readLiveReport ?? readLiveReport)(rootInfo.root), signal);
       try {
         liveReading = { status: "ready", live: parseLiveAssignment(raw), detail: null };
       } catch {
         liveReading = { status: "invalid", live: null, detail: "The live report is malformed or outside its schema." };
       }
     } catch (error) {
+      if (signal?.aborted) throw abortError();
       const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
       liveReading = code === "ENOENT"
         ? { status: "absent", live: null, detail: "No live report is present in the configured tokenomics root." }
@@ -464,10 +539,11 @@ export async function readLiveDashboardData(
     addSimpleGap("usage", "invalid", null, "Tokenomics host configuration is invalid or unreadable.");
   } else if (rootInfo.root !== null) {
     try {
-      const ledger = await (deps.readUsageLedger ?? readUsageLedger)(rootInfo.root);
+      const ledger = await abortable((deps.readUsageLedger ?? readUsageLedger)(rootInfo.root), signal);
       const data = usageLedgerSchema.parse(ledger.data);
       usageOutcome = buildUsageOutcome(data, window, nowMs, addGap, project.key);
     } catch (error) {
+      if (signal?.aborted) throw abortError();
       const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
       if (code === "ENOENT") {
         usageOutcome = {
@@ -490,9 +566,13 @@ export async function readLiveDashboardData(
   }
 
   let chatReading: LiveChatReading;
+  throwIfAborted(signal);
   try {
-    chatReading = await (deps.readChats ?? ((hostId: string) => readLiveDashboardChats(hostId, deps.openChats ?? openSessions)))(input.hostId);
-  } catch {
+    const chatReader = deps.readChats ?? ((hostId: string) => readLiveDashboardChats(hostId, deps.openChats ?? openSessions, READ_MS, signal));
+    chatReading = await abortable(chatReader(input.hostId), signal);
+    throwIfAborted(signal);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw abortError();
     chatReading = { status: "unavailable", chats: [], truncated: false, detail: "The local Paseo chat directory is unavailable." };
   }
 
@@ -829,8 +909,7 @@ export async function readLiveDashboardData(
     const decisionConfidence: LiveDashboardDecision["confidence"] =
       read.status === "partial" ? "partial" : sourceTime === null ? "unknown" : "confirmed";
     for (const record of decisions.slice(0, 1000)) {
-      const idBase = record.id.length <= 180 ? `${source.id}:${record.id}` : `${source.id}:${record.id.slice(0, 120)}`;
-      const id = liveDashboardDecisionId({ source: "issues", kind: "recorded", subject: idBase });
+      const id = recordedDecisionId(source.id, record.id);
       rawDecisions.push({
         id, source: "issues", kind: "recorded", title: cleanText(record.title, 160) ?? record.id.slice(0, 80),
         detail: cleanMultiline(record.detail, 240), state: record.state, owner: cleanText(record.owner, 120),
@@ -885,6 +964,10 @@ export async function readLiveDashboardData(
   const liveDelivery = liveReading.status === "ready" ? liveReading.live?.delivery ?? null : null;
   const rawReviewItems: RawReviewItem[] = [];
   const rawDeliveryItems: RawDeliveryItem[] = [];
+  /** Delivery link evidence for every observed PR, including PRs outside the reporting window. */
+  const deliveryLinkInfo = new Map<string, { issueKeys: string[]; conflict: boolean }>();
+  /** PRs whose link evidence is contradictory or conflicting; fail closed everywhere. */
+  const blockedPrKeys = new Set<string>();
   const reviewStateDraft: SourceDraft = {
     status: "absent", stale: false, partial: false, asOf: null,
     coverage: { basis: "none", from: null, to: null, complete: false, truncated: false, gaps: [] },
@@ -955,14 +1038,31 @@ export async function readLiveDashboardData(
       if (!PR_REF.test(ref) || ref.length > 200) { reviewMalformed += 1; continue; }
       const keyRaw = typeof record.key === "string" ? record.key.trim().toUpperCase() : "";
       if (keyRaw && ISSUE_KEY.test(keyRaw) && !belongsToProject(keyRaw, project.key)) continue;
-      const issueKeys = keyRaw && ISSUE_KEY.test(keyRaw) && belongsToProject(keyRaw, project.key) ? [keyRaw] : [];
+      const canonicalKey = keyRaw && ISSUE_KEY.test(keyRaw) && belongsToProject(keyRaw, project.key)
+        ? canonicalSelectedIssueKey(keyRaw, project, identityAliases) : null;
+      // The review's own repo and number must agree with its map reference and belong to this organization.
+      const parts = parsePrRefParts(ref);
+      const repoText = typeof record.repo === "string" ? record.repo.trim() : "";
+      const repoParts = repoText.split("/");
+      const repoOwner = repoParts.length === 2 ? repoParts[0]!.toLowerCase() : "";
+      const repoName = repoParts.length === 2 ? repoParts[1]!.toLowerCase() : "";
+      const identityOk = parts !== null && repoParts.length === 2 &&
+        repoOwner === project.organization.toLowerCase() &&
+        (parts.owner === null || parts.owner === repoOwner) &&
+        repoName === parts.repo && String(record.n) === parts.number;
+      if (!identityOk) {
+        reviewStateDraft.partial = true;
+        addSimpleGap("review", "conflict", ref, "Review repository or number contradicts its pull request reference; review links are withheld.");
+      }
       includedRefs.add(ref);
       if (rawReviewItems.length >= MAX_REVIEW_ITEMS) { reviewTruncated = true; continue; }
+      const issueKeys = canonicalKey ? [canonicalKey] : [];
       rawReviewItems.push({
         id: boundedId("rec", ["review", ref]), ref, title: cleanText(record.title, 200),
         status: cleanText(record.status, 40), draft: typeof record.draft === "boolean" ? record.draft : null,
         findings: { total: 0, open: 0, fixed: 0, rejected: 0, merged: 0, noAnswer: 0 }, fixes: 0,
-        issueKeys, joinKey: "",
+        issueKeys: [], observedIssueKeys: identityOk ? issueKeys : [], suppressOwnKeys: !identityOk, suppressPrLink: !identityOk,
+        joinKey: prJoinKey(ref, project),
       });
     }
     for (const finding of liveReview.findings) {
@@ -1084,10 +1184,9 @@ export async function readLiveDashboardData(
       const first = records[0]!;
       let openedAt = conflict ? null : first.openedAt;
       let merged = conflict ? { state: "unknown" as const, at: null } : first.merged;
-      const issueKeys = conflict
-        ? records.map((entry) => new Set(entry.issueKeys)).reduce((left, right) => new Set([...left].filter((key) => right.has(key))))
-        : first.issueKeys;
-      const keys = conflict ? [...issueKeys].sort().slice(0, 64) : first.issueKeys;
+      const keys = conflict ? [] : first.issueKeys;
+      deliveryLinkInfo.set(group.joinKey, { issueKeys: keys, conflict });
+      if (conflict) blockedPrKeys.add(group.joinKey);
       if (!conflict) {
         const mergedMs = merged.at ? Date.parse(merged.at) : null;
         const openedMs = openedAt ? Date.parse(openedAt) : null;
@@ -1129,6 +1228,48 @@ export async function readLiveDashboardData(
     gitStateDraft.detail = gitStateDraft.status === "stale" ? "Delivery history is stale." : gitStateDraft.status === "partial" ? "Delivery history is partial." : null;
   }
 
+  // ---- Reconcile review links against duplicate reviews and delivery evidence. ----
+  {
+    const reviewGroups = new Map<string, RawReviewItem[]>();
+    for (const item of rawReviewItems) {
+      if (!item.joinKey || item.suppressPrLink) continue;
+      const list = reviewGroups.get(item.joinKey) ?? [];
+      list.push(item);
+      reviewGroups.set(item.joinKey, list);
+    }
+    const reviewSignature = (item: RawReviewItem) => JSON.stringify({
+      title: item.title, status: item.status, draft: item.draft, keys: [...item.observedIssueKeys].sort(),
+    });
+    for (const [joinKey, items] of reviewGroups) {
+      const disagree = items.length > 1 && new Set(items.map(reviewSignature)).size > 1;
+      if (disagree) {
+        reviewStateDraft.partial = true;
+        blockedPrKeys.add(joinKey);
+        addSimpleGap("review", "conflict", items[0]!.ref, "Duplicate review entries for one pull request disagree; review links are withheld.");
+        for (const item of items) item.suppressOwnKeys = true;
+        continue;
+      }
+      if (blockedPrKeys.has(joinKey)) {
+        for (const item of items) item.suppressOwnKeys = true;
+        continue;
+      }
+      const reviewKeys = [...new Set(items.flatMap((item) => item.observedIssueKeys))].sort();
+      const delivery = deliveryLinkInfo.get(joinKey);
+      if (delivery && !delivery.conflict && delivery.issueKeys.length > 0 && reviewKeys.length > 0) {
+        const deliveryKeys = [...new Set(delivery.issueKeys)].sort();
+        const agrees = deliveryKeys.length === reviewKeys.length && deliveryKeys.every((key, index) => key === reviewKeys[index]);
+        if (!agrees) {
+          reviewStateDraft.partial = true;
+          addSimpleGap("review", "conflict", items[0]!.ref, "Delivery and review issue keys disagree; the delivery link is kept and the review key is not linked.");
+          for (const item of items) item.suppressOwnKeys = true;
+        }
+      }
+    }
+    for (const item of rawReviewItems) {
+      item.issueKeys = item.suppressOwnKeys ? [] : [...new Set(item.observedIssueKeys)].sort().slice(0, 64);
+    }
+  }
+
   // ---- Desk. ----
   let deskSnapshot: DeskSnapshot | null = null;
   let deskStatus: SourceDraft = {
@@ -1140,7 +1281,7 @@ export async function readLiveDashboardData(
     const folder = (deps.deskDirectory ?? installedDeskDirectory)();
     const reportRoot = rootInfo.root;
     try {
-      const snapshot = await (deps.readDeskSnapshot ?? readDeskSnapshot)(folder, reportRoot, nowMs);
+      const snapshot = await abortable((deps.readDeskSnapshot ?? readDeskSnapshot)(folder, reportRoot, nowMs), signal);
       deskSnapshot = snapshot;
       const asOf = instantTime(snapshot.asOf);
       const partial = !snapshot.alertsAvailable;
@@ -1155,6 +1296,7 @@ export async function readLiveDashboardData(
       if (snapshot.stale) addSimpleGap("desk", "stale", null, "PR desk snapshot is stale.");
       if (partial) addSimpleGap("desk", "partial", null, "PR desk alerts are unavailable; alert counts are unknown.");
     } catch (error) {
+      if (signal?.aborted) throw abortError();
       const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
       const invalid = error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError");
       if (code === "ENOENT") {
@@ -1176,8 +1318,9 @@ export async function readLiveDashboardData(
   }
 
   // ---- Keeper. ----
-  const keeperRead = await readKeeperEvidence(deps, nowMs);
+  const keeperRead = await abortable(readKeeperEvidence(deps, nowMs), signal);
   if (keeperRead.gaps.length > 0) for (const gap of keeperRead.gaps) addGap(gap);
+  throwIfAborted(signal);
   if (keeperRead.reading.status === "absent") addSimpleGap("keeper", "absent", null, keeperRead.reading.detail ?? "Keeper configuration or state is absent.");
   else if (keeperRead.reading.status === "invalid") { addSimpleGap("keeper", "invalid", null, keeperRead.reading.detail ?? "Keeper configuration or state is invalid."); for (const gap of keeperRead.detailGaps) addGap(gap); }
   else if (keeperRead.reading.status === "unavailable") addSimpleGap("keeper", "unavailable", null, keeperRead.reading.detail ?? "Keeper state is unavailable.");
@@ -1225,8 +1368,14 @@ export async function readLiveDashboardData(
       for (const goalId of goalIdsByKey.get(canonical) ?? []) meta.goalIds.add(goalId);
     }
   };
-  for (const item of rawDeliveryItems) { const meta = metaFor(item.joinKey); addKeyGoalLinks(meta, item.issueKeys); }
-  for (const item of rawReviewItems) { const meta = metaFor(item.joinKey); addKeyGoalLinks(meta, item.issueKeys); }
+  for (const [joinKey, info] of deliveryLinkInfo) {
+    if (blockedPrKeys.has(joinKey) || info.conflict) continue;
+    const meta = metaFor(joinKey); addKeyGoalLinks(meta, info.issueKeys);
+  }
+  for (const item of rawReviewItems) {
+    if (!item.joinKey || blockedPrKeys.has(item.joinKey) || item.suppressPrLink) continue;
+    const meta = metaFor(item.joinKey); addKeyGoalLinks(meta, item.issueKeys);
+  }
   const rawDeskRows: RawDeskRow[] = [];
   if (deskSnapshot) {
     for (const row of deskSnapshot.rows) {
@@ -1245,7 +1394,7 @@ export async function readLiveDashboardData(
         joinKey,
       });
       const meta = metaFor(joinKey);
-      if (key && !row.changed) addKeyGoalLinks(meta, [key]);
+      if (key && !row.changed && row.prVerified && !blockedPrKeys.has(joinKey)) addKeyGoalLinks(meta, [key]);
       if (row.changed) {
         addSimpleGap("desk", "conflict", row.ref, "PR desk head differs from GitHub head; review evidence is not merged.");
       }
@@ -1329,12 +1478,15 @@ export async function readLiveDashboardData(
   };
   const linksFor = (input: { issueKeys?: readonly string[]; prRef?: string | null; explicitChatIds?: readonly string[]; goalKeys?: readonly string[] }) => {
     const keys = new Set<string>();
-    for (const key of [...(input.issueKeys ?? []), ...(input.goalKeys ?? [])]) {
-      const canonical = canonicalKeyForGoal(key);
-      if (canonical) keys.add(canonical);
-    }
     const joinKey = input.prRef ? prJoinKey(input.prRef, project) : null;
-    const meta = joinKey ? prMeta.get(joinKey) : undefined;
+    const prBlocked = joinKey !== null && blockedPrKeys.has(joinKey);
+    if (!prBlocked) {
+      for (const key of [...(input.issueKeys ?? []), ...(input.goalKeys ?? [])]) {
+        const canonical = canonicalKeyForGoal(key);
+        if (canonical) keys.add(canonical);
+      }
+    }
+    const meta = joinKey && !prBlocked ? prMeta.get(joinKey) : undefined;
     if (meta) {
       for (const key of meta.issueKeys) keys.add(key);
       for (const chatId of meta.chatIds) if (input.explicitChatIds?.includes(chatId)) { /* no-op, kept for clarity */ }
@@ -1384,7 +1536,7 @@ export async function readLiveDashboardData(
 
   // Finalize delivery items.
   const finalDeliveryItems: LiveDashboardDeliveryItem[] = rawDeliveryItems.slice(0, MAX_DELIVERY_ITEMS).map((raw) => {
-    const links = linksFor({ issueKeys: raw.issueKeys, prRef: raw.ref });
+    const links = linksFor({ issueKeys: blockedPrKeys.has(raw.joinKey) ? [] : raw.issueKeys, prRef: raw.ref });
     return {
       id: raw.id, ref: raw.ref, title: raw.title, state: raw.state, scope: links.scope,
       goalId: links.goalId, goalIds: links.goalIds, chatId: links.chatId, chatIds: links.chatIds, issueKeys: links.issueKeys,
@@ -1410,7 +1562,7 @@ export async function readLiveDashboardData(
   // Finalize review items.
   const finalReviewItems: LiveDashboardReviewRecord[] = rawReviewItems.map((raw) => {
     const ref = raw.ref;
-    const links = linksFor({ issueKeys: raw.issueKeys, prRef: ref });
+    const links = linksFor({ issueKeys: raw.suppressOwnKeys ? [] : raw.issueKeys, prRef: raw.suppressPrLink ? null : ref });
     return {
       id: raw.id, ref, title: raw.title, status: raw.status, draft: raw.draft, scope: links.scope,
       findings: raw.findings, fixes: raw.fixes, goalId: links.goalId, goalIds: links.goalIds, chatId: links.chatId, chatIds: links.chatIds,
@@ -1422,7 +1574,9 @@ export async function readLiveDashboardData(
   // Finalize desk rows and decisions.
   const finalDeskRows: LiveDashboardDeskRow[] = [];
   for (const raw of rawDeskRows) {
-    const links = linksFor({ issueKeys: raw.key && !raw.changed ? [raw.key] : [], prRef: raw.ref });
+    const links = raw.prVerified
+      ? linksFor({ issueKeys: raw.key && !raw.changed ? [raw.key] : [], prRef: raw.ref })
+      : linksFor({});
     const scope = raw.prVerified && links.scope.projectKey === null ? { ...links.scope, projectKey: project.key } : links.scope;
     const { joinKey: _joinKey, ...rowFields } = raw;
     finalDeskRows.push({ ...rowFields, scope, goalId: links.goalId, goalIds: links.goalIds, chatId: links.chatId, chatIds: links.chatIds });
@@ -1707,12 +1861,18 @@ export async function readLiveDashboardData(
 // ---------------------------------------------------------------------------
 // Helpers kept below for state and keeper file parsing.
 
-function prJoinKey(ref: string, project: ProjectIdentity): string | null {
+function parsePrRefParts(ref: string): { owner: string | null; repo: string; number: string } | null {
   const match = /^(?:([A-Za-z0-9][A-Za-z0-9_.-]*)\/)?([A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9]\d*)$/.exec(ref);
   if (!match) return null;
-  const owner = match[1], repo = match[2]!, number = match[3]!;
-  if (owner && owner.toLowerCase() !== project.organization.toLowerCase()) return `full:${owner.toLowerCase()}/${repo.toLowerCase()}#${number}`;
-  return `bare:${repo.toLowerCase()}#${number}`;
+  return { owner: match[1] ? match[1].toLowerCase() : null, repo: match[2]!.toLowerCase(), number: match[3]! };
+}
+
+function prJoinKey(ref: string, project: ProjectIdentity): string | null {
+  const parts = parsePrRefParts(ref);
+  if (!parts) return null;
+  const owner = parts.owner;
+  if (owner && owner !== project.organization.toLowerCase()) return `full:${owner}/${parts.repo}#${parts.number}`;
+  return `bare:${parts.repo}#${parts.number}`;
 }
 
 function canonicalSelectedIssueKey(key: string, project: ProjectIdentity, aliases: Map<string, string>): string | null {
@@ -1760,6 +1920,33 @@ function buildUsageOutcome(data: UsageLedger, window: { from: string; to: string
   if (gapsList.length > 64) addGap({ source: "usage", kind: "truncated", subject: "usage", detail: "Usage coverage gaps exceeded the bounded list.", from: null, to: null });
 
   const roles = new Map<string, { key: string; label: string; active: number | null; tokens: number; requests: number; cost: number; unpriced: number }>();
+  type EffortAcc = { tokens: number; activeSeconds: number | null; requests: number; cost: number; unpriced: number };
+  const newAcc = (): EffortAcc => ({ tokens: 0, activeSeconds: timed ? 0 : null, requests: 0, cost: 0, unpriced: 0 });
+  const addAcc = (acc: EffortAcc, tokens: number, activeSeconds: number | null, requests: number, cost: number, unpriced: number) => {
+    acc.tokens += tokens; acc.requests += requests; acc.cost += cost; acc.unpriced += unpriced;
+    if (acc.activeSeconds !== null && activeSeconds !== null) acc.activeSeconds += activeSeconds;
+  };
+  const workstreams = new Map<string, { name: string; kind: string }>();
+  for (const entry of data.workstreams) workstreams.set(entry[0], { name: entry[1], kind: entry[2] });
+  const attribution = new Map<"keeper" | "pr_desk" | "unattributed" | "other", EffortAcc>([
+    ["keeper", newAcc()], ["pr_desk", newAcc()], ["unattributed", newAcc()], ["other", newAcc()],
+  ]);
+  const attributionKey = (roleRaw: string, session: UsageLedger["sessions"][number]): "keeper" | "pr_desk" | "unattributed" | "other" => {
+    const role = roleRaw.trim().toLowerCase();
+    const ws = session[5] ? workstreams.get(session[5]) : undefined;
+    const wsLabel = (ws?.name ?? session[5] ?? "").trim().toLowerCase();
+    const wsKind = (ws?.kind ?? "").trim().toLowerCase();
+    if (role.includes("keeper") || wsLabel.includes("keeper")) return "keeper";
+    if (role === "pr desk" || role.includes("pr desk") || role.includes("pr-desk") || role.includes("pr_desk") || role.includes("prdesk")
+      || role === "rev" || role === "review" || role.includes("reviewer") || role.includes("pr review")
+      || wsKind === "desk" || wsLabel.includes("pr desk") || wsLabel.includes("pr review") || wsLabel.includes("review desk")) return "pr_desk";
+    const noRole = role.length === 0 || ["other", "unknown", "unattributed", "no role", "none", "-"].includes(role);
+    const hasWork = Boolean(session[5] || session[6] || session[7]);
+    if (noRole || !hasWork) return "unattributed";
+    return "other";
+  };
+  const scopes = new Map<string, EffortAcc & { workstream: string | null; epic: string | null; ticket: string | null; activity: string | null; role: string }>();
+  const series = new Map<number, EffortAcc>();
   const total = { activeSeconds: timed ? 0 : null as number | null, tokens: 0, requests: 0, cost: 0, unpricedTokens: 0 };
   const buckets = new Map<string, { key: string; roleKey: string; roleLabel: string; at: string; activeSeconds: number | null; tokens: number; requests: number; cost: number; unpriced: number; goalKeys: Set<string>; workstreams: Set<string>; epics: Set<string> }>();
   let bucketPruned = false;
@@ -1781,6 +1968,17 @@ function buildUsageOutcome(data: UsageLedger, window: { from: string; to: string
     if (roleAcc.active !== null && activeSeconds !== null) roleAcc.active += activeSeconds;
     total.tokens += tokens; total.requests += requests; total.cost += cost; total.unpricedTokens += unpriced;
     if (total.activeSeconds !== null && activeSeconds !== null) total.activeSeconds += activeSeconds;
+    addAcc(attribution.get(attributionKey(roleRaw, session))!, tokens, activeSeconds, requests, cost, unpriced);
+    const scopeKey = [session[5] ?? "", session[6] ?? "", session[7] ?? "", session[4] ?? "", role.label].join("\u241f");
+    let scopeAcc = scopes.get(scopeKey);
+    if (!scopeAcc) {
+      scopeAcc = { ...newAcc(), workstream: session[5] ?? null, epic: session[6] ?? null, ticket: session[7] ?? null, activity: session[4] ?? null, role: role.label };
+      scopes.set(scopeKey, scopeAcc);
+    }
+    addAcc(scopeAcc, tokens, activeSeconds, requests, cost, unpriced);
+    let seriesAcc = series.get(fact[0]);
+    if (!seriesAcc) { seriesAcc = newAcc(); series.set(fact[0], seriesAcc); }
+    addAcc(seriesAcc, tokens, activeSeconds, requests, cost, unpriced);
     const at = isoInstant(atMs);
     const bucketKey = `${at}|${role.key}`;
     let bucket = buckets.get(bucketKey);
@@ -1813,9 +2011,29 @@ function buildUsageOutcome(data: UsageLedger, window: { from: string; to: string
   const roleTruncated = roleList.length > LIVE_DASHBOARD_MAX_ROLES;
   if (roleTruncated) addGap({ source: "usage", kind: "truncated", subject: "roles", detail: "Role effort exceeded the bounded role list.", from: null, to: null });
   if (bucketPruned) addGap({ source: "usage", kind: "truncated", subject: "events", detail: "Role activity exceeded the bounded hourly event bucket limit.", from: null, to: null });
+  const scopeList = [...scopes.values()].sort((left, right) => right.tokens - left.tokens || left.role.localeCompare(right.role) || (left.epic ?? "").localeCompare(right.epic ?? "") || (left.ticket ?? "").localeCompare(right.ticket ?? ""));
+  const MAX_EFFORT_SCOPES = 2000;
+  const scopesTruncated = scopeList.length > MAX_EFFORT_SCOPES;
+  if (scopesTruncated) addGap({ source: "usage", kind: "truncated", subject: "scopes", detail: "Effort scopes exceeded the bounded list; totals still reconcile.", from: null, to: null });
+  const effort: LiveDashboardRead["effort"] = {
+    available: true, timed, roles: roleList.slice(0, LIVE_DASHBOARD_MAX_ROLES), totals: total,
+    attribution: (["keeper", "pr_desk", "unattributed", "other"] as const).map((key) => {
+      const entry = attribution.get(key)!;
+      return { key, tokens: entry.tokens, activeSeconds: entry.activeSeconds, requests: entry.requests, cost: entry.cost, unpricedTokens: entry.unpriced };
+    }),
+    scopes: scopeList.slice(0, MAX_EFFORT_SCOPES).map((entry) => ({
+      workstream: entry.workstream, epic: entry.epic, ticket: entry.ticket, activity: entry.activity, role: entry.role,
+      tokens: entry.tokens, activeSeconds: entry.activeSeconds, requests: entry.requests, cost: entry.cost, unpricedTokens: entry.unpriced,
+    })),
+    scopesTruncated,
+    series: [...series.entries()].sort(([a], [b]) => a - b).map(([hour, entry]) => ({
+      at: isoInstant(hour * 3600_000), tokens: entry.tokens, activeSeconds: entry.activeSeconds,
+      requests: entry.requests, cost: entry.cost, unpricedTokens: entry.unpriced,
+    })),
+  };
   return {
     state,
-    effort: { available: true, timed, roles: roleList.slice(0, LIVE_DASHBOARD_MAX_ROLES), totals: total },
+    effort,
     roleEvents: [...buckets.values()].map((bucket) => {
       const workstreams = [...bucket.workstreams], epics = [...bucket.epics];
       return {
@@ -1955,18 +2173,20 @@ function collectDecisions(
   const deskConfidence = deskStateConfidence(deskStatus);
   for (const raw of deskRows) {
     if (raw.changed) continue;
-    const links = linksForFn({ issueKeys: raw.key ? [raw.key] : [], prRef: raw.ref });
-    const mk = (kind: LiveDashboardDecision["kind"], title: string, detail: string, at: string | null) => {
+    const links = raw.prVerified ? linksForFn({ issueKeys: raw.key ? [raw.key] : [], prRef: raw.ref }) : linksForFn({});
+    const mk = (kind: LiveDashboardDecision["kind"], title: string, detail: string, at: string | null, identityAt: string | null) => {
       all.push({
-        id: liveDashboardDecisionId({ source: "desk", kind, subject: raw.ref, at, revision: raw.head }),
+        // Snapshot fallback time never enters the id: a desk decision without its own
+        // since time keeps one stable identity across reads.
+        id: liveDashboardDecisionId({ source: "desk", kind, subject: raw.ref, at: identityAt, revision: raw.head }),
         source: "desk", kind, title, detail, state: "open", owner: null, sourceTime: at, sourceRevision: raw.head,
         deadlineAt: null, confidence: deskConfidence, goalId: links.goalId, goalIds: links.goalIds,
         chatId: links.chatId, chatIds: links.chatIds, issueKeys: links.issueKeys, prRef: raw.ref,
       });
     };
-    if (raw.takeover) mk("desk_takeover", `Takeover needed: ${raw.ref}`, `PR ${raw.ref} awaits takeover${raw.stage ? ` · ${raw.stage}` : ""}`, raw.since ?? deskStatus.asOf);
-    if (raw.reviewExhausted) mk("desk_review_exhausted", `Review budget exhausted: ${raw.ref}`, raw.limit ? `Review budget ${raw.limit.spent ?? "?"}/${raw.limit.allowed ?? "?"}` : "Review budget exhausted", raw.limit?.at ?? raw.since ?? deskStatus.asOf);
-    if (raw.correctionExhausted) mk("desk_correction_exhausted", `Correction budget exhausted: ${raw.ref}`, raw.attempts !== null ? `${raw.attempts} correction attempt(s)` : "Correction budget exhausted", raw.since ?? deskStatus.asOf);
+    if (raw.takeover) mk("desk_takeover", `Takeover needed: ${raw.ref}`, `PR ${raw.ref} awaits takeover${raw.stage ? ` · ${raw.stage}` : ""}`, raw.since ?? deskStatus.asOf, raw.since);
+    if (raw.reviewExhausted) mk("desk_review_exhausted", `Review budget exhausted: ${raw.ref}`, raw.limit ? `Review budget ${raw.limit.spent ?? "?"}/${raw.limit.allowed ?? "?"}` : "Review budget exhausted", raw.limit?.at ?? raw.since ?? deskStatus.asOf, raw.limit?.at ?? raw.since);
+    if (raw.correctionExhausted) mk("desk_correction_exhausted", `Correction budget exhausted: ${raw.ref}`, raw.attempts !== null ? `${raw.attempts} correction attempt(s)` : "Correction budget exhausted", raw.since ?? deskStatus.asOf, raw.since);
   }
   for (const pr of keeperPrs) {
     if (!pr.ownerAsk) continue;
@@ -2242,14 +2462,17 @@ function keeperGap(subject: string, kind: GapInput["kind"], detail: string): Gap
 
 /** Register the bounded read-only dashboard RPC. It only observes and writes nothing. */
 export function contributeLiveDashboard(server: Pick<PluginServerContext, "handle">, deps: LiveDashboardDeps = {}): () => void {
+  const stop = new AbortController();
   const handler = async (rawInput: unknown, context: unknown) => {
+    throwIfAborted(stop.signal);
     const input = liveDashboardQuerySchema.parse(rawInput);
-    const expected = await (deps.selfHostId ?? defaultSelfHostId)(context);
+    const expected = await abortable((deps.selfHostId ?? defaultSelfHostId)(context), stop.signal);
+    throwIfAborted(stop.signal);
     if (input.hostId !== expected) throw new Error("Choose the current Paseo host.");
-    return readLiveDashboardData(input, deps);
+    return readLiveDashboardData(input, { ...deps, signal: stop.signal });
   };
   server.handle(readLiveDashboardRpc, handler as never);
-  return () => {};
+  return () => { stop.abort(); };
 }
 
 async function defaultSelfHostId(context: unknown): Promise<string> {

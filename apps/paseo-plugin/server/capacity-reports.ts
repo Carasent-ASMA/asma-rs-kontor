@@ -404,9 +404,11 @@ export function recentSwitches(entries: readonly { item: unknown; timestamp?: st
   for (const { stored, index } of orderedRouting) {
     let best: { key: string; distance: number; order: number } | null = null;
     for (const [key, entry] of distinct) {
-      if (usedTimeline.has(key) || entry.event.outcome !== "switched" || entry.event.route?.kind !== "account") continue;
+      if (usedTimeline.has(key) || entry.event.outcome !== "switched") continue;
+      if (entry.event.route?.kind !== "account" && entry.event.route?.kind !== "provider") continue;
       if (!routingMatchesTimeline({
-        at: stored.at, since: stored.since, chat: stored.chat, outcome: stored.outcome, route: stored.route,
+        at: stored.at, since: stored.since, chat: stored.chat, outcome: stored.outcome,
+        route: stored.route, providerPair: stored.providerPair,
       }, {
         at: Date.parse(entry.event.at), chat: entry.chat, outcome: entry.event.outcome, route: entry.event.route,
       })) continue;

@@ -146,7 +146,7 @@ export function TeamSeats(props: Props) {
             borderColor: active ? selection : "transparent", backgroundColor: pressed ? c.surface2 : tint(active ? selection : ink(state, c), c) }}>
             {marker(state, c, dense ? 12 : 15)}
             <Text style={{ color: active && surfaceIsDark(c) ? selection : c.foreground, fontSize: dense ? 12 : 13,
-              fontWeight: "600", flexShrink: 1 }}>{label}</Text>
+              lineHeight: dense ? 16 : 18, fontWeight: "600", flexShrink: 1 }}>{label}</Text>
             {run.slots.length < 4 && <Icon name={active ? "ChevronUp" : "ChevronDown"} color={ink(state, c)} size={13} />}
           </View>}
         </Pressable>;

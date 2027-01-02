@@ -66,28 +66,34 @@ export function PortfolioPeriodControl({
 }: PortfolioPeriodControlProps) {
   const zone = timeZone ?? localTimeZone();
   const resolved = useMemo(() => resolveSafely(selection, now, zone), [selection, now, zone]);
-  const [customOpen, setCustomOpen] = useState(selection.kind === "custom");
-  const [from, setFrom] = useState(selection.kind === "custom" ? selection.from : resolved.fromDay);
-  const [to, setTo] = useState(selection.kind === "custom" ? selection.to : resolved.toDay);
-  const [error, setError] = useState<string | null>(null);
+  const [custom, setCustom] = useState<{ open: boolean; from: string; to: string; error: string | null }>({
+    open: selection.kind === "custom",
+    from: selection.kind === "custom" ? selection.from : resolved.fromDay,
+    to: selection.kind === "custom" ? selection.to : resolved.toDay,
+    error: null,
+  });
+  const customOpenActive = custom.open === true;
+  const from = custom.from;
+  const to = custom.to;
+  const error = custom.error;
+  const patchCustom = (patch: Partial<typeof custom>) => setCustom((current: typeof custom) => ({ ...current, ...patch }));
+  const setFrom = (value: string) => patchCustom({ from: value });
+  const setTo = (value: string) => patchCustom({ to: value });
+  const setError = (value: string | null) => patchCustom({ error: value });
+  const setCustomOpen = (value: boolean) => patchCustom({ open: value });
 
   const choosePreset = (preset: PortfolioPeriodPreset) => {
-    setCustomOpen(false);
-    setError(null);
+    patchCustom({ open: false, error: null });
     onChange({ kind: "preset", preset });
   };
 
   const openCustom = () => {
-    if (!customOpen) {
+    if (!customOpenActive) {
       if (selection.kind === "custom") {
-        setFrom(selection.from);
-        setTo(selection.to);
+        patchCustom({ open: true, from: selection.from, to: selection.to, error: null });
       } else {
-        setFrom(resolved.fromDay);
-        setTo(resolved.toDay);
+        patchCustom({ open: true, from: resolved.fromDay, to: resolved.toDay, error: null });
       }
-      setError(null);
-      setCustomOpen(true);
     }
   };
 
@@ -97,8 +103,7 @@ export function PortfolioPeriodControl({
       setError(validation.error);
       return;
     }
-    setError(null);
-    setCustomOpen(false);
+    patchCustom({ open: false, error: null });
     onChange({ kind: "custom", from: validation.from, to: validation.to });
   };
 
@@ -119,14 +124,14 @@ export function PortfolioPeriodControl({
       <Action
         label="Custom"
         accessibilityLabel={`Custom period${selection.kind === "custom" ? ", selected" : ""}`}
-        selected={selection.kind === "custom" || customOpen}
+        selected={selection.kind === "custom" || customOpenActive}
         colors={colors}
         small={compact}
-        expanded={customOpen}
+        expanded={customOpenActive}
         onPress={openCustom}
       />
     </View>
-    {customOpen ? <View style={{ gap: 6, padding: 10, borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
+    {customOpenActive ? <View style={{ gap: 6, padding: 10, borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "flex-end" }}>
         <View style={{ gap: 3 }}>
           <Text style={{ color: colors.foregroundMuted, ...SMALL }}>From (YYYY-MM-DD)</Text>

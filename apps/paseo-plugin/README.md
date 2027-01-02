@@ -454,18 +454,23 @@ sign-in or routing changes.
 `live-dashboard.read` is a bounded, read-only RPC that builds the typed
 `kontor/live-dashboard@1` evidence model for Mission Control and Portfolio. Its
 server handler is registered once by the installed plugin entry. It writes no
-files, schedules no work, changes no hooks, permissions or settings, and adds no
-UI.
+files, schedules no work, changes no hooks, permissions or settings. Portfolio
+uses it for Delivery, Effort & effectiveness and live Keeper/decision evidence;
+Mission Control uses the current-period read for Keeper and cross-source
+decisions. Responses that arrive for a switched host, scope or period are
+discarded.
 
 ### API
 
-Input is `{ "hostId": string, "hours"?: 1..8760, "to"?: ISO-8601 instant }`.
-`hours` defaults to 24 and `to` defaults to now. The host id must match the
-current Paseo host; another host is rejected. The window is `[from, to)`, the
-same half-open convention as capacity history: `from` is inclusive and `to` is
-exclusive, so adjacent reporting periods share one edge and an instant exactly
-at that edge counts only in the next period. A `to` more than five minutes in
-the future is rejected.
+Input is `{ "hostId": string, "hours"?: 1..8760, "to"?: ISO-8601 instant, "from"?: ISO-8601 instant }`.
+`hours` defaults to 24 and `to` defaults to now. `from` is optional; when present
+it requires `to` and selects the exact window (for example a local-calendar day
+period across a daylight change), overriding `hours`, with the same maximum
+one-year span. The host id must match the current Paseo host; another host is
+rejected. The window is `[from, to)`, the same half-open convention as capacity
+history: `from` is inclusive and `to` is exclusive, so adjacent reporting periods
+share one edge and an instant exactly at that edge counts only in the next
+period. A `to` more than five minutes in the future is rejected.
 
 The response contains `schema`, `hostId`, `readAt`, `window`, the selected
 project identity, seven `sources` states, `goals`, `chats`, `decisions`,
@@ -2427,21 +2432,30 @@ a 44 px target for enlarged text. Advanced, Stale, Keeper and deadlines stay
 unavailable for the scope, Mission Control says so and shows no host chats;
 partial inventory counts keep a `+` and never claim completeness.
 
-**Portfolio** is the second tab and keeps the qualified epic overview: six
-summary filters, epic rows with plan, task, session, decision and delivery
-evidence, pilot **Effectiveness**, and **Sources and coverage**. It renders the
-current reports directly — **AI capacity**, the unscoped PR review desk with its
-recent review history, and **Sessions by project** — and one action row reaches
-**Inbox**, **Decisions**, **Delivery evidence** and **Tokenomics role usage**
-(inheriting the current epic path when scoped). **Sessions by project** groups
-the current host’s non-archived sessions by Paseo project ID, including linked
-workspaces and sessions without a tracker link. A finished turn means the worker
-replied; delivery verification is separate. Choose **Sessions** on a project row
-to open its sessions; **Back** restores the expanded list. Unqualified Delivery,
-Capacity or Effort sub-tabs are not shown, and capacity and the review desk are
-not repeated on Mission Control. Epic rows show in groups of eight with **Show
-more epics**. Scoped Portfolio keeps its scope and the capacity and Tokenomics
-paths; the host-wide review desk stays global.
+**Portfolio** is the second tab and opens with qualified **Delivery**,
+**Capacity & cost** and **Effort & effectiveness** sub-views under one shared
+period control (presets and bounded custom local-date ranges) and previous-period
+comparison toggle. Delivery shows evidence-backed milestones, verified deployment
+trend, investment and goal detail from the live dashboard reader, followed by the
+qualified epic overview: six summary filters, epic rows with plan, task, session,
+decision and delivery evidence, pilot **Effectiveness**, and **Sources &
+coverage**. Capacity & cost keeps **AI capacity** and its account history. Effort
+& effectiveness reads the validated usage ledger through the same reader: role,
+desk, activity, goal and account groupings share one denominator, show unknown
+attribution and data age before comparisons, rank token and agent-hour shares,
+open linked work and outcome evidence, keep Keeper and PR Desk visible when
+recorded, and keep any account export separate from ledger totals. The unscoped
+PR review desk with its recent review history and **Sessions by project** stay
+reachable inside Delivery, and one action row reaches **Inbox**, **Decisions**,
+**Delivery evidence** and **Tokenomics role usage** (inheriting the current epic
+path when scoped). **Sessions by project** groups the current host’s non-archived
+sessions by Paseo project ID, including linked workspaces and sessions without a
+tracker link. A finished turn means the worker replied; delivery verification is
+separate. Choose **Sessions** on a project row to open its sessions; **Back**
+restores the expanded list, the selected sub-view, period and comparison. Capacity
+and the review desk are not repeated on Mission Control. Epic rows show in groups
+of eight with **Show more epics**. Scoped Portfolio keeps its scope and the
+capacity and Tokenomics paths; the host-wide review desk stays global.
 
 Searching within a project can hide selected sessions. If a selected session
 leaves that project before archive confirmation, review the remaining selection

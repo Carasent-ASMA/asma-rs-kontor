@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CanonicalGraph, JiraHistory, SourceRead } from "../shared/read-sources";
+import { recordedDecisionId } from "../shared/live-dashboard";
 import { resolvePortfolioPeriod } from "../shared/portfolio-period";
 import {
   ALL_WORKSTREAM,
@@ -23,20 +24,8 @@ import { sessionEntry } from "./session-fixtures";
 const OSLO = "Europe/Oslo";
 const NOW = Date.parse("2026-12-29T11:00:00Z"); // 12:00 Oslo, 29 Dec 2026
 const hash = (char: string) => char.repeat(64);
-const hash32 = (text: string, seed: number): string => {
-  let value = seed >>> 0;
-  for (let index = 0; index < text.length; index += 1) {
-    value ^= text.charCodeAt(index);
-    value = Math.imul(value, 0x01000193);
-  }
-  return (value >>> 0).toString(16).padStart(8, "0");
-};
-/** Matches the live dashboard reader's stable id for a projected recorded decision. */
-function liveRecordedDecisionId(sourceId: string, recordId: string): string {
-  const idBase = recordId.length <= 180 ? `${sourceId}:${recordId}` : `${sourceId}:${recordId.slice(0, 120)}`;
-  const text = ["issues", "recorded", idBase, "", "", ""].join("\u241f");
-  return `dec_${hash32(text, 0x811c9dc5)}${hash32(text, 0x9e3779b9)}`;
-}
+/** The live dashboard reader and Portfolio share one recorded decision id formula. */
+const liveRecordedDecisionId = recordedDecisionId;
 const source = (id: string, title: string, kind: SourceRead["source"]["kind"], epic: string | null, workstream: string | null = null) => ({
   id, title, kind, path: `/configured/${id}.json`, epic, workstream, projectId: "prj_test", revisionKind: "working copy" as const,
 });
@@ -309,6 +298,30 @@ describe("portfolio delivery goals from existing epic, plan and delivery inputs"
     ]);
     expect(gamma.milestonesDone).toBe(4);
     expect(gamma.evidenceSteps.map((step) => step.state)).toEqual(["proven", "proven", "proven", "proven"]);
+  });
+
+  it("keeps canonical epic metadata when child issues and plan tasks link to the same epic in any order", () => {
+    const epic = "ASMA-100";
+    const goal = (key: string, title: string, status: string, workstream: string | null, kind = "issue") => ({
+      id: `${kind}:${key}`, kind, key, title, status,
+      scope: { epic, projectKey: "prj_test", workstream },
+      parentGoalId: key === epic ? null : `issue:${epic}`,
+    });
+    const parent = goal(epic, "Deliver dashboard", "In Progress", "alpha");
+    const child = goal("ASMA-101", "Rename button", "Done", "beta");
+    const task = goal("TASK-003", "Activate locally", "Phase 7", null, "plan-task");
+    const jira = jiraRead([{
+      key: epic, status: "In Progress", cat: "indeterminate",
+      children: [{ key: "ASMA-101", status: "Done", cat: "done" }],
+    }]);
+    const orders = [[parent], [parent, child], [child, parent], [parent, child, task], [parent, task, child], [task, child, parent]];
+    for (const goals of orders) {
+      const evidence = cover(period30(), { goals });
+      const row = buildPortfolioDelivery(baseInput({ entries: [], reads: { jira }, evidence })).goals.find((entry) => entry.id === epic)!;
+      expect([row.title, row.status, row.workstreamKey, row.workstreamLabel], goals.map((entry) => entry.key).join(",")).toEqual([
+        "Deliver dashboard", "In Progress", "alpha", "Alpha",
+      ]);
+    }
   });
 });
 

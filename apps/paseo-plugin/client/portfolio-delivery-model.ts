@@ -1,6 +1,7 @@
 import type { JiraHistory, SourceRead } from "../shared/read-sources";
 import type { PortfolioBucket, PortfolioPeriodSelection, ResolvedPortfolioPeriod } from "../shared/portfolio-period";
 import { bucketIndexAt, formatInstantShort } from "../shared/portfolio-period";
+import { recordedDecisionId } from "../shared/live-dashboard";
 import { confirmedEpic } from "./page-data";
 import { capturedWorkstreams, declaredPlanWorkstream } from "./plan-workstreams";
 import { isArchivedSession, type DirectoryEntry, knownWhen } from "./session-directory";
@@ -146,6 +147,8 @@ export type PortfolioDeliveryEvidence = {
   hostId?: string;
   readAt?: string;
   window?: { from: string; to: string; hours: number };
+  /** Exact effort window when delivery evidence spans an adjacent previous period for trend comparison. */
+  effortWindow?: { from: string; to: string } | null;
   sources?: PortfolioDeliverySourceState[];
   goals?: readonly PortfolioDeliveryEvidenceGoal[];
   decisions?: readonly PortfolioDeliveryEvidenceDecision[];
@@ -473,15 +476,22 @@ function collectGoals(
 
   const evidenceGoalCanonical = new Map<string, string>();
   for (const goal of input.evidence?.goals ?? []) {
-    const candidates = [goal.key, goal.scope?.epic, goal.id]
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-      .map((value) => value.trim().toUpperCase());
-    const existing = candidates.find((candidate) => staticKeys.has(candidate));
-    const canonical = existing ?? (goal.key && EPIC_KEY.test(goal.key.toUpperCase()) ? goal.key.toUpperCase() : goal.key ?? goal.id);
-    const slot = existing ? ensure(existing) : ensure(canonical);
-    slot.evidenceGoal = goal;
+    const key = typeof goal.key === "string" ? goal.key.trim().toUpperCase() : "";
+    const scopeEpic = typeof goal.scope?.epic === "string" ? goal.scope.epic.trim().toUpperCase() : "";
+    const id = goal.id.trim();
+    // A goal's own id or key names its own card. The epic scope is only a
+    // fallback for linking child and plan-task associations to that card.
+    const own = [id, key].find((candidate) => candidate.length > 0 && staticKeys.has(candidate));
+    const canonical = own ?? (scopeEpic && staticKeys.has(scopeEpic) ? scopeEpic : undefined)
+      ?? (key && EPIC_KEY.test(key) ? key : key || id);
+    const slot = ensure(canonical);
+    // Only a goal whose exact key or id is this slot can describe its title,
+    // status and workstream. A child issue or plan task keeps its link to the
+    // epic without replacing the canonical epic metadata.
+    const exactIdentity = canonical === id || (EPIC_KEY.test(canonical) && canonical === key);
+    if (exactIdentity) slot.evidenceGoal = goal;
     slot.evidenceGoalIds.push(goal.id);
-    evidenceGoalCanonical.set(goal.id, existing ?? canonical);
+    evidenceGoalCanonical.set(goal.id, canonical);
   }
 
   const epicSeeds: GoalSeed[] = [];
@@ -705,20 +715,9 @@ function normalizedDecisionState(value: string | null | undefined): string {
   return normalizeDecisionText(value) || "unknown";
 }
 
-function hash32(text: string, seed: number): string {
-  let value = seed >>> 0;
-  for (let index = 0; index < text.length; index += 1) {
-    value ^= text.charCodeAt(index);
-    value = Math.imul(value, 0x01000193);
-  }
-  return (value >>> 0).toString(16).padStart(8, "0");
-}
-
 /** The reader's stable id for a recorded decision projected into a live snapshot. */
 function liveRecordedDecisionId(sourceId: string, recordId: string): string {
-  const idBase = recordId.length <= 180 ? `${sourceId}:${recordId}` : `${sourceId}:${recordId.slice(0, 120)}`;
-  const text = ["issues", "recorded", idBase, "", "", ""].join("\u241f");
-  return `dec_${hash32(text, 0x811c9dc5)}${hash32(text, 0x9e3779b9)}`;
+  return recordedDecisionId(sourceId, recordId);
 }
 
 type DecisionCandidate = {
@@ -1586,8 +1585,9 @@ function effortAttribution(
   evidence: PortfolioDeliveryEvidence,
   period: ResolvedPortfolioPeriod,
 ): EffortAttribution {
-  const from = parseInstant(evidence.window?.from);
-  const to = parseInstant(evidence.window?.to);
+  const effortWindow = evidence.effortWindow ?? evidence.window;
+  const from = parseInstant(effortWindow?.from);
+  const to = parseInstant(effortWindow?.to);
   if (from === null || to === null || to <= from) {
     return { ok: false, detail: "Effort has no readable read window, so this period's investment is unknown." };
   }
@@ -1711,8 +1711,9 @@ export function selectDeliveryInvestment(evidence: PortfolioDeliveryEvidence | u
   }
   const attribution = effortAttribution(evidence, period);
   if (!attribution.ok) return emptyInvestment("unknown", attribution.detail);
-  const windowFrom = parseInstant(evidence.window?.from);
-  const windowTo = parseInstant(evidence.window?.to);
+  const effortWindow = evidence.effortWindow ?? evidence.window;
+  const windowFrom = parseInstant(effortWindow?.from);
+  const windowTo = parseInstant(effortWindow?.to);
   if (windowFrom === null || windowTo === null || windowTo <= windowFrom) {
     return emptyInvestment("unknown", "Effort has no readable read window, so this period's investment is unknown.");
   }

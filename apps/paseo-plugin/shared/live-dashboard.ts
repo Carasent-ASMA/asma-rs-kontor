@@ -43,7 +43,11 @@ export const liveDashboardQuerySchema = z.object({
   hours: z.number().int().min(1).max(LIVE_DASHBOARD_MAX_HOURS).default(LIVE_DASHBOARD_DEFAULT_HOURS),
   /** Exclusive end instant. Omitted means now; adjacent periods may share this boundary. */
   to: instant.optional(),
-}).strict();
+  /** Exact inclusive start for calendar/DST-aligned periods; requires `to` and overrides `hours`. */
+  from: instant.optional(),
+}).strict().refine((value) => value.from === undefined || value.to !== undefined, {
+  message: "An explicit window start requires an end instant.", path: ["to"],
+});
 export type LiveDashboardQuery = z.infer<typeof liveDashboardQuerySchema>;
 
 export const dashboardScopeSchema = z.object({
@@ -344,6 +348,37 @@ export const liveDashboardEffortRoleSchema = z.object({
 }).strict();
 export type LiveDashboardEffortRole = z.infer<typeof liveDashboardEffortRoleSchema>;
 
+export const liveDashboardEffortAttributionSchema = z.object({
+  key: z.enum(["keeper", "pr_desk", "unattributed", "other"]),
+  tokens: count,
+  activeSeconds: count.nullable(),
+  requests: count,
+  cost: z.number().nonnegative(),
+  unpricedTokens: count,
+}).strict();
+export type LiveDashboardEffortAttribution = z.infer<typeof liveDashboardEffortAttributionSchema>;
+export const liveDashboardEffortScopeSchema = z.object({
+  workstream: z.string().max(64).nullable(),
+  epic: z.string().max(64).nullable(),
+  ticket: z.string().max(64).nullable(),
+  activity: z.string().max(64).nullable(),
+  role: z.string().max(120),
+  tokens: count,
+  activeSeconds: count.nullable(),
+  requests: count,
+  cost: z.number().nonnegative(),
+  unpricedTokens: count,
+}).strict();
+export type LiveDashboardEffortScope = z.infer<typeof liveDashboardEffortScopeSchema>;
+export const liveDashboardEffortSeriesSchema = z.object({
+  at: instant,
+  tokens: count,
+  activeSeconds: count.nullable(),
+  requests: count,
+  cost: z.number().nonnegative(),
+  unpricedTokens: count,
+}).strict();
+export type LiveDashboardEffortSeries = z.infer<typeof liveDashboardEffortSeriesSchema>;
 export const liveDashboardEffortSchema = z.object({
   available: z.boolean(),
   timed: z.boolean(),
@@ -351,6 +386,12 @@ export const liveDashboardEffortSchema = z.object({
   totals: z.object({
     activeSeconds: count.nullable(), tokens: count, requests: count, cost: z.number().nonnegative(), unpricedTokens: count,
   }).strict().nullable(),
+  /** Same-denominator attribution buckets; present when the usage ledger was read. */
+  attribution: z.array(liveDashboardEffortAttributionSchema).max(8).optional(),
+  /** Bounded role/work scopes for drill-downs; totals always reconcile with the ledger. */
+  scopes: z.array(liveDashboardEffortScopeSchema).max(2000).optional(),
+  scopesTruncated: z.boolean().optional(),
+  series: z.array(liveDashboardEffortSeriesSchema).max(9000).optional(),
 }).strict();
 
 export const liveDashboardReadSchema = z.object({
@@ -413,12 +454,20 @@ export function liveDashboardSourceState(
  * reporting periods share the boundary, and an instant exactly at `to` belongs
  * only to the next period.
  */
-export function liveDashboardWindow(query: Pick<LiveDashboardQuery, "hours" | "to">, now: number) {
+export function liveDashboardWindow(query: Pick<LiveDashboardQuery, "hours" | "to" | "from">, now: number) {
   const to = query.to === undefined ? now : Date.parse(query.to);
   if (!Number.isFinite(now) || !Number.isFinite(to)) throw new Error("Invalid dashboard window.");
   if (to > now + 300_000) throw new Error("Dashboard window cannot end in the future.");
-  const hours = query.hours;
   const iso = (ms: number) => new Date(ms).toISOString().replace(/\.000Z$/u, "Z");
+  if (query.from !== undefined) {
+    const from = Date.parse(query.from);
+    if (!Number.isFinite(from) || to <= from) throw new Error("Invalid dashboard window.");
+    const span = to - from;
+    if (span > LIVE_DASHBOARD_MAX_HOURS * 3600_000) throw new Error("Dashboard window exceeds the maximum span.");
+    const hours = Math.max(1, Math.ceil(span / 3600_000));
+    return { from: iso(from), to: iso(to), hours };
+  }
+  const hours = query.hours;
   return { from: iso(to - hours * 3600_000), to: iso(to), hours };
 }
 
@@ -463,6 +512,12 @@ export function liveDashboardDecisionId(input: {
   return stableLiveDashboardId("dec", [
     input.source, input.kind, input.subject, input.at ?? "", input.revision ?? "", input.discriminator ?? "",
   ]);
+}
+
+/** Stable id for a recorded decision; shared by the reader and the Portfolio model. */
+export function recordedDecisionId(sourceId: string, recordId: string): string {
+  const idBase = recordId.length <= 180 ? `${sourceId}:${recordId}` : `${sourceId}:${recordId.slice(0, 120)}`;
+  return liveDashboardDecisionId({ source: "issues", kind: "recorded", subject: idBase });
 }
 
 export function liveDashboardGapId(input: Pick<LiveDashboardGap, "source" | "kind" | "subject" | "detail" | "from" | "to">): string {

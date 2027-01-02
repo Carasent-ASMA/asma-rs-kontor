@@ -2,6 +2,8 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DirectoryEntry, DirectoryState } from "../client/session-directory";
 import type { SourceRead } from "../shared/read-sources";
+import { LIVE_DASHBOARD_SCHEMA, LIVE_DASHBOARD_SOURCE_IDS, liveDashboardReadSchema } from "../shared/live-dashboard";
+import { resolvePortfolioPeriod } from "../shared/portfolio-period";
 
 const model = vi.hoisted(() => ({
   view: null as null | { filter: string | null; open: string | null; limit: number; seen: number | null; eventLimit: number },
@@ -110,6 +112,36 @@ function mission(entries: readonly DirectoryEntry[], directory: DirectoryState =
   return <MissionControl entries={entries} directory={directory} colors={colors} onOpen={() => {}} unknown={false} wide={false} narrow={false} {...extra} />;
 }
 
+function liveRead(options: { previous?: boolean; tokens?: number } = {}) {
+  const now = Date.parse("2026-12-29T11:00:00Z");
+  const period = resolvePortfolioPeriod({ kind: "preset", preset: "30d" }, now, { timeZone: "Europe/Oslo" });
+  const from = new Date(options.previous ? period.previous.from : period.from).toISOString();
+  const to = new Date(options.previous ? period.previous.to : now).toISOString();
+  const readAt = new Date(now).toISOString();
+  const source = (id: string) => ({ id, status: "ready" as const, confidence: "confirmed" as const, stale: false, partial: false, asOf: readAt, checkedAt: readAt,
+    coverage: { basis: "history" as const, from: "2025-01-01T00:00:00Z", to: readAt, complete: true, truncated: false, gaps: [] }, detail: null });
+  const tokens = options.tokens ?? (options.previous ? 0 : 1000);
+  return liveDashboardReadSchema.parse({
+    schema: LIVE_DASHBOARD_SCHEMA, hostId: "host-a", readAt,
+    window: { from, to, hours: Math.ceil((Date.parse(to) - Date.parse(from)) / 3600_000) },
+    scope: { project: { key: "ASMA", organization: "Carasent-ASMA", site: "https://carasent.atlassian.net" } },
+    sources: LIVE_DASHBOARD_SOURCE_IDS.map((id) => id === "git" || id === "usage" ? source(id) : ({ ...source(id), status: "absent", confidence: "unknown" })),
+    goals: [{ id: "issue:ASMA-101", kind: "issue", key: "ASMA-101", title: "Live reader", status: "In Progress", state: "active", scope: { projectKey: "ASMA", workstream: null, epic: "ASMA-100" }, source: "issues", sourceTime: readAt, revision: null, parentGoalId: null, chatIds: [], prRefs: [] }],
+    chats: [], decisions: [{ id: "dec_live_1", source: "desk", kind: "desk_takeover", title: "Takeover needed: repo#1", detail: "PR repo#1 awaits takeover", state: "open", owner: null, sourceTime: readAt, sourceRevision: null, deadlineAt: null, confidence: "confirmed", goalId: "issue:ASMA-101", goalIds: ["issue:ASMA-101"], chatId: null, chatIds: [], issueKeys: ["ASMA-101"], prRef: "repo#1" }],
+    events: [], goalsTruncated: false, chatsTruncated: false, decisionsTruncated: false, eventsTruncated: false, gapsTruncated: false, gaps: [],
+    delivery: { items: options.previous ? [{ id: "del-prev", ref: "repo#2", title: "Previous deploy", state: "deployed", scope: { projectKey: "ASMA", workstream: null, epic: "ASMA-100" }, goalId: "issue:ASMA-101", goalIds: ["issue:ASMA-101"], chatId: null, chatIds: [], issueKeys: ["ASMA-101"], openedAt: null, merged: { state: "merged", at: new Date(period.previous.from + 3600_000).toISOString() }, qualified: { state: "proven", at: readAt }, released: { state: "proven", at: readAt }, deployed: { state: "proven", at: new Date(period.previous.from + 7200_000).toISOString() } }] : [{ id: "del-now", ref: "repo#1", title: "Current deploy", state: "deployed", scope: { projectKey: "ASMA", workstream: null, epic: "ASMA-100" }, goalId: "issue:ASMA-101", goalIds: ["issue:ASMA-101"], chatId: null, chatIds: [], issueKeys: ["ASMA-101"], openedAt: null, merged: { state: "merged", at: new Date(now - 7200_000).toISOString() }, qualified: { state: "proven", at: readAt }, released: { state: "proven", at: readAt }, deployed: { state: "proven", at: new Date(now - 3600_000).toISOString() } }], truncated: false, records: [] },
+    review: { asOf: null, items: [], truncated: false },
+    desk: { available: true, asOf: readAt, stale: false, alertsAvailable: true, rows: [] },
+    keeper: { available: true, startedAt: readAt, lost: false, stateTime: readAt, truncated: false, prs: [] },
+    effort: {
+      available: true, timed: true,
+      roles: options.previous ? [] : [{ role: "Keeper", activeSeconds: 1800, tokens: 300, requests: 1, cost: 1, unpricedTokens: 0 }, { role: "PR Desk", activeSeconds: 900, tokens: 100, requests: 1, cost: 1, unpricedTokens: 0 }, { role: "Builder (SWE)", activeSeconds: 3600, tokens: 400, requests: 1, cost: 1, unpricedTokens: 0 }, { role: "No role", activeSeconds: 900, tokens: 200, requests: 1, cost: 1, unpricedTokens: 0 }],
+      totals: { tokens, activeSeconds: options.previous ? 0 : 7200, requests: options.previous ? 0 : 4, cost: options.previous ? 0 : 4, unpricedTokens: 0 },
+      attribution: options.previous ? [] : [{ key: "keeper", tokens: 300, activeSeconds: 1800, requests: 1, cost: 1, unpricedTokens: 0 }, { key: "pr_desk", tokens: 100, activeSeconds: 900, requests: 1, cost: 1, unpricedTokens: 0 }, { key: "unattributed", tokens: 200, activeSeconds: 900, requests: 1, cost: 1, unpricedTokens: 0 }, { key: "other", tokens: 400, activeSeconds: 3600, requests: 1, cost: 1, unpricedTokens: 0 }],
+      scopes: [], scopesTruncated: false, series: [],
+    },
+  });
+}
 beforeEach(() => { model.view = null; model.other = null; });
 
 describe("Mission Control live evidence", () => {
@@ -362,6 +394,12 @@ describe("Mission Control priority and Portfolio reports", () => {
     const decisionIndex = rendered.out.findIndex((node) => node.props.accessibilityLabel === "Open decision source: Old captured question");
     expect(permissionIndex).toBeGreaterThan(-1);
     expect(permissionIndex).toBeLessThan(decisionIndex);
+    const permissionTitleIndex = rendered.out.findIndex((node) => node.props.children === "Blocked agent");
+    const decisionTitleIndex = rendered.out.findIndex((node) => node.props.children === "Old captured question");
+    expect(permissionTitleIndex).toBeGreaterThan(-1);
+    expect(decisionTitleIndex).toBeGreaterThan(-1);
+    expect(permissionIndex).toBeLessThan(permissionTitleIndex);
+    expect(decisionIndex).toBeLessThan(decisionTitleIndex);
     press(rendered, "Open session waiting for input: Blocked agent");
     expect(onOpen).toHaveBeenCalledWith(permission);
     press(rendered, "Open decision source: Old captured question");
@@ -451,7 +489,7 @@ describe("Mission Control priority and Portfolio reports", () => {
     expect(findControl(credentialsTree, "Review decisions")).toBeDefined();
   });
 
-  it("puts qualified portfolio content and one report path each in Portfolio, with no unqualified sub-tabs", () => {
+  it("puts Delivery, Capacity & cost and Effort & effectiveness qualified inside Portfolio and keeps existing tools", () => {
     const entries = [sessionEntry("epic", { title: "Epic session", labels: { epic: "ASMA-1" } })];
     const onTab = vi.fn();
     const props = overview({}, { tab: "Portfolio", entries, onTab,
@@ -459,15 +497,26 @@ describe("Mission Control priority and Portfolio reports", () => {
       capacity: "CAPACITY PANEL", desk: "DESK PANEL" });
     const rendered = walk(<OverviewPage {...props} />);
     const body = text(rendered);
-    for (const expected of ["Portfolio", "CAPACITY PANEL", "DESK PANEL", "Sessions by project", "Inbox · 0", "Decisions · Not captured", "Delivery evidence", "Tokenomics role usage"]) expect(body).toContain(expected);
-    expect(findControl(rendered, "Capacity & cost")).toBeUndefined();
-    expect(findControl(rendered, "Effort & effectiveness")).toBeUndefined();
-    expect(rendered.out.find((node) => node.props.accessibilityLabel === "Portfolio views")).toBeUndefined();
-    expect(body).not.toContain("Compare tokens and recorded time by role in Tokenomics");
+    for (const expected of ["Portfolio", "Delivery", "Capacity & cost", "Effort & effectiveness", "DESK PANEL", "Sessions by project", "Inbox · 0", "Decisions · Not captured", "Delivery evidence", "Tokenomics role usage"]) expect(body).toContain(expected);
+    expect(body).not.toContain("CAPACITY PANEL");
+    expect(rendered.out.find((node) => node.props.accessibilityLabel === "Portfolio views")).toBeDefined();
+    expect(findControl(rendered, "Delivery")?.props.selected).toBe(true);
+    expect(findControl(rendered, "Capacity & cost")?.props.selected).toBe(false);
+    expect(findControl(rendered, "Effort & effectiveness")?.props.selected).toBe(false);
     press(rendered, "Open inbox"); expect(onTab).toHaveBeenCalledWith("Inbox");
     press(rendered, "Open decisions"); expect(onTab).toHaveBeenCalledWith("Decisions");
     press(rendered, "Open Tokenomics role usage"); expect(onTab).toHaveBeenCalledWith("Tokenomics");
     press(rendered, "Delivery evidence"); expect(onTab).toHaveBeenCalledWith("Delivery");
+
+    const capacity = walk(<OverviewPage {...overview({}, { tab: "Portfolio", entries, initialPortfolioView: { tab: "capacity" }, capacity: "CAPACITY PANEL", desk: "DESK PANEL" })} />);
+    expect(text(capacity)).toContain("CAPACITY PANEL");
+    expect(text(capacity)).not.toContain("DESK PANEL");
+    expect(findControl(capacity, "Capacity & cost")?.props.selected).toBe(true);
+
+    const effort = walk(<OverviewPage {...overview({}, { tab: "Portfolio", entries, initialPortfolioView: { tab: "effort" }, liveEvidence: null, liveError: "Read failed" })} />);
+    expect(text(effort)).toContain("Effort & effectiveness");
+    expect(text(effort)).toContain("Read failed");
+    expect(findControl(effort, "Effort & effectiveness")?.props.selected).toBe(true);
 
     const missionTree = walk(<OverviewPage {...overview({}, { entries, capacity: "CAPACITY PANEL", desk: "DESK PANEL" })} />);
     expect(text(missionTree)).not.toContain("CAPACITY PANEL");
@@ -490,6 +539,26 @@ describe("Mission Control priority and Portfolio reports", () => {
     expect(projectText).toContain("Show more projects · 2 remaining");
     const review = rendered.out.find((node) => String(node.props.accessibilityLabel).startsWith("Needs attention: "));
     expect(review?.props.accessibilityState).toEqual({ selected: true });
+  });
+  it("wires live reader evidence into Portfolio Effort and Delivery with the selected period", () => {
+    const current = liveRead();
+    const previous = liveRead({ previous: true });
+    const effort = walk(<OverviewPage {...overview({}, { tab: "Portfolio", initialPortfolioView: { tab: "effort" }, liveEvidence: current, previousLiveEvidence: previous, liveLoading: false, portfolioNow: Date.parse("2026-12-29T11:00:00Z"), portfolioTimeZone: "Europe/Oslo" })} />);
+    const effortText = text(effort);
+    expect(effortText).toContain("Effort & effectiveness");
+    expect(effortText).toContain("Attribution unknown: 200 tokens (20%)");
+    expect(effortText).toContain("1,000 tokens");
+    expect(effortText).toContain("New vs empty previous period");
+    expect(effortText).toContain("Keeper");
+    expect(effortText).toContain("PR Desk");
+    const delivery = walk(<OverviewPage {...overview({}, { tab: "Portfolio", liveEvidence: current, previousLiveEvidence: previous, liveLoading: false, portfolioNow: Date.parse("2026-12-29T11:00:00Z"), portfolioTimeZone: "Europe/Oslo" })} />);
+    const deliveryText = text(delivery);
+    expect(deliveryText).toContain("Where work stands");
+    expect(deliveryText).toContain("Verified deployments");
+    expect(deliveryText).toContain("All work");
+    expect(deliveryText).toContain("1 vs 1 previously");
+    expect(deliveryText).toContain("Current period in progress");
+    expect(deliveryText).toContain("Live reader");
   });
 
   it("sizes the All control and status tiles so enlarged text does not break words", () => {

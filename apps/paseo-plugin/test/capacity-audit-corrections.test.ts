@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createCapacityHistory } from "../server/capacity-history";
 import { createRouteEvidence } from "../server/capacity-route-evidence";
@@ -429,4 +429,102 @@ describe("stale imported records mark delay totals incomplete", () => {
     expect(fresh.stale).toBe(false);
     expect(fresh.delay).toBe(H);
   });
+});
+
+describe("cross-provider routing samples reconcile one-to-one with confirmed timeline switches", () => {
+  it.each([
+    ["no-samples", [], 1],
+    ["only same-provider samples", [[6, 1], [8, 2]], 2],
+    ["the sampled cross-provider transition", [[-57, 0], [71, 1]], 1],
+    ["an extra same-provider change", [[-57, 0], [6, 1], [8, 2]], 2],
+    ["a close return after the takeover", [[-57, 0], [6, 1], [8, 2], [10, 1]], 3],
+  ] as const)("counts %s once in chat, period and persisted data after reopening", async (kind, samples, expected) => {
+    const home = tempHome(), h = host(home, { routes: true, now: () => D(4, 12) });
+    const AT = D(4, 10), server = {} as PluginServerContext;
+    expect(await rememberMove(server, {
+      host: "host", agent: "chat1", row: "row1", from: "claude", to: "codex",
+      fromModel: "claude-opus-4-6", toModel: "gpt-5.4", start: AT, end: AT + 10_000,
+    }, h.routes)).toBe(true);
+    if (samples.length) {
+      const accounts = [{ id: "first", family: "claude", status: "ready" }, { id: "second", family: "codex", status: "ready" }, { id: "third", family: "codex", status: "ready" }];
+      for (const [offset, index] of samples) {
+        const at = AT + 1000 * offset;
+        const now = vi.spyOn(Date, "now").mockReturnValue(at);
+        try {
+          h.set({ routing: routingState(accounts, [{ agentId: "chat1", family: accounts[index]!.family, accountId: accounts[index]!.id }], at) });
+          expect((await h.call(readRouting, { hostId: "host", agentId: null })).status).toBe("ok");
+        } finally { now.mockRestore(); }
+      }
+    }
+    const entries = [
+      { timestamp: iso(AT), item: { type: "plugin", pluginId: "zerosub", id: "row1", kind: "zerosub-switch", version: 1,
+        data: { at: iso(AT), family: "claude", from: "first", to: "first", outcome: "stayed", reason: "exhausted", continued: false, continuedIn: null } } },
+      { timestamp: iso(AT + 5_000), item: { type: "provider_switch", fromProvider: "claude", toProvider: "codex",
+        fromModel: "claude-opus-4-6", toModel: "gpt-5.4", fromSessionId: "private", toSessionId: "private" } },
+    ];
+    h.set({ timelines: { chat1: entries } });
+    const switches = await h.call(readSwitches, { hostId: "host", agentId: "chat1" });
+    if (switches.status !== "ok") throw new Error("missing switches");
+    expect(switches.data.events.find(event => event.route?.kind === "provider")).toMatchObject({
+      reason: "exhausted", route: { automatic: true },
+    });
+    const reply = await h.call(readTimeline, { hostId: "host", agentId: null, range: range("2026-12-04") });
+    if (reply.status !== "ok") throw new Error("missing timeline");
+    expect(reply.data.routeEvidence?.receipts).toHaveLength(1);
+    expect(reply.data.routeEvidence?.receipts?.[0]?.matched).toBe(true);
+
+    const changed = traceEvents(switches.data.events).filter(row => row.changed);
+    const period = reply.data.routeEvidence?.events.filter(event => event.outcome === "switched") ?? [];
+    const reopenedHost = host(home, { routes: true, now: () => D(4, 12) });
+    const reopenedReply = await reopenedHost.call(readTimeline, { hostId: "host", agentId: null, range: range("2026-12-04") });
+    if (reopenedReply.status !== "ok") throw new Error("missing timeline");
+    const reopened = reopenedReply.data.routeEvidence?.events.filter(event => event.outcome === "switched") ?? [];
+    const reopenedChat = await reopenedHost.call(readSwitches, { hostId: "host", agentId: "chat1" });
+    if (reopenedChat.status !== "ok") throw new Error("missing switches");
+    const reopenedChanged = traceEvents(reopenedChat.data.events).filter(row => row.changed);
+    expect([changed.length, period.length, reopened.length, reopenedChanged.length], String(kind)).toEqual([expected, expected, expected, expected]);
+    if (kind === "the sampled cross-provider transition" || kind === "an extra same-provider change" || kind === "a close return after the takeover") {
+      const provider = reply.data.routeEvidence?.events.find(event => event.route?.kind === "provider");
+      expect(provider?.at).toBe(iso(AT + 5_000));
+    }
+  }, 30000);
+
+  it("reconciles the same cross-provider switch when timeline evidence arrives first", async () => {
+    const home = tempHome(), h = host(home, { routes: true, now: () => D(4, 12) });
+    const AT = D(4, 10), server = {} as PluginServerContext;
+    const accounts = [{ id: "first", family: "claude", status: "ready" }, { id: "second", family: "codex", status: "ready" }];
+    expect(await rememberMove(server, {
+      host: "host", agent: "chat1", row: "row1", from: "claude", to: "codex",
+      fromModel: "claude-opus-4-6", toModel: "gpt-5.4", start: AT, end: AT + 10_000,
+    }, h.routes)).toBe(true);
+    const entries = [
+      { timestamp: iso(AT), item: { type: "plugin", pluginId: "zerosub", id: "row1", kind: "zerosub-switch", version: 1,
+        data: { at: iso(AT), family: "claude", from: "first", to: "first", outcome: "stayed", reason: "exhausted", continued: false, continuedIn: null } } },
+      { timestamp: iso(AT + 5_000), item: { type: "provider_switch", fromProvider: "claude", toProvider: "codex",
+        fromModel: "claude-opus-4-6", toModel: "gpt-5.4", fromSessionId: "private", toSessionId: "private" } },
+    ];
+    h.set({ timelines: { chat1: entries } });
+    const timelineFirst = await h.call(readSwitches, { hostId: "host", agentId: "chat1" });
+    if (timelineFirst.status !== "ok") throw new Error("missing switches");
+    expect(traceEvents(timelineFirst.data.events).filter(row => row.changed)).toHaveLength(1);
+    for (const [offset, index] of [[-57, 0], [71, 1]] as const) {
+      const at = AT + 1000 * offset;
+      const now = vi.spyOn(Date, "now").mockReturnValue(at);
+      try {
+        h.set({ routing: routingState(accounts, [{ agentId: "chat1", family: accounts[index]!.family, accountId: accounts[index]!.id }], at) });
+        expect((await h.call(readRouting, { hostId: "host", agentId: null })).status).toBe("ok");
+      } finally { now.mockRestore(); }
+    }
+    const switches = await h.call(readSwitches, { hostId: "host", agentId: "chat1" });
+    if (switches.status !== "ok") throw new Error("missing switches");
+    expect(traceEvents(switches.data.events).filter(row => row.changed)).toHaveLength(1);
+    const period = await h.call(readTimeline, { hostId: "host", agentId: null, range: range("2026-12-04") });
+    if (period.status !== "ok") throw new Error("missing timeline");
+    expect(period.data.routeEvidence?.events.filter(event => event.outcome === "switched")).toHaveLength(1);
+    expect(period.data.routeEvidence?.events[0]?.at).toBe(iso(AT + 5_000));
+    const restarted = host(home, { routes: true, now: () => D(4, 12) });
+    const reopened = await restarted.call(readTimeline, { hostId: "host", agentId: null, range: range("2026-12-04") });
+    if (reopened.status !== "ok") throw new Error("missing timeline");
+    expect(reopened.data.routeEvidence?.events.filter(event => event.outcome === "switched")).toHaveLength(1);
+  }, 30000);
 });

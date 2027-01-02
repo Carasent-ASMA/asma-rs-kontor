@@ -17,6 +17,8 @@ import { PlanReader, type PlanView } from "./plan-reader";
 import { attentionLabel, earlierErrorLabel } from "./session-view";
 import { NO_LINKED_EPIC } from "./session-organization";
 import { kontordSentence } from "./kontord-copy";
+import type { LiveDashboardRead } from "../shared/live-dashboard";
+import type { PortfolioPageView } from "./overview-page";
 
 type PageProps = {
   capacity?: ReactNode;
@@ -33,6 +35,10 @@ type PageProps = {
   kontord?: string;
   onSource: (id: string) => void; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: Destination) => void;
   missionEvidence?: MissionEvidence; initialMissionView?: MissionView; onMissionView?: (next: MissionView) => void;
+  liveEvidence?: LiveDashboardRead | null | undefined; previousLiveEvidence?: LiveDashboardRead | null | undefined;
+  liveLoading?: boolean; liveError?: string | null; liveOffline?: boolean;
+  portfolioNow?: number; portfolioTimeZone?: string;
+  portfolioView?: PortfolioPageView; initialPortfolioView?: Partial<PortfolioPageView>; onPortfolioView?: (view: PortfolioPageView) => void;
   initialProjectLimit?: number; onProjectLimit?: (limit: number) => void;
   onProjectSessions?: (projectId: string) => void;
   onEpicTab: (tab: "Plan" | "Board" | "Graph" | "Sessions", epicKey: string | null, sourceId: string | null) => void;

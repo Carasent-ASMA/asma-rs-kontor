@@ -1,7 +1,7 @@
 import { safeHttpsUrl } from "./plan-links";
 import { eventTime } from "./mission-data";
 import type { MissionEvidence, MissionView } from "./mission-control";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
@@ -15,11 +15,34 @@ import { SourceDetails } from "./source-details";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { readableInk, textPrimary } from "./session-status-ink";
 import { kontordSentence } from "./kontord-copy";
+import { PortfolioDelivery } from "./portfolio-delivery";
+import { PortfolioPeriodControl } from "./portfolio-period";
+import { EffortView, DEFAULT_EFFORT_VIEW, type EffortViewState } from "./effort-view";
+import { DEFAULT_PORTFOLIO_PERIOD, localTimeZone, resolvePortfolioPeriod, type PortfolioPeriodSelection } from "../shared/portfolio-period";
+import type { LiveDashboardRead } from "../shared/live-dashboard";
+import { toEffortEvidence, toPortfolioDeliveryEvidence } from "./use-live-dashboard";
+import type { PortfolioDeliveryViewState } from "./portfolio-delivery-model";
 
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
+export type PortfolioSubtab = "delivery" | "capacity" | "effort";
+export type PortfolioPageView = {
+  tab: PortfolioSubtab;
+  selection: PortfolioPeriodSelection;
+  compare: boolean;
+  effort: EffortViewState;
+  delivery: Partial<PortfolioDeliveryViewState>;
+};
+export const DEFAULT_PORTFOLIO_VIEW: PortfolioPageView = {
+  tab: "delivery", selection: DEFAULT_PORTFOLIO_PERIOD, compare: true,
+  effort: DEFAULT_EFFORT_VIEW, delivery: {},
+};
 type Props = {
   missionEvidence?: MissionEvidence; onExternalLink?: (target: string) => void;
   portfolio?: boolean; capacity?: ReactNode;
+  liveEvidence?: LiveDashboardRead | null | undefined; previousLiveEvidence?: LiveDashboardRead | null | undefined;
+  liveLoading?: boolean; liveError?: string | null; liveOffline?: boolean;
+  portfolioNow?: number; portfolioTimeZone?: string;
+  portfolioView?: PortfolioPageView; initialPortfolioView?: Partial<PortfolioPageView>; onPortfolioView?: (view: PortfolioPageView) => void;
   desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery" | "Portfolio" | "Tokenomics") => void;
   qualityHost?: { id: string; online: boolean };
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
@@ -109,6 +132,26 @@ export function OverviewPage(props: Props) {
   const { colors } = props;
   const [width, setWidth] = useState(0);
   const [extraRows, setExtraRows] = useState(0);
+  const [localPortfolio, setLocalPortfolio] = useState<PortfolioPageView>({ ...DEFAULT_PORTFOLIO_VIEW, ...(props.initialPortfolioView ?? {}) });
+  const portfolioState = props.portfolioView ?? localPortfolio;
+  const updatePortfolio = (patch: Partial<PortfolioPageView>) => {
+    const next = { ...portfolioState, ...patch };
+    // PortfolioDelivery reports its view after mount and on changes; ignore identical reports so a
+    // parent render never becomes an update loop.
+    const same = next.tab === portfolioState.tab && next.compare === portfolioState.compare
+      && JSON.stringify(next.selection) === JSON.stringify(portfolioState.selection)
+      && JSON.stringify(next.effort) === JSON.stringify(portfolioState.effort)
+      && JSON.stringify(next.delivery) === JSON.stringify(portfolioState.delivery);
+    if (same) return;
+    if (!props.portfolioView) setLocalPortfolio(next);
+    props.onPortfolioView?.(next);
+  };
+  const portfolioNow = props.portfolioNow ?? Date.now();
+  const portfolioZone = props.portfolioTimeZone ?? localTimeZone();
+  const portfolioPeriod = useMemo(() => {
+    try { return resolvePortfolioPeriod(portfolioState.selection, portfolioNow, { timeZone: portfolioZone }); }
+    catch { return resolvePortfolioPeriod(DEFAULT_PORTFOLIO_PERIOD, portfolioNow, { timeZone: portfolioZone }); }
+  }, [portfolioState.selection, portfolioNow, portfolioZone]);
   const reads = Object.values(props.reads);
   const rows = portfolioRows(props.entries, reads, !props.scoped);
   const filter = FILTERS.find(key => key === props.query) ?? "all";
@@ -142,17 +185,51 @@ export function OverviewPage(props: Props) {
   const first = waiting[0];
   const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
   const portfolioOpen = !!props.portfolio;
-  const open = reads.flatMap(read => read.status === "ready" && read.source.kind === "decisions"
+  const recordedOpen = reads.flatMap(read => read.status === "ready" && read.source.kind === "decisions"
     ? read.records?.decisions.filter(d => d.state === "open").map(d => ({
       ...d, readAt: read.readAt, deadline: eventTime(props.missionEvidence?.deadlines?.get(read.source.id)?.get(d.id)),
     })) ?? [] : []);
+  const liveDecisions = props.liveEvidence?.decisions ?? [];
+  const liveOpen = liveDecisions.filter((decision) => decision.state === "open"
+    && (decision.kind !== "recorded" || recordedOpen.length === 0))
+    .sort((a, b) => (Date.parse(b.sourceTime ?? "") || 0) - (Date.parse(a.sourceTime ?? "") || 0) || a.id.localeCompare(b.id))
+    .map((decision) => ({
+      id: decision.id, title: decision.title, owner: decision.owner ?? null, detail: decision.detail ?? null,
+      state: "open", url: undefined as string | undefined, readAt: props.liveEvidence?.readAt ?? "",
+      deadline: null as number | null, liveKind: decision.kind,
+    }));
+  const open = [...recordedOpen, ...liveOpen];
   const question = open.sort((a, b) => (a.deadline ?? Infinity) - (b.deadline ?? Infinity) || a.id.localeCompare(b.id))[0];
   const link = question?.url ? safeHttpsUrl(question.url) : null;
   const canOpenDecision = !!(question && link && props.onExternalLink);
-  const keeper = props.missionEvidence?.keeper;
+  const liveKeeper = props.liveEvidence?.keeper;
+  const keeper = props.missionEvidence?.keeper ?? (liveKeeper?.available ? {
+    pending: liveKeeper.prs.filter((pr) => pr.pending !== null || pr.ownerAsk !== null).length,
+    refused: liveKeeper.prs.filter((pr) => pr.pending?.refused === true).length,
+    asOf: liveKeeper.stateTime ?? props.liveEvidence?.sources.find((source) => source.id === "keeper")?.asOf ?? props.liveEvidence?.readAt ?? "",
+  } : undefined);
   const priority = first || question ? <View testID="mission-priority" style={{ gap: 10, borderWidth: 1, borderColor: readableInk("#c48325", colors),
     backgroundColor: colors.surface1, borderRadius: 16, padding: 14 }}>
-    {first ? <View style={{ gap: 7 }}>
+    {/* The primary actions come before any unbounded title, detail or owner copy, so enlarged text cannot push them off the first screen. */}
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+      {first ? <Pressable accessibilityRole="button"
+        accessibilityLabel={"Open session waiting for input: " + first.title}
+        onPress={() => props.onOpen(first)}
+        style={{ minHeight: CONTROL_HEIGHT + 4, minWidth: CONTROL_HEIGHT + 4, maxWidth: "100%", flexShrink: 1, borderRadius: 10, backgroundColor: "#5ce4ad", justifyContent: "center", alignItems: "center", paddingHorizontal: props.compact ? 12 : 16, paddingVertical: 6 }}>
+        <Text style={{ fontSize: 14, color: "#101615", fontWeight: "700", textAlign: "center" }}>Review input →</Text>
+      </Pressable> : null}
+      {question ? <Pressable accessibilityRole="button"
+        accessibilityLabel={canOpenDecision ? "Open decision source: " + question.title : "Review decisions"}
+        onPress={() => {
+          if (canOpenDecision && link) props.onExternalLink!(link);
+          else props.onTab("Decisions");
+        }}
+        style={{ minHeight: CONTROL_HEIGHT + 4, minWidth: CONTROL_HEIGHT + 4, maxWidth: "100%", flexShrink: 1, borderRadius: 10, backgroundColor: "#5ce4ad", justifyContent: "center", alignItems: "center", paddingHorizontal: props.compact ? 12 : 16, paddingVertical: 6 }}>
+        <Text style={{ fontSize: 14, color: "#101615", fontWeight: "700", textAlign: "center" }}>{canOpenDecision ? "Review decision" : "Review decisions"} →</Text>
+      </Pressable> : null}
+      {question && open.length > 1 ? <Action small label={String(open.length - 1) + " more"} colors={colors} onPress={() => props.onTab("Decisions")} /> : null}
+    </View>
+    {first ? <View style={{ gap: 4 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 4 }}>
         <Text style={{ color: readableInk("#e2ad50", colors), fontSize: 13, fontWeight: "700" }}>
           {first.pendingPermissionCount ? "Permission requested" : first.goal?.question ? first.goal.label : "Input requested"}
@@ -160,17 +237,9 @@ export function OverviewPage(props: Props) {
         {waiting.length > 1 ? <Copy small muted colors={colors}>{waiting.length - 1} more waiting in Inbox</Copy> : null}
       </View>
       <Text style={{ color: colors.foreground, fontWeight: "700", fontSize: 18 }}>{first.title}</Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-        <Pressable accessibilityRole="button"
-          accessibilityLabel={"Open session waiting for input: " + first.title}
-          onPress={() => props.onOpen(first)}
-          style={{ minHeight: CONTROL_HEIGHT + 4, minWidth: CONTROL_HEIGHT + 4, maxWidth: "100%", flexShrink: 1, borderRadius: 10, backgroundColor: "#5ce4ad", justifyContent: "center", alignItems: "center", paddingHorizontal: props.compact ? 12 : 16, paddingVertical: 6 }}>
-          <Text style={{ fontSize: 14, color: "#101615", fontWeight: "700", textAlign: "center" }}>Review input →</Text>
-        </Pressable>
-      </View>
     </View> : null}
     {first && question ? <View style={{ height: 1, backgroundColor: colors.border }} /> : null}
-    {question ? <View style={{ gap: 7 }}>
+    {question ? <View style={{ gap: 4 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 4 }}>
         <Text style={{ color: readableInk("#e2ad50", colors), fontSize: 13, fontWeight: "700" }}>{question.owner || "Owner unknown"}</Text>
         <Copy small muted colors={colors}>{question.deadline == null ? "Deadline unknown" : "Due " + new Date(question.deadline).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) + " local"}</Copy>
@@ -178,18 +247,6 @@ export function OverviewPage(props: Props) {
       <Text style={{ color: colors.foreground, fontWeight: "700", fontSize: 18 }}>{question.title}</Text>
       {question.detail ? <Copy colors={colors} small>{question.detail}</Copy> : null}
       <Text accessibilityLabel={`Source read ${question.readAt}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Source read {readTime(question.readAt)}</Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-        <Pressable accessibilityRole="button"
-          accessibilityLabel={canOpenDecision ? "Open decision source: " + question.title : "Review decisions"}
-          onPress={() => {
-            if (canOpenDecision && link) props.onExternalLink!(link);
-            else props.onTab("Decisions");
-          }}
-          style={{ minHeight: CONTROL_HEIGHT + 4, minWidth: CONTROL_HEIGHT + 4, maxWidth: "100%", flexShrink: 1, borderRadius: 10, backgroundColor: "#5ce4ad", justifyContent: "center", alignItems: "center", paddingHorizontal: props.compact ? 12 : 16, paddingVertical: 6 }}>
-          <Text style={{ fontSize: 14, color: "#101615", fontWeight: "700", textAlign: "center" }}>{canOpenDecision ? "Review decision" : "Review decisions"} →</Text>
-        </Pressable>
-        {open.length > 1 ? <Action small label={String(open.length - 1) + " more"} colors={colors} onPress={() => props.onTab("Decisions")} /> : null}
-      </View>
     </View> : null}
   </View> : null;
   const waits = !portfolioOpen && dependencies.length ? <View testID="goal-waits" style={{ gap: 4 }}>
@@ -230,13 +287,29 @@ export function OverviewPage(props: Props) {
       <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     </View>
     {portfolioOpen ? <>
+      <View accessibilityLabel="Portfolio views" accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+        {([["delivery", "Delivery"], ["capacity", "Capacity & cost"], ["effort", "Effort & effectiveness"]] as const).map(([key, label]) =>
+          <Action key={key} tab label={label} accessibilityLabel={label} selected={portfolioState.tab === key} colors={colors} small={props.compact} onPress={() => updatePortfolio({ tab: key })} />)}
+      </View>
+      <View testID="portfolio-period" style={{ padding: props.compact ? 8 : 10, borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
+        <PortfolioPeriodControl colors={colors} selection={portfolioState.selection} onChange={(selection) => updatePortfolio({ selection })}
+          compare={portfolioState.compare} onCompareChange={(compare) => updatePortfolio({ compare })} now={portfolioNow} timeZone={portfolioZone} compact={props.compact} />
+      </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Action small label={`Inbox · ${inboxKnown ? inbox : inbox ? inbox + "+" : "Unknown"}`} accessibilityLabel="Open inbox" colors={colors} onPress={() => props.onTab("Inbox")} />
         <Action small label={`Decisions · ${decisions.open === null ? "Not captured" : decisions.open + (decisions.complete ? "" : "+")}`} accessibilityLabel="Open decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
         <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
         <Action small label="Tokenomics role usage" accessibilityLabel="Open Tokenomics role usage" colors={colors} onPress={() => props.onTab("Tokenomics")} />
       </View>
-      {props.capacity}
+      {portfolioState.tab === "delivery" ? <>
+        <PortfolioDelivery colors={colors} entries={props.entries} reads={props.reads} directory={props.directory}
+          evidence={toPortfolioDeliveryEvidence(props.liveEvidence, props.previousLiveEvidence)} now={portfolioNow} timeZone={portfolioZone} compact={props.compact}
+          period={portfolioState.selection} onPeriodChange={(selection) => updatePortfolio({ selection })} compare={portfolioState.compare}
+          onCompareChange={(compare) => updatePortfolio({ compare })} showPeriodControl={false} initialView={portfolioState.delivery}
+          onViewChange={(view) => updatePortfolio({ delivery: view })} onExternalLink={props.onExternalLink}
+          onOpenTools={{ capacity: () => updatePortfolio({ tab: "capacity" }), effort: () => updatePortfolio({ tab: "effort" }),
+            tokenomics: () => props.onTab("Tokenomics"), review: () => props.onTab("Delivery"), accountHistory: () => updatePortfolio({ tab: "capacity" }) }} />
+        {/* Legacy epic overview and PR Desk stay reachable inside Delivery. */}
       {!props.scoped ? props.desk : null}
       <ProjectSessions {...props} />
       <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
@@ -260,6 +333,14 @@ export function OverviewPage(props: Props) {
           : <View style={{ padding: 14, gap: 8, alignItems: "flex-start" }}><Copy colors={colors}>{sessionAttributionUnknown && (filter === "active" || filter === "review") ? "Session attribution unknown for this filter." : rows.length ? "No epics in this group." : "No epics, plans or Jira records in this scope."}</Copy>{rows.length && !(sessionAttributionUnknown && (filter === "active" || filter === "review")) ? <Action small={!props.compact} label="Show all epics" colors={colors} onPress={() => props.setQuery("")} /> : null}</View>}
       </View>
       {shown.length > limit ? <Action label="Show more epics" colors={colors} onPress={() => setExtraRows(n => n + 12)} /> : null}
+      </> : portfolioState.tab === "capacity" ? <View testID="portfolio-capacity" style={{ gap: 10 }}>
+        {props.capacity ?? <Copy small muted colors={colors}>Capacity and cost are not connected for this host. Quotas, provider balances and account history stay unknown.</Copy>}
+        <Copy small muted colors={colors}>Capacity reports can overlap. Quotas do not determine which account a chat can use; cost and quota remain separate from usage totals.</Copy>
+      </View> : <EffortView colors={colors} period={portfolioPeriod}
+        evidence={toEffortEvidence(props.liveEvidence)} previousEvidence={toEffortEvidence(props.previousLiveEvidence)}
+        loading={props.liveLoading === true}
+        error={props.liveError ?? (props.liveEvidence === undefined && props.liveLoading !== true ? "Live effort evidence is not connected for this host." : null)}
+        compare={portfolioState.compare} compact={props.compact} initialView={portfolioState.effort} onViewChange={(effort) => updatePortfolio({ effort })} />}
     </> : <>
       <MissionControl narrow={width > 0 && width < 310} evidence={props.missionEvidence} initial={props.initialMissionView} onView={props.onMissionView} entries={props.entries} directory={props.directory} colors={colors} wide={wide} onOpen={props.onOpen} unknown={!!scopeSessionsUnknown} />
       <View style={{ gap: 4, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, backgroundColor: colors.surface1 }}>

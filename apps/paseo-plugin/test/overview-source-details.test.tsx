@@ -350,13 +350,14 @@ describe("Mission Control evidence", () => {
     (action.props.onPress as () => void)();
     expect(onExternalLink).toHaveBeenCalledWith("https://example.org/request");
   });
-  it("keeps the epic filter on Portfolio without unqualified sub-tab routes", () => {
+  it("keeps the epic filter on Portfolio and exposes the three qualified Portfolio sub-tabs", () => {
     const setQuery = vi.fn();
     const tree = overview({}, { tab: "Portfolio", query: "review", setQuery });
     expect(tile(tree, "Needs attention").props.accessibilityState).toEqual({ selected: true });
-    expect(elements(tree).find(x => x.props.accessibilityLabel === "Delivery")).toBeUndefined();
-    expect(elements(tree).find(x => x.props.accessibilityLabel === "Capacity & cost")).toBeUndefined();
-    expect(elements(tree).find(x => x.props.accessibilityLabel === "Effort & effectiveness")).toBeUndefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Delivery")).toBeDefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Capacity & cost")).toBeDefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Effort & effectiveness")).toBeDefined();
+    expect(elements(tree).find(x => x.props.accessibilityLabel === "Portfolio views")).toBeDefined();
   });
 });
 it("shows only source-matched deadlines and actual Keeper measurements", () => {

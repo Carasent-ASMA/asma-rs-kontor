@@ -34,11 +34,19 @@ const routeProvider = z.object({
 }).strict();
 const storedRoute = z.discriminatedUnion("kind", [routeAccount, routeProvider]);
 
+const storedProviderPair = z.object({
+  from: z.string().refine(value => CAPACITY_DISPLAY_PROVIDER_NAMES.has(value)),
+  to: z.string().refine(value => CAPACITY_DISPLAY_PROVIDER_NAMES.has(value)),
+}).strict();
 const storedEvent = z.object({
   host: key, chat: opaque, at: instant,
   /** Previous route observation time for a sampled routing change. The
    * timeline event that reports the same change must fall in this window. */
   since: instant.optional(),
+  /** The sampled provider pair around a routing change. It lets one
+   * cross-provider routing sample reconcile with its confirmed timeline
+   * provider transition without retaining private provider or account data. */
+  providerPair: storedProviderPair.optional(),
   reason: z.enum(SWITCH_REASONS), outcome: z.enum(SWITCH_OUTCOMES),
   continuation: opaque.nullable(), source: z.enum(["timeline", "routing"]),
   route: storedRoute.optional(),
@@ -111,19 +119,35 @@ export const SWITCH_MATCH_TOLERANCE_MS = 60_000;
 export const LEGACY_ROUTE_MATCH_WINDOW_MS = 15 * 60_000;
 export type RouteMatchShape = {
   at: number; since?: number; chat?: string | null; outcome?: string;
-  route?: { kind: string; from?: string | null; to?: string | null } | undefined;
+  providerPair?: { from: string; to: string } | undefined;
+  route?: {
+    kind: string; from?: string | null; to?: string | null; sourceAccount?: string | null;
+  } | undefined;
 };
-/** A sampled routing change and a timeline account switch describe the same
- * transition only when chat and account pair match and the timeline time falls
- * within the routing observation window. Legacy routing rows without `since`
- * use a bounded fallback window; repeated changes are matched one-to-one. */
+/** A sampled routing change and a timeline switch describe the same
+ * transition only when chat, transition pair and the routing observation
+ * window agree. Account-to-account timeline switches match by account pair as
+ * before. A cross-provider routing sample also reconciles with a confirmed
+ * provider transition whose provider pair matches its sampled before/after
+ * pair; when the timeline event names its source account, that account must
+ * be the sampled from-account. Legacy routing rows without a provider pair
+ * keep only the account-pair match, so an unclear cross-provider sample stays
+ * explicit. Repeated changes are matched one-to-one. */
 export function routingMatchesTimeline(routing: RouteMatchShape, timeline: RouteMatchShape) {
-  if (routing.route?.kind !== "account" || timeline.route?.kind !== "account") return false;
+  if (routing.route?.kind !== "account") return false;
   if (routing.outcome !== undefined && routing.outcome !== "switched") return false;
   if (timeline.outcome !== undefined && timeline.outcome !== "switched") return false;
   if (routing.chat && timeline.chat && routing.chat !== timeline.chat) return false;
   const from = routing.route.from, to = routing.route.to;
-  if (!from || !to || from === to || timeline.route.from !== from || timeline.route.to !== to) return false;
+  if (!from || !to || from === to) return false;
+  if (timeline.route?.kind === "account") {
+    if (timeline.route.from !== from || timeline.route.to !== to) return false;
+  } else if (timeline.route?.kind === "provider") {
+    const pair = routing.providerPair;
+    if (!pair || pair.from === pair.to) return false;
+    if (timeline.route.from !== pair.from || timeline.route.to !== pair.to) return false;
+    if (timeline.route.sourceAccount && timeline.route.sourceAccount !== from) return false;
+  } else return false;
   const start = routing.since !== undefined ? Math.min(routing.since, routing.at)
     : routing.at - LEGACY_ROUTE_MATCH_WINDOW_MS;
   const end = routing.since !== undefined ? Math.max(routing.since, routing.at) : routing.at;
@@ -345,14 +369,33 @@ export function createRouteEvidence(options: Options = {}): RouteEvidenceService
             if (receipt.host === hostId && receipt.chat === chat && matchedRows.has(receipt.row)) receipt.matched = true;
           }
         }
+        const timelineShape = (item: StoredRouteEvent): RouteMatchShape => ({
+          at: item.at, chat: item.chat, outcome: item.outcome, route: item.route, providerPair: item.providerPair,
+        });
+        const removed = new Set<number>();
+        const added: StoredRouteEvent[] = [];
         for (const event of prepared) {
-          const matched = store.events.findIndex(item => item.source === "routing" && routingMatchesTimeline(item, event));
-          if (matched >= 0) {
-            const duplicate = store.events.some((item, index) => index !== matched && eventKey(item) === eventKey(event));
-            if (duplicate) store.events.splice(matched, 1);
-            else store.events[matched] = event;
-          } else addEvent(store, event);
+          let best = -1, distance = Infinity;
+          for (const [index, item] of store.events.entries()) {
+            if (item.source !== "routing" || removed.has(index)) continue;
+            if (!routingMatchesTimeline(item, timelineShape(event))) continue;
+            const nextDistance = Math.abs(item.at - event.at);
+            if (nextDistance < distance || (nextDistance === distance && (best < 0 || index < best))) {
+              best = index; distance = nextDistance;
+            }
+          }
+          if (best >= 0) removed.add(best);
+          added.push(event);
         }
+        const kept = store.events.filter((_, index) => !removed.has(index));
+        const seen = new Set(kept.map(eventKey));
+        for (const event of added) {
+          const keyValue = eventKey(event);
+          if (seen.has(keyValue)) continue;
+          seen.add(keyValue);
+          kept.push(event);
+        }
+        store.events = kept;
       });
     },
     async recordRouting({ hostId, at, rows, routes }) {
@@ -380,11 +423,14 @@ export function createRouteEvidence(options: Options = {}): RouteEvidenceService
           if (existing.account !== route.accountKey) {
             const observed = storedEvent.safeParse({
               host: hostId, chat, at: observedAt, since: existing.observedAt,
+              providerPair: { from: existing.provider, to: provider },
               reason: "unknown", outcome: "switched", continuation: null,
               source: "routing", route: { kind: "account", from: existing.account, to: route.accountKey },
             });
             if (observed.success && !store.events.some(item =>
-              item.source === "timeline" && routingMatchesTimeline(observed.data, item))) {
+              item.source === "timeline" && routingMatchesTimeline(observed.data, {
+                at: item.at, chat: item.chat, outcome: item.outcome, route: item.route, providerPair: item.providerPair,
+              }))) {
               addEvent(store, observed.data);
             }
           }
