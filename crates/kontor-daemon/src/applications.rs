@@ -27,6 +27,7 @@
 
 mod artifact_submission;
 mod committee_evidence;
+mod completion_history;
 mod consultation_checkouts;
 mod desk_adams;
 mod domain_context;
@@ -97,15 +98,16 @@ use kontor_api::applications::{
     CoreTeamSeatClaimPreviewDto, CoreTeamSeatClaimPreviewRequest, CoreTeamSeatDto,
     CoreTeamSeatPersonaDto, CoreTeamSeatRouteRequest, CoreTeamSeatSelectionDto,
     CoreTeamSeatTitleConflictDto, DeliberationStepDto, EnsureQuickSessionRequest,
-    HostedSeatMessageDto, HostedSeatMessageRequestDto, HostedSeatOccupancyChainDto,
-    HostedSeatOccupancyDto, IntegrationRecordDto, InvokeAdvisorRequest, InvokeConsultationRequest,
-    NeedsHumanDto, PartialAdmissionSeatDto, ProfileApplyRequest, ProfileCatalogDto,
-    ProfilePreviewDto, ProfilePreviewRequest, ProfileRevisionDto, PromotedSessionDto,
-    PromotionApplyRequest, PromotionPreviewDto, QuickRolesDto, QuickSessionDto,
-    RecordFindingsRequest, RecordedCloseoutDto, RecoverConsultationSeatRequest,
-    RemediateCompletionRequest, RemediationActionDto, RemediationAuthorityDto,
-    RemediationAuthorizationDto, RemediationRecordDto, RepositoryOutcomeDto,
-    RepositoryOutcomeInputDto, RerouteUnmaterializedConsultationSeatRequest,
+    HistoricalEvidenceAuthorityDto, HistoricalEvidenceDispositionDto, HistoricalEvidenceRecordDto,
+    HistoricalTaskEvidenceDto, HostedSeatMessageDto, HostedSeatMessageRequestDto,
+    HostedSeatOccupancyChainDto, HostedSeatOccupancyDto, IntegrationRecordDto,
+    InvokeAdvisorRequest, InvokeConsultationRequest, NeedsHumanDto, PartialAdmissionSeatDto,
+    ProfileApplyRequest, ProfileCatalogDto, ProfilePreviewDto, ProfilePreviewRequest,
+    ProfileRevisionDto, PromotedSessionDto, PromotionApplyRequest, PromotionPreviewDto,
+    QuickRolesDto, QuickSessionDto, RecordFindingsRequest, RecordedCloseoutDto,
+    RecoverConsultationSeatRequest, RemediateCompletionRequest, RemediationActionDto,
+    RemediationAuthorityDto, RemediationAuthorizationDto, RemediationRecordDto,
+    RepositoryOutcomeDto, RepositoryOutcomeInputDto, RerouteUnmaterializedConsultationSeatRequest,
     RosterUpgradePreviewDto, RosterUpgradePreviewRequest, SettleConsultationRequest,
     UnmaterializedConsultationSeatRerouteDto,
 };
@@ -506,6 +508,89 @@ fn consultation_route_provenance(
             "consultation route provenance",
             "the frozen route source is not recognized by this build",
         )),
+    }
+}
+
+/// Prefix shared by every frozen Completion wake body.
+const COMPLETION_WAKE_PREFIX: &str = "Kontor Completion wake. Continue only the bounded coordination authorized by this projection.\n";
+
+/// Build one frozen Completion wake projection. The verified historical packet
+/// body is referenced by its recorded hash and Git locator, never repeated in
+/// the wake text: the packet is arbitrary committed source and may be at the
+/// 64 KiB admission ceiling, while the TPM message is bounded persisted text.
+fn completion_wake_projection(
+    project_id: ProjectId,
+    epic_id: MiniProjectId,
+    completion_revision: AggregateRevision,
+    reason: &ExternalName,
+    definition_hash: &ContentHash,
+    state: &serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    let mut projected = state.clone();
+    if let Some(records) = projected
+        .get_mut("historical_evidence")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for record in records {
+            if let Some(object) = record.as_object_mut() {
+                object.remove("packet");
+            }
+        }
+    }
+    serde_json::to_string(&serde_json::json!({
+        "schema_version": 1,
+        "kind": "kontor_completion_wake",
+        "project_id": project_id,
+        "epic_id": epic_id,
+        "completion_revision": completion_revision,
+        "reason": reason,
+        "definition_hash": definition_hash,
+        "state": projected,
+    }))
+}
+
+/// Project one persisted historical disposition to the typed read contract.
+fn historical_evidence_record_dto(
+    record: &kontor_scheduler::HistoricalCompletionEvidence,
+    currently_applicable: bool,
+) -> HistoricalEvidenceRecordDto {
+    HistoricalEvidenceRecordDto {
+        disposition: match record.disposition {
+            kontor_scheduler::HistoricalEvidenceDisposition::ProvenanceUnavailable => {
+                HistoricalEvidenceDispositionDto::ProvenanceUnavailable
+            }
+        },
+        evidence_hash: record.evidence_hash.clone(),
+        generation: record.generation,
+        reason: record.reason.clone(),
+        recorded_by: match record.recorded_by {
+            kontor_scheduler::HistoricalEvidenceAuthority::Admin => {
+                HistoricalEvidenceAuthorityDto::Admin
+            }
+        },
+        git_dir: record.git_dir.clone(),
+        commit: record.commit.clone(),
+        path: record.path.clone(),
+        sha256: record.sha256.clone(),
+        packet: record.packet.clone(),
+        tasks: record
+            .tasks
+            .iter()
+            .map(|task| HistoricalTaskEvidenceDto {
+                task_id: task.task_id,
+                expected_task_revision: task.expected_task_revision,
+                workflow_id: task.workflow_id,
+                expected_workflow_revision: task.expected_workflow_revision,
+                workflow_hash: task.workflow_hash.clone(),
+                artifact_keys: task
+                    .artifact_keys
+                    .iter()
+                    .map(|key| key.as_str().to_owned())
+                    .collect(),
+            })
+            .collect(),
+        currently_applicable,
+        review_instruction: "Historical producer evidence remains missing. Independently verify the actual current-source obligations; use the existing subject evidence references and discuss the explicit unavailable-provenance disposition. The disposition does not attest acceptance.".to_owned(),
     }
 }
 
@@ -18888,7 +18973,7 @@ impl Services {
                  Governed re-review evidence reconstructed by Kontor: {} \
                  Submit this seat's own finding through the scoped Kontor MCP tools, which inherit authentication automatically. \
                  Context: project_id {}, committee_run_id {}, round {}, expected_revision {}, seat_binding_id {}. \
-                 Read this run with kontor_committee_run_get: subject_evidence contains the pinned task contracts, gate evaluations, artifact locators and completion integration bodies. Cite its content_hash and refresh the run revision before submission. Never disclose credentials.",
+                 Read this run with kontor_committee_run_get: subject_evidence contains the pinned task contracts, gate evaluations, artifact locators, completion integration bodies, and any explicit unavailable-provenance disposition with its current-source verification packet. Independently assess the actual obligations; an operator disposition is not an acceptance pass. Cite its content_hash and refresh the run revision before submission. Never disclose credentials.",
                 authority,
                 template.charter.as_str(),
                 slot.behavior.as_str(),
@@ -19086,7 +19171,7 @@ impl Services {
              Question: {} Durable reviewer findings available to this seat: {} \
              Submit this seat's own finding through the scoped Kontor MCP tools, which inherit authentication automatically. \
              Context: project_id {}, committee_run_id {}, round {}, expected_revision {}, seat_binding_id {}. \
-             Read this run with kontor_committee_run_get: subject_evidence contains the pinned task contracts, gate evaluations, artifact locators and completion integration bodies. Cite its content_hash and refresh the run revision before submission. Never disclose credentials.",
+             Read this run with kontor_committee_run_get: subject_evidence contains the pinned task contracts, gate evaluations, artifact locators, completion integration bodies, and any explicit unavailable-provenance disposition with its current-source verification packet. Independently assess the actual obligations; an operator disposition is not an acceptance pass. Cite its content_hash and refresh the run revision before submission. Never disclose credentials.",
             authority,
             template.charter.as_str(),
             slot.behavior.as_str(),
@@ -23060,6 +23145,8 @@ impl Services {
         compiled: &CompiledCompletion,
     ) -> Result<CompletionStateDto, ApiError> {
         let state = self.completion_state(stored)?;
+        let judged =
+            self.validated_history_state(stored.project_id, stored.mini_project_id, &state)?;
         let wakes = self
             .state()?
             .with_store(|store| {
@@ -23071,7 +23158,7 @@ impl Services {
             epic_id: stored.mini_project_id,
             profile: Self::completion_profile_dto(compiled),
             phase: completion_phase_dto(state.phase),
-            blockers: kontor_scheduler::blockers(&state)
+            blockers: kontor_scheduler::blockers(&judged)
                 .map_err(|error| self.refuse_domain(&error))?
                 .iter()
                 .map(completion_blocker_dto)
@@ -23127,6 +23214,17 @@ impl Services {
                     generation: record.generation,
                     decided_under: record.definition_hash.clone(),
                     evidence: closeout_dto(&record.evidence),
+                })
+                .collect(),
+            historical_evidence: state
+                .historical_evidence
+                .iter()
+                .map(|record| {
+                    let currently_applicable = judged
+                        .historical_evidence
+                        .iter()
+                        .any(|valid| valid.evidence_hash == record.evidence_hash);
+                    historical_evidence_record_dto(record, currently_applicable)
                 })
                 .collect(),
             generation: state.generation,
@@ -23743,7 +23841,23 @@ impl Services {
         stored: &StoredEpicCompletion,
     ) -> Result<bool, ApiError> {
         let current = self.completion_state(stored)?;
-        if current.phase == CompletionPhase::Tickets {
+        let historical_pins_changed = match self.require_current_historical_evidence(
+            stored.project_id,
+            stored.mini_project_id,
+            &current,
+        ) {
+            Ok(()) => false,
+            Err(error)
+                if matches!(
+                    error.code,
+                    ApiErrorCode::RevisionConflict | ApiErrorCode::NotFound
+                ) =>
+            {
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        if current.phase == CompletionPhase::Tickets && !historical_pins_changed {
             return Ok(false);
         }
         let requirements =
@@ -23752,12 +23866,15 @@ impl Services {
             return Ok(false);
         }
         let evidence = self.epic_ticket_evidence(stored.project_id, &requirements)?;
-        let mut probe = current.clone();
+        let mut probe =
+            self.validated_history_state(stored.project_id, stored.mini_project_id, &current)?;
         probe.ticket_requirements.clone_from(&requirements);
         probe.ticket_evidence = evidence;
         let outstanding =
             kontor_scheduler::blockers(&probe).map_err(|error| self.refuse_domain(&error))?;
-        if !matches!(outstanding.first(), Some(CompletionBlocker::Ticket(_))) {
+        if !historical_pins_changed
+            && !matches!(outstanding.first(), Some(CompletionBlocker::Ticket(_)))
+        {
             return Ok(false);
         }
 
@@ -23975,26 +24092,22 @@ impl Services {
         // be unable to read. Exclude cursor and delivery status: both move when
         // this very message is acknowledged, while the completion state and
         // wake identity are immutable at this revision.
-        let projection = serde_json::to_string(&serde_json::json!({
-            "schema_version": 1,
-            "kind": "kontor_completion_wake",
-            "project_id": project_id,
-            "epic_id": epic_id,
-            "completion_revision": wake.completion_revision,
-            "reason": wake.reason,
-            "definition_hash": stored.definition_hash,
-            "state": stored.state,
-        }))
+        let projection = completion_wake_projection(
+            project_id,
+            epic_id,
+            wake.completion_revision,
+            &wake.reason,
+            &stored.definition_hash,
+            &stored.state,
+        )
         .map_err(|_| {
             self.deny(
                 ApiErrorCode::Unavailable,
                 "the completion wake does not serialize",
             )
         })?;
-        let body = BoundedText::parse(&format!(
-            "Kontor Completion wake. Continue only the bounded coordination authorized by this projection.\n{projection}"
-        ))
-        .map_err(|error| self.refuse_domain(&error))?;
+        let body = BoundedText::parse(&format!("{COMPLETION_WAKE_PREFIX}{projection}"))
+            .map_err(|error| self.refuse_domain(&error))?;
         let candidate = StoredCompletionWakeDelivery {
             wake,
             occupancy_generation,
@@ -37012,7 +37125,26 @@ impl ApplicationOperations for Services {
             None => self.start_completion(project_id, epic_id, now)?,
         };
         let current = self.completion_state(&stored)?;
-        let observation = self.observe_completion(&stored, &current, request.evidence.as_ref())?;
+        self.require_current_historical_evidence(project_id, epic_id, &current)?;
+        let observation = if let Some(CompletionEvidenceDto::HistoricalEvidence {
+            reason,
+            packet,
+            tasks,
+            ..
+        }) = request.evidence.as_ref()
+        {
+            self.historical_completion_observation(
+                &stored,
+                &current,
+                intent.hash(),
+                reason,
+                packet,
+                tasks,
+            )
+            .await?
+        } else {
+            self.observe_completion(&stored, &current, request.evidence.as_ref())?
+        };
         // The signal id is the canonical intent's digest, so the same observation
         // presented twice is the same signal and the pure machine answers
         // `replayed` rather than transitioning again.
