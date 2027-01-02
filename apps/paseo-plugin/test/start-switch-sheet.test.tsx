@@ -54,8 +54,28 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useMemo: <T,>(factory: () => T) => factory(),
   useContext: () => undefined,
   useSyncExternalStore: <T,>(_subscribe: unknown, read: () => T) => read() }));
-vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
-  Pressable: "Pressable", Image: "Image", PanResponder: { create: () => ({ panHandlers: {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t, cubic: (t: number) => t, out: (easing: (t: number) => number) => easing }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
+  Pressable: "Pressable", Image: "Image", PanResponder: { create: (config: Record<string, (event: never, gesture: never) => unknown>) => {
+    const call = (name: string, event: unknown, gesture?: unknown) => {
+      const handler = config[name] as ((event: unknown, gesture?: unknown) => unknown) | undefined;
+      return handler?.(event, gesture);
+    };
+    return { panHandlers: {
+      onMoveShouldSetResponderCapture: (event: unknown, gesture?: unknown) => Boolean(call("onMoveShouldSetPanResponderCapture", event, gesture)),
+      onResponderGrant: (event: unknown, gesture?: unknown) => { call("onPanResponderGrant", event, gesture); },
+      onResponderMove: (event: unknown, gesture?: unknown) => { call("onPanResponderMove", event, gesture); },
+      onResponderRelease: (event: unknown, gesture?: unknown) => { call("onPanResponderRelease", event, gesture); },
+      onResponderEnd: (event: unknown) => { call("onPanResponderEnd", event); },
+      onResponderTerminate: (event: unknown) => { call("onPanResponderTerminate", event); },
+    } };
+  } }, BackHandler: { addEventListener: () => ({ remove() {} }) },
+  AccessibilityInfo: { isReduceMotionEnabled: () => Promise.resolve(false), addEventListener: () => ({ remove() {} }) },
+  Animated: {
+    Value: class { value: number; constructor(value: number) { this.value = value; } setValue(value: number) { this.value = value; } stopAnimation() {} },
+    View: "Animated.View",
+    timing: (value: { setValue(value: number): void }, config: { toValue: number }) => ({ start: () => { value.setValue(config.toValue); } }),
+    parallel: (animations: Array<{ start(): void }>) => ({ start: () => { for (const animation of animations) animation.start(); } }),
+  } }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts,
   useWorkspaces: ({ hosts, where }: { hosts: string[]; where: (workspace: typeof model.workspaces[number]) => boolean }) =>
     model.workspaces.filter(w => hosts.includes(w.hostId) && where(w)).map(({ id, hostId }) => ({ id, hostId })),
@@ -84,10 +104,11 @@ import { ArchiveChildrenDialog } from "../client/archive-children";
 import { BulkArchiveDialog } from "../client/bulk-archive";
 import { SwipeToArchive } from "../client/swipe-archive";
 import { configureRecentStorage, recentRows, recordVisit, readRecent } from "../client/recent-sessions";
-import { QUICK_FILTER_MEANINGS } from "../client/mobile-quick-filter-options";
+import { configureSessionGroupOrderStorage, GROUP_ORDER_STORAGE_KEY, moveGroup, readSessionGroupOrder, saveSessionGroupOrder, STANDARD_GROUP_ORDER } from "../client/session-group-order";
+import { QUICK_FILTER_MEANINGS, quickFilterLabel } from "../client/mobile-quick-filter-options";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
 import { matchesQuery, matchesStatus } from "../client/session-view";
-import { Action, IconButton } from "../client/page-controls";
+import { Action, CONTROL_HEIGHT, IconButton } from "../client/page-controls";
 import { ProjectChip, ProjectPanel } from "../client/project-panel";
 import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
 import { SessionLayoutControl } from "../client/session-layout-control";
@@ -189,6 +210,7 @@ beforeEach(async () => {
   model.rpc = { "sessions.create-options": vi.fn(async () => OPTIONS), "sessions.create": vi.fn(), "sessions.create-check": vi.fn(),
     "sessions.navigator-capabilities": vi.fn(async () => UNSUPPORTED), "sessions.usage-totals": vi.fn(async () => ({})) };
   configureRecentStorage(null);
+  configureSessionGroupOrderStorage(null);
 });
 
 describe("project root editor", () => {
@@ -1129,8 +1151,8 @@ describe("Start or switch sheet", () => {
     choose(s, "kontor-switch-more");
     expect(byTestId(s.tree, "kontor-switch-more")?.props.expanded).toBe(true);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label)).toEqual(["Last visited", "Last activity", "Running", "Questions",
-      "Errors", "All", "Idle", "Attention", "Favorites", "Archived", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Open in Sessions"]);
-    expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.role === "group").map((node) => node.props.accessibilityLabel)).toEqual(["All states", "More states"]);
+      "Errors", "All", "Idle", "Attention", "Favorites", "Archived", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Open in Sessions", "Reorder groups"]);
+    expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.role === "group").map((node) => node.props.accessibilityLabel)).toEqual(["Session groups"]);
     expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true, icon: "Clock" });
     expect(byTestId(s.tree, "kontor-switch-more-archived")?.props).toMatchObject({ selected: false, icon: "Archive" });
   });
@@ -2492,6 +2514,445 @@ describe("Start or switch sheet", () => {
     const line = byTestId(barTree, "selection-takeover-disclosure")!;
     expect(line.props.numberOfLines).toBeUndefined();
     expect(String(Array.isArray(line.props.children) ? (line.props.children as unknown[]).flat(Infinity).join("") : line.props.children)).toBe(`Take over: ${TAKEOVER_EFFECTS}`);
+  });
+
+  describe("ASMA-10001 sortable session groups", () => {
+    function memory(initial?: string | null, failWrite = false) {
+      const values = new Map<string, unknown>();
+      if (initial !== undefined && initial !== null) values.set(GROUP_ORDER_STORAGE_KEY, initial);
+      const storage = { read: (key: string) => values.get(key), write: (key: string, value: string | null) => {
+        if (failWrite) throw new Error("quota");
+        values.set(key, value);
+      } };
+      return { values, storage };
+    }
+    const cells = (s: ReturnType<typeof sheet>) => within(s.tree, "kontor-switch-more-grid")
+      .filter((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("kontor-switch-more-cell-"))
+      .map((node) => String(node.props.testID).slice("kontor-switch-more-cell-".length));
+    const clickGroup = (s: ReturnType<typeof sheet>, filter: string) => { press(byTestId(s.tree, `kontor-switch-more-${filter}`)); s.render(); };
+    const openSort = (s: ReturnType<typeof sheet>) => {
+      if (!byTestId(s.tree, "kontor-switch-more-panel")) choose(s, "kontor-switch-more");
+      choose(s, "kontor-switch-reorder-groups");
+    };
+    const groupLabel = (s: ReturnType<typeof sheet>, filter: string) => byTestId(s.tree, `kontor-switch-more-${filter}`)!;
+    const announcement = (s: ReturnType<typeof sheet>) => byTestId(s.tree, "kontor-switch-sort-announcement")!.props.children;
+
+    it("shows the reorder control beside Open in Sessions and starts sort mode with position labels and grip icons", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet();
+      choose(s, "kontor-switch-more");
+      expect(byTestId(s.tree, "kontor-switch-more-sessions")?.props.label).toBe("Open in Sessions");
+      expect(byTestId(s.tree, "kontor-switch-reorder-groups")?.props).toMatchObject({ label: "Reorder groups", icon: "GripVertical" });
+      expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      expect(groupLabel(s, "favorites").props).toMatchObject({ sorting: false, selected: false });
+      choose(s, "kontor-switch-reorder-groups");
+      expect(byTestId(s.tree, "kontor-switch-more-actions")).toBeUndefined();
+      const footer = within(s.tree, "kontor-switch-more-sort-actions");
+      expect(footer.filter((node) => String(node.props.testID).startsWith("kontor-switch-sort-")).map((node) => [node.props.testID, node.props.accessibilityLabel])).toEqual([
+        ["kontor-switch-sort-reset", "Reset"], ["kontor-switch-sort-cancel", "Cancel"], ["kontor-switch-sort-save", "Save"]]);
+      expect(groupLabel(s, "favorites").props).toMatchObject({ label: "Favorites", sorting: true, position: 8, total: 16, selectedForMove: false });
+      expect(groupLabel(s, "provider_blocked").props).toMatchObject({ label: "Provider blocked (observed)", sorting: true, position: 15, total: 16 });
+      expect(byTestId(s.tree, "kontor-switch-sort-announcement")?.props).toMatchObject({ role: "status", "aria-live": "polite", accessibilityLiveRegion: "polite" });
+    });
+
+    it("selects and moves by tap in insertion order, announces the move, and saves to the device so the icon row changes at once", async () => {
+      const { values, storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      expect(ids(s)).toEqual(STATES);
+      openSort(s);
+      clickGroup(s, "favorites");
+      expect(s.onShowView).not.toHaveBeenCalled();
+      expect(groupLabel(s, "favorites").props.selectedForMove).toBe(true);
+      expect(announcement(s)).toBe("Favorites selected. Choose another position to move it.");
+      clickGroup(s, "recent");
+      expect(s.onShowView).not.toHaveBeenCalled();
+      expect(cells(s).slice(0, 4)).toEqual(["favorites", "recent", "activity", "running"]);
+      expect(groupLabel(s, "favorites").props).toMatchObject({ position: 0, selectedForMove: true });
+      expect(announcement(s)).toBe("Favorites moved to position 1 of 16.");
+      clickGroup(s, "favorites");
+      expect(groupLabel(s, "favorites").props.selectedForMove).toBe(false);
+      expect(announcement(s)).toBe("Favorites deselected.");
+      choose(s, "kontor-switch-sort-save");
+      expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+      expect(byTestId(s.tree, "kontor-switch-more-sessions")).toBeDefined();
+      expect(JSON.parse(String(values.get(GROUP_ORDER_STORAGE_KEY)))).toEqual(moveGroup(STANDARD_GROUP_ORDER, 8, 0));
+      expect(readSessionGroupOrder()).toEqual({ order: moveGroup(STANDARD_GROUP_ORDER, 8, 0), persistence: "device" });
+      expect(ids(s).slice(0, 4)).toEqual(["favorites", "recent", "activity", "running"]);
+      expect(model.toast.show).not.toHaveBeenCalled();
+      // A chosen group now outside the ten takes Filter's label and focus, while the icon row keeps the first ten.
+      choose(s, "kontor-switch-more-current");
+      expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Current", caption: "Filter" });
+      const node = {};
+      (byTestId(s.tree, "kontor-switch-more")!.props.ref as { current: unknown }).current = node;
+      await settle();
+      expect(model.focusControl).toHaveBeenLastCalledWith(node);
+      expect(ids(s)).toEqual(moveGroup(STANDARD_GROUP_ORDER, 8, 0).slice(0, 10));
+    });
+
+    it("resets only the shown draft, cancels back to the order before, and treats Escape and closing as Cancel", async () => {
+      const saved = moveGroup(STANDARD_GROUP_ORDER, 8, 0);
+      const { values, storage } = memory(JSON.stringify(saved)); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      expect(ids(s)[0]).toBe("favorites");
+      openSort(s);
+      clickGroup(s, "archived"); clickGroup(s, "recent");
+      expect(cells(s)[1]).toBe("archived");
+      // Reset shows standard order in the still-open sort mode without saving.
+      choose(s, "kontor-switch-sort-reset");
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      expect(JSON.parse(String(values.get(GROUP_ORDER_STORAGE_KEY)))).toEqual(saved);
+      expect(readSessionGroupOrder().order).toEqual(saved);
+      expect(announcement(s)).toBe("Standard order shown. Save to keep it.");
+      // Save after Reset writes the standard order and updates the icon row.
+      choose(s, "kontor-switch-sort-save");
+      expect(JSON.parse(String(values.get(GROUP_ORDER_STORAGE_KEY)))).toEqual(STANDARD_GROUP_ORDER);
+      expect(ids(s)).toEqual(STATES);
+
+      // Reload the saved custom order for Cancel, Escape and closing the panel.
+      configureSessionGroupOrderStorage(storage);
+      values.set(GROUP_ORDER_STORAGE_KEY, JSON.stringify(saved));
+      configureSessionGroupOrderStorage(storage);
+      const second = sheet(); measure(second, 600);
+      expect(ids(second)[0]).toBe("favorites");
+      openSort(second);
+      clickGroup(second, "activity"); clickGroup(second, "favorites");
+      expect(cells(second).slice(0, 2)).toEqual(["activity", "favorites"]);
+      choose(second, "kontor-switch-sort-cancel");
+      expect(byTestId(second.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+      expect(cells(second)).toEqual(saved);
+      expect(readSessionGroupOrder().order).toEqual(saved);
+
+      // The first Escape only leaves sort mode; the next is not intercepted, so the panel can close.
+      openSort(second);
+      clickGroup(second, "activity"); clickGroup(second, "favorites");
+      const overlay = () => byTestId(second.tree, "kontor-switch-filters")!;
+      const beforeDismiss = overlay().props.beforeDismiss as () => boolean;
+      expect(beforeDismiss()).toBe(true);
+      second.render();
+      expect(byTestId(second.tree, "kontor-switch-filters")).toBeDefined();
+      expect(byTestId(second.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+      expect(cells(second)).toEqual(saved);
+      expect((overlay().props.beforeDismiss as () => boolean)()).toBe(false);
+      // Closing the panel while sorting also discards the draft.
+      openSort(second);
+      clickGroup(second, "activity"); clickGroup(second, "favorites");
+      expect(cells(second)[0]).toBe("activity");
+      (overlay().props.onClose as () => void)();
+      second.render();
+      expect(byTestId(second.tree, "kontor-switch-more-panel")).toBeUndefined();
+      expect(readSessionGroupOrder().order).toEqual(saved);
+      // The harness keeps scoped hook stores past a conditional unmount; a reopened panel starts from React's fresh state.
+      for (const key of Object.keys(model.stores)) if (key.startsWith("MorePanel:")) delete model.stores[key];
+      choose(second, "kontor-switch-more");
+      expect(cells(second)).toEqual(saved);
+      expect(model.toast.show).not.toHaveBeenCalled();
+    });
+
+    it("keeps the order for this app session and shows one short toast when the device store is missing or fails", async () => {
+      const moved = moveGroup(STANDARD_GROUP_ORDER, 15, 0);
+      // Missing store.
+      const missing = sheet(); measure(missing, 600);
+      openSort(missing);
+      clickGroup(missing, "provider_blocked"); clickGroup(missing, "recent");
+      choose(missing, "kontor-switch-sort-save");
+      expect(model.toast.show).toHaveBeenCalledExactlyOnceWith("Group order is kept for this app session only.");
+      expect(readSessionGroupOrder()).toEqual({ order: moved, persistence: "session" });
+      expect(ids(missing)[0]).toBe("provider_blocked");
+
+      // Failing write.
+      model.toast.show.mockClear();
+      const { storage } = memory(undefined, true); configureSessionGroupOrderStorage(storage);
+      const failing = sheet(); measure(failing, 600);
+      openSort(failing);
+      clickGroup(failing, "closed"); clickGroup(failing, "recent");
+      choose(failing, "kontor-switch-sort-save");
+      expect(model.toast.show).toHaveBeenCalledExactlyOnceWith("Group order could not be saved on this device; it lasts until Paseo restarts.");
+      const expected = moveGroup(STANDARD_GROUP_ORDER, 13, 0);
+      expect(readSessionGroupOrder()).toEqual({ order: expected, persistence: "failed" });
+      expect(ids(failing)[0]).toBe("closed");
+      // Another mounted sheet in the same app session still sees the kept order.
+      const after = sheet(); measure(after, 600);
+      expect(ids(after)[0]).toBe("closed");
+    });
+
+    it("leaves another server's groups out before cutting at ten and keeps them when that server saves", () => {
+      const { values, storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet({ sidebar: true, otherServer: true }); measure(s, 600);
+      const visible = STANDARD_GROUP_ORDER.filter((group) => !["favorites", "archived", "provider_blocked"].includes(group));
+      expect(ids(s)).toEqual(visible.slice(0, 10));
+      expect(ids(s)).not.toContain("favorites");
+      choose(s, "kontor-switch-more");
+      expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label))
+        .toEqual([...STANDARD_GROUP_ORDER.filter((group) => !["favorites", "archived", "provider_blocked"].includes(group)).map(quickFilterLabel), "Reorder groups"]);
+      expect(byTestId(s.tree, "kontor-switch-more-sessions")).toBeUndefined();
+      choose(s, "kontor-switch-reorder-groups");
+      expect(cells(s)).toEqual(visible);
+      expect(groupLabel(s, "favorites")).toBeUndefined();
+      expect(groupLabel(s, "background").props).toMatchObject({ position: 9, total: 13 });
+      clickGroup(s, "current"); clickGroup(s, "recent");
+      choose(s, "kontor-switch-sort-save");
+      const full = readSessionGroupOrder().order;
+      expect(full).toHaveLength(16);
+      for (const hidden of ["favorites", "archived", "provider_blocked"] as const) expect(full.indexOf(hidden)).toBe(STANDARD_GROUP_ORDER.indexOf(hidden));
+      expect(full.filter((group) => !["favorites", "archived", "provider_blocked"].includes(group))).toEqual([
+        "current", "recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "background", "initializing", "closed", "earlier_error"]);
+      expect(JSON.parse(String(values.get(GROUP_ORDER_STORAGE_KEY)))).toEqual(full);
+      expect(ids(s)).toEqual(full.filter((group) => !["favorites", "archived", "provider_blocked"].includes(group)).slice(0, 10));
+    });
+
+    it("uses a saved device order for the icon row and keeps the full Sessions row's fixed order", () => {
+      const saved = moveGroup(STANDARD_GROUP_ORDER, 7, 0);
+      const { storage } = memory(JSON.stringify(saved)); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      expect(ids(s)).toEqual(saved.slice(0, 10));
+      // The page's own toolbar passes no device order, so its fixed quick list is unchanged.
+      expect(ids(s).slice(0, 10)).not.toEqual(STATES);
+      choose(s, "kontor-switch-more");
+      expect(groupLabel(s, "attention").props).toMatchObject({ selected: false });
+      choose(s, "kontor-switch-more-recent");
+      expect(byTestId(s.tree, "kontor-switch-view-name")?.props.children).toBe("Last visited");
+      // Choosing a group that is no longer in the ten names it on Filter.
+      choose(s, "kontor-switch-more");
+      choose(s, "kontor-switch-more-current");
+      expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Current" });
+    });
+
+    it("shows that a damaged stored order falls back to the standard order in the grid and icon row", () => {
+      const { storage } = memory("{damaged"); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      expect(ids(s)).toEqual(STATES);
+      choose(s, "kontor-switch-more");
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true });
+    });
+
+    it("measures tile heights into uneven row heights, places cells by those rows, and keeps the measured count width for the grip", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      choose(s, "kontor-switch-more");
+      const pane = () => byTestId(s.tree, "kontor-switch-more-panel")!;
+      const grid = () => within(s.tree, "kontor-switch-more-grid").find((node) => node.props.testID === "kontor-switch-more-grid")!;
+      (grid().props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 264 } } });
+      s.render();
+      const heights: Record<string, number> = { recent: 52, activity: 52, running: 40, needs_input: 40, error: 40, all: 40, idle: 40, attention: 40,
+        favorites: 40, archived: 40, current: 40, background: 50, initializing: 40, closed: 40, earlier_error: 74, provider_blocked: 74 };
+      for (const [filter, height] of Object.entries(heights)) {
+        (byTestId(s.tree, `kontor-switch-measure-${filter}`)!.props.onLayout as (event: object) => void)({ nativeEvent: { layout: { height } } });
+      }
+      (byTestId(s.tree, "kontor-switch-measure-count-provider_blocked")!.props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 30 } } });
+      s.render();
+      const cellStyle = (filter: string) => byTestId(s.tree, `kontor-switch-more-cell-${filter}`)!.props.style as { height: number; transform: Array<{ translateY?: { value: number } }> };
+      expect([cellStyle("recent").height, cellStyle("current").height, cellStyle("provider_blocked").height]).toEqual([52, 50, 74]);
+      // Row tops: 0, 56, 100, 144, 188, 232, 286, 330. All eight rows total 404 points.
+      expect([cellStyle("recent").transform[1]!.translateY!.value, cellStyle("current").transform[1]!.translateY!.value,
+        cellStyle("initializing").transform[1]!.translateY!.value, cellStyle("provider_blocked").transform[1]!.translateY!.value]).toEqual([0, 232, 286, 330]);
+      expect((byTestId(s.tree, "kontor-switch-more-grid")!.props.style as { height: { value: number } }).height.value).toBe(404);
+      // Moving the tall label to the first row changes the rows' own heights with the new order.
+      openSort(s);
+      expect(groupLabel(s, "provider_blocked").props.trailingWidth).toBe(30);
+      clickGroup(s, "provider_blocked"); clickGroup(s, "recent");
+      // New rows: 74, 52, 40, 40, 40, 40, 50, 74 -> grid height 438; activity starts at 78, background at 310.
+      expect([cellStyle("provider_blocked").height, cellStyle("activity").height, cellStyle("background").height]).toEqual([74, 52, 50]);
+      expect([cellStyle("activity").transform[1]!.translateY!.value, cellStyle("background").transform[1]!.translateY!.value]).toEqual([78, 310]);
+      expect((byTestId(s.tree, "kontor-switch-more-grid")!.props.style as { height: { value: number } }).height.value).toBe(438);
+      expect(pane()).toBeDefined();
+    });
+
+    it("turns native panel scrolling off while sorting and back on after cancel or save", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const scrollView = (tree: Element[]) => within(tree, "kontor-switch-more-panel").find((node) => node.type === "ScrollView")!;
+      model.platform = "ios";
+      const native = sheet(); measure(native, 600);
+      choose(native, "kontor-switch-more");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(true);
+      choose(native, "kontor-switch-reorder-groups");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(false);
+      choose(native, "kontor-switch-sort-cancel");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(true);
+      choose(native, "kontor-switch-reorder-groups");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(false);
+      choose(native, "kontor-switch-sort-save");
+      expect(scrollView(native.tree).props.scrollEnabled).toBe(true);
+    });
+
+    it("keeps web panel scrolling enabled while sorting so the mouse wheel still scrolls it", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const scrollView = (tree: Element[]) => within(tree, "kontor-switch-more-panel").find((node) => node.type === "ScrollView")!;
+      model.platform = "web";
+      const web = sheet(); measure(web, 600);
+      choose(web, "kontor-switch-more");
+      expect(scrollView(web.tree).props.scrollEnabled).toBe(true);
+      choose(web, "kontor-switch-reorder-groups");
+      expect(scrollView(web.tree).props.scrollEnabled).toBe(true);
+    });
+
+    it("follows the first finger during a drag, ignores a second finger, and ends the drag when the first finger lifts", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600);
+      choose(s, "kontor-switch-more");
+      const grid = () => within(s.tree, "kontor-switch-more-grid").find((node) => node.props.testID === "kontor-switch-more-grid")!;
+      (grid().props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 288 } } });
+      s.render();
+      openSort(s);
+      const cellWidth = (288 - 4) / 2;
+      const center = (index: number) => ({ x: (index % 2) * (cellWidth + 4) + cellWidth / 2, y: 20 });
+      const start = center(0);
+      const touchEvent = (active: Array<[number, number, number]>, changed: Array<[number, number, number]>) => ({
+        nativeEvent: {
+          touches: active.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+          changedTouches: changed.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+        },
+      });
+      const tile = byTestId(s.tree, "kontor-switch-more-recent")!;
+      (tile.props.onPressIn as (event: object) => void)(touchEvent([[1, start.x, start.y]], [[1, start.x, start.y]]));
+      // The first finger moves enough to lift and claim the drag.
+      const handler = (name: string) => grid().props[name] as (...args: unknown[]) => unknown;
+      expect(handler("onMoveShouldSetResponderCapture")(touchEvent([[1, start.x + 9, start.y]], [[1, start.x + 9, start.y]]), { dx: 9, dy: 0 })).toBe(true);
+      handler("onResponderGrant")(touchEvent([[1, start.x + 9, start.y]], [[1, start.x + 9, start.y]]), { moveX: start.x + 9, moveY: start.y });
+      s.render();
+      const liftedX = () => ((byTestId(s.tree, "kontor-switch-more-lifted")!.props.style as { transform: Array<{ translateX?: { value: number } }> }).transform[0]!.translateX!.value);
+      const liftedY = () => ((byTestId(s.tree, "kontor-switch-more-lifted")!.props.style as { transform: Array<{ translateY?: { value: number } }> }).transform[1]!.translateY!.value);
+      const afterLift = { x: liftedX(), y: liftedY() };
+      expect(afterLift.x).toBeGreaterThan(3);
+      // The second finger moves far toward another cell; the lifted tile and the order do not move.
+      const target = center(4);
+      handler("onResponderMove")(touchEvent([[1, start.x + 9, start.y], [2, target.x, target.y]], [[2, target.x, target.y]]), { moveX: target.x, moveY: target.y });
+      s.render();
+      expect([liftedX(), liftedY()]).toEqual([afterLift.x, afterLift.y]);
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      // When the first finger ends while the second stays down, the drag ends and drops where it was.
+      handler("onResponderEnd")(touchEvent([[2, target.x, target.y]], [[1, start.x + 9, start.y]]));
+      s.render();
+      expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+      // A later move by the remaining second finger cannot restart or move a drag.
+      handler("onResponderMove")(touchEvent([[2, target.x + 30, target.y + 30]], [[2, target.x + 30, target.y + 30]]), { moveX: target.x + 30, moveY: target.y + 30 });
+      s.render();
+      expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+      expect(cells(s)).toEqual(STANDARD_GROUP_ORDER);
+    });
+
+    const touchEvent = (active: Array<[number, number, number]>, changed: Array<[number, number, number]>) => ({
+      nativeEvent: {
+        touches: active.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+        changedTouches: changed.map(([identifier, pageX, pageY]) => ({ identifier, pageX, pageY })),
+      },
+    });
+    const fireTouch = (s: ReturnType<typeof sheet>, group: string, prop: "onPressIn" | "onTouchEnd" | "onTouchCancel", active: Array<[number, number, number]>, changed: Array<[number, number, number]>) => {
+      const handler = groupLabel(s, group).props[prop] as ((event: object) => void) | undefined;
+      handler?.(touchEvent(active, changed));
+      s.render();
+    };
+    const gridNode = (s: ReturnType<typeof sheet>) => within(s.tree, "kontor-switch-more-grid").find((node) => node.props.testID === "kontor-switch-more-grid")!;
+    const liftedText = (s: ReturnType<typeof sheet>) => text(within(s.tree, "kontor-switch-more-lifted"));
+
+    it("clears the press and hold when the first finger lifts first, and the next hold lifts the right group", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20], [2, 60, 20]], [[2, 60, 20]]);
+        fireTouch(s, "recent", "onTouchEnd", [[2, 60, 20]], [[1, 10, 20]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+        expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+        fireTouch(s, "recent", "onTouchEnd", [], [[2, 60, 20]]);
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100]], [[3, 100, 100]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeDefined();
+        expect(byTestId(s.tree, "kontor-switch-more-placeholder-error")).toBeDefined();
+        expect(liftedText(s)).toContain("Errors");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("keeps the first finger's hold when the second finger lifts first, and clears it when the first lifts", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20], [2, 60, 20]], [[2, 60, 20]]);
+        fireTouch(s, "recent", "onTouchEnd", [[1, 10, 20]], [[2, 60, 20]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeDefined();
+        expect(liftedText(s)).toContain("Last visited");
+        fireTouch(s, "recent", "onTouchEnd", [], [[1, 10, 20]]);
+        expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeDefined();
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100]], [[3, 100, 100]]);
+        const grid = gridNode(s);
+        expect((grid.props.onMoveShouldSetResponderCapture as (event: object, gesture: object) => boolean)(touchEvent([[3, 108, 100]], [[3, 108, 100]]), { dx: 8, dy: 0 })).toBe(true);
+        s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-placeholder-error")).toBeDefined();
+        expect(liftedText(s)).toContain("Errors");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("cancels only when the tracked finger is cancelled and clears a stale press after any cancel", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        fireTouch(s, "recent", "onTouchCancel", [], [[1, 10, 20]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-sort-actions")).toBeUndefined();
+        fireTouch(s, "error", "onPressIn", [[2, 100, 100]], [[2, 100, 100]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(liftedText(s)).toContain("Errors");
+        fireTouch(s, "error", "onTouchCancel", [], [[2, 100, 100]]);
+        expect(byTestId(s.tree, "kontor-switch-more-lifted")).toBeUndefined();
+
+        // A second finger's cancel leaves the first finger's hold alone; lifting the first finger then clears it.
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100]], [[3, 100, 100]]);
+        fireTouch(s, "error", "onPressIn", [[3, 100, 100], [4, 140, 100]], [[4, 140, 100]]);
+        fireTouch(s, "error", "onTouchCancel", [[3, 100, 100]], [[4, 140, 100]]);
+        fireTouch(s, "error", "onTouchEnd", [[4, 140, 100]], [[3, 100, 100]]);
+        fireTouch(s, "error", "onTouchEnd", [], [[4, 140, 100]]);
+        fireTouch(s, "activity", "onPressIn", [[5, 180, 140]], [[5, 180, 140]]);
+        const grid = gridNode(s);
+        expect((grid.props.onMoveShouldSetResponderCapture as (event: object, gesture: object) => boolean)(touchEvent([[5, 188, 140]], [[5, 188, 140]]), { dx: 8, dy: 0 })).toBe(true);
+        s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-placeholder-activity")).toBeDefined();
+        expect(liftedText(s)).toContain("Last activity");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("drops a pending hold when the panel closes during it, and the reopened panel holds cleanly", () => {
+      vi.useFakeTimers();
+      try {
+        const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+        const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+        fireTouch(s, "recent", "onPressIn", [[1, 10, 20]], [[1, 10, 20]]);
+        const pending = vi.getTimerCount();
+        expect(pending).toBeGreaterThan(0);
+        (byTestId(s.tree, "kontor-switch-filters")!.props.onClose as () => void)();
+        s.render();
+        expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
+        // The panel's own cleanup runs on unmount and cancels its hold timer and refs.
+        const store = Object.entries(model.stores).find(([key]) => key.startsWith("MorePanel:"))?.[1];
+        for (const cleanup of store?.cleanups ?? []) cleanup?.();
+        store!.cleanups = [];
+        expect(vi.getTimerCount()).toBeLessThan(pending);
+        vi.advanceTimersByTime(500);
+        for (const key of Object.keys(model.stores)) if (key.startsWith("MorePanel:")) delete model.stores[key];
+        choose(s, "kontor-switch-more");
+        fireTouch(s, "error", "onPressIn", [[2, 100, 100]], [[2, 100, 100]]);
+        vi.advanceTimersByTime(450); s.render();
+        expect(liftedText(s)).toContain("Errors");
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("lets the Open in Sessions row take the height its wrapped label needs", () => {
+      const { storage } = memory(); configureSessionGroupOrderStorage(storage);
+      const s = sheet(); measure(s, 600); choose(s, "kontor-switch-more");
+      const actionNodes = within(s.tree, "kontor-switch-more-actions");
+      // No fixed-height wrapper around the label: the control keeps the 40pt minimum but grows for wrapped text.
+      expect(actionNodes.some((node) => node.type === "View" && (node.props.style as { height?: unknown } | undefined)?.height === CONTROL_HEIGHT)).toBe(false);
+      expect(actionNodes.find((node) => node.props.testID === "kontor-switch-more-sessions")).toBeDefined();
+    });
   });
 });
 

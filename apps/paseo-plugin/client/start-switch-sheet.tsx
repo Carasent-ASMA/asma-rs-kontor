@@ -6,14 +6,14 @@ import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
 import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
-import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { AccessibilityInfo, Animated, Easing, PanResponder, Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type GestureResponderEvent } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
 import { AnchoredMenu, type MenuPlacement, type MenuSize } from "./anchored-menu";
-import { ControlHelpProvider, useActionHelp } from "./control-help";
+import { ControlHelpProvider, useActionHelp, useControlHelp } from "./control-help";
 import { DenseSessionRow, ROW_TITLE, rowTimeLines } from "./dense-session-row";
 import { NewLsaForm } from "./new-lsa-form";
 import { focusControl } from "./mobile-filters";
@@ -23,7 +23,7 @@ import { ComposerPulse } from "./composer-pulse";
 import { useRowVisibility, type MeasurableView } from "./row-visibility";
 import { nativeFreshnessLabel } from "./native-freshness";
 import { OrganizationRowView } from "./organization-row";
-import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, type Colors } from "./page-controls";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, NO_PRESS_DELAY, type Colors } from "./page-controls";
 import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, type RecentRecord, type RecentState } from "./recent-sessions";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
@@ -35,9 +35,12 @@ import { backgroundUnavailable, type SessionStateCount } from "./session-state-c
 import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
 import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
 import { SessionLayoutControl } from "./session-layout-control";
-import { nativeFocus, outlineFrame, sessionStatusInk, textPrimary } from "./session-status-ink";
+import { groupStatusInk, nativeFocus, outlineFrame, selectedBorder, textPrimary } from "./session-status-ink";
 import { ageInWords, useClock, type Clock } from "./session-time";
-import { matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
+import { matchesQuery, matchesStatus, type StatusFilter } from "./session-view";
+import { applyVisibleGroupOrder, moveGroup, saveSessionGroupOrder, STANDARD_GROUP_ORDER, useSessionGroupOrder } from "./session-group-order";
+import { GROUP_GRID_GAP, groupCellPosition, groupGridHeight, groupRowHeights, nearestGroupCell } from "./group-grid-layout";
+import { firstPointerId, pointerPosition, touchIsDown } from "./group-drag-touch";
 import { useOrganizationSettings } from "./use-organization-settings";
 import { GoalQuestion } from "./goal-control";
 import { useGoalRows } from "./goal-store";
@@ -195,12 +198,14 @@ const stateHelp = (status: StatusFilter, count: SessionStateCount | undefined) =
 const NOT_REMOTE: readonly StatusFilter[] = ["favorites", "archived", "provider_blocked"];
 
 /** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter opens the list of every state and keeps its normal look; the name over the search says which is chosen. */
-function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, filterRef, tileSize, remote, otherServer }: {
+function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, filterRef, tileSize, remote, otherServer, quick }: {
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; more: boolean;
   onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; filterRef: RefObject<View | null>; tileSize?: number; remote: boolean; otherServer: boolean;
+  /** The first ten groups of the device's saved order, after another server's unsupported groups are left out. */
+  quick: readonly StatusFilter[];
 }) {
-  const extra = MORE_STATUS_FILTERS.includes(status) ? status : null;
-  return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? NOT_REMOTE : undefined}
+  const extra = quick.includes(status) ? null : status;
+  return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? NOT_REMOTE : undefined} order={quick}
     more={{ ref: filterRef, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state",
       icon: "ListFilter", expanded: more, caption: "Filter", onPress: onMore }}
     trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
@@ -209,8 +214,73 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
 
-/** Filter's popover: every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and the way to Sessions. */
-function MorePanel({ initialFocus, hostId, online, remote, colors, status, counts, archiveRead, query, scoped, onStatus, onSessions }: {
+export const GROUP_HOLD_MS = 400;
+export const GROUP_DRAG_START = 4;
+export const GROUP_GRID_PADDING = 3;
+export const GROUP_ANIMATION_MS = 170;
+export { GROUP_GRID_GAP, nearestGroupCell, groupRowHeights };
+
+function useReducedMotion(): boolean {
+  const [reduce, setReduce] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const info = AccessibilityInfo as unknown as {
+      isReduceMotionEnabled?: () => Promise<boolean>;
+      addEventListener?: (event: string, listener: (enabled: boolean) => void) => { remove(): void };
+    } | undefined;
+    try {
+      const subscription = info?.addEventListener?.("reduceMotionChanged", (enabled) => { if (live) setReduce(enabled); });
+      void info?.isReduceMotionEnabled?.().then((enabled) => { if (live) setReduce(enabled); }, () => undefined);
+      const matchMedia = Platform.OS === "web" ? (globalThis as { matchMedia?: (query: string) => { matches: boolean; addEventListener?: (type: string, listener: (event: { matches: boolean }) => void) => void; removeEventListener?: (type: string, listener: (event: { matches: boolean }) => void) => void } }).matchMedia : undefined;
+      const media = matchMedia?.("(prefers-reduced-motion: reduce)");
+      if (media) {
+        setReduce(media.matches);
+        const listener = (event: { matches: boolean }) => { if (live) setReduce(event.matches); };
+        media.addEventListener?.("change", listener);
+        return () => { live = false; subscription?.remove(); media.removeEventListener?.("change", listener); };
+      }
+      return () => { live = false; subscription?.remove(); };
+    } catch {
+      return () => { live = false; };
+    }
+  }, []);
+  return reduce;
+}
+
+type PressState = { group: StatusFilter; startX: number; startY: number; touchId: number | string | null; moved: boolean; held: boolean };
+type DragState = {
+  group: StatusFilter; startX: number; startY: number; startRootX: number; startRootY: number;
+  startContentX: number; startContentY: number; startScroll: number; fromIndex: number; targetIndex: number;
+  touchId: number | string | null; height: number;
+  dx: number; dy: number; lastPageX: number; lastPageY: number; claiming: boolean; captured: boolean;
+};
+type MorePanelActions = {
+  pressIn(group: StatusFilter, event: GestureResponderEvent): void;
+  pressOut(group: StatusFilter, event?: GestureResponderEvent): void;
+  touchCancel(group: StatusFilter, event: GestureResponderEvent): void;
+  touchMove(group: StatusFilter, event: GestureResponderEvent): void;
+  press(group: StatusFilter): void;
+  holdFired(group: StatusFilter): void;
+  moveCapture(event: GestureResponderEvent, gesture: { dx: number; dy: number; moveX?: number; moveY?: number }): boolean;
+  grant(event: GestureResponderEvent, gesture: { moveX?: number; moveY?: number }): void;
+  move(event: GestureResponderEvent, gesture: { moveX?: number; moveY?: number }): void;
+  release(event: GestureResponderEvent, gesture: { moveX?: number; moveY?: number }): void;
+  touchEnd(event: GestureResponderEvent): void;
+  terminate(): void;
+  autoScrollTick(): void;
+  beginSort(): void;
+  cancelSort(): void;
+  resetSort(): void;
+  saveSort(): void;
+};
+type WebEventTarget = {
+  addEventListener(type: string, listener: (event: { cancelable?: boolean; preventDefault(): void }) => void, options?: boolean | { capture?: boolean; passive?: boolean }): void;
+  removeEventListener(type: string, listener: (event: { cancelable?: boolean; preventDefault(): void }) => void, options?: boolean): void;
+};
+type ScrollMeasure = { measureInWindow?: (callback: (x: number, y: number, width: number, height: number) => void) => void; getNativeScrollRef?: () => ScrollMeasure | null };
+
+/** Filter's popover: every state in one sortable grid, the link to Sessions and the reorder control beneath it. */
+function MorePanel({ initialFocus, hostId, online, remote, colors, status, counts, archiveRead, query, scoped, order, sortInterceptor, onStatus, onSessions }: {
   /** The chosen state, which takes focus as the popover opens. */
   initialFocus: RefObject<View | null>; hostId: string; online: boolean;
   /** Another server: only the states its own sessions tell. Favorites, Archived, provider refusals and Kontor's Sessions belong to the original server. */
@@ -218,7 +288,13 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>;
   /** The list already covers archived sessions, so their count needs no request of its own. */
   archiveRead: boolean; query: string; scoped: boolean; onStatus(status: StatusFilter): void; onSessions(): void;
+  /** This device's saved order for all sixteen groups. */
+  order: readonly StatusFilter[];
+  /** Escape and hardware Back ask here first while sort mode is open. */
+  sortInterceptor: RefObject<(() => boolean) | null>;
 }) {
+  const toast = useToast();
+  const reduceMotion = useReducedMotion();
   // The host knows only its whole archive, so a chosen project has no count before the read.
   const totalled = online && !remote && !archiveRead && !scoped;
   const [archived, setArchived] = useState("…");
@@ -241,29 +317,614 @@ function MorePanel({ initialFocus, hostId, online, remote, colors, status, count
   // Before the archive is read a search has no matches to count, only the host's total.
   const shown = !totalled ? counts : { ...counts, archived: { text: query.trim() ? `—/${archived}` : archived,
     label: `${archived} archived on this host${query.trim() ? ". The search is applied when Archived is chosen" : ""}` } };
-  const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} ref={selected ? initialFocus : undefined} testID={`kontor-switch-more-${key}`}
-    label={label} icon={icon} iconNode={iconNode} iconColor={iconColor} help={help} selected={selected} count={count} colors={colors} onPress={onPress} />;
-  const state = (filter: StatusFilter, iconColor?: string) => item(filter, quickFilterLabel(filter), QUICK_FILTER_ICONS[filter], stateHelp(filter, shown[filter]), status === filter, () => onStatus(filter), shown[filter]?.text, iconColor,
-    filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" /> : undefined);
-  const group = { flexDirection: "row", flexWrap: "wrap", gap: 4 } as const;
-  return <ScrollView testID="kontor-switch-more-panel" keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ gap: 8, padding: 3 }}>
-    <View role="group" accessibilityLabel="All states" style={group}>{QUICK_STATUS_FILTERS.filter((filter) => !remote || !NOT_REMOTE.includes(filter)).map((filter) => state(filter, sessionStatusInk(filter, colors)))}</View>
-    <View role="group" accessibilityLabel="More states" style={group}>
-      {MORE_STATUS_FILTERS.filter((filter) => !remote || !NOT_REMOTE.includes(filter)).map((filter) => state(filter))}
-      {remote ? null : item("sessions", "Open in Sessions", "List", "Open this list in Sessions with the current filter and search.", false, onSessions)}
-    </View>
-  </ScrollView>;
+
+  const savedVisible = useMemo(() => remote ? order.filter((filter) => !NOT_REMOTE.includes(filter)) : [...order], [order, remote]);
+  const visibleOf = (source: readonly StatusFilter[]) => remote ? source.filter((filter) => !NOT_REMOTE.includes(filter)) : [...source];
+
+  const [sorting, setSorting] = useState(false);
+  const sortingRef = useRef(false);
+  const [draft, setDraft] = useState<readonly StatusFilter[]>(savedVisible);
+  const draftRef = useRef<readonly StatusFilter[]>(savedVisible);
+  const [selectedGroup, setSelectedGroup] = useState<StatusFilter | null>(null);
+  const [draggingGroup, setDraggingGroup] = useState<StatusFilter | null>(null);
+  const draggingRef = useRef<StatusFilter | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const sortBaseline = useRef<readonly StatusFilter[]>(order);
+  const sortBaselineVisible = useRef<readonly StatusFilter[]>(savedVisible);
+  const dragStartOrderRef = useRef<readonly StatusFilter[] | null>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const pressRef = useRef<PressState | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressClickRef = useRef(false);
+  const autoScrollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [gridWidth, setGridWidth] = useState(0);
+  const [tileHeights, setTileHeights] = useState<Partial<Record<StatusFilter, number>>>({});
+  const [countWidths, setCountWidths] = useState<Partial<Record<StatusFilter, number>>>({});
+  const scrollRef = useRef<ScrollView | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const viewportRef = useRef({ top: 0, height: 0 });
+  const cellAnimations = useRef(new Map<StatusFilter, { x: Animated.Value; y: Animated.Value }>());
+  const previousCells = useRef(new Map<StatusFilter, { x: number; y: number }>());
+  const liftXRef = useRef<Animated.Value | null>(null);
+  const liftYRef = useRef<Animated.Value | null>(null);
+  if (liftXRef.current === null) liftXRef.current = new Animated.Value(0);
+  if (liftYRef.current === null) liftYRef.current = new Animated.Value(0);
+  const liftX = liftXRef.current, liftY = liftYRef.current;
+  const tileRefs = useRef(new Map<StatusFilter, View>());
+  const tileRefCallbacks = useRef(new Map<StatusFilter, (node: View | null) => void>());
+  const reorderRef = useRef<View | null>(null);
+  const activeFilterRef = useRef(status);
+  activeFilterRef.current = status;
+  const actionsRef = useRef<MorePanelActions | null>(null);
+
+  const displayOrder = sorting ? draft : savedVisible;
+  const total = displayOrder.length;
+  const gridWidthValue = gridWidth || 288;
+  const cellWidth = Math.max(0, (gridWidthValue - GROUP_GRID_GAP) / 2);
+  const rowHeights = useMemo(() => groupRowHeights(displayOrder.map((group) => tileHeights[group]), CONTROL_HEIGHT), [displayOrder, tileHeights]);
+  const rowHeightsRef = useRef(rowHeights);
+  rowHeightsRef.current = rowHeights;
+  const gridHeight = groupGridHeight(rowHeights, GROUP_GRID_GAP);
+  const gridHeightRef = useRef(gridHeight);
+  gridHeightRef.current = gridHeight;
+  const gridHeightAnimRef = useRef<Animated.Value | null>(null);
+  if (gridHeightAnimRef.current === null) gridHeightAnimRef.current = new Animated.Value(gridHeight);
+  const gridHeightAnim = gridHeightAnimRef.current;
+  const previousGridHeightRef = useRef(gridHeight);
+  const cellPosition = (index: number) => groupCellPosition(index, cellWidth, rowHeights, GROUP_GRID_GAP);
+  const rowHeightAt = (index: number) => rowHeights[Math.floor(index / 2)] ?? CONTROL_HEIGHT;
+  const measureTile = (filter: StatusFilter, height: number) => {
+    if (!Number.isFinite(height) || height <= 0) return;
+    setTileHeights((previous) => Math.abs((previous[filter] ?? -1) - height) < 0.05 ? previous : { ...previous, [filter]: height });
+  };
+  const measureCount = (filter: StatusFilter, width: number) => {
+    if (!Number.isFinite(width) || width <= 0) return;
+    setCountWidths((previous) => Math.abs((previous[filter] ?? -1) - width) < 0.05 ? previous : { ...previous, [filter]: width });
+  };
+  const animatedCell = (group: StatusFilter) => {
+    let pair = cellAnimations.current.get(group);
+    if (!pair) { pair = { x: new Animated.Value(0), y: new Animated.Value(0) }; cellAnimations.current.set(group, pair); }
+    return pair;
+  };
+  const tileRefFor = (filter: StatusFilter) => {
+    let callback = tileRefCallbacks.current.get(filter);
+    if (!callback) {
+      callback = (node: View | null) => {
+        if (node) tileRefs.current.set(filter, node); else tileRefs.current.delete(filter);
+        if (activeFilterRef.current === filter) initialFocus.current = node;
+      };
+      tileRefCallbacks.current.set(filter, callback);
+    }
+    return callback;
+  };
+
+  const stopHoldTimer = () => { if (holdTimerRef.current !== null) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; } };
+  const stopAutoScroll = () => { if (autoScrollRef.current !== null) { clearInterval(autoScrollRef.current); autoScrollRef.current = null; } };
+  const setDraftOrder = (next: readonly StatusFilter[]) => { draftRef.current = next; setDraft(next); };
+  const setDragging = (group: StatusFilter | null) => { draggingRef.current = group; setDraggingGroup(group); };
+  const measureViewport = () => {
+    const scroll = scrollRef.current as unknown as ScrollMeasure | null;
+    const target = scroll?.getNativeScrollRef?.() ?? scroll;
+    target?.measureInWindow?.((_x, y, _width, height) => { viewportRef.current = { top: y, height }; });
+  };
+  const beginLift = (group: StatusFilter, startX: number, startY: number, visible: readonly StatusFilter[]) => {
+    const index = visible.indexOf(group);
+    if (index < 0 || cellWidth <= 0) return false;
+    const position = cellPosition(index), scroll = scrollOffsetRef.current;
+    const rowHeight = rowHeightAt(index);
+    // Lift the preview a little above the finger so the empty target cell stays visible underneath it.
+    const liftRaise = Math.min(18, Math.round(rowHeight * 0.32));
+    dragStartOrderRef.current = visible;
+    const liftYStart = GROUP_GRID_PADDING + position.y - scroll - liftRaise;
+    dragRef.current = {
+      group, startX, startY, startRootX: GROUP_GRID_PADDING + position.x, startRootY: liftYStart,
+      startContentX: position.x + cellWidth / 2, startContentY: position.y + rowHeight / 2 - liftRaise, startScroll: scroll,
+      touchId: pressRef.current?.touchId ?? null, height: rowHeight,
+      fromIndex: index, targetIndex: index, dx: 0, dy: 0, lastPageX: startX, lastPageY: startY, claiming: false, captured: false,
+    };
+    setDragging(group);
+    liftX.setValue(GROUP_GRID_PADDING + position.x);
+    liftY.setValue(liftYStart);
+    measureViewport();
+    return true;
+  };
+  const updateDragPosition = (pageX: number, pageY: number, manageAutoScroll: boolean) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = pageX - drag.startX, dy = pageY - drag.startY;
+    drag.dx = dx; drag.dy = dy; drag.lastPageX = pageX; drag.lastPageY = pageY;
+    liftX.setValue(drag.startRootX + dx);
+    liftY.setValue(drag.startRootY + dy);
+    const target = nearestGroupCell(drag.startContentX + dx, drag.startContentY + dy + (scrollOffsetRef.current - drag.startScroll), draftRef.current.length, cellWidth, rowHeightsRef.current, GROUP_GRID_GAP);
+    if (target !== drag.targetIndex) {
+      const from = draftRef.current.indexOf(drag.group);
+      if (from >= 0 && from !== target) setDraftOrder(moveGroup(draftRef.current, from, target));
+      drag.targetIndex = target;
+    }
+    if (manageAutoScroll) updateAutoScroll();
+  };
+  const updateAutoScroll = () => {
+    const drag = dragRef.current;
+    if (!drag) { stopAutoScroll(); return; }
+    const { top, height } = viewportRef.current;
+    if (height <= 0) { stopAutoScroll(); return; }
+    const direction = drag.lastPageY < top + 36 ? -1 : drag.lastPageY > top + height - 36 ? 1 : 0;
+    if (!direction) { stopAutoScroll(); return; }
+    if (autoScrollRef.current === null) autoScrollRef.current = setInterval(() => { actionsRef.current?.autoScrollTick(); }, 16);
+  };
+  const endDrag = (cancelled: boolean) => {
+    const drag = dragRef.current;
+    stopAutoScroll();
+    stopHoldTimer();
+    pressRef.current = null;
+    if (!drag) return;
+    if (cancelled) {
+      const previous = dragStartOrderRef.current;
+      if (previous) setDraftOrder(previous);
+    } else {
+      const index = draftRef.current.indexOf(drag.group);
+      if (index >= 0 && drag.targetIndex !== drag.fromIndex) setAnnouncement(`${quickFilterLabel(drag.group)} moved to position ${index + 1} of ${draftRef.current.length}.`);
+    }
+    dragRef.current = null;
+    dragStartOrderRef.current = null;
+    setDragging(null);
+    suppressClickRef.current = true;
+  };
+  const activateTile = (group: StatusFilter) => {
+    if (selectedGroup === null) {
+      setSelectedGroup(group);
+      setAnnouncement(`${quickFilterLabel(group)} selected. Choose another position to move it.`);
+      return;
+    }
+    if (selectedGroup === group) {
+      setSelectedGroup(null);
+      setAnnouncement(`${quickFilterLabel(group)} deselected.`);
+      return;
+    }
+    const from = draftRef.current.indexOf(selectedGroup), to = draftRef.current.indexOf(group);
+    if (from < 0 || to < 0 || from === to) return;
+    const next = moveGroup(draftRef.current, from, to);
+    setDraftOrder(next);
+    setAnnouncement(`${quickFilterLabel(selectedGroup)} moved to position ${to + 1} of ${next.length}.`);
+    setTimeout(() => focusControl(tileRefs.current.get(selectedGroup) ?? null), 0);
+  };
+
+  /** Ends the press, hold or drag for this tile when its first finger is no longer down. */
+  const endTracked = (group: StatusFilter, event: GestureResponderEvent | undefined, cancelled: boolean) => {
+    const drag = dragRef.current, press = pressRef.current;
+    if ((drag?.group ?? press?.group) !== group) return;
+    const touchId = drag?.touchId ?? press?.touchId ?? null;
+    if (drag) {
+      if (event && touchId !== null && touchIsDown(event, touchId)) return;
+      if (cancelled) endDrag(true);
+      else {
+        const point = pointerPosition(event, touchId);
+        if (point) updateDragPosition(point.x, point.y, false);
+        endDrag(false);
+      }
+      return;
+    }
+    if (!press || (event && touchId !== null && touchIsDown(event, touchId))) return;
+    stopHoldTimer();
+    pressRef.current = null;
+    if (cancelled) suppressClickRef.current = true;
+  };
+
+  const actions: MorePanelActions = {
+    pressIn(group, event) {
+      const touchId = firstPointerId(event);
+      const point = pointerPosition(event, touchId) ?? { x: 0, y: 0 };
+      const drag = dragRef.current;
+      if (drag) {
+        if (drag.touchId !== null && touchIsDown(event, drag.touchId)) return;
+        endDrag(false);
+      }
+      const current = pressRef.current;
+      if (current) {
+        if (current.touchId !== null && touchIsDown(event, current.touchId)) return;
+        stopHoldTimer();
+        pressRef.current = null;
+      }
+      stopHoldTimer();
+      suppressClickRef.current = false;
+      pressRef.current = { group, startX: point.x, startY: point.y, touchId, moved: false, held: false };
+      if (!sortingRef.current) holdTimerRef.current = setTimeout(() => { actionsRef.current?.holdFired(group); }, GROUP_HOLD_MS);
+    },
+    pressOut(group, event) { endTracked(group, event, false); },
+    touchCancel(group, event) { endTracked(group, event, true); },
+    touchMove(group, event) {
+      const press = pressRef.current;
+      if (!press || press.group !== group || sortingRef.current || press.held) return;
+      if (press.touchId !== null && !touchIsDown(event, press.touchId)) {
+        stopHoldTimer();
+        pressRef.current = null;
+        return;
+      }
+      const point = pointerPosition(event, press.touchId);
+      if (!point) return;
+      const distance = Math.hypot(point.x - press.startX, point.y - press.startY);
+      if (distance > 10) { stopHoldTimer(); press.moved = true; suppressClickRef.current = true; }
+    },
+    press(group) {
+      if (suppressClickRef.current) return;
+      if (sortingRef.current) activateTile(group); else onStatus(group);
+    },
+    holdFired(group) {
+      holdTimerRef.current = null;
+      const press = pressRef.current;
+      if (!press || press.group !== group || press.moved || sortingRef.current) return;
+      press.held = true;
+      suppressClickRef.current = true;
+      const visible = visibleOf(order);
+      sortBaseline.current = order;
+      sortBaselineVisible.current = visible;
+      sortingRef.current = true;
+      setSorting(true);
+      setSelectedGroup(null);
+      setAnnouncement("");
+      setDraftOrder(visible);
+      beginLift(group, press.startX, press.startY, visible);
+    },
+    moveCapture(event, gesture) {
+      const press = pressRef.current, drag = dragRef.current;
+      const anchor = drag ?? press;
+      if (anchor && anchor.touchId !== null && !touchIsDown(event, anchor.touchId)) {
+        endTracked(anchor.group, event, false);
+        return false;
+      }
+      const point = anchor ? pointerPosition(event, anchor.touchId, gesture) : null;
+      const distance = point && anchor ? Math.hypot(point.x - anchor.startX, point.y - anchor.startY)
+        : anchor && anchor.touchId === null ? Math.hypot(gesture.dx, gesture.dy) : 0;
+      if (!sortingRef.current) {
+        if (press && distance > 10) { stopHoldTimer(); press.moved = true; suppressClickRef.current = true; }
+        return false;
+      }
+      if (drag) {
+        if (drag.captured) return false;
+        if (distance > 1 || drag.claiming) { drag.claiming = true; return true; }
+        return false;
+      }
+      if (press && distance > GROUP_DRAG_START && beginLift(press.group, press.startX, press.startY, draftRef.current)) {
+        dragRef.current!.claiming = true;
+        setSelectedGroup(null);
+        const startPoint = pointerPosition(event, dragRef.current!.touchId, gesture);
+        if (startPoint) updateDragPosition(startPoint.x, startPoint.y, false);
+        return true;
+      }
+      return false;
+    },
+    grant(event, gesture) {
+      const drag = dragRef.current;
+      if (!drag) return;
+      drag.captured = true; drag.claiming = false;
+      measureViewport();
+      const point = pointerPosition(event, drag.touchId, gesture);
+      if (point) updateDragPosition(point.x, point.y, true);
+    },
+    move(event, gesture) {
+      const drag = dragRef.current;
+      if (!drag) return;
+      if (drag.touchId !== null && !touchIsDown(event, drag.touchId)) {
+        endTracked(drag.group, event, false);
+        return;
+      }
+      const point = pointerPosition(event, drag.touchId, gesture);
+      if (point) updateDragPosition(point.x, point.y, true);
+    },
+    release(event, gesture) {
+      const drag = dragRef.current;
+      if (!drag) return;
+      if (drag.touchId !== null && touchIsDown(event, drag.touchId)) return;
+      const point = pointerPosition(event, drag.touchId, gesture);
+      if (point) updateDragPosition(point.x, point.y, false);
+      endDrag(false);
+    },
+    touchEnd(event) {
+      const drag = dragRef.current, press = pressRef.current;
+      const native = event.nativeEvent as { type?: string } | undefined;
+      if (native?.type === "touchcancel") return;
+      if (drag) {
+        if (drag.touchId !== null && touchIsDown(event, drag.touchId)) return;
+        const point = pointerPosition(event, drag.touchId);
+        if (point) updateDragPosition(point.x, point.y, false);
+        endDrag(false);
+        return;
+      }
+      if (press && (press.touchId === null || !touchIsDown(event, press.touchId))) {
+        stopHoldTimer();
+        pressRef.current = null;
+      }
+    },
+    terminate() {
+      stopHoldTimer();
+      stopAutoScroll();
+      if (dragRef.current) endDrag(true);
+      else {
+        pressRef.current = null;
+        suppressClickRef.current = true;
+      }
+    },
+    autoScrollTick() {
+      const drag = dragRef.current;
+      if (!drag) { stopAutoScroll(); return; }
+      const { top, height } = viewportRef.current;
+      if (height <= 0) return;
+      const direction = drag.lastPageY < top + 36 ? -1 : drag.lastPageY > top + height - 36 ? 1 : 0;
+      if (!direction) { stopAutoScroll(); return; }
+      const maxScroll = Math.max(0, GROUP_GRID_PADDING * 2 + gridHeightRef.current - height);
+      const next = Math.max(0, Math.min(maxScroll, scrollOffsetRef.current + direction * 8));
+      if (next === scrollOffsetRef.current) return;
+      scrollOffsetRef.current = next;
+      scrollRef.current?.scrollTo?.({ y: next, animated: false });
+      updateDragPosition(drag.lastPageX, drag.lastPageY, false);
+    },
+    beginSort() {
+      if (sortingRef.current) return;
+      stopHoldTimer();
+      stopAutoScroll();
+      pressRef.current = null;
+      if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
+      const visible = visibleOf(order);
+      sortBaseline.current = order;
+      sortBaselineVisible.current = visible;
+      sortingRef.current = true;
+      setSorting(true);
+      setSelectedGroup(null);
+      setAnnouncement("");
+      setDraftOrder(visible);
+      const first = visible[0];
+      if (first) setTimeout(() => focusControl(tileRefs.current.get(first) ?? null), 0);
+    },
+    cancelSort() {
+      stopHoldTimer();
+      stopAutoScroll();
+      if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
+      sortingRef.current = false;
+      setSorting(false);
+      setSelectedGroup(null);
+      setAnnouncement("");
+      pressRef.current = null;
+      setDraftOrder(sortBaselineVisible.current);
+      setTimeout(() => focusControl(reorderRef.current), 0);
+    },
+    resetSort() {
+      if (!sortingRef.current) return;
+      stopHoldTimer();
+      stopAutoScroll();
+      pressRef.current = null;
+      if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
+      const standard = visibleOf(STANDARD_GROUP_ORDER);
+      setDraftOrder(standard);
+      setSelectedGroup(null);
+      setAnnouncement("Standard order shown. Save to keep it.");
+    },
+    saveSort() {
+      if (!sortingRef.current) return;
+      stopHoldTimer();
+      stopAutoScroll();
+      pressRef.current = null;
+      if (dragRef.current) { dragRef.current = null; dragStartOrderRef.current = null; setDragging(null); }
+      const full = remote ? applyVisibleGroupOrder(sortBaseline.current, sortBaselineVisible.current, draftRef.current) : [...draftRef.current];
+      const saved = saveSessionGroupOrder(full);
+      if (saved.persistence === "session") toast.show("Group order is kept for this app session only.");
+      else if (saved.persistence !== "device") toast.show("Group order could not be saved on this device; it lasts until Paseo restarts.");
+      sortingRef.current = false;
+      setSorting(false);
+      setSelectedGroup(null);
+      setAnnouncement("");
+      setTimeout(() => focusControl(reorderRef.current), 0);
+    },
+  };
+  actionsRef.current = actions;
+
+  const responder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onStartShouldSetPanResponderCapture: () => false,
+    onMoveShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponderCapture: (event, gesture) => actionsRef.current?.moveCapture(event, gesture) ?? false,
+    onPanResponderGrant: (event, gesture) => { actionsRef.current?.grant(event, gesture); },
+    onPanResponderMove: (event, gesture) => { actionsRef.current?.move(event, gesture); },
+    onPanResponderRelease: (event, gesture) => { actionsRef.current?.release(event, gesture); },
+    onPanResponderEnd: (event) => { actionsRef.current?.touchEnd(event); },
+    onPanResponderTerminate: () => { actionsRef.current?.terminate(); },
+    onPanResponderTerminationRequest: () => false,
+  }), []);
+
+  useEffect(() => {
+    displayOrder.forEach((group, index) => {
+      const pair = animatedCell(group), position = cellPosition(index);
+      const previous = previousCells.current.get(group);
+      const changed = !previous || Math.abs(previous.x - position.x) > 0.5 || Math.abs(previous.y - position.y) > 0.5;
+      previousCells.current.set(group, position);
+      pair.x.stopAnimation?.(); pair.y.stopAnimation?.();
+      if (!changed || reduceMotion || !sortingRef.current || draggingRef.current === group) {
+        pair.x.setValue(position.x); pair.y.setValue(position.y);
+      } else {
+        Animated.parallel([
+          Animated.timing(pair.x, { toValue: position.x, duration: GROUP_ANIMATION_MS, easing: Easing.out(Easing.cubic), useNativeDriver: false }),
+          Animated.timing(pair.y, { toValue: position.y, duration: GROUP_ANIMATION_MS, easing: Easing.out(Easing.cubic), useNativeDriver: false }),
+        ]).start();
+      }
+    });
+  }, [displayOrder, gridWidthValue, rowHeights, reduceMotion]);
+
+  useEffect(() => {
+    const previous = previousGridHeightRef.current;
+    previousGridHeightRef.current = gridHeight;
+    gridHeightAnim.stopAnimation?.();
+    if (!sortingRef.current || reduceMotion || Math.abs(previous - gridHeight) <= 0.5) {
+      gridHeightAnim.setValue(gridHeight);
+    } else {
+      Animated.timing(gridHeightAnim, { toValue: gridHeight, duration: GROUP_ANIMATION_MS, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+    }
+  }, [gridHeight, reduceMotion]);
+
+  useEffect(() => {
+    if (!sorting) { sortInterceptor.current = null; return undefined; }
+    const intercept = () => { actionsRef.current?.cancelSort(); return true; };
+    sortInterceptor.current = intercept;
+    return () => { if (sortInterceptor.current === intercept) sortInterceptor.current = null; };
+  }, [sorting, sortInterceptor]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return undefined;
+    const document = (globalThis as { document?: WebEventTarget }).document;
+    if (!document) return undefined;
+    // Keep the non-passive touchmove listener present from before the touch starts: mobile Safari decides whether a
+    // gesture may scroll at its start, so adding it only after the 400 ms hold is too late to cancel that touch.
+    const prevent = (event: { cancelable?: boolean; preventDefault(): void }) => {
+      if (sortingRef.current && event.cancelable !== false) event.preventDefault();
+    };
+    document.addEventListener("contextmenu", prevent, true);
+    document.addEventListener("selectstart", prevent, true);
+    document.addEventListener("touchmove", prevent, { passive: false, capture: true });
+    return () => {
+      document.removeEventListener("contextmenu", prevent, true);
+      document.removeEventListener("selectstart", prevent, true);
+      document.removeEventListener("touchmove", prevent, true);
+    };
+  }, []);
+
+  useEffect(() => () => {
+    stopHoldTimer();
+    stopAutoScroll();
+    pressRef.current = null;
+    dragRef.current = null;
+    dragStartOrderRef.current = null;
+  }, []);
+
+  const renderTile = (filter: StatusFilter, index: number) => <MoreItem key={filter} ref={tileRefFor(filter)} testID={`kontor-switch-more-${filter}`}
+    label={quickFilterLabel(filter)} icon={QUICK_FILTER_ICONS[filter]} iconColor={groupStatusInk(filter, colors)}
+    iconNode={filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" /> : undefined}
+    help={stateHelp(filter, shown[filter])} selected={status === filter} count={shown[filter]?.text} colors={colors}
+    trailingWidth={countWidths[filter]}
+    sorting={sorting} position={index} total={total} selectedForMove={selectedGroup === filter}
+    onPress={() => { actionsRef.current?.press(filter); }}
+    onPressIn={(event) => { actionsRef.current?.pressIn(filter, event); }}
+    onPressOut={(event) => { actionsRef.current?.pressOut(filter, event); }}
+    onTouchEnd={(event) => { actionsRef.current?.pressOut(filter, event); }}
+    onTouchCancel={(event) => { actionsRef.current?.touchCancel(filter, event); }}
+    onTouchMove={(event) => { actionsRef.current?.touchMove(filter, event); }} />;
+
+  const sortButton = (label: string, testID: string, onPress: () => void, primary = false) => <Pressable key={testID} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexGrow: 1, flexShrink: 0, minHeight: CONTROL_HEIGHT, paddingHorizontal: 8, borderRadius: 8,
+      alignItems: "center", justifyContent: "center", borderWidth: primary ? 2 : 1, opacity: pressed ? 0.85 : 1,
+      borderColor: focused ? colors.foreground : primary ? colors.accent : colors.border,
+      backgroundColor: primary ? colors.accent : undefined })}>
+    <Text style={{ color: primary ? colors.accentForeground : colors.foreground, fontSize: 13, fontWeight: "600", textAlign: "center" }}>{label}</Text>
+  </Pressable>;
+
+  const noSelect = Platform.OS === "web" ? { userSelect: "none" as const } : {};
+  const trailingFor = (group: StatusFilter) => countWidths[group] && countWidths[group]! > 0 ? countWidths[group]! : 16;
+  const liftedContents = (group: StatusFilter) => {
+    const ink = textPrimary(colors);
+    return <>
+      <Icon name={QUICK_FILTER_ICONS[group]} size={16} color={ink} />
+      <Text style={{ flex: 1, color: ink, fontSize: 12, lineHeight: 16 }}>{quickFilterLabel(group)}</Text>
+      <View style={{ width: trailingFor(group), flexShrink: 0, alignItems: "center", justifyContent: "center", overflow: "visible" }}>
+        <Icon name="GripVertical" size={16} color={ink} />
+      </View>
+    </>;
+  };
+
+  return <View testID="kontor-switch-more-panel" style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
+    <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
+      scrollEnabled={Platform.OS === "web" ? true : !sorting}
+      onScroll={(event) => { scrollOffsetRef.current = event.nativeEvent.contentOffset.y; }}
+      onLayout={(event) => { viewportRef.current = { ...viewportRef.current, height: event.nativeEvent.layout.height }; }}
+      style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ padding: GROUP_GRID_PADDING }}>
+      <Animated.View
+        testID="kontor-switch-more-grid"
+        role="group"
+        accessibilityLabel="Session groups"
+        {...(Platform.OS === "web" ? { onContextMenu: (event: { preventDefault(): void }) => event.preventDefault() } as object : {})}
+        {...responder.panHandlers}
+        onLayout={(event) => { const next = event.nativeEvent.layout.width; if (Math.abs(next - gridWidth) > 0.5) setGridWidth(next); }}
+        style={{ height: gridHeightAnim, position: "relative", ...noSelect, ...(Platform.OS === "web" ? { touchAction: sorting ? "none" : "auto" } : {}) }}>
+        {displayOrder.flatMap((filter, index) => {
+          const position = cellPosition(index), height = rowHeightAt(index), cell = animatedCell(filter), lifted = draggingGroup === filter;
+          return [
+            ...(lifted ? [<View key={`${filter}:placeholder`} testID={`kontor-switch-more-placeholder-${filter}`} accessible accessibilityLabel={`Empty cell, position ${index + 1} of ${total}`}
+              pointerEvents="none" style={{ position: "absolute", left: position.x, top: position.y, width: cellWidth, height, borderRadius: 7, overflow: "hidden",
+                borderWidth: selectedBorder(colors), borderStyle: "dashed", borderColor: textPrimary(colors) }}>
+              <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: colors.accent, opacity: 0.18 }} />
+            </View>] : []),
+            <Animated.View key={filter} testID={`kontor-switch-more-cell-${filter}`} style={{ position: "absolute", left: 0, top: 0, width: cellWidth, height,
+              opacity: lifted ? 0 : 1, transform: [{ translateX: cell.x }, { translateY: cell.y }], ...noSelect }}>
+              {renderTile(filter, index)}
+            </Animated.View>,
+          ];
+        })}
+        {savedVisible.map((filter) => {
+          const active = status === filter, ink = active ? textPrimary(colors) : undefined;
+          return <View key={`measure:${filter}`} testID={`kontor-switch-measure-${filter}`}
+            pointerEvents="none" accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+            {...(Platform.OS === "web" ? { "aria-hidden": true } as object : {})}
+            onLayout={(event) => { measureTile(filter, event.nativeEvent.layout.height); }}
+            style={{ position: "absolute", left: 0, top: 0, width: cellWidth, minHeight: CONTROL_HEIGHT, opacity: 0, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 7,
+              ...outlineFrame(colors, active, 8), backgroundColor: active ? colors.surface2 : colors.surface1 }}>
+            {ink ? <Icon name={QUICK_FILTER_ICONS[filter]} size={16} color={ink} />
+              : filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" />
+              : <Icon name={QUICK_FILTER_ICONS[filter]} size={16} color={groupStatusInk(filter, colors)} />}
+            <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{quickFilterLabel(filter)}</Text>
+            {shown[filter]?.text ? <Text testID={`kontor-switch-measure-count-${filter}`} onLayout={(event) => { measureCount(filter, event.nativeEvent.layout.width); }}
+              style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{shown[filter].text}</Text> : null}
+          </View>;
+        })}
+      </Animated.View>
+    </ScrollView>
+    {sorting
+      ? <View testID="kontor-switch-more-sort-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, minHeight: CONTROL_HEIGHT, marginTop: 4, paddingHorizontal: GROUP_GRID_PADDING }}>
+          {sortButton("Reset", "kontor-switch-sort-reset", () => actionsRef.current?.resetSort())}
+          {sortButton("Cancel", "kontor-switch-sort-cancel", () => actionsRef.current?.cancelSort())}
+          {sortButton("Save", "kontor-switch-sort-save", () => actionsRef.current?.saveSort(), true)}
+        </View>
+      : <View testID="kontor-switch-more-actions" style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: CONTROL_HEIGHT, marginTop: 4, paddingHorizontal: GROUP_GRID_PADDING }}>
+          {remote ? <View style={{ flex: 1 }} /> : <View style={{ flex: 1, minHeight: CONTROL_HEIGHT }}>
+            <MoreItem testID="kontor-switch-more-sessions" label="Open in Sessions" icon="List" help="Open this list in Sessions with the current filter and search."
+              selected={false} colors={colors} onPress={onSessions} />
+          </View>}
+          <IconButton ref={reorderRef} testID="kontor-switch-reorder-groups" label="Reorder groups" icon="GripVertical" colors={colors} onPress={() => actionsRef.current?.beginSort()} />
+        </View>}
+    <Text testID="kontor-switch-sort-announcement" role="status" aria-live="polite" accessibilityLiveRegion="polite"
+      style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", opacity: 0 }}>{announcement}</Text>
+    {draggingGroup ? <Animated.View pointerEvents="none" testID="kontor-switch-more-lifted" style={{ position: "absolute", left: 0, top: 0, width: cellWidth, height: dragRef.current?.height ?? CONTROL_HEIGHT,
+      zIndex: 20, elevation: 16, transform: [{ translateX: liftX }, { translateY: liftY }, { scale: 1.06 }],
+      shadowColor: "#000", shadowOpacity: 0.3, shadowRadius: 10, shadowOffset: { width: 0, height: 6 }, ...noSelect }}>
+      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 7, ...outlineFrame(colors, true, 8), backgroundColor: colors.surface2 }}>
+        {liftedContents(draggingGroup)}
+      </View>
+    </Animated.View> : null}
+  </View>;
 }
 
-function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref }: { label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View> }) {
-  const hint = useActionHelp(help, ref), ink = selected ? textPrimary(colors) : undefined;
-  return <Pressable {...hint.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={count ? `${label}, ${count}` : label} aria-pressed={selected} accessibilityState={{ selected }}
-    onPress={() => { hint.dismiss(); onPress(); }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexBasis: "48%", flexGrow: 1, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
-      borderRadius: 7, ...outlineFrame(colors, selected || nativeFocus(focused), 8), backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
+function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref, sorting = false, position = 0, total = 0, selectedForMove = false, trailingWidth, onPressIn, onPressOut, onTouchEnd, onTouchCancel, onTouchMove }: {
+  label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View>;
+  sorting?: boolean; position?: number; total?: number; selectedForMove?: boolean; trailingWidth?: number;
+  onPressIn?(event: GestureResponderEvent): void; onPressOut?(event: GestureResponderEvent): void; onTouchEnd?(event: GestureResponderEvent): void;
+  onTouchCancel?(event: GestureResponderEvent): void; onTouchMove?(event: GestureResponderEvent): void;
+}) {
+  const hint = useControlHelp(sorting ? "" : help, ref), active = sorting ? selectedForMove : selected, ink = active ? textPrimary(colors) : undefined;
+  const labelText = sorting ? `${label}, position ${position + 1} of ${total}` : count ? `${label}, ${count}` : label;
+  // Sort mode keeps the exact trailing room the count has in normal mode, so the label wraps and the row keeps its height.
+  const trailing = sorting ? (trailingWidth && trailingWidth > 0 ? trailingWidth : 16) : 0;
+  return <Pressable {...hint.bindings} {...NO_PRESS_DELAY} testID={testID} accessibilityRole="button" accessibilityLabel={labelText} aria-pressed={active} accessibilityState={{ selected: active }}
+    onPressIn={onPressIn} onPressOut={onPressOut} onPress={() => { hint.dismiss(); onPress(); }} onTouchMove={onTouchMove}
+    onTouchEnd={onTouchEnd ?? onPressOut} onTouchCancel={onTouchCancel ?? onPressOut}
+    onPointerCancel={(event) => {
+      // A second finger's pointercancel must not end the first finger's press or drag.
+      const primary = (event as unknown as { nativeEvent?: { isPrimary?: boolean } }).nativeEvent?.isPrimary;
+      if (primary === false) return;
+      (onTouchCancel ?? onPressOut)?.(event as unknown as GestureResponderEvent);
+    }}
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: "100%", height: "100%", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
+      borderRadius: 7, ...outlineFrame(colors, active || nativeFocus(focused), 8), backgroundColor: pressed || active ? colors.surface2 : colors.surface1 })}>
     {ink ? <Icon name={icon} size={16} color={ink} /> : iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
     <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{label}</Text>
-    {count ? <Text style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
+    {sorting ? <View style={{ width: trailing, flexShrink: 0, alignItems: "center", justifyContent: "center", overflow: "visible" }}>
+        <Icon name="GripVertical" size={16} color={ink ?? colors.foregroundMuted} />
+      </View>
+      : count ? <Text style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
   </Pressable>;
 }
 
@@ -355,6 +1016,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
   // A switcher asks "where was I", so it opens on Recent; the sidebar is a standing navigator and opens on Last activity.
   const [picked, setStatus] = useState<StatusFilter | null>(null);
   const [more, setMore] = useState(false);
+  const groupOrder = useSessionGroupOrder();
+  const sortInterceptor = useRef<(() => boolean) | null>(null);
   const chosen = useRef<View | null>(null), filter = useRef<View | null>(null), firstFocus = useRef<View | null>(null);
   const [searching, setSearching] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -405,6 +1068,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
   // A state only the original server can tell, chosen before it went away, must not leave this list empty.
   const chosenState = remote && picked !== null && NOT_REMOTE.includes(picked) ? null : picked;
   const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
+  const visibleGroupOrder = useMemo(() => remote ? groupOrder.order.filter((filter) => !NOT_REMOTE.includes(filter)) : [...groupOrder.order], [groupOrder.order, remote]);
+  const quickGroupOrder = useMemo(() => visibleGroupOrder.slice(0, 10), [visibleGroupOrder]);
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
   const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory);
   const readComplete = directoryReadComplete(directory);
@@ -514,12 +1179,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
     if (more) { setMore(false); setTimeout(() => focusControl(filter.current), 0); return; }
     creation.current.open = false; onClose();
   };
+  const beforeDismiss = () => sortInterceptor.current?.() ?? false;
   const showView = (next: StatusFilter = status, search = query.trim()) =>
     onShowView({ status: next, query: search, ...(project ? { folderId: project.id } : {}) });
   // Provider blocked is answered by exact-ID refusal reads, which only Kontor's Sessions makes.
   const choose = (next: StatusFilter) => { if (next === "provider_blocked") { showView(next); return; } setStatus(next); setMore(false); setRevealed(false);
-    // ASMA-8851-D3: closing the popover takes focus to the chosen state's tile, or to Filter for a state without one.
-    if (more) setTimeout(() => focusControl((MORE_STATUS_FILTERS.includes(next) ? filter : chosen).current), 0); };
+    // ASMA-8851-D3: closing the popover takes focus to the chosen state's tile, or to Filter for a state outside the ten quick groups.
+    if (more) setTimeout(() => focusControl((!quickGroupOrder.includes(next) ? filter : chosen).current), 0); };
   const favorite = async (entry: DirectoryEntry) => {
     const has = preferences.favorites.includes(entry.id);
     const ok = await organization.save({ favorites: has ? preferences.favorites.filter((id) => id !== entry.id) : [...preferences.favorites, entry.id] });
@@ -600,7 +1266,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
     </View>;
   // 8px above and below the tiles: the header's own 6px gap and these 2px.
   const tools = <>
-    <View style={{ paddingVertical: 2 }}><SwitchStrip remote={remote} otherServer={otherServer} colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} filterRef={filter} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => setMore((value) => !value)} onKontor={onOverview} /></View>
+    <View style={{ paddingVertical: 2 }}><SwitchStrip remote={remote} otherServer={otherServer} colors={colors} status={status} counts={counts} more={more} quick={quickGroupOrder} chosenRef={chosen} filterRef={filter} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => setMore((value) => !value)} onKontor={onOverview} /></View>
     {/* Names the chosen state over the search, in the rows' own title style; the tiles show it only as an icon. */}
     {selection.selecting && boundHeight <= SHORT_ROOT ? null
       : <Text testID="kontor-switch-view-name" accessibilityRole="header" style={{ ...ROW_TITLE, color: colors.foreground, fontWeight: "400" }}>{quickFilterLabel(status)}</Text>}
@@ -622,9 +1288,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
   const placement: MenuPlacement = popover ? { align: "stretch", width: 0, margin: 0, maxHeight: Math.max(200, popoverBodyHeight(window.height, compact, 20) - 110) }
     : compact || sidebar && !otherServer ? { align: "stretch", width: 0, margin: 8 } : { align: "end", width: 360 };
   const overlay = more && root && rootSize ? <AnchoredMenu dialog testID="kontor-switch-filters" label="All filters" anchor={filter} root={root} rootSize={rootSize} initialFocus={firstFocus}
-    placement={placement} colors={colors} onClose={() => setMore(false)}>
+    placement={placement} colors={colors} beforeDismiss={beforeDismiss} overflowVisible onClose={() => setMore(false)}>
     <MorePanel key={hostId} initialFocus={firstFocus} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts}
-      archiveRead={directory.includeArchived} query={query} scoped={!!project} onStatus={choose} onSessions={() => showView()} />
+      archiveRead={directory.includeArchived} query={query} scoped={!!project} order={groupOrder.order} sortInterceptor={sortInterceptor} onStatus={choose} onSessions={() => showView()} />
   </AnchoredMenu> : null;
   // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
   // A pending decision must be visible even if its chat has dropped out of Last visited.
@@ -783,7 +1449,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
   if (remote) {
-    return { label: "Server sessions", footer: null, overlay, dismiss, header: <View style={{ gap: 6, paddingBottom: 4 }}>
+    return { label: "Server sessions", footer: null, overlay, dismiss, beforeDismiss, header: <View style={{ gap: 6, paddingBottom: 4 }}>
       {installation === "" && hostStatus === "online" ? <Action small colors={colors} label="Retry Kontor connection" onPress={() => setCheck(n => n + 1)} /> : null}
       {tools}
     </View>, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>
@@ -791,7 +1457,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
     </SessionPulseContext.Provider> };
   }
   if (pendingHost || (folder && !project)) {
-    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, overlay: null, dismiss, body:
+    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, overlay: null, dismiss, beforeDismiss, body:
       <View style={{ gap: 8, padding: 10 }}>
         <Text style={{ color: colors.foregroundMuted }}>{pendingHost ? "Checking the Kontor host…" :
           sameHost ? "Saved project unavailable on this host." : unavailable}</Text>
@@ -809,9 +1475,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory:
       }} />;
     return { label: "Projects", header: null, body: popover ? content :
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 5, paddingBottom: 20 }}>{content}</ScrollView>,
-      footer: null, overlay: null, dismiss: () => setPanel(null) };
+      footer: null, overlay: null, dismiss: () => setPanel(null), beforeDismiss };
   }
-  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{counted(<>{body}{layers}</>)}</SessionPulseContext.Provider>, footer, overlay: mode === "switch" ? overlay : null, dismiss };
+  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{counted(<>{body}{layers}</>)}</SessionPulseContext.Provider>, footer, overlay: mode === "switch" ? overlay : null, dismiss, beforeDismiss };
 }
 
 /** Board C1's Details for a switcher row: its full values, read-only. Kontor's own Details adds placement, plan and retirement. */
@@ -831,8 +1497,8 @@ function SwitchDetails({ capacity, entry, colors, clock, opened, totals, stale, 
 
 /** The Kontor screen's sheet around the shared body; closing it returns focus to its trigger. */
 export function StartSwitchSheet({ anchor, root, rootSize, onClose, ...props }: Omit<StartSwitchProps, "popover"> & { anchor: RefObject<View | null>; root: RefObject<View | null>; rootSize: MenuSize }) {
-  const { label, header, body, footer, overlay, dismiss } = useStartSwitch({ ...props, root, rootSize, frameHeight: rootSize.height, onClose: () => { onClose(); setTimeout(() => focusControl(anchor.current), 0); } });
-  return <><AnchoredMenu testID="kontor-switch-sheet" dialog anchor={anchor} root={root} rootSize={rootSize} colors={props.colors} label={label} onClose={dismiss}
+  const { label, header, body, footer, overlay, dismiss, beforeDismiss } = useStartSwitch({ ...props, root, rootSize, frameHeight: rootSize.height, onClose: () => { onClose(); setTimeout(() => focusControl(anchor.current), 0); } });
+  return <><AnchoredMenu testID="kontor-switch-sheet" dialog anchor={anchor} root={root} rootSize={rootSize} colors={props.colors} label={label} beforeDismiss={beforeDismiss} onClose={dismiss}
     placement={props.compact ? { align: "stretch", width: 0, cover: true } : { align: "end", width: 420, maxHeight: 640 }} header={header}>
     {body}
     {footer}

@@ -35,10 +35,10 @@ export function quickFilterLabel(status: StatusFilter): string {
  * targets; a target never shrinks to fit, so a row without room for one whole tile shows none and More reaches them all.
  * A chosen shortcut past them takes the last tile; a state from More or Filters never becomes a shortcut.
  */
-export function visibleQuickFilters(width: number, selected: StatusFilter, target: number, gap = 4): StatusFilter[] {
-  const slots = Math.max(0, Math.min(QUICK_STATUS_FILTERS.length, Math.floor((width + gap) / (target + gap)) - 2));
-  const visible = QUICK_STATUS_FILTERS.slice(0, slots);
-  if (slots && QUICK_STATUS_FILTERS.includes(selected) && !visible.includes(selected)) visible[slots - 1] = selected;
+export function visibleQuickFilters(width: number, selected: StatusFilter, target: number, gap = 4, quick: readonly StatusFilter[] = QUICK_STATUS_FILTERS): StatusFilter[] {
+  const slots = Math.max(0, Math.min(quick.length, Math.floor((width + gap) / (target + gap)) - 2));
+  const visible = quick.slice(0, slots);
+  if (slots && quick.includes(selected) && !visible.includes(selected)) visible[slots - 1] = selected;
   return visible;
 }
 

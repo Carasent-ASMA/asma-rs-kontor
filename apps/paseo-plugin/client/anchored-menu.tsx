@@ -87,6 +87,10 @@ export function measureMenu(root: Measurable | null, anchor: Measurable | null, 
 type AnchoredMenuProps = {
   anchor: RefObject<View | null>; root: RefObject<View | null>; rootSize: MenuSize; placement: MenuPlacement;
   onClose: () => void; colors: Colors; label: string; dialog?: boolean; selection?: "single" | "multiple"; contentRole?: "note"; trapFocus?: boolean; focusSearch?: boolean; initialFocus?: RefObject<View | null>; returnFocus?: boolean; testID?: string; header?: ReactNode; children: ReactNode;
+  /** Escape or hardware Back asks this first; true keeps the panel open (a nested sort mode consumed it). */
+  beforeDismiss?: () => boolean;
+  /** A drag preview may float above the panel; normal menus clip their content to the rounded frame. */
+  overflowVisible?: boolean;
 };
 
 /**
@@ -102,12 +106,13 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
   return <AnchoredPanel key={`${props.dialog ? "dialog" : "menu"}:${triggerKey(props.anchor)}`} {...props} />;
 }
 
-function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, label, dialog = false, selection, contentRole, trapFocus = false, focusSearch = false, initialFocus, returnFocus = true, testID, header, children }: AnchoredMenuProps) {
+function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, label, dialog = false, selection, contentRole, trapFocus = false, focusSearch = false, initialFocus, returnFocus = true, testID, header, children, beforeDismiss, overflowVisible = false }: AnchoredMenuProps) {
   const itemsSelector = selection ? '[role="radio"], [role="checkbox"]' : ITEMS;
   const [frame, setFrame] = useState<MenuFrame | null>(null);
   const token = useRef(0);
   const panel = useRef<View | null>(null);
   const close = useRef(onClose); close.current = onClose;
+  const intercept = useRef(beforeDismiss); intercept.current = beforeDismiss;
   // Closing must restore focus even when a background client has paused paint frames.
   const restoreFocus = () => { if (returnFocus) queueMicrotask(() => focusControl(anchor.current)); };
   useEffect(() => {
@@ -124,7 +129,10 @@ function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, lab
     const first = search ?? initialFocus?.current ?? (selection ? (panel.current as unknown as FocusTarget | null)?.querySelectorAll?.('[aria-checked="true"]')?.[0] : null) ?? items?.[0]; if (first) first.focus?.();
   }, [frame !== null]);
   useEffect(() => {
-    const back = BackHandler.addEventListener("hardwareBackPress", () => { close.current(); if (selection || contentRole) restoreFocus(); return true; });
+    const back = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (intercept.current?.()) return true;
+      close.current(); if (selection || contentRole) restoreFocus(); return true;
+    });
     const document = (globalThis as { document?: KeyTarget }).document;
     const self = {};
     openPanels++;
@@ -135,6 +143,7 @@ function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, lab
       const editing = panelEditingTarget(node, document?.activeElement);
       if (event.key === "Escape") {
         if (panelNestedComboboxTarget(node, document?.activeElement)) return;
+        if (intercept.current?.()) { event.preventDefault(); event.stopPropagation(); consumeEscapeRelease(document); return; }
         event.preventDefault(); event.stopPropagation(); consumeEscapeRelease(document); close.current(); restoreFocus(); return;
       }
       if (event.key === "Tab") {
@@ -169,7 +178,7 @@ function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, lab
       onPress={() => { close.current(); restoreFocus(); }} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }} />
     {frame ? <View ref={panel} testID={testID} role={contentRole ?? (dialog ? "dialog" : selection ? selection === "multiple" ? "group" : "radiogroup" : "menu")} accessibilityLabel={label} accessibilityViewIsModal={Platform.OS !== "web" && Boolean(dialog || selection)} aria-modal={dialog || undefined} tabIndex={dialog ? -1 : undefined}
       style={{ position: "absolute", left: frame.left, width: frame.width, ...(frame.bottom != null ? { bottom: frame.bottom } : { top: frame.top }), maxHeight: frame.maxHeight,
-        borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 5, backgroundColor: colors.surface1, overflow: "hidden",
+        borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 5, backgroundColor: colors.surface1, overflow: overflowVisible ? "visible" : "hidden",
         shadowColor: "#000", shadowOpacity: 0.25, shadowRadius: 14, shadowOffset: { width: 0, height: 8 }, elevation: 8 }}>
       {header}
       {children}
