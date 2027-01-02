@@ -4,6 +4,9 @@ import { z } from "zod";
 import { limitNoteKind, limitSwitchSettings, permissionLevel, VENDORS, type NextVendor } from "../shared/limit-switch";
 import { createChoiceProblem, createProviders } from "../shared/session-create";
 import { connected, openLocal } from "./capacity-host";
+import { publicModel } from "./capacity-reports";
+import { rememberMove } from "./automatic-moves";
+import type { RouteEvidenceService } from "./capacity-route-evidence";
 import { hasRouteOwner } from "./labels";
 import type { SwitchSession } from "./session-switch";
 
@@ -57,6 +60,8 @@ type Deps = {
   readyVendors?: (hostId: string) => Promise<ReadonlySet<string> | null>;
   wait?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => number;
+  /** Optional private durable route store for move receipts surviving restart. */
+  routeEvidence?: RouteEvidenceService | null;
 };
 
 async function zerosubReady(hostId: string): Promise<ReadonlySet<string> | null> {
@@ -103,7 +108,7 @@ function handoff(agentId: string, from: string, to: string): string {
  * label to kontord; both are left alone.
  */
 export function contributeLimitSwitch(server: PluginServerContext, switchSession: SwitchSession, deps: Deps = {}): () => void {
-  const { readyVendors = zerosubReady, wait = pause, now = Date.now } = deps;
+  const { readyVendors = zerosubReady, wait = pause, now = Date.now, routeEvidence = null } = deps;
   const settings = server.registerSettings(limitSwitchSettings);
   const stopping = new AbortController();
   /** The chats being followed, each with the turn end that came meanwhile. */
@@ -165,6 +170,8 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         : level < 0 || level > ceiling ? "its permission mode in Settings is not known to be as strict as this chat's"
         : createChoiceProblem([target], { provider: choice.provider, model: choice.model, effort: choice.effort, modeId: choice.mode });
       if (why) { skipped.push(`${name}: ${why.replace(/\.$/, "")}`); continue; }
+      const started = now();
+      const from = agent.provider, fromModel = publicModel(agent.model);
       const outcome = await switchSession({
         agentId: agent.id, expectedProvider: agent.provider, expectedModel: agent.model ?? null, expectedWorkspaceId: agent.workspaceId ?? null,
         provider: choice.provider, model: choice.model, thinkingOptionId: choice.effort, modeId: choice.mode,
@@ -176,7 +183,13 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         const row = openRow(await tail(paseo, agent.id), agent.provider, now());
         return typeof row === "object" && row.id === rowId ? null : "The chat changed.";
       } });
-      if (outcome.state === "switched") return null;
+      if (outcome.state === "switched") {
+        if (outcome.agentId === agent.id && outcome.provider === choice.provider) {
+          await rememberMove(server, { host: self, agent: agent.id, row: rowId, from, fromModel, to: choice.provider,
+            toModel: publicModel(outcome.model), start: started, end: now() }, routeEvidence);
+        }
+        return null;
+      }
       if (outcome.state === "queued") return `Messages are waiting in this chat's queue. It moves to ${name} after them.`;
       // The chat went on without this row: it moved after all, or a person took it over. Paseo shows both.
       const row = openRow(await tail(paseo, agent.id), agent.provider, now());

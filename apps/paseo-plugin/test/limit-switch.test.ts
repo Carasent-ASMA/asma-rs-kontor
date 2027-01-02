@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { recentSwitches } from "../server/capacity-reports";
 import { contributeLimitSwitch } from "../server/limit-switch";
 import { limitNoteKind, limitSwitchSettingsSchema, type NextVendor } from "../shared/limit-switch";
 import type { SwitchInput, SwitchOptions, SwitchSession } from "../server/session-switch";
@@ -49,8 +50,8 @@ function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as Readonly
   Object.assign(paseo.agents, { create });
   const registerSettings = () => ({ read: async () => ({ status: "ready", values: limitSwitchSettingsSchema.parse({ next }) }) });
   let hook!: (event: unknown, context: unknown) => Promise<void>;
-  const stop = contributeLimitSwitch({ registerSettings, addHook: (_name: string, handler: typeof hook) => { hook = handler; return () => {}; } } as unknown as PluginServerContext,
-    switchSession as unknown as SwitchSession, { readyVendors: async () => ready, now: () => clock, wait: async (ms) => { clock += ms; onWait.shift()?.(); await new Promise((done) => setImmediate(done)); } });
+  const server = { registerSettings, addHook: (_name: string, handler: typeof hook) => { hook = handler; return () => {}; } } as unknown as PluginServerContext;
+  const stop = contributeLimitSwitch(server, switchSession as unknown as SwitchSession, { readyVendors: async () => ready, now: () => clock, wait: async (ms) => { clock += ms; onWait.shift()?.(); await new Promise((done) => setImmediate(done)); } });
   stops.push(stop);
   const settle = async () => { for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done)); };
   const ended = (turnId: string) => hook({ agent: { id: AGENT, provider: agent.provider, background: false }, turnId, outcome: { kind: "completed" } }, { paseo });
@@ -58,10 +59,28 @@ function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as Readonly
     await hook({ agent: { id: AGENT, provider: agent.provider, background: false, ...patch }, turnId: TURN, outcome }, { paseo });
     await settle();
   };
-  return { entries, agent, appended, onWait, providers, switchSession, create, end, hook: ended, stop };
+  return { server, entries, agent, appended, onWait, providers, switchSession, create, end, hook: ended, stop };
 }
 
 describe("contributeLimitSwitch", () => {
+  it("attributes only the confirmed move in this host, worker, chat and exhausted turn", async () => {
+    const f = fixture();
+    f.entries.push(zerosubRow());
+    await f.end();
+    const read = (rows = f.entries, host = "host", chat = AGENT, worker = f.server) =>
+      recentSwitches(rows, chat, host, null, worker).events.find(event => event.route?.kind === "provider");
+    expect(read()).toMatchObject({ reason: "exhausted", route: { automatic: true, from: "Claude", to: "Codex" } });
+    expect(read(f.entries, "elsewhere")?.reason).toBe("unknown");
+    expect(read(f.entries, "host", "other")?.reason).toBe("unknown");
+    expect(read(f.entries, "host", AGENT, fixture().server)?.reason).toBe("unknown");
+    expect(read(f.entries.filter(row => row.item.type !== "plugin"))?.reason).toBe("unknown");
+    expect(read(f.entries.map(row => row.item.type === "provider_switch" ?
+      { ...row, timestamp: iso(AT + 600_000) } : row))?.reason).toBe("unknown");
+    expect(read(f.entries.map(row => row.item.type === "provider_switch" ?
+      { ...row, item: { ...row.item, toProvider: "opencode" } } : row))?.reason).toBe("unknown");
+    expect(read([zerosubRow(), ...f.entries])?.reason).toBe("unknown");
+  });
+
   it("moves the same chat once to the first vendor with room, after ZeroSub's late row", async () => {
     const f = fixture();
     f.onWait.push(() => {}, () => { f.entries.push(zerosubRow({ detail: "Or continue on ChatGPT in a new agent from the account button." })); });

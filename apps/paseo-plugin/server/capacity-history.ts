@@ -9,8 +9,9 @@ import {
   type CapacityHistory, type HistoryCoverage, type HistoryLimit, type HistoryPoint,
   type HistoryPointQuality, type HistoryRange, type HistorySeries,
 } from "../shared/capacity-history";
+import { readCapacityRecords } from "./capacity-records";
 import { readConfig } from "./config";
-import { safeProviderName, safeWindowLabel, type HistoryRouting } from "./capacity-reports";
+import { safeHistoryProviderName, safeWindowLabel, type HistoryRouting } from "./capacity-reports";
 import { createOpaqueIdentity, type OpaqueIdentity } from "./opaque-identity";
 
 const instant = z.number().int().min(0).max(8.64e15);
@@ -48,7 +49,7 @@ const storedPoint = z.object({
 const storedSeries = z.object({
   host: key, source: origin, provider: z.string().min(1).max(48),
   account: key, tag, window: z.string().min(1).max(64),
-}).strict().refine(series => safeProviderName(series.provider) && safeWindowLabel(series.window), {
+}).strict().refine(series => safeHistoryProviderName(series.provider) && safeWindowLabel(series.window), {
   message: "Stored capacity metadata is not an allowlisted provider and normalized window.",
 });
 const storedSegment = z.object({ host: key, source: origin, from: instant, to: instant, status: z.enum(["ok", "partial"]) }).strict();
@@ -211,7 +212,9 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
   function seriesFor(store: Store, hostId: string, row: CapacityRow, source: "paseo" | "zerosub", window: CapacityRow["windows"][number], identity: OpaqueIdentity): StoreSeries | null {
     if (!window.key || !row.key) return null;
     const provider = row.label.split(" · ")[0] ?? "Other";
-    if (!safeProviderName(provider) || !safeWindowLabel(window.label)) return null;
+    // Display-only providers such as OpenCode are shown live but never written
+    // to history.json, so the prior plugin version can still read and write it.
+    if (!safeHistoryProviderName(provider) || !safeWindowLabel(window.label)) return null;
     const existing = store.series[window.key];
     if (existing && (existing.host !== hostId || existing.account !== row.key || existing.window !== window.label || existing.source !== source)) return null;
     const value: StoreSeries = {
@@ -359,9 +362,14 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
       const from = span.from.getTime(), to = span.to.getTime();
       const store = await readStore();
       const bySeries = new Map<string, HistoryPoint[]>();
+      const storedBySeries = new Map<string, StorePoint[]>();
       for (const point of store.points) {
         const series = store.series[point.s];
-        if (!series || series.host !== hostId || point.a < from || point.a >= to) continue;
+        if (!series || series.host !== hostId) continue;
+        const stored = storedBySeries.get(point.s);
+        if (stored) stored.push(point);
+        else storedBySeries.set(point.s, [point]);
+        if (point.a < from || point.a >= to) continue;
         const list = bySeries.get(point.s) ?? [];
         list.push({
           at: iso(point.a), collectedAt: iso(point.c),
@@ -371,6 +379,36 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
           ...(point.f !== null ? { observedFrom: iso(point.f) } : {}),
         });
         bySeries.set(point.s, list);
+      }
+      // The exclusive end reading is coverage evidence only. A real observation
+      // at `to`, or the first real observed bracket after `to` within allowed
+      // cadence and the same reset cycle, may extend coverage to `to`; it never
+      // supplies in-period usage or events. A bracketing value is never exposed.
+      const maxGap = coverageGapMs(sampleIntervalMs);
+      for (const [seriesKey, points] of bySeries) {
+        const sorted = sortPoints(points);
+        const last = sorted.at(-1);
+        if (!last || last.endpoint) continue;
+        const all = [...(storedBySeries.get(seriesKey) ?? [])].sort((left, right) => left.a - right.a);
+        const previous = all.filter(point => point.a < to).at(-1);
+        const atOrAfter = all.find(point => point.a >= to);
+        const exact = atOrAfter?.a === to && atOrAfter.q === "observed" ? atOrAfter : undefined;
+        const bracket = !all.some(point => point.a === to) && atOrAfter !== undefined && atOrAfter.a > to &&
+          atOrAfter.q === "observed" ? atOrAfter : undefined;
+        const continuation = exact ?? bracket;
+        // The last stored point before `to` must be the last returned observed
+        // point and must continue the same reset cycle within the cadence.
+        if (continuation && previous && previous.a === Date.parse(last.at) && previous.q === "observed" &&
+          last.quality === "observed" && sameReset(previous.r !== null ? iso(previous.r) : null,
+          continuation.r !== null ? iso(continuation.r) : null) && continuation.a - previous.a <= maxGap) {
+          bySeries.set(seriesKey, [...sorted, {
+            at: iso(to), collectedAt: iso(continuation.c),
+            used: bracket ? previous.u : continuation.u,
+            reset: continuation.r !== null ? iso(continuation.r) : null,
+            quality: "observed", endpoint: true as const,
+            ...(!bracket && continuation.f !== null ? { observedFrom: iso(continuation.f) } : {}),
+          }]);
+        }
       }
       let partial = store.truncated;
       const series: HistorySeries[] = [];
@@ -391,13 +429,27 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         .filter(segment => segment.host === hostId)
         .map(segment => ({ from: iso(segment.from), to: iso(segment.to), source: segment.source, status: segment.status })), span.from, span.to);
       if (coverage.length > 1000) partial = true;
-      const inRange = store.limits.filter(item => item.host === hostId && item.at >= from && item.at < to);
-      if (inRange.length > 1000) partial = true;
-      const limits: HistoryLimit[] = inRange
+      const hostLimits = store.limits.filter(item => item.host === hostId);
+      const carried = new Map<string, StoreLimit>();
+      const inRange: StoreLimit[] = [];
+      for (const item of hostLimits) {
+        if (item.at < from) {
+          const prior = carried.get(item.account);
+          if (!prior || prior.at <= item.at) carried.set(item.account, item);
+        } else if (item.at < to) inRange.push(item);
+      }
+      // A limit already active at the start is carried state, not a new entry
+      // in this period. Only a limited carried state can open a block.
+      const selected = [...carried.values()].filter(item => item.state === "limited").concat(inRange);
+      if (selected.length > 1000) partial = true;
+      const limits: HistoryLimit[] = selected
         .sort((left, right) => left.at - right.at)
         .slice(-1000)
         .map(item => ({ accountKey: item.account, at: iso(item.at), until: item.until !== null ? iso(item.until) : null, state: item.state }));
+      const records = await privateRoot() ? await readCapacityRecords(root, hostId, identity, from, to, now())
+        : { recordState: "absent" as const };
       return capacityHistorySchema.parse({
+        ...records,
         from: span.from.toISOString(), to: span.to.toISOString(),
         series: series.slice(0, MAX_OUTPUT_SERIES), coverage: coverage.slice(-1000),
         limits, partial, truncated: store.truncated, reduced: store.reduced, sampleIntervalMs,
@@ -415,7 +467,7 @@ function qualityRank(quality: StorePoint["q"]) {
  * the atomic replacement, so the previous valid store is never overwritten. */
 function sanitize(store: Store) {
   for (const [seriesKey, series] of Object.entries(store.series)) {
-    if (!safeProviderName(series.provider) || !safeWindowLabel(series.window)) delete store.series[seriesKey];
+    if (!safeHistoryProviderName(series.provider) || !safeWindowLabel(series.window)) delete store.series[seriesKey];
   }
   for (const point of store.points) {
     if (point.q !== "observed") point.f = null;

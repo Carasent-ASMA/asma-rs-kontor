@@ -438,6 +438,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         ).fetchone()
                         if prior:
                             moved[goal] = prior[0]
+                    from . import containment
+                    protected = containment._existing(db, order=goal) if durable else None
                     done = recovery_events.settlement(db, goal) if durable else db.execute(
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
@@ -460,6 +462,13 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     ):
                         db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw))
                         continue
+                if protected:
+                    try:
+                        observation = containment.observe(project, protected)
+                    except delivery.Hold as error:
+                        observation = error.fact
+                    results.append(dict(goal_id=goal, **observation))
+                    continue
                 if "supersession_intent" in state:
                     results.append({"goal_id": goal, "status": "owner_reconciliation"})
                     continue

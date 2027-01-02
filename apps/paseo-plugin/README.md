@@ -172,7 +172,7 @@ Live provider trials remain outstanding.
 
 ## AI capacity
 
-**Overview → AI capacity** covers all projects on the current host. **More →
+**Portfolio → AI capacity** covers all projects on the current host. **More →
 Settings** opens the same card. Expand an account for its observed time, used
 and remaining percentages, reset times and measured balances. **Refresh** asks
 for a new snapshot. It does not force manual sources to refresh in Paseo.
@@ -226,6 +226,55 @@ stable opaque tag, and never invent a letter for an offline account.
   only when weekly series are absent or fewer), and separate model windows stay
   separate series. A live snapshot still shows the current route in
   **Session account**; a changed route is never inferred as a switch.
+- In **Capacity & cost**, select **Switch history by chat** to inspect the
+  last 100 canonical entries in a chat, within the selected period. Account
+  filters use exact private keys. Unmatched provider changes stay visible
+  when no account or provider filter is set. A continuation alone proves no
+  change of vendor. The timeline can show a switch during a limit without
+  establishing why the switch happened.
+- **Recorded route evidence** keeps bounded private host-scoped observations
+  of route changes, continuations, reasons and observed account readiness
+  under `<paseoHome>/plugin-state/kontor/capacity-history-v1/route-evidence.json`.
+  It uses opaque chat, account and event references, allowlisted provider
+  display names and public model identifiers only: no raw chat content,
+  account names, credentials, new hook or permission. Timeline reads and
+  host-wide routing observations add to it; observed account route changes
+  have cause unknown. Sampled routing and timeline observations of one switch
+  reconcile one-to-one in either arrival order and after restart, with
+  timestamp precision and UTC offsets normalized the same way; genuine
+  repeated A-to-B-to-A-to-B changes stay distinct. It survives worker restart
+  and plugin rollback because it is a separate file the prior plugin version
+  never reads.
+- **Automatic takeover** requires a successful Kontor move, its original
+  exhaustion event and a matching host, chat, provider pair and event time.
+  The latest 1,024 move receipts are kept in the worker and durably in the
+  private route evidence store, so proof survives restart. The period view
+  lists saved move receipts without opening their chats and marks which are
+  proved by a recorded timeline provider switch. An unmatched receipt is shown
+  only as a move receipt, never as an automatic takeover. Native history can
+  still prove the move. Model names are limited to recognized public
+  identifiers.
+- The availability bars distinguish observed coverage from confirmed closed
+  limits. Account time adds closed spans; a limit carried in from before the
+  period is clipped to the period and not counted as a new hit. A block ending
+  at its own observed reset is counted through the ready observation; an
+  interior or unproved reset crossing withholds its duration even when another
+  quota window observed the account. A continuous same-cycle observation
+  bracketing the exclusive period end within the sampling cadence proves
+  coverage to that boundary only and never supplies in-period usage, peaks or
+  events; a post-period bracketing value is not exposed, and coverage is never
+  fabricated after a cadence gap, reset change or unknown reading. Elapsed
+  time counts concurrent limits once. Work delayed keeps recorded
+  limit-caused and outage-caused waits separate; overlapping waits in one chat
+  count once, and a missing start makes the affected delay unknown. A records
+  snapshot more than a minute older than the period end leaves a missing tail,
+  so its delay totals are marked incomplete. Vendor incidents are linked to accounts and
+  route events by matching provider and recorded time only, never shown as a
+  cause or inferred from proximity. Shares require historical token
+  attribution. Dated fees and metered spend use their recorded currencies.
+  Missing evidence stays unknown. No charges are estimated from balances or
+  subscription limits. Narrow screens and enlarged text stack the totals,
+  account names and rows instead of breaking words mid-token.
 - The exact table under **Coverage, gaps and exact values** pages 40
   observations at a time. Coverage is the union of continuous observed
   intervals in the selected series, not the sum of account or source coverage
@@ -263,8 +312,18 @@ evidence survives compaction without inferring coverage from an hourly or
 daily point alone. The store is capped at 40,000 points and 8,192 per series,
 8 MiB, 512 series, 2,000 coverage segments and 2,000 limit events; one read
 returns at most 128 series, 4,096 points per series and 1,000 limit
-transitions. Truncation, reduced resolution and a partial limit set are
-labelled in the view.
+transitions (including carried state as coverage context, never a new hit).
+Truncation, reduced resolution and a partial limit set are labelled in the
+view. `route-evidence.json` sits beside it with the same owner-only directory
+and file checks, atomic replacement, a 1 MiB limit, 400-day retention and
+caps of 2,000 events, 1,024 move receipts, 2,048 routes and 512 readiness
+records; its read is host-scoped and an unreadable file degrades only the
+route-evidence label. `history.json` keeps the prior version's exact schema
+and provider vocabulary, so rollback reads and writes continue to work; only
+live display names such as OpenCode are kept separate from stored providers.
+The background sampler also records observed account route changes and latest
+readiness in the separate route store, still using only the loopback
+`zerosub.state` read.
 
 The background sampler calls only the loopback `zerosub.state {}` endpoint
 every ten minutes (configurable from one minute to one day through
@@ -312,6 +371,51 @@ with a restricted environment. Custom project settings and alternate data
 homes are outside this view. Each command has an eight-second deadline and
 a 512 KiB output cap. Concurrent requests for the same read share one run.
 
+### Optional account records
+
+**Capacity & cost** reads an optional, host-local snapshot alongside quota history.
+It does not contact billing or status services. Without this source, waits,
+account-attributed role shares, fees and outages remain unknown. Use only
+records from an authorized export or confirmed manual entries. A usage report
+without an account identity cannot supply account shares.
+
+An authorized local data owner can atomically replace
+`<paseoHome>/plugin-state/kontor/capacity-history-v1/records.json` with a
+private regular file (mode `0600`, one link, at most 1 MiB) in the existing
+owner-only history directory. The plugin reads the file on each history
+request. It neither creates nor modifies the import. Use the exact server ID
+and opaque ZeroSub `accountKey` from that host's capacity history. Do not
+supply credentials, names, transcripts, or raw account IDs. The following
+example uses fictional values.
+
+```json
+{
+  "version": 1,
+  "hostId": "example-host",
+  "asOf": "2026-12-04T22:00:00Z",
+  "usage": [{"id":"request1","account":"a1234567890abcdef0","at":"2026-12-04T09:00:00Z","role":"Keeper","tokens":200}],
+  "charges": [{"id":"invoice1","account":"a1234567890abcdef0","at":"2026-12-04T08:00:00Z","kind":"subscription","currency":"EUR","minor":3000}],
+  "waits": [{"chat":"job1","account":"a1234567890abcdef0","ready":"2026-12-04T09:01:00Z","started":"2026-12-04T09:12:00Z","cause":"limit"}],
+  "outages": [{"provider":"Codex","start":"2026-12-04T10:00:00Z","end":"2026-12-04T10:08:00Z"}]
+}
+```
+
+Give each usage entry and charge a stable identifier. Identical duplicates
+count once. Conflicting identifiers invalidate the import. Use a known
+Kontor role or `null` for unassigned usage. Subscription and metered charges
+use nonnegative minor units and the original ISO currency. A wait records an
+explicit `limit` or `outage` cause; only a wait with a recorded start
+contributes to observed delay and a missing start leaves that delay unknown.
+An `asOf` snapshot more than a minute before the viewed period end marks
+recorded delay totals incomplete because later waits may be missing. Record outages independently of
+account status. Incidents are linked to
+outage waits and route events only when the recorded provider matches and
+the times overlap, never as a cause from proximity. Use explicit offsets and
+a snapshot time at or after every record. The limits are 4,096 usage entries,
+512 charges, 1,024 waits and 256 incidents. The host masks identifiers before
+returning records. A missing, mismatched or unreadable import leaves quota
+history intact.
+
 ### Optional provider balances
 
 Balances are off by default. Only an authorized host administrator can opt in
@@ -344,6 +448,90 @@ Redirects are rejected. Each read has a four-second deadline and 16 KiB
 response limit. No credentials, raw responses or service errors are returned
 to the client or passed to OpenCode. The plugin makes no account, purchase,
 sign-in or routing changes.
+
+## Live dashboard evidence
+
+`live-dashboard.read` is a bounded, read-only RPC that builds the typed
+`kontor/live-dashboard@1` evidence model for Mission Control and Portfolio. Its
+server handler is registered once by the installed plugin entry. It writes no
+files, schedules no work, changes no hooks, permissions or settings. Portfolio
+uses it for Delivery, Effort & effectiveness and live Keeper/decision evidence;
+Mission Control uses the current-period read for Keeper and cross-source
+decisions. Responses that arrive for a switched host, scope or period are
+discarded.
+
+### API
+
+Input is `{ "hostId": string, "hours"?: 1..8760, "to"?: ISO-8601 instant, "from"?: ISO-8601 instant }`.
+`hours` defaults to 24 and `to` defaults to now. `from` is optional; when present
+it requires `to` and selects the exact window (for example a local-calendar day
+period across a daylight change), overriding `hours`, with the same maximum
+one-year span. The host id must match the current Paseo host; another host is
+rejected. The window is `[from, to)`, the same half-open convention as capacity
+history: `from` is inclusive and `to` is exclusive, so adjacent reporting periods
+share one edge and an instant exactly at that edge counts only in the next
+period. A `to` more than five minutes in the future is rejected.
+
+The response contains `schema`, `hostId`, `readAt`, `window`, the selected
+project identity, seven `sources` states, `goals`, `chats`, `decisions`,
+`events`, `gaps`, `delivery` items and records, `review` items, `desk`, `keeper`
+and role `effort`. Each source reports `status` (`ready`, `partial`, `stale`,
+`absent`, `unavailable` or `invalid`), a deterministic `confidence`
+(`confirmed`, `partial`, `stale` or `unknown`), `stale`, `partial`, `asOf`,
+`checkedAt` and bounded `coverage` (`basis`, `from`, `to`, `complete`,
+`truncated`, `gaps`). Explicit output truncation booleans cover goals, chats,
+decisions, events and gaps. Unknown data is never rendered as zero.
+
+### Sources and joins
+
+| Source | Native reader reused | Projection |
+| --- | --- | --- |
+| `issues` | configured read sources (`jira`, `plan`, `decisions`) | Jira identity first, historical Jira capture as fallback, canonical plan graph goals, recorded decisions, issue/plan events and explicit conflicts |
+| `chats` | Paseo `fetchAgents` on the verified current host | bounded chat directory with safe label allowlist, role, desk, parent, timestamps, goal and PR links; no chat bodies, cwd, options or errors |
+| `usage` | Tokenomics usage ledger | role effort and role activity events from ledger facts inside the window; active seconds remain null when the ledger is untimed |
+| `git` | live delivery report and configured delivery records | delivery milestones for non-bot PRs, configured records and events; merged is separate from qualified, released and deployed |
+| `review` | live review report | review counts by PR; findings and fixes are aggregate-only because their source dates are date-only |
+| `desk` | native PR desk snapshot | current rows, stages, limits, events, desk decisions and conflicting-head gaps |
+| `keeper` | selected `orchestration/pr-keeper.yml` and its `keeper.json` | bounded PR state, owner questions, pending/unknown delivery, creation, selected/retired chats and events; no sentences, message text, trouble prose or raw comments |
+
+Goal ids are stable join keys: `issue:<KEY>`, `plan:<sourceId>` and
+`plan:<sourceId>:<nodeId>`. Chats, decisions, PRs, desk rows and Keeper rows
+carry `goalId`/`goalIds` and `chatId`/`chatIds`; a chat may link more than one
+goal. PR references canonicalize an organization-qualified ref only when the
+owner matches the selected project forge. Events are deduplicated by stable
+source, kind, type, subject, instant, revision and discriminator; conflicting
+payloads for one id stay visible as gaps.
+
+### Limits and limits of evidence
+
+* A source that is missing, malformed, offline or stale stays explicit as
+  `absent`, `invalid`, `unavailable`, `partial` or `stale`. A configured
+  revision mismatch, equal-order Jira identity disagreement, duplicate
+  disagreeing PR record, plan workstream conflict or desk commit-head mismatch
+  fails closed and records a conflict gap.
+* Date-only fields (`updated`, finding/fix dates, direct commit dates and Keeper
+  state without an exact timestamp) never create events. Missing metadata does
+  not create a false zero, a delivery claim or a guessed merge. `st.merged`
+  without a valid merge instant leaves merged `unknown`.
+* Qualification, release and deployment are not supplied by the current
+  readers; those stages stay `unknown` and the gap is marked `unsupported`.
+  A configured release record is reported as a record, never as proof that a
+  merged PR was released or deployed.
+* Keeper `keeper.json` has no state-level observation timestamp. Its reported
+  `stateTime` is the newest exact timestamp present in the selected state file,
+  not a file-watcher heartbeat. Prose and message bodies are withheld; only
+  structured ids, counts, booleans and exact times leave the server.
+* Reads are bounded: at most 64 configured sources, 5 chat pages of 200 entries,
+  5,000 goals, 1,000 chats, 500 decisions, 2,000 events, 256 gaps, 64 roles,
+  1,000 delivery items, 500 delivery records, 500 review rows and 500 Keeper
+  PRs. Configured source reads have a per-source budget and failures are
+  isolated per source.
+* The RPC is read-only and host-scoped. It never reads credential files, opens
+  a provider runtime or returns raw chat bodies, user names, cwd, tool options,
+  raw desk text or Keeper prose.
+
+The focused synthetic suite is `test/live-dashboard.test.ts`; the installed
+entry registration is covered by `test/server-entry.test.ts`.
 
 ## When a vendor runs out
 
@@ -966,30 +1154,48 @@ chat is open and the Kontor sidebar view is shown; the row returns for a file or
 terminal, and when the sidebar is collapsed or another view is chosen. This
 works in the desktop and web app.
 
-**Show Kontor chip.** In **More → Settings**, turn this on to open **Start or
+**Composer chips.** In **More → Settings → Composer chips**, drag a handle or
+use the arrows to order Teams, Goal, Plan and Kontor on this device. A hidden
+chip keeps its position. **Reset order** restores that sequence without
+changing any switches. Paseo and other plugins manage their own chips.
+
+**Plan** starts on. Open plan appears only in chats with linked plans.
+Hiding it leaves the links and the Plan page available.
+
+**Kontor.** In **More → Settings**, turn this on to open **Start or
 switch** from the chat composer. It starts off on each device, including
 upgrades. Off leaves the sidebar, **Open Kontor**, **Back to Kontor** and
 **Start or switch Kontor session…** commands available. This setting is
 independent of Teams and Subagents and needs declarative composer support.
 
-**Show Goal chip.** In **More → Settings**, turn this on to show the Goal
+**Goal.** In **More → Settings**, turn this on to show the Goal
 shortcut in lead chats on this device. It starts off, including on upgrade.
 Chat and ordinary lead work need no Goal with either setting. Hiding the
 shortcut leaves existing Goals, review cards, notifications and managed
 delivery requirements in place. Turn it back on to open the full Goal controls.
 
-**Show Teams chip.** Turn this on in **More → Settings** to see Teams in lead
+**Teams.** Turn this on in **More → Settings** to see Teams in lead
 chats with eligible specialists. Viewing a closed, unarchived lead also shows
 its team without restarting the session. The switch starts off on each device, including after
 an upgrade. It works on mobile, desktop and web with Paseo’s declarative
 composer API. Off stops Teams polling and restores Paseo’s Subagents button
 without changing the separate Hide Subagents preference or the sessions.
 
-In Teams, select a role to see its status, vendor, model and effort.
-The vendor comes from the model ID, as in the sidebar. If the session
-reports no effort, Teams shows **Effort unknown**. Select a different
-role to switch details, or select the same role again to collapse them.
-Use **Open … chat** to enter the selected specialist’s session.
+In Teams, tap a role to see its status, model, route and effort. The vendor
+icon, alias and available labels match the model picker. A missing catalog
+entry falls back to the reported model ID. Missing effort appears as
+**Effort unknown**. Only the focused seat requests a short **Last report**
+excerpt from the latest settled turn. If no matching assistant message is
+available, that section stays hidden. Tap again to collapse it, or use
+**Open … chat** to read the full conversation.
+
+For one session, tap the role and choose **Archive…**. For several, use the
+archive icon next to Info. Hold a role to start with that session selected,
+or hold a team title to select its closed sessions. **Select closed** applies
+to one ticket or all teams in this lead, including teams outside the current
+filter. Add idle, done or blocked sessions individually. Check the ticket,
+numbered role and state before confirming. **Cancel** leaves sessions alone.
+History and files stay on the host. There is no undo here.
 
 **Hide Subagents chip.** In **More → Settings**, turn this on to hide the
 Subagents button beside Teams on this device. It starts off. Turn it off
@@ -1190,8 +1396,8 @@ reconcile any late workspace with the operator before trying another start.
   metadata and diagnostics without Markdown content, a canonical graph or JSON
   records. The historical Jira projection stays complete, because Sessions reads
   captured epics at mount. Plan, Board and Graph demand the selected source and
-  its explicitly linked plan associations; Overview, Search, Delivery, Decisions
-  and AI teams & sessions demand their context sources progressively. Full
+  its explicitly linked plan associations; Mission Control, Portfolio, Search,
+  Delivery, Decisions and AI teams & sessions demand their context sources progressively. Full
   reads keep at most three workers and are keyed by source ID, catalog policy,
   path and revision, so a changed revision, pin or replacement path is read
   again and an unchanged identity is reused. A returned read is accepted only
@@ -1245,7 +1451,7 @@ reconcile any late workspace with the operator before trying another start.
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The
   Sessions tab retains the host's saved list settings when you return through
-  Overview. A live agent with
+  Mission Control or Portfolio. A live agent with
   no workspace has no composer pill and keeps the sidebar and Command Center
   paths. The plugin does not add or control the native top-left Back button.
 - **Back shortcut (web and desktop).** Settings › **Keyboard** offers **Off**
@@ -1358,9 +1564,9 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   orders by the newest prompt or running turn start and never by metadata
   updates, attention or Mark as unread. Other states show at most 20 matches.
   The footer reads **N of M**; **Clear recent** appears on **Last visited**.
-- **Return to Overview.** **Kontor** in the sidebar, composer popover or
-  switcher opens **Overview** for all projects, as do **Open Kontor** and
-  **Back to Kontor**. **Filter → Open in Sessions** carries the saved project,
+- **Return to Mission Control.** **Kontor** in the sidebar, composer popover or
+  switcher opens **Mission Control** for all projects, as do **Open Kontor** and
+  **Back to Kontor**. Legacy **Overview** links still open Mission Control. **Filter → Open in Sessions** carries the saved project,
   state and search into Sessions. The list follows the project's current folders
   and linked workspaces. A missing shortcut or a host mismatch leaves the list
   unavailable. **All sessions** clears the folder scope without replacing the
@@ -1988,7 +2194,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 
 ## Organization and read-only pages
 
-The plugin body has Overview, Sessions, Plan, Board and More on compact clients.
+The plugin body starts on **Mission Control**, followed by **Portfolio** and
+**Sessions**; the remaining views sit in **More**, and on the narrowest screens
+Sessions also moves into More. Legacy **Overview** links open Mission Control.
 On desktop the header has two rows: Back, the project control, Start or switch
 and the native status, then the views as one line of tabs. The tabs show as many
 views as fit the width, in the same order, and More holds only the rest; with
@@ -1996,7 +2204,7 @@ room for all of them there is no More. The compact context picker
 offers All projects, observed native projects, confirmed epic keys and configured
 plans on every main view, including Sessions. Native project identity is separate
 from the selected epic or plan; the selector names both when applicable. Sessions,
-Overview, Plan, Board, Graph and Delivery retain that selection. Sessions filters
+Mission Control, Portfolio, Plan, Board, Graph and Delivery retain that selection. Sessions filters
 by native project and epic, not by exact plan links: two plans in the same epic
 share its sessions, counts and filters. The selector says Epic sessions while
 retaining the plan for the other views. All projects explicitly clears the selection.
@@ -2219,20 +2427,60 @@ ASMA-8548 component without editing its owned files: nodes start visible; native
 dependency navigation, centre-selected and the wave-list alternate are available.
 Graph controls: − / + zoom, 100% Reset, Fit graph, and Fit as wave list. Pinch is not implemented; device, keyboard, text-scale and runtime qualification remains open.
 
-The all-projects Overview starts with session input, an Inbox shortcut, recorded
-decisions and delivery evidence. **Sessions by project** groups the current
-host’s non-archived sessions by Paseo project ID, including linked workspaces
-and sessions without a tracker link. A finished turn means the worker replied.
-Delivery verification is separate. Choose **Sessions** on a project row to
-open its sessions. **Back** restores the expanded list. The epic portfolio
-opens on request in groups of eight and opens automatically in a scoped view.
+**Mission Control** opens first. After the title and scope, its priority card
+comes before the meta line and counts; it shows live waiting first
+(a pending permission, then a goal question, then other input) with a direct
+open action, and keeps recorded open decisions beside it with owner, deadline
+or **Deadline unknown**, source read time and a safe HTTPS link or **Review
+decisions** fallback. **Waiting on other chats** sits with the priority card
+above the meta line, chat and event panels and links the waiting chat and, when
+it is in this scope, the lead it waits on. Chat rows show the title, goal status
+such as **Goal · Paused by you**, role/task/epic and the signal: **Needs you**;
+**At risk** only for an
+error or blocked provider; **Turn finished** for a successfully finished
+unread turn; **Attention** for other native attention; **Running** for a native
+turn, starting session or reported running background work; and **Quiet**.
+Threads rank by urgent child, pending permission and then newest evidence
+timestamp rather than session ID. The 24-hour strips, hourly events and **Mark
+seen** end at the newest evidence, including live updates after the last full
+read; **Show more events** and **Mark seen** can both appear, and **Show full
+day** clears the seen mark. Status tiles size to their content and **All N** is
+a 44 px target for enlarged text. Advanced, Stale, Keeper and deadlines stay
+**Unknown** unless scoped verified evidence is supplied. When labels are
+unavailable for the scope, Mission Control says so and shows no host chats;
+partial inventory counts keep a `+` and never claim completeness.
+
+**Portfolio** is the second tab and opens with qualified **Delivery**,
+**Capacity & cost** and **Effort & effectiveness** sub-views under one shared
+period control (presets and bounded custom local-date ranges) and previous-period
+comparison toggle. Delivery shows evidence-backed milestones, verified deployment
+trend, investment and goal detail from the live dashboard reader, followed by the
+qualified epic overview: six summary filters, epic rows with plan, task, session,
+decision and delivery evidence, pilot **Effectiveness**, and **Sources &
+coverage**. Capacity & cost keeps **AI capacity** and its account history. Effort
+& effectiveness reads the validated usage ledger through the same reader: role,
+desk, activity, goal and account groupings share one denominator, show unknown
+attribution and data age before comparisons, rank token and agent-hour shares,
+open linked work and outcome evidence, keep Keeper and PR Desk visible when
+recorded, and keep any account export separate from ledger totals. The unscoped
+PR review desk with its recent review history and **Sessions by project** stay
+reachable inside Delivery, and one action row reaches **Inbox**, **Decisions**,
+**Delivery evidence** and **Tokenomics role usage** (inheriting the current epic
+path when scoped). **Sessions by project** groups the current host’s non-archived
+sessions by Paseo project ID, including linked workspaces and sessions without a
+tracker link. A finished turn means the worker replied; delivery verification is
+separate. Choose **Sessions** on a project row to open its sessions; **Back**
+restores the expanded list, the selected sub-view, period and comparison. Capacity
+and the review desk are not repeated on Mission Control. Epic rows show in groups
+of eight with **Show more epics**. Scoped Portfolio keeps its scope and the
+capacity and Tokenomics paths; the host-wide review desk stays global.
 
 Searching within a project can hide selected sessions. If a selected session
 leaves that project before archive confirmation, review the remaining selection
 again. Confirmed operations keep their progress and recovery controls.
 
-On a host with a configured Tokenomics root, Overview reads the local PR desk
-through `pr-desk.read` once per minute while mounted. The server accepts no
+On a host with a configured Tokenomics root, the unscoped Portfolio reads the
+local PR desk through `pr-desk.read` once per minute while mounted. The server accepts no
 client path or mutation. It resolves `PR_DESK_DIR`, the folder of the review
 desk inside `kontord` once that holds a `state.json`, or the PR-REVIEW folder
 under the XDG data home. The desk inside `kontord` sends no readiness and no
@@ -2263,8 +2511,10 @@ merges of PRs seen by the desk and median calendar days from creation to
 merge. Days outside the observation window stay unknown. No merge counts as
 a release. The panel never answers, retries, acknowledges or merges work.
 
-Overview separates native runtime/attention from task progress, lifecycle,
-decisions and delivery. The canonical export supplies task declarations but no
+Mission Control and Portfolio separate native runtime/attention from task
+progress, lifecycle, decisions and delivery; Mission Control reads only the
+session directory while Portfolio joins it with captured sources. The canonical
+export supplies task declarations but no
 completion numerator. A configured historical Jira projection may supply captured
 status/category counts for exact task and parent keys; current completion stays
 Unknown. Missing or conflicting observations remain Unknown. Decisions require actual
@@ -2307,7 +2557,7 @@ The plugin also reads the host-local Kontor work catalog through the existing
 observer `kontor-mcp` boundary (`--credential-tier observer`; no credential is
 forwarded). `work-catalog.read` takes the exact host `serverId`, asks for the
 composite per-source status, the native status, up to six bounded native
-inventory pages and up to three bounded entry pages. The Overview **Sources and coverage** disclosure
+inventory pages and up to three bounded entry pages. The Portfolio **Sources and coverage** disclosure
 shows each source's state, generation, source `asOf`, coverage, retry deadline,
 conflicts and pending verification.
 
@@ -2485,9 +2735,9 @@ workspace carries no labels, so a project's unmapped workspaces without sessions
 No epic linked group that says so beside the project's known epics. A capture
 cannot see a later move in Jira, so a label and a capture that agree can both be
 stale. Other label keys, project names, titles and sibling labels never assign
-an epic. The tree, results, Overview counts, the context picker and project
-scope all read this one resolver.
-Overview, the plan picker, Plan, Board, Graph and recorded Delivery use this scope.
+an epic. The tree, results, Mission Control and Portfolio counts, the context
+picker and project scope all read this one resolver.
+Mission Control, Portfolio, the plan picker, Plan, Board, Graph and recorded Delivery use this scope.
 Source edits trigger fresh hash-checked exports; parse failures retain readable
 plan text without a graph, while missing files and revision mismatches stay
 unavailable. No source cache or fallback graph hides these changes.
@@ -2690,7 +2940,7 @@ resolver's dated epic source; the current identity export below is preferred
 for every key it covers.
 The projection retains the original observation time, source hash and selected
 keys; reading it later never makes it live. Exact parent/issue keys supply
-historical workflow observations in Overview, Board and Graph, and the epic of a
+historical workflow observations in Portfolio, Board and Graph, and the epic of a
 session whose labels name a captured key. The numerator is
 captured Jira `done` categories; the coverage denominator is all tasks in each
 canonical plan, including missing/unbound tasks. Neither capture coverage nor a
@@ -2937,7 +3187,7 @@ Record before starting:
   distinguishable without relying on the title.
 
 On each device first confirm that the Kontor chip starts off, then enable
-**More → Settings → Show Kontor chip** for the following checks.
+**More → Settings → Composer chips → Kontor** for the following checks.
 
 Desktop steps:
 
@@ -4010,7 +4260,7 @@ no bulk provider launch or permanent-death inference is performed.
 
 ## Teams in lead chats
 
-Turn on **More → Settings → Show Teams chip** on this device. Teams then
+Turn on **More → Settings → Composer chips → Teams** on this device. Teams then
 appears automatically in lead chats with eligible specialists.
 Within this host, project and lead, one Jira key means one team.
 Matching task labels are normalized and checked against the selected project.
@@ -4027,8 +4277,21 @@ from a set of roles. Closing a chat does not prove completion.
 The four filters use the current roster. Only an ordinary, current Goal question
 with a specific decision, recommendation and consequences can enter Needs you.
 Choosing an option sends an ordinary reply to the lead. Native permissions and
-Goal controls retain their own authority. No notification or native row is hidden,
-created or redirected by this view.
+Goal controls retain their own authority.
+
+Only an operator can confirm an archive from Teams. The server checks each
+selected session separately against the current lead, project, ticket, role,
+assignment and activity. Working, unconfirmed, permission and decision seats
+stay protected. Other subagents, background sessions and the lead stay outside
+selection. A new assignment, child, queue entry or outstanding scheduled wake
+blocks dispatch. The checks share the Sessions archive fence and native
+readback. They cannot prevent a new child or work arriving after the last
+host check. Review any skipped or unconfirmed items in Sessions before retrying.
+Teams sends up to 15 sessions at a time through Paseo’s native batch archive.
+Selected rows clear while the batch runs. The results list shows skipped or
+unconfirmed sessions and any runtime warnings. Choose **Stop after this batch**
+to skip later batches. Leaving the screen also stops subsequent requests.
+A request already sent can still finish.
 
 ### Optional placement details
 

@@ -48,7 +48,7 @@ async function verify(width, theme, scale, state = "") {
     if (label === "chip") return;
     const clipped = await id("teams-sheet").evaluate(sheet => {
       const { left, right } = sheet.getBoundingClientRect();
-      const controls = sheet.querySelectorAll('[role="button"],[role="tab"],[role="radio"]');
+      const controls = sheet.querySelectorAll('[role="button"],[role="tab"],[role="radio"],[role="checkbox"]');
       return [...controls].filter(node => {
         const box = node.getBoundingClientRect();
         return box.left < left - 1 || box.right > right + 1 || box.height < 43.9 || box.width < 43.9;
@@ -110,6 +110,104 @@ async function verify(width, theme, scale, state = "") {
       if (scale === 1) await capture("chip");
     }
     await press("teams-chip");
+    if (state === "batch") {
+      await press("archive-many");
+      await press("archive-closed");
+      await press("archive-primary");
+      assert.equal(await id("archive-primary").innerText(), "Archive 20 sessions");
+      await press("archive-primary");
+      await id("archive-progress").waitFor();
+      if (touch) await press("archive-stop");
+      await id("archive-progress").waitFor({ state: "detached" });
+      const results = await id("team-archive").innerText();
+      assert.match(results, touch ? /15 archived · 5 to check.*Stopped before this batch/s : /20 archived · 0 to check/);
+      await capture("batch-result");
+      await press("archive-primary");
+      if (touch) await id("role-batch-2-native-0").waitFor();
+      assert.equal(await id("role-batch-0-native-0").count(), 0);
+      return;
+    }
+    if (state === "archive") {
+      const swe = "role-seats-native-0";
+      await press(swe);
+      assert.match(await id("seat-details").innerText(), /Last report.*12 navigation tests/s);
+      assert.doesNotMatch(await id("seat-details").innerText(), /DEMO-10002/);
+      await capture("seat");
+      await press("archive-seat");
+      assert.equal(await id("archive-primary").innerText(), "Archive 1 session");
+      await capture("single");
+      await press("archive-cancel");
+      await id(swe).waitFor();
+      async function hold(key, expected) {
+        await id(key).scrollIntoViewIfNeeded();
+        const box = await id(key).boundingBox();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.waitForTimeout(700);
+        await page.mouse.up();
+        await id("archive-primary").waitFor();
+        assert.equal(await id("archive-primary").innerText(), expected);
+        await press("archive-cancel");
+      }
+      if (width === 390) {
+        await hold(swe, "Review 1 session");
+        await hold("team-seats", "Review 9 sessions");
+      }
+      if (touch) {
+        const input = await page.context().newCDPSession(page);
+        for (const key of ["role-seats-native-4", "role-seats-native-8", "team-seats"]) {
+          await id(key).scrollIntoViewIfNeeded();
+          const box = await id(key).boundingBox();
+          const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          await input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+          await page.waitForTimeout(770);
+          await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          await id("archive-primary").waitFor();
+          assert.equal(await page.getByRole("checkbox", { checked: true }).count(), key === "team-seats" ? 9 : 1);
+          assert.equal(await id(key === "team-seats" ? "select-seats-native-8" : key.replace("role-", "select-")).getAttribute("aria-checked"), "true");
+          await press("archive-cancel");
+        }
+        await input.detach();
+      }
+      await press("archive-many");
+      assert.equal(await id("archive-primary").innerText(), "Select sessions");
+      await press("archive-closed");
+      assert.equal(await id("archive-primary").innerText(), "Review 9 sessions");
+      await capture("closed");
+      await press("closed-seats");
+      assert.equal(await id("archive-primary").innerText(), "Select sessions");
+      await press("select-room-Engineer");
+      await press("archive-clear");
+      assert.equal(await id("select-room-Engineer").getAttribute("aria-checked"), "false");
+      assert.equal(await id("select-room-Tester").getAttribute("aria-disabled"), "true");
+      assert.equal(await id("select-room-Designer").getAttribute("aria-disabled"), "true");
+      await press("select-seats-native-0");
+      await press("select-room-Auditor");
+      await capture("mixed");
+      await press("archive-primary");
+      await press("archive-back");
+      await press("archive-primary");
+      assert.equal(await id("archive-primary").innerText(), "Archive 2 sessions");
+      await capture("review");
+      await press("archive-primary");
+      await id("archive-progress").waitFor();
+      assert.equal(await id("archive-primary").isDisabled(), true);
+      await id("archive-progress").waitFor({ state: "detached" });
+      assert.match(await id("team-archive").innerText(), /1 archived · 1 to check.*Skipped/s);
+      await capture("results");
+      await press("archive-primary");
+      await id("role-room-Auditor").waitFor();
+      assert.equal(await id(swe).count(), 0);
+      await id("role-seats-native-1").waitFor();
+      await press("role-seats-native-1");
+      await press("archive-seat");
+      await press("archive-primary");
+      await page.getByText("Session archived.", { exact: true }).waitFor();
+      await press("archive-primary");
+      assert.equal(await id("role-seats-native-1").count(), 0);
+      assert.match(await id("teams-sheet").innerText(), /Review notes.*Build monitor/s);
+      return;
+    }
     await id("teams-sheet").waitFor();
     if (["empty", "loading", "error"].includes(state)) {
       await count(0);
@@ -131,7 +229,7 @@ async function verify(width, theme, scale, state = "") {
       assert.equal(await id(target).getAttribute("aria-expanded"), "true");
       assert.deepEqual(await id(target).boundingBox(), before);
       const config = () => id("seat-config").innerText();
-      assert.match(await config(), /Anthropic.*\/.*(Claude Opus 5.6|Sonnet 4.6).*@.*xhigh/s);
+      assert.match(await config(), /(Opus 5.6|Sonnet 4.6).*via Claude.*@ Extra High/s);
       if (many) {
         assert.match(await id("seat-details").innerText(), /Auditor 4/);
         assert.doesNotMatch(await id("seat-details").innerText(), /native[- ]\d/i);
@@ -140,7 +238,7 @@ async function verify(width, theme, scale, state = "") {
       await press(role(0));
       assert.equal(await id("seat-details").count(), 1);
       assert.equal(await id(target).getAttribute("aria-expanded"), "false");
-      assert.match(await config(), /OpenAI.*GPT-6.*xhigh/s);
+      assert.match(await config(), /GPT-6.*via Codex.*@ xhigh/s);
       await press(role(0));
       assert.equal(await id("seat-details").count(), 0);
       if (many) {
@@ -350,7 +448,8 @@ async function verify(width, theme, scale, state = "") {
 }
 
 try {
-  for (const [width, theme, scale, state] of [[390, "dark", 1, "seats"], [320, "light", 1.5, "seats"],
+  for (const [width, theme, scale, state] of [[390, "dark", 1, "batch"], [1240, "light", 1, "batch"], [390, "dark", 1, "archive"], [320, "light", 1.5, "archive"],
+    [1240, "dark", 1, "archive"], [390, "dark", 1, "seats"], [320, "light", 1.5, "seats"],
     [1240, "dark", 1, "seats"], [390, "light", 1, "room"], [390, "dark", 1, "active-room"]]) {
     await verify(width, theme, scale, state);
     console.log("PASS", width, theme, scale, state);

@@ -479,3 +479,46 @@ def workflow(task_catalog: Path, installed_catalog: Path, installed_revision: st
     return dict(status="ready", action="use_installed_catalog", diverged=old != pin,
                 task_commit=task, task_revision=old, common_base=common,
                 installed_commit=selected, installed_revision=pin, dispatcher_sha256=sha)
+
+
+def _recovery_root():
+    """An administrator publishes readbacks outside project, operator and worker homes."""
+    import os
+    import sys
+
+    if os.geteuid() == 0:
+        raise ValueError("Administrative recovery requires a separate worker account.")
+    root = Path("/private/var/db" if sys.platform == "darwin" else "/var/lib") / "kontor/recovery"
+    for path in (*reversed(root.parents), root):
+        info = path.lstat()
+        if (path.is_symlink() or not path.is_dir() or info.st_uid or info.st_mode & 0o022
+                or os.access(path, os.W_OK)):
+            raise ValueError("Expected a protected system recovery directory.")
+    return root, 0
+
+
+def recovery_readback(project, assignment):
+    """Read a single published generation. Never accept a supplied path or a user-owned assertion."""
+    import os
+    import stat
+
+    root, owner = _recovery_root()
+    folder = root / guidance._hash([project, assignment])
+
+    def version(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+    before = {}
+    docs = []
+    for path in (folder, folder / "grant.json", folder / "sources.json", folder / "targets.json"):
+        info = path.lstat()
+        if (info.st_uid != owner or info.st_mode & 0o022 or owner != os.geteuid() and os.access(path, os.W_OK)
+                or (not stat.S_ISDIR(info.st_mode) if path == folder else
+                    not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+            raise ValueError("Untrusted administrative readback.")
+        if path != folder:
+            docs.append(guidance._json(path)[0])
+        before[path] = version(info)
+    if any(version(path.lstat()) != expected for path, expected in before.items()):
+        raise ValueError("Changed administrative readback.")
+    return docs

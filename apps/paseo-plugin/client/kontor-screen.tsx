@@ -1,3 +1,4 @@
+import { ComposerChipsCard } from "./composer-chips";
 import { ProjectSettings } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
@@ -23,9 +24,6 @@ import { WorkstreamAssignmentCard } from "./workstream-assignment-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
 import { TopicOfferSettingsCard } from "./topic-offer-settings";
 import { FleetPage } from "./fleet-page";
-import { ShowGoalCard } from "./goal-chip";
-import { ShowKontorCard } from "./kontor-chip";
-import { ShowTeamsCard } from "./show-teams";
 import { MobileHideCard, HideSubagentsCard } from "./hide-subagents";
 import { HideChatTabsCard } from "./hide-chat-tabs";
 import { useReadSources } from "./use-read-sources";
@@ -39,7 +37,8 @@ import { useSessionRetirementProjection } from "./use-session-lifecycle";
 import { emptyDirectoryState, type DirectoryEntry } from "./session-directory";
 import { clearSessionFilterPatch, patchSessionView, readSessionView, sessionViewTransition } from "./session-view-store";
 import { DeskPanel, initialDeskView } from "./pr-desk-panel";
-import { DESTINATIONS, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
+import { initialMission } from "./mission-control";
+import { DESTINATIONS, destinationLabel, primaryDestinations, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
 import { focusControl } from "./mobile-filters";
 import { Action, CONTROL_HEIGHT, DisclosureChevron, IconButton, STRIP_FRAME, STRIP_TEXT, type Colors } from "./page-controls";
@@ -72,22 +71,23 @@ import { taskTeamReader } from "./task-team-source";
 import { TokenomicsPage } from "./tokenomics-page";
 import { tokenomicsQuerySchema } from "../shared/tokenomics";
 import { appearanceColors } from "./kontor-appearance";
+import { DEFAULT_PORTFOLIO_VIEW, type PortfolioPageView } from "./overview-page";
+import { useLiveDashboardEvidence } from "./use-live-dashboard";
 
 // One device store; Recent uses a separate key for each host and the group order is shared by every server on the device.
 configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
 configureSessionGroupOrderStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
 
-const PRIMARY_MOBILE = DESTINATIONS.slice(0, 4);
 /** The desktop views shown before the header is measured. */
 const USUAL_DESKTOP = 6;
 /** Below this row width Return shows one word, or the project control could not keep all controls on one line. */
 const FULL_RETURN_ROW = 560;
-const initialOverview = { desk: initialDeskView, projectLimit: 3 };
-const ICONS: Partial<Record<Destination, string>> = { Sessions: "List", Overview: "LayoutDashboard", Plan: "BookOpen", Board: "Columns3", Graph: "GitBranch", Delivery: "GitPullRequest" };
+const initialOverview = { desk: initialDeskView, projectLimit: 3, mission: initialMission, portfolio: DEFAULT_PORTFOLIO_VIEW };
+const ICONS: Partial<Record<Destination, string>> = { Sessions: "List", Overview: "Compass", Portfolio: "LayoutDashboard", Plan: "BookOpen", Board: "Columns3", Graph: "GitBranch", Delivery: "GitPullRequest" };
 /** Exact sources a page demands; Sessions reads none and never triggers Markdown, a graph or records. */
 export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId">, sources: readonly ReadSourceSummary[], associationIds: readonly string[] | null): string[] {
   if (route.tab === "Plan" || route.tab === "Board" || route.tab === "Graph") return [...new Set([route.sourceId, ...(associationIds ?? [])].filter((id): id is string => id !== null))];
-  if (route.tab === "Overview" || route.tab === "Search" || route.tab === "Delivery" || route.tab === "Decisions" || route.tab === "AI teams & sessions") return sources.map((source) => source.id);
+  if (route.tab === "Overview" || route.tab === "Portfolio" || route.tab === "Search" || route.tab === "Delivery" || route.tab === "Decisions" || route.tab === "AI teams & sessions") return sources.map((source) => source.id);
   return [];
 }
 type ScreenProps = PluginScreenProps & { teamPills?: boolean; webPills?: boolean; mobileClient?: import("@getpaseo/plugin/client").PluginClientContext };
@@ -239,7 +239,7 @@ function HostScreen(props: ScreenProps) {
     [goalEntries, route.projectId, scopedEpic, selectedPlan, saved.planAssociations, saved.displayMappings]);
   const sourcesInContext = sourceState.sources.filter((source) => sourceInProject(source, sourceState.reads[source.id], route.projectId, projectEpics)
     && (source.kind === "jira" || (scopedEpic === null || sourceEpic(source, sourceState.reads[source.id]) === scopedEpic)
-      && (route.tab !== "Overview" || route.sourceId === null || source.id === route.sourceId || (source.kind !== "plan" && scopedEpic !== null))));
+      && ((route.tab !== "Overview" && route.tab !== "Portfolio") || route.sourceId === null || source.id === route.sourceId || (source.kind !== "plan" && scopedEpic !== null))));
   const associationIds = route.originAgentId ? linkedPlans(saved.planAssociations, route.originAgentId, new Set(sourceState.sources.filter((source) => source.kind === "plan").map((source) => source.id))) : null;
   const linkedContext = ["Plan", "Graph", "Board"].includes(route.tab) && associationIds !== null;
   const sources = linkedContext ? sourcesInContext.filter((source) => source.kind !== "plan" || associationIds!.includes(source.id)) : sourcesInContext;
@@ -288,7 +288,7 @@ function HostScreen(props: ScreenProps) {
     setWidths((current) => current[name] === width ? current : { ...current, [name]: width });
   };
   const fitting = fitViews({ row: widths.row, tabs: DESTINATIONS.map((tab) => widths[`view:${tab}`]), more: widths.more, usual: USUAL_DESKTOP });
-  const primary = layout.compact ? PRIMARY_MOBILE : DESTINATIONS.slice(0, fitting);
+  const primary = layout.compact ? primaryDestinations(true, rootSize.width) : DESTINATIONS.slice(0, fitting);
   const overflow = primary.length < DESTINATIONS.length;
   // A window that grew until every view fits has no More button left to hold its menu.
   useEffect(() => { if (menu === "more" && !overflow) setMenu(null); }, [menu, overflow]);
@@ -354,10 +354,10 @@ function HostScreen(props: ScreenProps) {
   const freshness = <NativeFreshnessPill state={directory.state} hostStatus={hostStatus} hostLabel={host.label} colors={colors} />;
   const moreActive = !primary.includes(route.tab);
   const navigationItems = <>
-      {primary.map((tab) => <Action key={tab} tab stacked={layout.compact} colors={colors} icon={ICONS[tab]} label={tab} selected={route.tab === tab} ref={route.tab === tab ? tabRef : undefined} width={layout.compact ? undefined : widths[`view:${tab}`]} onPress={() => tabPress(tab)} />)}
-      {overflow ? <Action ref={moreRef} width={layout.compact ? undefined : widths.more} stacked={layout.compact} colors={colors} icon="Ellipsis" label="More" trailing={layout.compact ? undefined : <DisclosureChevron open={menu === "more"} colors={colors} />} accessibilityLabel={`More Kontor views${moreActive ? `, current: ${route.tab}` : ""}`} expanded={menu === "more"} selected={moreActive} onPress={() => toggle("more")} /> : null}
+      {primary.map((tab) => <Action key={tab} tab stacked={layout.compact} colors={colors} icon={ICONS[tab]} label={destinationLabel(tab)} selected={route.tab === tab} ref={route.tab === tab ? tabRef : undefined} width={layout.compact ? undefined : widths[`view:${tab}`]} onPress={() => tabPress(tab)} />)}
+      {overflow ? <Action ref={moreRef} width={layout.compact ? undefined : widths.more} stacked={layout.compact} colors={colors} icon="Ellipsis" label="More" trailing={layout.compact ? undefined : <DisclosureChevron open={menu === "more"} colors={colors} />} accessibilityLabel={`More Kontor views${moreActive ? `, current: ${destinationLabel(route.tab)}` : ""}`} expanded={menu === "more"} selected={moreActive} onPress={() => toggle("more")} /> : null}
     </>;
-  // Desktop tabs on a line of their own, and a five-column compact bottom bar.
+  // Desktop tabs on a line of their own, and a compact bottom bar.
   const navigation = layout.compact
     ? <View accessibilityRole="tablist" accessibilityLabel="Kontor views" style={{ flexDirection: "row", borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, gap: 2, paddingHorizontal: 6, paddingTop: 5, paddingBottom: 6 }}>{navigationItems}</View>
     : <View accessibilityRole="tablist" accessibilityLabel="Kontor views">
@@ -377,6 +377,20 @@ function HostScreen(props: ScreenProps) {
   const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
   const overview = () => readPageView(host.id, route, initialOverview);
   const updateOverview = (patch: Partial<typeof initialOverview>) => writePageView(host.id, route, { ...overview(), ...patch });
+  const [, setPortfolioRevision] = useState(0);
+  const portfolioView: PortfolioPageView = { ...DEFAULT_PORTFOLIO_VIEW, ...(overview().portfolio ?? {}) };
+  const live = useLiveDashboardEvidence({
+    hostId: host.id, online: hostStatus === "online", selection: portfolioView.selection,
+    enabled: route.tab === "Portfolio" || route.tab === "Overview", includePrevious: route.tab === "Portfolio",
+  });
+  const liveKeeper = live.current?.keeper;
+  const liveMissionEvidence = live.current && liveKeeper?.available ? {
+    keeper: {
+      pending: liveKeeper.prs.filter((pr) => pr.pending !== null || pr.ownerAsk !== null).length,
+      refused: liveKeeper.prs.filter((pr) => pr.pending?.refused === true).length,
+      asOf: liveKeeper.stateTime ?? live.current.sources.find((source) => source.id === "keeper")?.asOf ?? live.current.readAt,
+    },
+  } : undefined;
   const unscoped = !folder && route.projectId === null && route.epicKey === null && route.sourceId === null;
   let sourceChoiceNote = "No plan sources configured. Native project selection remains available.";
   if (sourceState.loading) sourceChoiceNote = "Reading plan sources…";
@@ -385,7 +399,7 @@ function HostScreen(props: ScreenProps) {
     placement={layout.compact ? { align: "stretch", width: 0, gap: 6, maxHeight: Math.min(rootSize.height * 0.6, 430) } : { align: "end", width: 190 }}>
     {/* The frame is clamped to the screen, so a short screen scrolls the views instead of cutting off the last ones. */}
     <ScrollView testID="kontor-more-choices" keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, flexShrink: 1 }}>
-      {DESTINATIONS.filter((tab) => !primary.includes(tab)).map((tab) => <MenuItem key={tab} label={tab} tall={layout.compact} selected={route.tab === tab} colors={colors} onPress={() => { chosenInMore.current = !layout.compact; tabPress(tab); }} />)}
+      {DESTINATIONS.filter((tab) => !primary.includes(tab)).map((tab) => <MenuItem key={tab} label={destinationLabel(tab)} tall={layout.compact} selected={route.tab === tab} colors={colors} onPress={() => { chosenInMore.current = !layout.compact; tabPress(tab); }} />)}
     </ScrollView>
   </AnchoredMenu> : menu === "context" ? <AnchoredMenu testID="kontor-context-menu" dialog anchor={contextRef} root={rootRef} rootSize={rootSize} colors={colors} label={multiple ? "Choose server, plan or project" : "Choose plan or project"} onClose={() => setMenu(null)}
     placement={layout.compact ? { align: "stretch", width: 0, maxHeight: Math.min(rootSize.height * 0.7, 480) } : { align: "start", width: 380, maxHeight: 460 }}
@@ -412,7 +426,7 @@ function HostScreen(props: ScreenProps) {
     onOpenCreated={(outcome) => { const result = openCreatedSession({ outcome, serverId: host.id, navigation: props.navigation }); if (result.ok) setMenu(null); return result; }}
     onOverview={showOverview} onShowView={showView} /> : null;
   const capacity = <Capacity directory={directory.state.live ? directory.state.entries : []}
-    onOpen={props.navigation && directory.state.live ? open : undefined} initialOpen={route.tab === "Overview"} hostId={host.id} online={hostStatus === "online"} colors={colors} />;
+    onOpen={props.navigation && directory.state.live ? open : undefined} initialOpen={route.tab === "Portfolio"} hostId={host.id} online={hostStatus === "online"} colors={colors} />;
   let page;
   if (route.tab === "Tokenomics") page = <TokenomicsPage key={routeViewKey(route)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact}
     initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({ page: "ledger" }))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
@@ -445,9 +459,7 @@ function HostScreen(props: ScreenProps) {
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
-    showKontor={<ShowKontorCard colors={colors} supported={!!props.teamPills} />}
-    showGoal={<ShowGoalCard colors={colors} supported={!!props.teamPills} />}
-    showTeams={<ShowTeamsCard colors={colors} supported={!!props.teamPills} />}
+    composerChips={<ComposerChipsCard colors={colors} supported={!!props.teamPills} />}
     hideSubagents={props.mobileClient ? <MobileHideCard colors={colors} client={props.mobileClient} /> : <HideSubagentsCard colors={colors} supported={!!props.webPills} />}
     hideChatTabs={<HideChatTabsCard colors={colors} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
@@ -472,14 +484,24 @@ function HostScreen(props: ScreenProps) {
         const scope = sessionScopeKey(host.id, next);
         patchSessionView(scope, sessionViewTransition(readSessionView(scope), { task, query: "", status: "all", scrollOffset: 0 }));
       }) }} taskTeams={taskTeams} />;
-  else page = <ReadOnlyPage qualityHost={{ id: host.id, online: hostStatus === "online" }} capacity={capacity} desk={unscoped && route.tab === "Overview" ?
+  else page = <ReadOnlyPage missionEvidence={liveMissionEvidence} liveEvidence={live.current} previousLiveEvidence={live.previous}
+    liveLoading={live.loading} liveError={live.error} liveOffline={live.offline} portfolioNow={live.now} portfolioTimeZone={live.timeZone}
+    initialPortfolioView={portfolioView} onPortfolioView={(view) => { updateOverview({ portfolio: view }); setPortfolioRevision((revision) => revision + 1); }}
+    qualityHost={{ id: host.id, online: hostStatus === "online" }} capacity={capacity} desk={unscoped && route.tab === "Portfolio" ?
     <DeskPanel key={host.id} initial={overview().desk} onView={desk => updateOverview({ desk })} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact} onLink={openExternalLink} /> : null}
     key={routeViewKey(route)} compact={layout.compact} onChooseSource={() => toggle("context")} onDocumentLink={openDocumentLink} onCopy={copy} onExternalLink={openExternalLink} contextLabel={route.sourceId ? selectedPlan?.title ?? "Source unavailable" : projectLabel} tab={route.tab} colors={colors} entries={entries} directory={directory.state} sources={sources} reads={reads} sourceId={route.sourceId}
     teamsSources={sourceState.sources.filter((source) => source.kind === "teams")} teamsJsonReads={Object.fromEntries(Object.entries(sourceState.reads).filter(([, read]) => read.source.kind === "teams"))}
     teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} teamsBindingDiagnostics={sourceState.teamsBindingDiagnostics} teamsAvailable={sourceState.available} catalog={workCatalog}
-    sourceError={sourceState.error} kontord={kontord} query={query} setQuery={setSearch} onSource={(sourceId) => selectSource(sourceId, "Plan")} onOpen={open} onTab={(tab) => visit({ tab, originAgentId: null })}
+    sourceError={sourceState.error} kontord={kontord} query={query} setQuery={setSearch} onSource={(sourceId) => selectSource(sourceId, "Plan")} onOpen={open} onTab={(tab) => {
+      if (route.tab === "Portfolio" && tab === "Tokenomics") {
+        const path = scopedEpic ? [{ by: "epic", value: scopedEpic }] : [];
+        visit({ tab, originAgentId: null }, "", next => writePageView(host.id, next,
+          tokenomicsQuerySchema.parse({ page: "ledger", usage: { by: "role", measure: "tok", path } })));
+      } else visit({ tab, originAgentId: null });
+    }}
     onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
-    initialProjectLimit={route.tab === "Overview" ? overview().projectLimit : undefined} onProjectLimit={projectLimit => updateOverview({ projectLimit })}
+    initialMissionView={overview().mission} onMissionView={mission => updateOverview({ mission })}
+    initialProjectLimit={route.tab === "Portfolio" ? overview().projectLimit : undefined} onProjectLimit={projectLimit => updateOverview({ projectLimit })}
     onProjectSessions={(projectId) => showView({ status: "all", query: "" }, projectId)}
     scoped={!unscoped} epicScoped={scopedEpic !== null} onGraph={() => visit({ tab: "Graph" })}
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
@@ -587,7 +609,7 @@ function HeaderMeasure({ colors, onMeasure }: { colors: Colors; onMeasure(name: 
   return <View testID="kontor-header-measure" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants" pointerEvents="none"
     style={{ position: "absolute", top: 0, left: 0, right: 0, height: 0, overflow: "hidden", opacity: 0 }}>
     <View style={{ width: 10_000, flexDirection: "row", alignItems: "flex-start" }}>
-      {DESTINATIONS.map((tab) => <View key={tab} onLayout={onMeasure(`view:${tab}`)} style={STRIP_FRAME}><Text numberOfLines={1} style={{ ...STRIP_TEXT, fontWeight: "600" }}>{tab}</Text></View>)}
+      {DESTINATIONS.map((tab) => <View key={tab} onLayout={onMeasure(`view:${tab}`)} style={STRIP_FRAME}><Text numberOfLines={1} style={{ ...STRIP_TEXT, fontWeight: "600" }}>{destinationLabel(tab)}</Text></View>)}
       <View onLayout={onMeasure("more")} style={STRIP_FRAME}><Text numberOfLines={1} style={{ ...STRIP_TEXT, fontWeight: "600" }}>More</Text><DisclosureChevron open={false} colors={colors} /></View>
     </View>
   </View>;

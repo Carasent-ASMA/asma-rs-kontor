@@ -16,6 +16,8 @@ export type Scenario = {
   readonly summary: string;
   readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "archived" | "integration" | "recovery" | "captured" | "separate-work" | "subagents" | "folders";
   readonly sources: boolean;
+  /** Adds the fictional recorded-decisions source to the configured fixture reads. */
+  readonly decisions?: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
   /** The saved host wait for separate-work cards; 0 means only a click opens one. */
@@ -74,6 +76,7 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "fleet", title: "Fleet: roles and steps", summary: "Roles, their model steps, room and what changes before it applies. The Kontor answers are SIMULATED; append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`, `&fleet=room-unknown`, `&fleet=slow` or `&fleet=other-files` (other files go live too, with restart).", inventory: "base", sources: true, start: { tab: "Fleet" } },
   { id: "baseline", title: "Baseline", summary: "Default inventory in a plain list; Grouped view opens with one epic open.", inventory: "base", sources: true, settings: EXPANDED },
   { id: "desk-review", title: "PR desk", summary: "Synthetic PRs, evidence, limits and blockers.", inventory: "base", sources: true, start: { tab: "Overview" } },
+  { id: "mission-control", title: "Mission Control: priority and decisions", summary: "Fictional combined inventory and recorded decisions: live permission and captured decision together, scope, touch, keyboard and Back checks.", inventory: "integration", sources: true, decisions: true },
   { id: "source-health", title: "Source health", summary: "Large synthetic plan catalog with incomplete reads.", inventory: "base", sources: true, start: { tab: "Settings" } },
   { id: "source-stale", title: "Source health offline", summary: "Retained fixture reads after disconnection.", inventory: "base", sources: true, start: { tab: "Settings" }, hostOfflineAfterMs: 4000 },
   { id: "integrated-review", title: "Combined navigator review", summary: "All applicable plugin changes: timestamps, lifecycle, native desks, compact header and model reports. Sessions and plan catalogs are fictional; 19 real-source reads are separate qualification evidence. Host title overlap is not delivered here.", inventory: "integration", sources: true, start: { grouping: "flat" } },

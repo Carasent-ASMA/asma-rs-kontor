@@ -1,5 +1,6 @@
+import { ComposerChipsCard } from "../../../paseo-plugin/client/composer-chips";
 import { useState } from "react";
-import { Modal, Pressable, Text, View, useWindowDimensions } from "react-native-web";
+import { ScrollView, Modal, Pressable, Text, View, useWindowDimensions } from "react-native-web";
 import { TeamsView, createTeamMemory, teamChip } from "../../../paseo-plugin/client/teams-view";
 import type { TeamRun } from "../../../paseo-plugin/shared/team-runs";
 import { afterDecision, teamSnapshot } from "../fixtures/team-runs";
@@ -36,6 +37,9 @@ export function TeamsDemo() {
     setSpecialist(agentId);
     return null;
   };
+  if (state === "chips") return <ScrollView contentContainerStyle={{ padding: 12, maxWidth: 560, width: "100%", alignSelf: "center" }}>
+    <ComposerChipsCard colors={colors} supported />
+  </ScrollView>;
   if (specialist) return <View style={{ padding: 16, gap: 14 }}>
     <Pressable accessibilityRole="button" testID="return-lead" style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setSpecialist(null)}>
       <Text style={{ color: colors.foreground }}>Back to lead chat</Text>
@@ -78,6 +82,31 @@ export function TeamsDemo() {
       <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.50)", justifyContent: compact ? "flex-end" : "center", alignItems: "center" }}>
         <View testID="teams-sheet" role="dialog" aria-label="Teams" style={{ width: compact ? width : Math.min(width - 32, 1060), height: height * 0.9, overflow: "hidden", backgroundColor: colors.surface0, borderTopLeftRadius: 20, borderTopRightRadius: 20, borderBottomLeftRadius: compact ? 0 : 20, borderBottomRightRadius: compact ? 0 : 20 }}>
           <TeamsView colors={colors} snapshot={snapshot} error={state === "error" ? "Teams unavailable" : undefined}
+            actions={{
+              inspect: async seat => {
+                const slot = data.runs.find(r => r.id === seat.run)!.slots.find(s => s.id === seat.slot)!;
+                const provider = slot.model?.includes("GPT") ? "codex" : slot.model?.includes("DeepSeek") ? "opencode" : "claude";
+                return { provider, modelLabel: slot.model?.replace("Claude ", ""),
+                  effortLabel: provider === "claude" && slot.effort === "xhigh" ? "Extra High" : slot.effort,
+                  report: seat.role === "SWE" && seat.state === "closed" ? "Added the local session tree. All 12 navigation tests passed." : null };
+              },
+              archive: async seat => {
+                if (seat.state === "blocked") return { outcome: "skipped", message: "Seat changed or protected. Review it again." };
+                setData(prev => ({ ...prev, runs: prev.runs.map(r => ({ ...r,
+                  slots: r.slots.filter(s => s.agentId !== seat.agentId) })).filter(r => r.slots.length) }));
+                return { outcome: "archived", message: "Session archived." };
+              },
+              archiveBatch: async seats => {
+                await new Promise(resolve => setTimeout(resolve, 350));
+                const removed = new Set(seats.filter(s => s.state !== "blocked").map(s => s.agentId));
+                setData(prev => ({ ...prev, runs: prev.runs.map(r => ({ ...r,
+                  slots: r.slots.filter(s => !s.agentId || !removed.has(s.agentId)) })).filter(r => r.slots.length) }));
+                return seats.map(({ agentId }) => removed.has(agentId)
+                  ? { agentId, outcome: "archived", message: "Session archived." }
+                  : { agentId, outcome: "skipped", message: "Seat changed or protected. Review it again." });
+              },
+              refresh: async () => {},
+            }}
             memory={memory} onOpen={onOpen} onReply={onReply} close={() => setOpen(false)} />
         </View>
       </View>

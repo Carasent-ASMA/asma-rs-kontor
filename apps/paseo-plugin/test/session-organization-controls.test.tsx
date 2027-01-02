@@ -64,7 +64,7 @@ describe("Settings desk setup and workstream controls", () => {
   it("shows automatic desk status and lets the operator customize, disable, review, retry and see errors", async () => {
     const plan = {
       status: "plan" as const, hostId: "host-a", intentId: "intent-1", planDigest: "a".repeat(64), createdAt: "2027-01-01T00:00:00.000Z",
-      writes: [{ id: "adam" as const, projectName: "DESK • ADAM", workspaceName: "ADHOC", directory: "/home/kontor-desk-adam" }],
+      writes: [{ id: "adam" as const, projectName: "DESK • ADAM", workspaceName: "ADHOC", directory: "/home/test/kontor-desk-adam" }],
       excludedProjectIds: [], excludedWorkspaceIds: [],
     };
     let failPlan = false;
