@@ -449,6 +449,85 @@ response limit. No credentials, raw responses or service errors are returned
 to the client or passed to OpenCode. The plugin makes no account, purchase,
 sign-in or routing changes.
 
+## Live dashboard evidence
+
+`live-dashboard.read` is a bounded, read-only RPC that builds the typed
+`kontor/live-dashboard@1` evidence model for Mission Control and Portfolio. Its
+server handler is registered once by the installed plugin entry. It writes no
+files, schedules no work, changes no hooks, permissions or settings, and adds no
+UI.
+
+### API
+
+Input is `{ "hostId": string, "hours"?: 1..8760, "to"?: ISO-8601 instant }`.
+`hours` defaults to 24 and `to` defaults to now. The host id must match the
+current Paseo host; another host is rejected. The window is `[from, to)`, the
+same half-open convention as capacity history: `from` is inclusive and `to` is
+exclusive, so adjacent reporting periods share one edge and an instant exactly
+at that edge counts only in the next period. A `to` more than five minutes in
+the future is rejected.
+
+The response contains `schema`, `hostId`, `readAt`, `window`, the selected
+project identity, seven `sources` states, `goals`, `chats`, `decisions`,
+`events`, `gaps`, `delivery` items and records, `review` items, `desk`, `keeper`
+and role `effort`. Each source reports `status` (`ready`, `partial`, `stale`,
+`absent`, `unavailable` or `invalid`), a deterministic `confidence`
+(`confirmed`, `partial`, `stale` or `unknown`), `stale`, `partial`, `asOf`,
+`checkedAt` and bounded `coverage` (`basis`, `from`, `to`, `complete`,
+`truncated`, `gaps`). Explicit output truncation booleans cover goals, chats,
+decisions, events and gaps. Unknown data is never rendered as zero.
+
+### Sources and joins
+
+| Source | Native reader reused | Projection |
+| --- | --- | --- |
+| `issues` | configured read sources (`jira`, `plan`, `decisions`) | Jira identity first, historical Jira capture as fallback, canonical plan graph goals, recorded decisions, issue/plan events and explicit conflicts |
+| `chats` | Paseo `fetchAgents` on the verified current host | bounded chat directory with safe label allowlist, role, desk, parent, timestamps, goal and PR links; no chat bodies, cwd, options or errors |
+| `usage` | Tokenomics usage ledger | role effort and role activity events from ledger facts inside the window; active seconds remain null when the ledger is untimed |
+| `git` | live delivery report and configured delivery records | delivery milestones for non-bot PRs, configured records and events; merged is separate from qualified, released and deployed |
+| `review` | live review report | review counts by PR; findings and fixes are aggregate-only because their source dates are date-only |
+| `desk` | native PR desk snapshot | current rows, stages, limits, events, desk decisions and conflicting-head gaps |
+| `keeper` | selected `orchestration/pr-keeper.yml` and its `keeper.json` | bounded PR state, owner questions, pending/unknown delivery, creation, selected/retired chats and events; no sentences, message text, trouble prose or raw comments |
+
+Goal ids are stable join keys: `issue:<KEY>`, `plan:<sourceId>` and
+`plan:<sourceId>:<nodeId>`. Chats, decisions, PRs, desk rows and Keeper rows
+carry `goalId`/`goalIds` and `chatId`/`chatIds`; a chat may link more than one
+goal. PR references canonicalize an organization-qualified ref only when the
+owner matches the selected project forge. Events are deduplicated by stable
+source, kind, type, subject, instant, revision and discriminator; conflicting
+payloads for one id stay visible as gaps.
+
+### Limits and limits of evidence
+
+* A source that is missing, malformed, offline or stale stays explicit as
+  `absent`, `invalid`, `unavailable`, `partial` or `stale`. A configured
+  revision mismatch, equal-order Jira identity disagreement, duplicate
+  disagreeing PR record, plan workstream conflict or desk commit-head mismatch
+  fails closed and records a conflict gap.
+* Date-only fields (`updated`, finding/fix dates, direct commit dates and Keeper
+  state without an exact timestamp) never create events. Missing metadata does
+  not create a false zero, a delivery claim or a guessed merge. `st.merged`
+  without a valid merge instant leaves merged `unknown`.
+* Qualification, release and deployment are not supplied by the current
+  readers; those stages stay `unknown` and the gap is marked `unsupported`.
+  A configured release record is reported as a record, never as proof that a
+  merged PR was released or deployed.
+* Keeper `keeper.json` has no state-level observation timestamp. Its reported
+  `stateTime` is the newest exact timestamp present in the selected state file,
+  not a file-watcher heartbeat. Prose and message bodies are withheld; only
+  structured ids, counts, booleans and exact times leave the server.
+* Reads are bounded: at most 64 configured sources, 5 chat pages of 200 entries,
+  5,000 goals, 1,000 chats, 500 decisions, 2,000 events, 256 gaps, 64 roles,
+  1,000 delivery items, 500 delivery records, 500 review rows and 500 Keeper
+  PRs. Configured source reads have a per-source budget and failures are
+  isolated per source.
+* The RPC is read-only and host-scoped. It never reads credential files, opens
+  a provider runtime or returns raw chat bodies, user names, cwd, tool options,
+  raw desk text or Keeper prose.
+
+The focused synthetic suite is `test/live-dashboard.test.ts`; the installed
+entry registration is covered by `test/server-entry.test.ts`.
+
 ## When a vendor runs out
 
 **More → Settings → When a vendor runs out** holds one ordered list of vendors
