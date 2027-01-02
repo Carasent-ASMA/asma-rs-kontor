@@ -1622,6 +1622,8 @@ try {
     const entries=page.entries;
     let at=entries.length;
     while (at && entries[at-1].item.type==="provider_switch") at--;
+    const plan=operation?.planEnd!==undefined || operation?.retirePlan!==undefined;
+    if (plan && ((at!==entries.length)!==(operation.planMoves!==undefined))) throw Error();
     if (!original || at===entries.length) return page;
     const suffix=entries.slice(at), end=entries[at-1];
     const valid=s=>typeof s==="string" && !!s.trim();
@@ -1635,9 +1637,16 @@ try {
         end.seqEnd+1!==suffix[0].seqStart || end.provider!==original.provider ||
         !linked(suffix,original.provider,page.agent.provider,page.agent.runtimeInfo.sessionId))
       throw Error();
+    if (plan && (!parent || operation.step!=="reply" || original.provider!=="claude" ||
+        original.mode!=="plan" || original.effort!=="xhigh" ||
+        page.planSource?.length!==entries.length || pluginHash(page.planSource.slice(at))!==pluginHash(suffix) ||
+        pluginHash(suffix.map(e=>e.item))!==operation.planMoves ||
+        suffix.some(e=>e.provider!==e.item.toProvider || e.turnCompletionSha256!=null)))
+      throw Error();
     const first=suffix[0].item;
     const prior=entries.slice(0,at);
     return {...page,entries:prior,sourceSession:first.fromSessionId,
+      planSource:plan?page.planSource.slice(0,at):page.planSource,
       activeSegmentStartSeq:prior.findLast(e=>e.item.type==="provider_switch")?.seqStart??0,
       window:{...page.window,maxSeq:end.seqEnd,nextSeq:end.seqEnd+1} };
   }
@@ -2066,7 +2075,7 @@ try {
     }
     if (operation.standalonePlan!==undefined) {
       const tools=segment.filter(e=>e.item.type==="tool_call").map(e=>e.item);
-      if (!parent || agent.provider!=="claude" || agent.currentModeId!=="plan" ||
+      if (!parent || turnProvider!=="claude" ||
           operation.retirePlan!==undefined || operation.planEnd===undefined ||
           [agent,page.agent,head.agent].some(a=>!(received && a.backgroundWork==null) &&
             (a.backgroundWork?.runningCount!==0 || (a.backgroundWork.count??0)!==0)) ||
@@ -2085,7 +2094,8 @@ try {
       if (!parent || reuse || (closed && !closedPlan) || boundary || intermediate || rechecked || commit ||
           operation.reviewId!==undefined || inputs.length!==2 || input.messageId!==parent.id ||
           input.clientMessageId!=null || page.planSource?.length!==rows.length ||
-          turnProvider!=="claude" || agent.currentModeId!=="plan" || evidence.effort!=="xhigh" || agent.providerUnavailable ||
+          turnProvider!=="claude" || agent.providerUnavailable ||
+          (head===liveHead && (agent.currentModeId!=="plan" || evidence.effort!=="xhigh")) ||
           agent.internal || !Array.isArray(page.retirements) || rows.some(e=>e.turnCompletionSha256!=null) ||
           (retiring ? !calls.some(c=>c.status==="failed" || terminalReads && c.name==="task_notification")
                     : calls.some(c=>c.error!=null)) || pluginHash(calls)!==activity ||
@@ -2252,7 +2262,8 @@ try {
       evidence[retiring ? "retirePlan" : "planEnd"]=pluginHash([tag,evidence.session,parent.owner,
         accepted.turnId,accepted.seqStart,tail.seqEnd,activity,...(terminalReads?[operation.retireActivity]:[]),history]);
       if (received && evidence.planEnd!==operation.receivedPlanEnd) throw Error();
-      // Report provenance of the checked turn even if a different model is selected now.
+      // Preserve the completed turn's issued route, never the new settings.
+      if (head!==liveHead) Object.assign(evidence,{mode:original.mode,effort:original.effort});
       if (original) Object.assign(evidence,{provider:turnProvider,model:original.model,completedSession:true});
     }
     if (operation.reviewId!==undefined) {
@@ -2690,8 +2701,9 @@ def _native(attempt, operation=None, *, reserve=None):
             or operation.get("step") == "reply" and (
                 operation.get("commit") or operation.get("reviewTrace")
                 or operation.get("planEnd") or operation.get("retirePlan")))):
+        keys = ("provider", "model", "mode", "effort") if operation.get("planMoves") else ("provider", "model")
         operation = {"labels": {}, **operation,
-                     "completedRoute": {k: attempt[k] for k in ("provider", "model")},
+                     "completedRoute": {k: attempt[k] for k in keys},
                      }
     operation = _with_parent(attempt, operation)
     cli, command = _client(attempt)

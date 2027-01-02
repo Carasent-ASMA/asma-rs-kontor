@@ -13,12 +13,16 @@ from kontor_fleet import delivery, lead_goal
 
 
 class Phases(unittest.TestCase):
-    def prepare(self, runs, *, audit=False, start=True, capacity=False):
+    def prepare(self, runs, *, audit=False, start=True, capacity=False, role=None):
         case = self.case = handoffs.HandoffProgress("test_busy_lead_rejection_and_independent_sibling_check")
         self.addCleanup(case.doCleanups)
         original = goals.LeadGoal.plan
 
         def plan(g, order=None):
+            # The owner must already hold this role when the plan binds it.
+            if role:
+                g.h.world.parents[g.lead].setdefault("labels", {})["role"] = role
+                g.h.world.write()
             if capacity:
                 g.order["tasks"].update(g.second_task("SYN-4"))
             if audit:
@@ -143,10 +147,11 @@ class Phases(unittest.TestCase):
         self.resumed(2)
 
     def test_busy_direct_owner_and_competing_lead(self):
-        self.prepare(6, start=False)
+        self.prepare(6, start=False, role="TPM")
         w = self.h.world
         owner = self.g.lead
-        w.parents[owner].update(status="running", labels=dict(role="TPM"))
+        self.assertEqual(w.parents[owner]["labels"]["role"], "TPM")
+        w.parents[owner].update(status="running")
         other = handoffs.host.LEAD_OTHER
         w.parents[other] = dict(w.parent(other, "competing-session"), labels=dict(role="LSA"))
         w.write()
@@ -166,11 +171,11 @@ class Phases(unittest.TestCase):
         self.assertEqual(self.g.case.charges(), 1)
 
     def test_device_decision_leaves_phase_and_delegated_session_work_open(self):
-        self.prepare(6)
+        self.prepare(6, role="LSA")
         w = self.h.world
         other = handoffs.host.LEAD_OTHER
         w.parents[other] = dict(w.parent(other, "closed-coordinator"), status="closed", labels=dict(role="TPM"))
-        w.parents[self.g.lead].update(status="running", labels=dict(role="LSA"))
+        w.parents[self.g.lead].update(status="running")
         self.g.suite.settle(self.g.case.root, 0)
         qa = self.g.checked("QA")
 

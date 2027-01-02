@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import test_fleet_plan_history as history
 from test_fleet_architect import PLAN, TASK, TOPIC
-from kontor_fleet import architect, delegation, guidance, lead_goal, plan_retirement, supervision, team
+from kontor_fleet import architect, delegation, dispatch, guidance, lead_goal, plan_retirement, supervision, team
 
 
 def lookup(key, name, detail, output, *, failed=False):
@@ -215,6 +215,89 @@ print(json.dumps([guidance.__file__, guidance.record(root, root / "consult.resul
         self.assertEqual(active.get("status"), "active", active)
         self.assertEqual(active["started_before"], [])
         self.assertEqual(f.plan(latest), active)
+
+    def switch_advisor(self, provider, *, allocated=True):
+        seat = self.seat
+        sid = str(uuid.uuid4())
+        item = dict(type="provider_switch", fromProvider=seat["provider"], fromModel=seat["model"],
+                    fromSessionId=seat["runtimeInfo"]["sessionId"], toProvider=provider,
+                    toModel="next-model", toSessionId=sid if allocated else None)
+        seat.update(provider=provider, model=item["toModel"], mode="build", effort="high")
+        seat["runtimeInfo"].update(provider=provider, model=seat["model"], sessionId=sid)
+        seat["persistence"].update(provider=provider, sessionId=sid)
+        self.case.h.world.add_entry(seat, item, None)
+        seat["active_segment_start"] = seat["entries"][-1]["seqEnd"]
+        self.case.h.world.write()
+        return seat["entries"][-1]
+
+    def test_provider_suffix_preserves_receipt(self):
+        h, a = self.case.h, self.case.a
+        self.path.write_text(json.dumps(self.sdk))
+        sent = len(h.world.requests())
+        original_sid = self.seat["runtimeInfo"]["sessionId"]
+        self.switch_advisor("codex", allocated=False)
+        # A new worker cannot use this route for the original intake.
+        with patch.dict(os.environ, PASEO_AGENT_ID=self.worker), self.assertRaises(ValueError):
+            delegation.accept(h.root, "consult", self.case.f.watch)
+        observed = a.send()
+        self.assertEqual(observed["status"], "reply_observed", observed)
+        state = h.state("consult")
+        self.assertIn("standalone_provider_sha256", state["reply_proof"])
+        proof = state["reply_proof"]
+        self.assertEqual(proof["reviewer"]["session_id"], original_sid)
+        second = self.switch_advisor("opencode")
+        architect._report(state)
+        for obj, change in (
+            (second["item"], dict(toSessionId="not-current")),
+            (self.seat["entries"][-2]["item"], dict(fromSessionId="missing-original")),
+            (second["item"], dict(fromProvider="claude")),
+            (second, dict(rejected=True)),
+            (second, dict(sourceSeqRanges=[])),
+            (self.seat, dict(pendingPermissions=[dict(id="wait", tool="Bash")])),
+            (self.seat, dict(active_segment_start=0)),
+        ):
+            with self.subTest(changed=tuple(change)), patch.dict(obj, change):
+                h.world.write()
+                with self.assertRaises(ValueError):
+                    architect._report(state)
+        h.world.write()
+        cli = deepcopy(dispatch._worker_timeline(self.worker))
+        cli["items"][-1]["toSessionId"] = "other-projection"
+        with patch.object(dispatch, "_worker_timeline", return_value=cli), self.assertRaises(ValueError):
+            architect._report(state)
+        payload = architect.receipt(state["plan_challenge"], proof)
+        self.assertTrue(h.record("consult", outcome="received", executor=self.worker,
+                                 verifier=self.case.f.lead, evidence=payload)[0]["recorded"])
+        self.switch_advisor("claude")
+        architect._report(state)
+        self.assertFalse(h.record("consult", outcome="received", executor=self.worker,
+                                  verifier=self.case.f.lead, evidence=payload)[0]["recorded"])
+        self.assertEqual(state, h.state("consult"))
+        self.assertEqual(len(h.world.requests()), sent)
+
+    def test_provider_suffix_preserves_retirement(self):
+        self.observe(mixed(str(self.case.a.asw)))
+        first = self.switch_advisor("codex")
+        second = self.switch_advisor("opencode", allocated=False)
+        h = self.case.h
+        for obj, change in (
+            (second["item"], dict(fromSessionId="broken-link")),
+            (first["item"], dict(fromProvider="codex")),
+            (self.seat, dict(backgroundWork=dict(count=1, runningCount=1))),
+            (self.seat, dict(cwd=str(h.cwd))),
+            (self.seat, dict(labels=dict(self.seat["labels"], role="SWE"))),
+            (self.seat, dict(entries=self.seat["entries"][:-2])),
+        ):
+            with self.subTest(changed=tuple(change)), patch.dict(obj, change):
+                h.world.write()
+                self.refused(self.sdk)
+        with patch.dict(self.seat, entries=deepcopy(self.seat["entries"])):
+            h.world.add_entry(self.seat, dict(type="user_message", messageId=str(uuid.uuid4()), text="new"), None)
+            h.world.write()
+            self.refused(self.sdk)
+        h.world.write()
+        self.assertTrue(self.record()["recorded"])
+        self.replay()
 
     def change_model(self, model):
         self.seat["model"] = self.seat["runtimeInfo"]["model"] = model

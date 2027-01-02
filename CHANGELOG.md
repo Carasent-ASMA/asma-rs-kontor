@@ -21,6 +21,20 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   owner can retry the missing update without repeating the release.
 - Separate plans under the same Goal retain their own review and
   completion evidence.
+- A failed read-only lookup can be reconciled after an architecture
+  consultation ends. The independent checker must verify both histories
+  and all effects. Preserve findings and request a fresh challenge on the
+  same Goal. The old attempt grants no approval.
+- QA receives the original request even when a plan omits the outcome.
+  A request to review release notes can finish with a review. Shipping
+  the change still needs independent delivery evidence.
+
+### Upgrade
+
+Update all Fleet readers together. Keep a compatible reader after the
+first role-based parent proof (`kontor/paseo-role@1`), `retire-plan-v2`
+record or new outcome record. Before a downgrade check every intervening
+assignment and active resume. Preserve existing reservations and history.
 
 ## [0.9.0] - 2027-01-02
 

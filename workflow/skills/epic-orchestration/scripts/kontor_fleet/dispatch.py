@@ -4393,9 +4393,7 @@ def _inspect(
         and info.get("Thinking") == attempt["effort"]
     )
     if "lsa_bundle" in place:
-        architect.check_mode(info)
-        require(info.get("ParentAgentId") == owner and architect.original_reviewer(info, attempt),
-                "Original architect or parent changed.")
+        require(info.get("ParentAgentId") == owner, "Original architect or parent changed.")
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
@@ -4413,6 +4411,10 @@ def _inspect(
     )
     info["full_log_page"] = not complete and len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
+    if "lsa_bundle" in place:
+        rows, info["plan_moves"] = architect.completed_turn(rows, info, attempt)
+        if info["plan_moves"]:
+            ready = info["placement_unchanged"] = False
     if retiring_confirmation or retiring_review:
         # Reject collisions before settle can coalesce duplicate call IDs.
         notices = {row["callId"] for row in rows if _end_notice(row)}
@@ -4486,8 +4488,9 @@ def _inspect(
     # A finished input can be read on its own original segment after a change
     # of settings. Only the independent native proof may establish completion.
     if ("ready_id" in attempt and info.get("Status") in ("idle", "closed")
-            and info.get("PendingPermissions") == [] and info.get("Mode") == attempt["mode"]
-            and info.get("Thinking") == attempt["effort"] and len(rows) >= 4):
+            and info.get("PendingPermissions") == [] and len(rows) >= 4
+            and ("lsa_bundle" in place and info.get("plan_moves") or
+                 info.get("Mode") == attempt["mode"] and info.get("Thinking") == attempt["effort"])):
         end = len(rows)
         while end and rows[end - 1].get("type") == "provider_switch":
             end -= 1
@@ -5280,7 +5283,7 @@ def _supervise(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
                     issuing_final=issued_event and not requested,
-                    parent_final=bool(parent_watched and not requested),
+                    parent_final=bool(parent_watched and not requested), plan_moves=info.get("plan_moves"),
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:

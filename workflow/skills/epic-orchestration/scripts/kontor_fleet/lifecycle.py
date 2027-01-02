@@ -968,14 +968,19 @@ def cycle(pin, epic, task, role, brief, bundle, evidence, *, pending_writer=None
         body += "\nCheck dependency pins and generated outputs for this exact combination: " + json.dumps(
             review["combination"], sort_keys=True)
     from . import outcome
-    if scope := outcome.instruction(record, task):
-        body += "\n" + scope
+    scope = outcome.instruction(record, task)
     ending = ("\nEnd the final reply with one separate line PASS, REJECT or HOLD. "
               "If unable to review, return only HOLD. Do not issue a verdict for another revision."
               f"\nReviewed revision: {commit}\n{line}")
 
-    def render(context):
-        text = body + ("\n" + context if context else "")
+    def render(context, include_scope=True):
+        text = body + ("\n" + scope if include_scope and scope else "") + ("\n" + context if context else "")
+        # An issued pre-upgrade review must replay its original brief.
+        # A fresh order always carries the approved result.
+        if pinned and include_scope and scope:
+            prior = render(context, False)
+            if pinned == [(guidance._hash(prior),)]:
+                return prior
         # Preserve an exact pre-upgrade brief on replay. Admission still checks both hashes.
         if pinned == [(guidance._hash(text + ending),)]:
             return text + ending

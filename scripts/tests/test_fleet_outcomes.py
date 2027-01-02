@@ -420,3 +420,75 @@ def test_pre_release_verification_does_not_require_installation():
     assert outcome._legacy("Install and verify both components before release.") == "install"
     assert outcome._legacy("Verify, then release both components.") == "install"
     assert outcome._legacy("Merge and verify the pair before release.") == "merge"
+
+
+def test_review_alone_cannot_prove_delivery_or_hide_the_original_goal(case):
+    from kontor_fleet import outcome
+
+    result = "The new dashboard is released on this Mac."
+    case.begin(result=result, merge=True, release="this Mac")
+    narrowed = dict(case.order, outcomes={"SYN-2": dict(kind="review")})
+    assert case.plan(narrowed).get("reason") == "outcome_narrowed"
+    assert not case.records()
+    assert case.plan(case.order)["status"] == "active"
+    case.case.start()
+    case.suite.settle(case.case.root, 0)
+    proposal = case.suite.propose("QA")
+    assert result in proposal["assignment"]["brief"]
+    legacy = dict(result=result, outcomes={"SYN-2": dict(kind="review", implicit=True)})
+    _, waiting, _ = outcome.compare(None, legacy, dict(terms=dict(project="p")), {"SYN-2": {}})
+    assert "SYN-2" in waiting
+
+
+def test_release_artifacts_and_actions_are_distinct():
+    from kontor_fleet import outcome
+
+    for result in ("Kontor 0.10.0 is released.", "The fix is shipped.", "The fix is rolled out.",
+                   "The new view is published and the trace opens.", "The view is running on Igor's Mac."):
+        assert outcome._legacy(result) == "install", result
+    assert outcome._legacy("The release notes describe the new chip.") == "review"
+    assert outcome._legacy("Merge the release workflow fix.") == "merge"
+    assert outcome._legacy("Review the release notes, then ship the change.") == "install"
+    assert outcome._legacy("Review the changes without deploying them.") == "review"
+
+
+def test_implicit_source_review_receives_the_actual_request(case):
+    original = "The release notes describe the new chip."
+    case.begin(result=original)
+    assert case.plan(case.order)["status"] == "active"
+    case.case.start()
+    case.suite.settle(case.case.root, 0)
+    brief = case.suite.propose("QA")["assignment"]["brief"]
+    assert original in brief and "review alone" in brief
+
+
+def test_old_review_replays_its_pinned_brief_without_reissuing(case):
+    from kontor_fleet import outcome
+
+    case.built()
+    with patch.object(outcome, "instruction", return_value=""):
+        old = case.suite.propose("QA")
+        job, place = case.suite.files(old)
+        case.h.deliver(job, place, binding=old["binding"], excluded=("red",))
+    assert case.suite.propose("QA")["assignment"] == old["assignment"]
+    assert case.case.charges() == 2
+
+
+def test_ambiguous_legacy_pass_needs_independent_comparison():
+    from kontor_fleet import outcome
+
+    record = dict(terms=dict(project="test"))
+    old = {"SYN-2": {"QA": dict(answer="PASS", revision="a"*40, assignment="q")}}
+    for result in ("Get the new plugin working on my laptop.", "Make the change accessible to everyone."):
+        _, waiting, _ = outcome.compare(None, dict(result=result), record, old)
+        assert "SYN-2" in waiting, result
+
+
+@pytest.mark.parametrize("result", [
+    "Review the release candidate.", "Review the deployment changes.", "Review the merge result.",
+    "Review only. Do not merge or deploy.", "Review the fix. No installation.",
+])
+def test_review_of_delivery_material_allows_explicit_source_scope(case, result):
+    case.begin(result=result)
+    order = dict(case.order, outcomes={"SYN-2": dict(kind="review")})
+    assert case.plan(order)["status"] == "active"

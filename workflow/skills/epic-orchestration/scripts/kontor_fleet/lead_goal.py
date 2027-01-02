@@ -796,8 +796,9 @@ def _finish(root, owner, body, supervisor):
     record = _records(goal).get(identity)
     prepared = integration.prepare_publication(identity, record)
     with d._reader(project, False) as db:
-        reviews = {}
-        proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared, outcome_reviews=reviews)
+        reviews, companions = {}, {}
+        proven, doubt = _prove(db, goal, identity, body["check"], prepared=prepared,
+                              outcome_reviews=reviews, companion_reviews=companions)
         goal["runs"] = _count(db, goal)
         _, goal["revised"], goal["verified"], _ = _activity(db, goal["id"])
     if doubt:  # Only the operator can overrule an earlier verdict.
@@ -809,6 +810,7 @@ def _finish(root, owner, body, supervisor):
     d._require(record == _records(goal)[identity], "checkpoint_mismatch")
     stale = set(goal.get("stale_observations", []))
     delivered, waiting, repeat = delivery_outcome.compare(supervisor, goal, record, reviews, stale)
+    integration.companion_outcomes(record, companions, delivered, waiting, repeat)
     for task in delivered.keys() | repeat.keys():
         d._require(record["status"] == "active", "missing_authority")
         _live_plan(supervisor, goal, record, task)
@@ -818,9 +820,10 @@ def _finish(root, owner, body, supervisor):
         d._require(_project(supervisor) == project, "checkpoint_mismatch")
         prepared = integration.prepare_publication(identity, record)
         with d._reader(project, False) as db:
-            current = {}
-            proof = _prove(db, goal, identity, body["check"], prepared=prepared, outcome_reviews=current)
-            d._require(proof == (proven, doubt) and current == reviews
+            current, parts = {}, {}
+            proof = _prove(db, goal, identity, body["check"], prepared=prepared,
+                           outcome_reviews=current, companion_reviews=parts)
+            d._require(proof == (proven, doubt) and current == reviews and parts == companions
                        and record == _records(goal)[identity], "checkpoint_mismatch")
     changed = goal.get("delivered") != delivered or goal.get("outcome_check") != repeat
     if stale and sorted(stale) != goal.get("stale_observations"):
@@ -977,7 +980,7 @@ def release_check(supervisor, task, revision, receipts, destination=None, *, rep
 
 
 def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=None, component=None,
-           outcome_reviews=None):
+           outcome_reviews=None, companion_reviews=None):
     """Each planned ticket needs a settled builder result and a PASS in the newest check of every reviewer role.
 
     The ledger keeps only the digest of a result. The lead names the original receipts and
@@ -1098,8 +1101,10 @@ def _prove(db, goal, identity, receipts, *, prepared=None, release=None, linked=
             # Work that was checked before this goal keeps those checks.
             need(new or order <= mark["order"], f"The wanted result changed after the {role} check of {task} was ordered. "
                  "Order a new one of the same revision with the review command.")
-        # The ticket outcome names the primary checkout. Verify each
-        # companion independently above without overwriting that result.
+        # Keep independent observations for each checkout. A publication
+        # preflight never requires the merge it is meant to authorize.
+        if companion_reviews is not None and part is not None:
+            companion_reviews[task, part] = delivery_outcome.reviewed(db, reviews, given, goal["owner"])
         if outcome_reviews is not None and part is None:
             outcome_reviews[task] = delivery_outcome.reviewed(db, reviews, given, goal["owner"])
             prior_evidence = goal.get("delivered", {}).get(task, {})

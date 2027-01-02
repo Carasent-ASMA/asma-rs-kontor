@@ -396,6 +396,10 @@ both parent inputs and the full Paseo turn to the provider's original
 QA or audit. A changed session, missing native history or unresolved
 activity keeps the order on hold. Preserve the evidence and reconcile
 the existing order without sending another prompt or replacing the advisor.
+After the final answer, a model change or a verified sequence of provider
+switches can leave that turn intact. Check both histories through the last
+switch. A new message or unaccounted activity still needs reconciliation.
+Keep the original role and independent review evidence for that turn.
 
 For a standalone consultation, a live completion and a recovered
 completion use the same activity checks. Every tool must match the
@@ -896,7 +900,14 @@ the view and showing the earlier trace.
 Use `kind` equal to `review` for checked source, or `merge` plus `branch`
 for an observed merge. Keep earlier promises when extending the plan. Include
 existing journeys at risk unless the operator authorized their removal. Add
-`tracker` only for a promised status. Legacy review-only work keeps its check.
+`tracker` only for a promised status. Every new QA brief includes the approved Goal,
+even for a plan without an explicit outcome. For an implicit scope, PASS
+confirms that review alone meets the request for this ticket. If the Goal
+asks for delivery or the outcome is unclear, hold the affected ticket and
+name the outcome on the existing plan. Review of release notes can finish
+with source review. A released product needs delivery evidence. When an
+earlier reviewer never received the original request, repeat the comparison
+on the same revision. Never replay the delivery to replace missing proof.
 For an earlier target request, recover its wording and plan and supply the
 specific outcome in the same order. Resolve a narrower interpretation in
 scope. Use one `goal say --needs` only if two readings change delivery.
@@ -910,9 +921,22 @@ single JSON object for an observed delivery. Use the actual scope, reviewed
 Git commit as `revision`, and its full Git `tree` ID. For a merge, verify the
 published branch with the repository owner and include `branch` and
 `merged` (result commit). Fleet rechecks the corresponding tracking ref
-and tree. Reconcile changed content before trying again.
+and tree. A subsequent merge to the branch can keep this evidence when
+the witnessed commit is still an ancestor and later changes are disjoint
+from the delivered paths. A rewrite, rollback or overlapping edit requires
+reconciliation. Keep the witnessed commit as the receipt.
+For a multi-repository delivery, check each companion against its own
+registered upstream. Keep each QA scope tied to the same task. For a
+squash, the companion auditor records the exact reviewed revision and
+tree, merged commit, branch and scope. Publication checks can run before
+the merge. Completion requires the companion to have landed too.
 
-For installation, read the registered running plugin. Include `destination`,
+For installation, read the registered running plugin. Keep the review on
+the original writer revision. Report the actual installed revision, tree,
+artifact and journeys together. When a later build contains that revision,
+verify its ancestry and check for changes to the delivered paths. A new
+build requires fresh evidence. A later revision cannot reuse an earlier
+observation. Include `destination`,
 `artifact` (SHA-256 of the active RELEASE.json), `running` (actual `path`,
 `revision` and `status`), and `journeys` keyed by every planned name, each
 with `passed` true and `observed` describing the result. Fleet independently

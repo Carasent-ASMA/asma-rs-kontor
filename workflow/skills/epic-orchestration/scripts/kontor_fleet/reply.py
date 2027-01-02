@@ -1183,6 +1183,7 @@ def proof(
     notices=None,
     retire_plan=False,
     closed_plan=False,
+    plan_moves=None,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -1441,6 +1442,10 @@ def proof(
         operation["reviewNotices"] = guidance._sha(notices)
     if reproduction:
         operation["reproduction"] = reproduction
+    if plan_moves is not None:
+        if not (operation.get("planEnd") or operation.get("retirePlanVersion") == 2):
+            raise ValueError("Require the original completed consultation.")
+        operation["planMoves"] = guidance._sha(plan_moves)
     data = continuation._native(attempt, operation)
     if "reviewRefusal" in data:
         raise ReviewRefusal(_REFUSALS.get(data["reviewRefusal"], "Review proof unavailable."))

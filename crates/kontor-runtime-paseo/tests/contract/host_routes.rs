@@ -316,6 +316,27 @@ async fn frozen_delivery_uses_native_transport_and_restarts_without_remapping() 
         })
         .await
         .unwrap();
+    // Check the original launch against its attested create, even after a switch.
+    let mut foreign = route.clone();
+    foreign.route_model_id = "another-original-model".into();
+    let mut wrong = agent.clone();
+    wrong["agent"]["labels"]["kontor.launch_intent"] =
+        serde_json::json!(ContentHash::of(b"other creation").as_str());
+    for (snapshot, claimed) in [(wrong, route.clone()), (agent.clone(), foreign)] {
+        plane.daemon.set_answer_rpc("fetch_agent_request", snapshot);
+        let mut other = inspect.clone();
+        other.resolved_route = Some(claimed.clone());
+        let read = restarted.inspect(&other).await;
+        let resumed = restarted
+            .resume(&ResumeRequest {
+                binding: outcome.snapshot.clone(),
+                requested_at: request.requested_at(),
+                resolved_route: Some(claimed),
+            })
+            .await;
+        assert!(matches!(read, Err(RuntimeError::CorrelationFailed)));
+        assert!(matches!(resumed, Err(RuntimeError::CorrelationFailed)));
+    }
     agent["agent"]["id"] = serde_json::json!("foreign-agent");
     plane.daemon.set_answer_rpc("fetch_agent_request", agent);
     assert!(matches!(

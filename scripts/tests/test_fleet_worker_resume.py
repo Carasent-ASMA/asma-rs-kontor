@@ -190,3 +190,70 @@ class LegacyWorker(unittest.TestCase):
         self.assertFalse(worker_resume.permitted(h.project, f.lead, "SYN-2", self.worker, self.inputs, [("new", 1, "stop")]))
         narrow.write_text(json.dumps(dict(json.loads(before), status="revoked")))
         self.assertFalse(self.allowed())
+
+    def upgraded_identity(self, order):
+        """Only the exact original proof authenticates the pre-upgrade identity."""
+        f = self.f
+        with delivery._reader(f.h.project, False) as db:
+            request = json.loads(db.execute("SELECT request FROM supervised WHERE goal=?", (order,)).fetchone()[0])
+        original = request["parent_proof"]
+        self.assertEqual(original, supervision.parent_identity(f.lead))
+        current = guidance._hash(["kontor/paseo-role@1", f.lead])
+        self.assertNotEqual(original, current)
+
+        def identity(owner, expected=None):
+            self.assertEqual(owner, f.lead)
+            return original if expected == original else current
+
+        return patch.object(supervision, "parent_identity", side_effect=identity)
+
+    def test_pending_worker_resume_across_identity_upgrade(self):
+        self.prepare()
+        f = self.f
+        f.begin(epic="SYN-1")
+        self.assertTrue(self.ask()["card"])
+        pending = f.goal()["worker_request"]
+        with self.upgraded_identity(f.case.root):
+            self.assertFalse(self.ask()["card"])
+            self.assertEqual(f.goal()["worker_request"], pending)
+            self.assertFalse(self.allowed())
+            f.tap("resume-worker")
+            self.assertTrue(self.allowed())
+            self.assertEqual(f.h.state(f.case.root), self.state)
+
+    def test_linked_worker_resume_across_identity_upgrade(self):
+        narrow = self.linked()
+        f, h = self.f, self.f.h
+        before = narrow.read_bytes()
+        self.assertTrue(self.ask()["card"])
+        f.tap("resume-worker")
+        saved = f.goal()["worker_resumes"]
+        with self.upgraded_identity("fresh"):
+            with self.assertRaisesRegex(ValueError, "Hold publication"):
+                lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
+            with guidance._history(h.project) as db:
+                db.execute("DELETE FROM supervised WHERE goal='fresh'")
+            with self.assertRaisesRegex(ValueError, "Hold publication"):
+                lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
+            self.assertEqual(f.goal()["worker_resumes"], saved)
+            self.assertEqual(narrow.read_bytes(), before)
+            with guidance._history(h.project) as db:
+                db.execute("UPDATE delivery_receipts SET request=json_set(request,'$.binding','other')")
+            with self.assertRaisesRegex(ValueError, "outside_goal"):
+                lead_goal.release_check(f.watch, "SYN-2", h.original_commit, [])
+
+    def test_retired_failed_worker_resume_across_identity_upgrade(self):
+        self.prepare()
+        f, h = self.f, self.f.h
+        identity = self.upgraded_identity(f.case.root)
+        h.record(f.case.root, outcome="failed", executor=self.worker,
+                 evidence=dict(revision=h.commit_file("incomplete", "retry")))
+        with guidance._history(h.project) as db:
+            db.execute("DELETE FROM supervised WHERE goal=?", (f.case.root,))
+            self.assertTrue(db.execute("SELECT 1 FROM delivery_receipts").fetchone())
+        f.begin(epic="SYN-1")
+        self.assertTrue(self.ask()["card"])
+        with identity:
+            self.assertFalse(self.ask()["card"])
+            f.tap("resume-worker")
+            self.assertTrue(self.allowed())

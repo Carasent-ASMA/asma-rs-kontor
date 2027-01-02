@@ -507,6 +507,10 @@ struct LaunchPlace {
 /// The whole correlation chain one seat is persisted under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaseoSeatRecord {
+    /// Digest of the complete delivery create frame, when the launch used one.
+    pub launch_intent: Option<String>,
+    /// Original route digest, independent of the chat's current settings.
+    pub launch_route: Option<ContentHash>,
     /// The Kontor mini-project.
     pub mini_project_id: ExternalId,
     /// The Jira epic.
@@ -3195,9 +3199,31 @@ impl PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         if let Some(record) = self.seat_record(binding.binding_id())
-            && (agent.label(label::ROLE) != Some(record.role_slot_id.as_str())
+            && (agent.label(label::LAUNCH_INTENT) != record.launch_intent.as_deref()
+                || agent.label(label::ROLE) != Some(record.role_slot_id.as_str())
                 || !agent
                     .matches_labels(&self.slot_labels(record.team_run_id, &record.role_slot_id)))
+        {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        Ok(())
+    }
+
+    // Unlike hosted seats, a delivery label covers the entire create frame.
+    // Match both original digests against the adapter's checkpoint. Neither
+    // depends on the provider currently selected in the chat.
+    fn verify_delivery_route(
+        &self,
+        binding: &RuntimeBindingSnapshot,
+        route: &kontor_core::launch_route::ResolvedRoute,
+    ) -> RuntimeResult<()> {
+        crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+        let expected = crate::launch_route::digest(route)?;
+        if !self
+            .seat_record(binding.binding_id())
+            .is_some_and(|record| {
+                record.launch_route.as_ref() == Some(&expected) && record.launch_intent.is_some()
+            })
         {
             return Err(RuntimeError::CorrelationFailed);
         }
@@ -5556,6 +5582,11 @@ impl PaseoAdapter {
             role_slot_id: request.role_slot_id().clone(),
             agent_run_id: request.agent_run_id(),
             binding_id: request.binding_id(),
+            launch_intent: agent.label(label::LAUNCH_INTENT).map(str::to_owned),
+            launch_route: request
+                .resolved_route()
+                .map(crate::launch_route::digest)
+                .transpose()?,
             placement_binding_id: place.binding.clone(),
             canonical_worktree_cwd: task_scope.worktree.clone(),
             host_key: self.config.host_key.clone(),
@@ -9686,7 +9717,7 @@ impl RuntimeAdapter for PaseoAdapter {
         let native_id = binding.identity().native_id.as_str().to_owned();
         let fresh = self.fetch_agent(&native_id).await?;
         if let Some(route) = &request.resolved_route {
-            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+            self.verify_delivery_route(&binding, route)?;
         }
         self.verify_seat_placement(&binding, &fresh).await?;
         if request
@@ -9715,6 +9746,7 @@ impl RuntimeAdapter for PaseoAdapter {
             // same provider session. A reload that came back as anything else is
             // a different session wearing the id.
             let after = self.fetch_agent(&native_id).await?;
+            self.verify_delivery_owner(&binding, &after)?;
             if after.workspace_id != fresh.workspace_id
                 || after.parent_agent_id() != fresh.parent_agent_id()
                 || (fresh.provider_session_id().is_some()
@@ -10515,7 +10547,7 @@ impl RuntimeAdapter for PaseoAdapter {
             .fetch_agent_with_archive(&native_id, &correlation)
             .await?;
         if let Some(route) = &request.resolved_route {
-            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+            self.verify_delivery_route(&binding, route)?;
             self.verify_delivery_owner(&binding, &agent)?;
         }
         // An inspect is also the cheapest honest look at the permission
@@ -10689,6 +10721,8 @@ impl RuntimeAdapter for PaseoAdapter {
             role_slot_id: intent.role_slot_id.clone(),
             agent_run_id: request.agent_run_id,
             binding_id: request.binding_id,
+            launch_intent: after.label(label::LAUNCH_INTENT).map(str::to_owned),
+            launch_route: None,
             placement_binding_id: prepared.binding_id().to_string(),
             canonical_worktree_cwd: task_scope.worktree.clone(),
             host_key: self.config.host_key.clone(),

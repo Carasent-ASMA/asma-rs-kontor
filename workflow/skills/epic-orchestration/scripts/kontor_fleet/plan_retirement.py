@@ -181,18 +181,21 @@ def _observe(state, order, place, payload):
     attempt = state["attempts"][-1]
     worker = attempt["agent_id"]
     info = dispatch._paseo("inspect", worker)
-    architect.check_mode(info)
     _require(info["Id"] == worker and info["ParentAgentId"] == state["plan_challenge"]["owner"]
              and info["Status"] == "idle" and not info["Archived"] and info["Cwd"] == place["cwd"])
     items = dispatch._worker_timeline(worker)["items"]
+    version = _version(payload)
+    moves = None
+    if version == 2:
+        items, moves = architect.completed_turn(items, info, attempt)
+    else:
+        architect.check_mode(info)
     rows = [dispatch._parent_input(r, info["ParentAgentId"]) if reply.peer(r) else r
             for r in items if r["type"] != "reasoning"]
-    version = _version(payload)
-    if version == 2:
-        _require(architect.original_reviewer(info, attempt))
     _require(_activity(rows, version) == payload["calls_sha256"])
     labels = dict(task=place["task"], role="LSA", operation=order, orchestration="paseo-direct")
-    proof = reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True, retire_plan=version)
+    proof = reply.proof(state, attempt, place, info["Name"], labels, rows, parent_final=True,
+                        retire_plan=version, plan_moves=moves)
     _require(proof["result_sha256"] == payload["result_sha256"] and "retired_plan_sha256" in proof
              and continuation.snapshot(place) == (state["recovery"]["checkout"], state["recovery"]["initial"]))
     return guidance._hash(proof)
