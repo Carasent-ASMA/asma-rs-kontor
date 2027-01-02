@@ -171,6 +171,7 @@ def record(config, request):
     approval = dict(project=project, assignment=assignment, original=order, checker=checker, worker=worker,
                     brief=guidance._hash(original["brief"].rsplit("\n", 1)[0]),
                     binding=watch["binding"], grant=watch["grant"], ceiling=state["delivery"]["ceiling"],
+                    mandate=state["delivery"]["id"], lifecycle=state["delivery"]["lifecycle"],
                     terms=state["delivery"]["terms_hash"], task=state["delivery"]["task"],
                     anchor=late_evidence.binding(grant), generation=grant["generation"],
                     witness=witness, successor=grant["replacement"], slot=state["slot"],
@@ -277,11 +278,27 @@ def ancestor(db, assignment):
         assignment = _parent(state)
 
 
+def _same_goal(prior, token):
+    """A sibling may be added. Both orders must still belong to the same approved history."""
+    if token.get("id") != prior["mandate"] or token.get("task") != prior["task"]:
+        return False
+    first = [prior["terms"], prior["lifecycle"]]
+    version = [token.get("terms_hash"), token.get("lifecycle")]
+    if version == first:
+        return True
+    # Read the history even during a pause. The ordinary delivery checks
+    # still decide whether work can run and enforce the remaining budget.
+    record = d._raw(prior["mandate"])
+    current = [guidance._hash(record["terms"]), guidance._hash(record["lifecycle"])]
+    history = record.get("versions", [])
+    return first in history and version in [*history[history.index(first) + 1:], current]
+
+
 def _descendant(prior, root, order, state):
     token = state["delivery"]
     attempt = state["attempts"][-1]
     original = root["delivery"]
-    _require(token["goal"] == order and token["terms_hash"] == prior["terms"]
+    _require(token["goal"] == order and _same_goal(prior, token)
              and token["ceiling"] <= original["ceiling"] and state["slot"] == prior["slot"]
              and all(token.get(key) == original.get(key) for key in ("id", "task", "component", "checkout"))
              and state.get("swe_identity") == root["swe_identity"]
@@ -302,7 +319,7 @@ def fence(db, order, state, *, enrollment=None):
     grant = _current(db, prior)
     token = state["delivery"]
     attempt = state["attempts"][-1]
-    _require(token["terms_hash"] == prior["terms"] and token["ceiling"] <= prior["ceiling"]
+    _require(_same_goal(prior, token) and token["ceiling"] <= prior["ceiling"]
              and state["slot"] == prior["slot"] and token["scope"] == grant["next_scope"]
              and state["swe_identity"] == grant["destination"]
              and _initial_writer(token, attempt, prior["task"])

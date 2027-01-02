@@ -22,6 +22,9 @@ class Continuation(unittest.TestCase):
         self.h.git_at(self.h.cwd, "remote", "add", "origin", "git@example.org:example/module.git")
         r.protect()
         self.assertEqual(r.record()["status"], "contained")
+
+    def replace(self):
+        r = self.r
         self.assertEqual(self.h.deliver(r.next_job, r.placement)["status"], "accepted")
         self.h.world.process_requests()
         self.c.worker = self.h.state(r.replacement)["attempts"][-1]["agent_id"]
@@ -59,7 +62,39 @@ class Continuation(unittest.TestCase):
             with self.assertRaisesRegex(delivery.Hold, "containment_unproven"):
                 containment.settlement(db, attempt["assignment_id"])
 
+    def grow(self):
+        token = self.r.original["delivery"]
+        plan = self.g.plan(dict(self.g.order, tasks=self.g.second_task()))
+        self.assertEqual(plan["tasks"], ["SYN-2", "SYN-3"])
+        record = delivery._read(token["id"], expected=token["terms_hash"], envelope=True)
+        latest = guidance._hash(record["terms"])
+        self.assertNotEqual(latest, token["terms_hash"])
+        return latest
+
+    def test_grow_before_replacement(self):
+        latest = self.grow()
+        self.assertEqual(self.r.preview()["status"], "ready")
+        self.replace()
+        state = self.h.state(self.r.replacement)
+        self.assertEqual(state["delivery"]["terms_hash"], latest)
+        with delivery._snapshot(self.h.project) as db:
+            for token in (dict(state["delivery"], terms_hash="f" * 64),
+                          dict(state["delivery"], lifecycle=self.r.original["delivery"]["lifecycle"]),
+                          dict(state["delivery"], id="b" * 64)):
+                with self.assertRaisesRegex(delivery.Hold, "containment_unproven"):
+                    containment.fence(db, self.r.replacement, dict(state, delivery=token))
+        self.assertEqual(self.h.state(self.c.root), self.r.original)
+
     def test_rejected_replacement(self):
+        self.replace()
+        self.correct()
+
+    def test_grow_before_correction(self):
+        self.replace()
+        self.grow()
+        self.correct()
+
+    def correct(self):
         self.g.checked("QA", "reject", report=lambda _: progress.DEFECT + "\nREJECT")
         fix = progress.HandoffProgress()
         fix.case, fix.g, fix.s, fix.h, fix.w = self.c, self.g, self.g.suite, self.h, self.h.world
@@ -73,6 +108,15 @@ class Continuation(unittest.TestCase):
         self.assert_quarantine()
 
     def test_checked_replacement(self):
+        self.replace()
+        self.integrate()
+
+    def test_grow_before_linked_order(self):
+        self.replace()
+        self.grow()
+        self.integrate()
+
+    def integrate(self):
         h = self.h
         checks = [str(self.g.checked(role)) for role in ("QA", "AUD")]
         x = components.Components()
