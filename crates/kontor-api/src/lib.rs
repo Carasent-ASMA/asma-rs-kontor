@@ -46,6 +46,7 @@ pub mod durable_seats;
 pub mod error;
 pub mod memory;
 mod memory_schema;
+pub mod msteams;
 pub mod open_questions;
 pub mod openapi;
 pub mod operational_gaps;
@@ -300,6 +301,15 @@ pub fn router(state: ApiState) -> Router {
         ]);
 
     Router::new()
+        .route("/v1/msteams/status", get(msteams::status))
+        .route("/v1/msteams/chats", get(msteams::chats))
+        .route("/v1/msteams/discover", get(msteams::discover))
+        .route("/v1/msteams/read/{chat}", get(msteams::read))
+        .route("/v1/msteams/connect", post(msteams::connect))
+        .route("/v1/msteams/select", post(msteams::select))
+        .route("/v1/msteams/remove", post(msteams::remove))
+        .route("/v1/msteams/disconnect", post(msteams::disconnect))
+        .route("/v1/msteams/send", post(msteams::send))
         .route("/v1/projects/{project_id}/epics/{epic_id}/open-questions", get(open_questions::list_open_questions))
         .route("/v1/projects/{project_id}/epics/{epic_id}/open-questions:record", post(open_questions::record_open_question))
         .route("/v1/projects/{project_id}/desks/{desk_key}/seats", get(durable_seats::list_durable_seats))

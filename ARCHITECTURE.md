@@ -156,7 +156,7 @@ Humans and agents
                        |
                 native sessions
 
-Native connectors inside the daemon: Jira | provider usage | GitHub App
+Native connectors inside the daemon: Jira | provider usage | GitHub App | Microsoft Teams chats
 Optional derived projection: Cognee experience recall (off by default)
 ```
 
@@ -757,6 +757,12 @@ require separate controls.
   present document that does not parse refuses the start. The Jira credential lives
   in the platform keychain under an address scoped to the immutable realm and
   canonical state root, so a copied realm cannot overwrite another root's entry.
+- The [Microsoft Teams connector](_docs/CONFIGURATION.md#microsoft-teams-chats-on-macos)
+  scopes an account and selected chat handles to the realm and canonical
+  state root. Admins configure access. Operators can read selected chats
+  and propose a send. The local user confirms selection and each send on
+  the Mac. The daemon records intent before Graph dispatch and preserves
+  ambiguous outcomes across restarts.
 - Host and Origin are validated before route handling.
 - Secrets are references; DTOs, domain rows, logs, exports and process arguments
   have no field for secret values.

@@ -342,8 +342,8 @@ mod tests {
         );
         assert_eq!(
             served.len(),
-            31,
-            "the worker profile includes the observational catalog, artifact recovery, OpenQuestion reads and reports, and typed gap recording"
+            35,
+            "the worker profile includes the observational catalog, artifact recovery, OpenQuestion reads and reports, typed gap recording, and Microsoft Teams reads and send"
         );
     }
 

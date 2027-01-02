@@ -90,6 +90,70 @@ mod pr_reviews;
 mod attention;
 
 #[tokio::test]
+async fn msteams_refuses_before_keychain_or_network() {
+    let world = World::open().await;
+    for (tier, path) in [
+        ("observer", "read/chat-test"),
+        ("observer", "chats"),
+        ("observer", "status"),
+        ("operator", "discover"),
+    ] {
+        let response = Call::get(format!("/v1/msteams/{path}"))
+            .signed_as(&world, tier)
+            .send(&world)
+            .await;
+        assert_eq!(response.status, 403, "{}", response.body);
+    }
+    for (tier, path, body) in [
+        (
+            "operator",
+            "connect",
+            serde_json::json!({"tenant":"bad","client":"bad"}),
+        ),
+        (
+            "operator",
+            "select",
+            serde_json::json!({"chat_id":"unselected"}),
+        ),
+        (
+            "operator",
+            "remove",
+            serde_json::json!({"chat":"unselected"}),
+        ),
+        ("operator", "disconnect", serde_json::json!({})),
+        (
+            "observer",
+            "send",
+            serde_json::json!({"chat":"unselected","message":"draft"}),
+        ),
+    ] {
+        let response = Call::post(format!("/v1/msteams/{path}"), &body)
+            .signed_as(&world, tier)
+            .with_key("denied")
+            .send(&world)
+            .await;
+        assert_eq!(response.status, 403, "{}", response.body);
+    }
+    let missing = Call::post(
+        "/v1/msteams/send",
+        &serde_json::json!({"chat":"a","message":"one"}),
+    )
+    .signed_as(&world, "operator")
+    .send(&world)
+    .await;
+    assert_eq!(missing.status, 400, "{}", missing.body);
+    let injected = Call::post(
+        "/v1/msteams/send",
+        &serde_json::json!({"chat":"a","message":"one","approved":true}),
+    )
+    .signed_as(&world, "operator")
+    .with_key("forged")
+    .send(&world)
+    .await;
+    assert_eq!(injected.status, 400, "{}", injected.body);
+}
+
+#[tokio::test]
 async fn open_question_commands_preserve_authority_history_and_completion_blockers() {
     use kontor_core::id::OpenQuestionId;
     use kontor_core::repository::OpenQuestionRepository;
