@@ -262,3 +262,21 @@ it("releases unsent intents when the host changes after preflight and permits fr
   expect((await s.run()).every(r => r.outcome === "archived")).toBe(true);
   expect(s.closeItems).toHaveBeenCalledOnce();
 });
+
+it.each(["before", "after"])("handles expiration %s the native batch call without an unhandled rejection", async phase => {
+  const s = await batch(3);
+  const now = Date.now;
+  let offset = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
+  if (phase === "before") {
+    s.queue.mockImplementationOnce(async () => { offset = 90_000; return { held: false, items: [] }; });
+  } else {
+    s.closeItems.mockImplementationOnce(async () => { offset = 90_000; throw new Error("late response"); });
+  }
+  const first = await s.run();
+  expect(first.every(r => r.outcome === (phase === "before" ? "skipped" : "uncertain"))).toBe(true);
+  expect(s.closeItems).toHaveBeenCalledTimes(phase === "before" ? 0 : 1);
+  const second = await s.run();
+  expect(second.every(r => (r.outcome === "archived") === (phase === "before"))).toBe(true);
+  expect(s.closeItems).toHaveBeenCalledOnce();
+});

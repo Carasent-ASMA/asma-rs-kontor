@@ -73,7 +73,12 @@ class BudgetExceeded extends Error {
 /** Race one awaited step against the handler's wall. A timed-out read is left to settle; no continuation writes. */
 async function withinBudget<T>(promise: Promise<T>, deadline: number, budgetMs: number): Promise<T> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new BudgetExceeded(`The ${budgetMs} ms lifecycle RPC budget ran out. Nothing further was written or dispatched.`);
+  if (remaining <= 0) {
+    // Callers pass an already-started step. Its late rejection still needs
+    // an observer when the deadline expires before Promise.race is installed.
+    void promise.catch(() => {});
+    throw new BudgetExceeded(`The ${budgetMs} ms lifecycle RPC budget ran out. Nothing further was written or dispatched.`);
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
@@ -635,6 +640,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       if (archiveRevision(found.agent) !== row.fingerprint) throw new Error("Session changed or disappeared while review was open. Nothing dispatched; create a fresh review.");
       if (role) await withinBudget(role.check(found.agent), deadline, executeBudgetMs);
       // A leaf can gain a child between items. A label filter misses children linked only by parentAgentId.
+      guard();
       const scan = () => inventory(client, deadline);
       const all = await withinBudget(role?.batch ? role.batch.inventory(agentId, scan) : scan(), deadline, executeBudgetMs);
       const current = lifecycleRow(found.agent, all);
